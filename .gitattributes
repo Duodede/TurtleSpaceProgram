@@ -1,0 +1,23 @@
+* text=auto eol=lf
+
+# C#
+*.cs      text diff=csharp
+*.csproj  text eol=crlf
+*.sln     text eol=crlf
+
+# 文档
+*.md      text
+*.json    text
+*.toml    text
+
+# 二进制资源（TODO: 安装 git-lfs 后改为 filter=lfs）
+*.blend   binary
+*.fbx     binary
+*.glb     binary
+*.gltf    binary
+*.png     binary
+*.jpg     binary
+*.tga     binary
+*.ktx2    binary
+*.wav     binary
+*.ogg     binary

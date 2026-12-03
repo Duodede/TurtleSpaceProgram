@@ -1,0 +1,30 @@
+# ---- .NET build ----
+bin/
+obj/
+artifacts/
+publish/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# ---- IDE ----
+.vs/
+.idea/
+*.DotSettings.user
+*.swp
+
+# ---- OS ----
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ---- Logs / temp ----
+*.log
+*.tmp
+/tmp/
+
+# ---- WorkBuddy：只保留 memory 日志，其余会话产物不入库 ----
+.workbuddy/*
+!.workbuddy/memory/
+!.workbuddy/memory/**
