@@ -112,4 +112,70 @@ public static class KeplerSolver
         double x = Math.Sqrt(1.0 + eccentricity) * Math.Cos(halfNu);
         return NormalizeAngle(2.0 * Math.Atan2(y, x));
     }
+
+    // ─────────────────────────────────────────────────────────────
+    // 双曲线（e > 1，a < 0）
+    // 与椭圆的根本区别：双曲近点角 H 是实数轴上的值，不做 2π 归一化，
+    // 因为双曲线只有一次通过近点，不具备周期性。
+    // ─────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 由双曲平近点角 M 求双曲近点角 H，解 M = e·sinh H − H。
+    /// 该方程左端对 H 严格单调递增且为凸函数，牛顿法全域收敛，无需二分兜底。
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">e ≤ 1。</exception>
+    public static double SolveHyperbolicAnomaly(double meanAnomaly, double eccentricity)
+    {
+        if (eccentricity <= 1.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(eccentricity), eccentricity, "双曲求解要求 e > 1。");
+        }
+
+        double e = eccentricity;
+        double m = meanAnomaly;
+
+        if (Math.Abs(m) < 1e-12) return 0.0;
+
+        double absM = Math.Abs(m);
+        double sign = m > 0.0 ? 1.0 : -1.0;
+
+        // 大 M 时 H ≈ ln(2M/e)；小 M 时 H ≈ M。两者拼起来做初值。
+        double h = absM < 1.0 ? m : sign * Math.Log(2.0 * absM / e + 1.8);
+
+        for (int iter = 0; iter < 100; iter++)
+        {
+            double f = e * Math.Sinh(h) - h - m;
+            if (!double.IsFinite(f)) break;
+
+            // M 可能很大，用相对容差
+            if (Math.Abs(f) < 1e-13 * Math.Max(1.0, absM)) return h;
+
+            double fp = e * Math.Cosh(h) - 1.0;
+            if (!double.IsFinite(fp) || Math.Abs(fp) < 1e-15) break;
+
+            double step = f / fp;
+            h -= step;
+
+            if (Math.Abs(step) < 1e-14 * Math.Max(1.0, Math.Abs(h))) return h;
+        }
+
+        return h;
+    }
+
+    /// <summary>由双曲近点角 H 求真近点角 ν（不归一化，范围 ±ν∞）。</summary>
+    public static double TrueAnomalyFromHyperbolic(double hyperbolicAnomaly, double eccentricity)
+    {
+        double e = eccentricity;
+        double factor = Math.Sqrt((e + 1.0) / (e - 1.0));
+        return 2.0 * Math.Atan(factor * Math.Tanh(hyperbolicAnomaly * 0.5));
+    }
+
+    /// <summary>由真近点角 ν 求双曲近点角 H（不归一化）。</summary>
+    public static double HyperbolicFromTrueAnomaly(double trueAnomaly, double eccentricity)
+    {
+        double e = eccentricity;
+        double factor = Math.Sqrt((e - 1.0) / (e + 1.0));
+        return 2.0 * Math.Atanh(factor * Math.Tan(trueAnomaly * 0.5));
+    }
 }

@@ -6,8 +6,8 @@ namespace TSP.Core.Orbital;
 /// 经典轨道六根数（不含中心天体引力参数与历元，纯几何）。
 ///
 /// 单位：长度 m，角度 rad。
-/// 当前只支持椭圆轨道（0 ≤ e &lt; 1）。双曲线 / 抛物线轨道会在求解处显式抛
-/// NotSupportedException，而不是静默给出错误结果——静默错误是航天模拟最难查的 bug。
+/// 支持椭圆（0 ≤ e &lt; 1，a &gt; 0）与双曲线（e &gt; 1，a &lt; 0）。
+/// 抛物线（e = 1）需要另一种参数化（半通径），目前显式拒绝，不静默返回错误结果。
 /// </summary>
 public readonly struct OrbitalElements
 {
@@ -45,16 +45,20 @@ public readonly struct OrbitalElements
         MeanAnomalyAtEpoch = meanAnomalyAtEpoch;
     }
 
-    /// <summary>半通径 p = a(1 − e²)。</summary>
+    /// <summary>半通径 p = a(1 − e²)。椭圆与双曲线均为正。</summary>
     public double SemiLatusRectum => SemiMajorAxis * (1.0 - Eccentricity * Eccentricity);
 
-    /// <summary>近点半径。</summary>
+    /// <summary>近点半径。椭圆与双曲线都有近点。</summary>
     public double PeriapsisRadius => SemiMajorAxis * (1.0 - Eccentricity);
 
-    /// <summary>远点半径。</summary>
-    public double ApoapsisRadius => SemiMajorAxis * (1.0 + Eccentricity);
+    /// <summary>远点半径。双曲线没有远点，返回 NaN。</summary>
+    public double ApoapsisRadius => IsElliptic ? SemiMajorAxis * (1.0 + Eccentricity) : double.NaN;
 
     public bool IsElliptic => Eccentricity >= 0.0 && Eccentricity < 1.0;
+
+    public bool IsHyperbolic => Eccentricity > 1.0;
+
+    public bool IsParabolic => Math.Abs(Eccentricity - 1.0) <= 1e-12;
 
     public override string ToString() =>
         $"a={SemiMajorAxis:G9}m e={Eccentricity:G6} i={Inclination * 180.0 / Math.PI:F3}° " +

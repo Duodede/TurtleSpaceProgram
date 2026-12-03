@@ -84,5 +84,18 @@ Console.WriteLine($"    变轨后 : a={after.Elements.SemiMajorAxis / 1000.0:F1}
 Console.WriteLine($"    新轨道近点 {after.PeriapsisRadius / 1000.0:F1} km / 远点 {after.ApoapsisRadius / 1000.0:F1} km");
 Console.WriteLine($"    变轨后速度 {transferSpeed:F3} m/s");
 
+// ── 6. 双曲线逃逸轨道 ───────────────────────────────────────
+var escape = new Orbit(new OrbitalElements(-10_000_000.0, 1.5, 0.0, 0.0, 0.0, 0.0), EarthMu);
+OrbitState peri = escape.StateAt(0.0);
+double localEscapeSpeed = Math.Sqrt(2.0 * EarthMu / peri.Radius);
+double asymptote = Math.Acos(-1.0 / escape.Elements.Eccentricity) * 180.0 / Math.PI;
+
+Console.WriteLine($"\n[6] 双曲线逃逸轨道  |a| = 10000 km, e = 1.5");
+Console.WriteLine($"    近点半径 {peri.Radius / 1000.0:F1} km");
+Console.WriteLine($"    近点速度 {peri.Speed:F1} m/s   （该处圆轨道 {Math.Sqrt(EarthMu / peri.Radius):F1} / 逃逸 {localEscapeSpeed:F1}）");
+Console.WriteLine($"    超出逃逸速度 {peri.Speed - localEscapeSpeed:F1} m/s");
+Console.WriteLine($"    渐近线方向 ν∞ = ±{asymptote:F2}°");
+Console.WriteLine($"    1000 s 后距地心 {escape.StateAt(1000.0).Radius / 1000.0:F0} km");
+
 Console.WriteLine("\n" + new string('=', 58));
 Console.WriteLine("体检结束。上面任何一项和手算不符，就不要往下写渲染。");

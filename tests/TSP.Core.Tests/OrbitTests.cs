@@ -200,9 +200,9 @@ public class OrbitTests
     }
 
     [Fact]
-    public void 非椭圆轨道被显式拒绝()
+    public void 抛物线轨道被显式拒绝()
     {
-        var hyperbolic = new OrbitalElements(-9_000_000.0, 1.5, 0.0, 0.0, 0.0, 0.0);
-        Assert.Throws<NotSupportedException>(() => new Orbit(hyperbolic, EarthMu));
+        var parabolic = new OrbitalElements(double.PositiveInfinity, 1.0, 0.0, 0.0, 0.0, 0.0);
+        Assert.Throws<NotSupportedException>(() => new Orbit(parabolic, EarthMu));
     }
 }

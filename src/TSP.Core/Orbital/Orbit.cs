@@ -25,22 +25,33 @@ public readonly struct Orbit
     {
         if (gravitationalParameter <= 0.0)
             throw new ArgumentOutOfRangeException(nameof(gravitationalParameter));
-        if (!elements.IsElliptic)
-            throw new NotSupportedException("当前仅支持椭圆轨道（0 ≤ e < 1）。");
+
+        if (elements.IsParabolic)
+            throw new NotSupportedException("抛物线轨道（e = 1）需要半通径参数化，尚未实现。");
+
+        if (elements.IsElliptic && elements.SemiMajorAxis <= 0.0)
+            throw new ArgumentOutOfRangeException(nameof(elements), "椭圆轨道要求 a > 0。");
+
+        if (elements.IsHyperbolic && elements.SemiMajorAxis >= 0.0)
+            throw new ArgumentOutOfRangeException(nameof(elements), "双曲线轨道要求 a < 0。");
 
         Elements = elements;
         GravitationalParameter = gravitationalParameter;
         Epoch = epoch;
     }
 
-    /// <summary>平均角速度 n = √(μ/a³)（rad/s）。</summary>
-    public double MeanMotion => Math.Sqrt(GravitationalParameter / Math.Pow(Elements.SemiMajorAxis, 3));
+    /// <summary>平均角速度 n = √(μ/|a|³)（rad/s）。双曲线用 |a|，语义为"双曲平近点角的变化率"。</summary>
+    public double MeanMotion =>
+        Math.Sqrt(GravitationalParameter / Math.Pow(Math.Abs(Elements.SemiMajorAxis), 3));
 
-    /// <summary>轨道周期（s）。</summary>
-    public double Period => 2.0 * Math.PI / MeanMotion;
+    /// <summary>轨道周期（s）。双曲线没有周期，访问即抛异常。</summary>
+    public double Period => Elements.IsElliptic
+        ? 2.0 * Math.PI / MeanMotion
+        : throw new InvalidOperationException("双曲线轨道没有周期。");
 
     public double PeriapsisRadius => Elements.PeriapsisRadius;
 
+    /// <summary>远点半径。双曲线返回 NaN。</summary>
     public double ApoapsisRadius => Elements.ApoapsisRadius;
 
     /// <summary>求任意时刻的惯性状态（相对中心天体）。</summary>
@@ -51,8 +62,12 @@ public readonly struct Orbit
         return StateAtMeanAnomaly(meanAnomaly);
     }
 
-    /// <summary>给定平近点角求状态。分离出来是为了便于测试与调试。</summary>
-    public OrbitState StateAtMeanAnomaly(double meanAnomaly)
+    /// <summary>给定平近点角（双曲线时为双曲平近点角）求状态。</summary>
+    public OrbitState StateAtMeanAnomaly(double meanAnomaly) => Elements.IsElliptic
+        ? EllipticStateAt(meanAnomaly)
+        : HyperbolicStateAt(meanAnomaly);
+
+    private OrbitState EllipticStateAt(double meanAnomaly)
     {
         double e = Elements.Eccentricity;
         double a = Elements.SemiMajorAxis;
@@ -86,6 +101,43 @@ public readonly struct Orbit
     }
 
     /// <summary>
+    /// 双曲线的 PQW 公式（a &lt; 0，e &gt; 1）：
+    ///   r = a(1 − e·cosh H)
+    ///   x = a(cosh H − e),  y = −a·√(e²−1)·sinh H
+    ///   vx = −√(−μa)/r·sinh H,  vy = √(−μa)/r·√(e²−1)·cosh H
+    /// H = 0 时应回到近点：x = a(1−e) &gt; 0，v 沿 +y 方向。
+    /// </summary>
+    private OrbitState HyperbolicStateAt(double meanAnomaly)
+    {
+        double e = Elements.Eccentricity;
+        double a = Elements.SemiMajorAxis; // < 0
+
+        double h = KeplerSolver.SolveHyperbolicAnomaly(meanAnomaly, e);
+        double coshH = Math.Cosh(h);
+        double sinhH = Math.Sinh(h);
+
+        double radius = a * (1.0 - e * coshH);
+
+        double sqrtNegMuA = Math.Sqrt(-GravitationalParameter * a);
+        double sqrtESqMinus1 = Math.Sqrt(e * e - 1.0);
+
+        var positionPqw = new Double3(
+            a * (coshH - e),
+            -a * sqrtESqMinus1 * sinhH,
+            0.0);
+
+        var velocityPqw = new Double3(
+            -sqrtNegMuA / radius * sinhH,
+            sqrtNegMuA / radius * sqrtESqMinus1 * coshH,
+            0.0);
+
+        Quat toInertial = PlaneOrientation();
+        return new OrbitState(
+            toInertial.Rotate(positionPqw),
+            toInertial.Rotate(velocityPqw));
+    }
+
+    /// <summary>
     /// PQW → 惯性系的旋转：先绕 Z 转 ω，再绕 X 转 i，最后绕 Z 转 Ω。
     /// 四元数乘法左结合，因此按"最后施加的写在最左"排列。
     /// </summary>
@@ -101,7 +153,8 @@ public readonly struct Orbit
     public Orbit RebasedTo(double time)
     {
         double dt = time - Epoch;
-        double m0 = KeplerSolver.NormalizeAngle(Elements.MeanAnomalyAtEpoch + MeanMotion * dt);
+        double m0 = Elements.MeanAnomalyAtEpoch + MeanMotion * dt;
+        if (Elements.IsElliptic) m0 = KeplerSolver.NormalizeAngle(m0);
 
         var moved = new OrbitalElements(
             Elements.SemiMajorAxis,
@@ -143,8 +196,11 @@ public readonly struct Orbit
         double e = eVec.Length;
 
         double energy = v2 * 0.5 - mu / r;
-        if (energy >= 0.0)
-            throw new NotSupportedException("抛物/双曲轨道尚未实现（比机械能 ≥ 0）。");
+        if (Math.Abs(energy) < 1e-20)
+            throw new NotSupportedException("抛物线轨道（比机械能 ε = 0）尚未实现。");
+
+        if (Math.Abs(e - 1.0) < 1e-9)
+            throw new NotSupportedException("接近抛物线（e ≈ 1）的轨道数值不稳定，暂不支持。");
 
         double a = -mu / (2.0 * energy);
         double inclination = Math.Acos(Clamp(h.Z / hMag, -1.0, 1.0));
@@ -170,28 +226,41 @@ public readonly struct Orbit
             argumentOfPeriapsis = 0.0;
         }
 
+        // 注意：这里保留 atan2 的原始符号（[-π, π]），不做归一化。
+        // 双曲线的真近点角可以为负（近点之前），归一化会把符号信息抹掉。
         double trueAnomaly;
         if (e > DegenerateEpsilon)
         {
             double y = Double3.Dot(Double3.Cross(eVec, position), h) / hMag;
             double x = Double3.Dot(eVec, position);
-            trueAnomaly = KeplerSolver.NormalizeAngle(Math.Atan2(y, x));
+            trueAnomaly = Math.Atan2(y, x);
         }
         else if (nodeMag > DegenerateEpsilon)
         {
             // 圆轨道：用纬度幅角（从升交点量到位置）。
             double y = Double3.Dot(Double3.Cross(node, position), h) / hMag;
             double x = Double3.Dot(node, position);
-            trueAnomaly = KeplerSolver.NormalizeAngle(Math.Atan2(y, x));
+            trueAnomaly = Math.Atan2(y, x);
         }
         else
         {
             // 圆赤道轨道：直接取方位角。
-            trueAnomaly = KeplerSolver.NormalizeAngle(Math.Atan2(position.Y, position.X));
+            trueAnomaly = Math.Atan2(position.Y, position.X);
         }
 
-        double eccentricAnomaly = KeplerSolver.EccentricFromTrueAnomaly(trueAnomaly, e);
-        double meanAnomaly = KeplerSolver.NormalizeAngle(eccentricAnomaly - e * Math.Sin(eccentricAnomaly));
+        double meanAnomaly;
+        if (e < 1.0)
+        {
+            double nu = KeplerSolver.NormalizeAngle(trueAnomaly);
+            double eccentricAnomaly = KeplerSolver.EccentricFromTrueAnomaly(nu, e);
+            meanAnomaly = KeplerSolver.NormalizeAngle(eccentricAnomaly - e * Math.Sin(eccentricAnomaly));
+        }
+        else
+        {
+            // 双曲线：H 与 M 都在实数轴上，不归一化。
+            double hyperbolic = KeplerSolver.HyperbolicFromTrueAnomaly(trueAnomaly, e);
+            meanAnomaly = e * Math.Sinh(hyperbolic) - hyperbolic;
+        }
 
         var elements = new OrbitalElements(a, e, inclination, ascendingNode, argumentOfPeriapsis, meanAnomaly);
         return new Orbit(elements, mu, epoch);
