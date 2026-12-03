@@ -98,6 +98,17 @@ ProjectTurtle/
 
 > 现状提醒：一次权限修复的备份已移入 `_scratch/acl-recovery/`（gitignore，随时可删），根目录保持白名单干净。
 
+### 误删防护（硬规定）
+
+用户曾被 AI 误删过整盘文件，这条是红线，不是建议：
+
+1. **删除前必须**：打印并人工核对**绝对路径**（`$p = Resolve-Path ...; $p`），确认它确实在 `D:\GameDevelopment\ProjectTurtle` 之内，再执行删除。不要删变量拼接出来的、没打印过的路径。
+2. **禁止**对工作区以外的任何路径做删除、移动、改名。沙箱会挡，但规则先于沙箱。
+3. **禁止** `Remove-Item -Recurse -Force` 作用于通配符或运算得到的路径；需要批量清理时逐个列举，先 `-WhatIf`。
+4. **大范围重写前先 `git commit`**，让每次批量改动都有还原点；删除类操作单独一个 commit，便于 `git revert`。
+5. `_scratch/` 是唯一允许"随便清空"的目录，其余目录一律按上面四条走。
+6. 发现自己误删：立刻停手，先用 `git status` / `git reflog` 找可恢复的提交，不要用第二个错误去掩盖第一个。
+
 ### Engine/BRUTAL 的规则
 
 - **只读**：不改、不提交、不在里面放游戏代码。需要补框架缺口就在 `src/` 里包一层。
@@ -120,11 +131,17 @@ ProjectTurtle/
 
 框架仓库里**没有 .sln**（上游只发 NuGet 包）；**我们的**解决方案是根目录的 `ProjectTurtle.sln`：
 
-```sh
+```powershell
+# 一条命令跑完全部验收（本机执行策略限制，必须带 Bypass）
+powershell -NoProfile -ExecutionPolicy Bypass -File build\verify.ps1
+
+# 或者分步
 dotnet build ProjectTurtle.sln
-dotnet run --project src/ProjectTurtle -- --frames 240   # 开窗 240 帧后自动关
 dotnet run --project tests/ProjectTurtle.Smoke           # 冒烟检查，退出码 0 = 全过
+dotnet run --project src/ProjectTurtle -- --frames 240   # 开窗 240 帧后自动关
 ```
+
+本机是 **Windows PowerShell 5.1**（没有安装 `pwsh`），且执行策略为 Restricted：脚本要么带 `-ExecutionPolicy Bypass` 运行，要么先 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`。
 
 **本机环境限制（踩过，别重复踩）：**
 

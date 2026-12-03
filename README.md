@@ -24,7 +24,15 @@ git clone https://github.com/ahwootech/BRUTAL.git Engine/BRUTAL
 
 ## 构建与运行
 
-```sh
+一条命令跑完全部验收（构建 + 冒烟 + headless + 开窗 240 帧自关）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build\verify.ps1
+```
+
+分步做：
+
+```powershell
 dotnet build ProjectTurtle.sln
 dotnet run --project src/ProjectTurtle                 # 开窗，Esc 退出
 dotnet run --project src/ProjectTurtle -- --frames 600 # 跑 600 帧后自动关，冒烟用
@@ -32,7 +40,7 @@ dotnet run --project src/ProjectTurtle -- --headless   # 不开窗，纯模拟
 dotnet run --project tests/ProjectTurtle.Smoke         # 冒烟检查，退出码 0 = 全过
 ```
 
-或 `pwsh build/build.ps1`（构建 + 冒烟）。
+本机是 Windows PowerShell 5.1（没有 `pwsh`）、执行策略 Restricted，所以脚本要带 `-ExecutionPolicy Bypass`。
 
 ## 结构
 
