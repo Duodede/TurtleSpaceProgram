@@ -28,3 +28,6 @@ Desktop.ini
 .workbuddy/*
 !.workbuddy/memory/
 !.workbuddy/memory/**
+
+# ---- 第三方源码：只读参考，不入库（需要时重新 clone） ----
+/vendor/
