@@ -1,0 +1,203 @@
+using System;
+using TSP.Core.Numerics;
+
+namespace TSP.Core.Orbital;
+
+/// <summary>
+/// 一条二体轨道：六根数 + 中心天体引力参数 + 历元。
+///
+/// 这是 on-rails 传播的全部内容——任意时刻的状态都由解析式求出，
+/// 不做增量积分，因此不存在累积漂移。只有进入物理气泡的飞船才需要数值积分。
+/// </summary>
+public readonly struct Orbit
+{
+    private const double DegenerateEpsilon = 1e-10;
+
+    public readonly OrbitalElements Elements;
+
+    /// <summary>中心天体引力参数 μ（m³/s²）。</summary>
+    public readonly double GravitationalParameter;
+
+    /// <summary>历元时刻（s）。M₀ 是这一时刻的平近点角。</summary>
+    public readonly double Epoch;
+
+    public Orbit(OrbitalElements elements, double gravitationalParameter, double epoch = 0.0)
+    {
+        if (gravitationalParameter <= 0.0)
+            throw new ArgumentOutOfRangeException(nameof(gravitationalParameter));
+        if (!elements.IsElliptic)
+            throw new NotSupportedException("当前仅支持椭圆轨道（0 ≤ e < 1）。");
+
+        Elements = elements;
+        GravitationalParameter = gravitationalParameter;
+        Epoch = epoch;
+    }
+
+    /// <summary>平均角速度 n = √(μ/a³)（rad/s）。</summary>
+    public double MeanMotion => Math.Sqrt(GravitationalParameter / Math.Pow(Elements.SemiMajorAxis, 3));
+
+    /// <summary>轨道周期（s）。</summary>
+    public double Period => 2.0 * Math.PI / MeanMotion;
+
+    public double PeriapsisRadius => Elements.PeriapsisRadius;
+
+    public double ApoapsisRadius => Elements.ApoapsisRadius;
+
+    /// <summary>求任意时刻的惯性状态（相对中心天体）。</summary>
+    public OrbitState StateAt(double time)
+    {
+        double dt = time - Epoch;
+        double meanAnomaly = Elements.MeanAnomalyAtEpoch + MeanMotion * dt;
+        return StateAtMeanAnomaly(meanAnomaly);
+    }
+
+    /// <summary>给定平近点角求状态。分离出来是为了便于测试与调试。</summary>
+    public OrbitState StateAtMeanAnomaly(double meanAnomaly)
+    {
+        double e = Elements.Eccentricity;
+        double a = Elements.SemiMajorAxis;
+
+        double eccentricAnomaly = KeplerSolver.SolveEccentricAnomaly(meanAnomaly, e);
+
+        double cosE = Math.Cos(eccentricAnomaly);
+        double sinE = Math.Sin(eccentricAnomaly);
+
+        double oneMinusECosE = 1.0 - e * cosE;
+        double radius = a * oneMinusECosE;
+
+        // 轨道平面坐标系（PQW）：x 指向近点，z 为轨道法线。
+        double sqrtOneMinusESq = Math.Sqrt(1.0 - e * e);
+        double sqrtMuA = Math.Sqrt(GravitationalParameter * a);
+
+        var positionPqw = new Double3(
+            a * (cosE - e),
+            a * sqrtOneMinusESq * sinE,
+            0.0);
+
+        var velocityPqw = new Double3(
+            -sqrtMuA / radius * sinE,
+            sqrtMuA / radius * sqrtOneMinusESq * cosE,
+            0.0);
+
+        Quat toInertial = PlaneOrientation();
+        return new OrbitState(
+            toInertial.Rotate(positionPqw),
+            toInertial.Rotate(velocityPqw));
+    }
+
+    /// <summary>
+    /// PQW → 惯性系的旋转：先绕 Z 转 ω，再绕 X 转 i，最后绕 Z 转 Ω。
+    /// 四元数乘法左结合，因此按"最后施加的写在最左"排列。
+    /// </summary>
+    private Quat PlaneOrientation()
+    {
+        Quat rzNode = Quat.FromAxisAngle(Double3.UnitZ, Elements.AscendingNode);
+        Quat rxInclination = Quat.FromAxisAngle(Double3.UnitX, Elements.Inclination);
+        Quat rzPeriapsis = Quat.FromAxisAngle(Double3.UnitZ, Elements.ArgumentOfPeriapsis);
+        return rzNode * rxInclination * rzPeriapsis;
+    }
+
+    /// <summary>返回把历元平移到 time、其余根数不变的轨道。</summary>
+    public Orbit RebasedTo(double time)
+    {
+        double dt = time - Epoch;
+        double m0 = KeplerSolver.NormalizeAngle(Elements.MeanAnomalyAtEpoch + MeanMotion * dt);
+
+        var moved = new OrbitalElements(
+            Elements.SemiMajorAxis,
+            Elements.Eccentricity,
+            Elements.Inclination,
+            Elements.AscendingNode,
+            Elements.ArgumentOfPeriapsis,
+            m0);
+
+        return new Orbit(moved, GravitationalParameter, time);
+    }
+
+    /// <summary>
+    /// 由某一时刻的位置速度反解轨道。退化情形（圆轨道、赤道轨道、两者兼有）
+    /// 会被显式处理，保证"状态 → 根数 → 状态"能往返而不产生 NaN。
+    /// </summary>
+    public static Orbit FromStateVectors(
+        Double3 position,
+        Double3 velocity,
+        double gravitationalParameter,
+        double epoch = 0.0)
+    {
+        double r = position.Length;
+        if (r < 1e-9)
+            throw new ArgumentException("位置向量为零，无法定义轨道。", nameof(position));
+
+        double v2 = velocity.LengthSquared;
+        double mu = gravitationalParameter;
+
+        Double3 h = Double3.Cross(position, velocity);
+        double hMag = h.Length;
+        if (hMag < 1e-9)
+            throw new ArgumentException("角动量为零（纯径向运动），无法定义轨道。", nameof(velocity));
+
+        Double3 node = Double3.Cross(Double3.UnitZ, h);
+        double nodeMag = node.Length;
+
+        Double3 eVec = ((v2 - mu / r) * position - Double3.Dot(position, velocity) * velocity) / mu;
+        double e = eVec.Length;
+
+        double energy = v2 * 0.5 - mu / r;
+        if (energy >= 0.0)
+            throw new NotSupportedException("抛物/双曲轨道尚未实现（比机械能 ≥ 0）。");
+
+        double a = -mu / (2.0 * energy);
+        double inclination = Math.Acos(Clamp(h.Z / hMag, -1.0, 1.0));
+
+        double ascendingNode = nodeMag > DegenerateEpsilon
+            ? KeplerSolver.NormalizeAngle(Math.Atan2(node.Y, node.X))
+            : 0.0;
+
+        double argumentOfPeriapsis;
+        if (e > DegenerateEpsilon && nodeMag > DegenerateEpsilon)
+        {
+            double y = Double3.Dot(Double3.Cross(node, eVec), h) / hMag;
+            double x = Double3.Dot(node, eVec);
+            argumentOfPeriapsis = KeplerSolver.NormalizeAngle(Math.Atan2(y, x));
+        }
+        else if (e > DegenerateEpsilon)
+        {
+            // 赤道轨道：节点无定义，近点方向直接取 e 向量的方位角。
+            argumentOfPeriapsis = KeplerSolver.NormalizeAngle(Math.Atan2(eVec.Y, eVec.X));
+        }
+        else
+        {
+            argumentOfPeriapsis = 0.0;
+        }
+
+        double trueAnomaly;
+        if (e > DegenerateEpsilon)
+        {
+            double y = Double3.Dot(Double3.Cross(eVec, position), h) / hMag;
+            double x = Double3.Dot(eVec, position);
+            trueAnomaly = KeplerSolver.NormalizeAngle(Math.Atan2(y, x));
+        }
+        else if (nodeMag > DegenerateEpsilon)
+        {
+            // 圆轨道：用纬度幅角（从升交点量到位置）。
+            double y = Double3.Dot(Double3.Cross(node, position), h) / hMag;
+            double x = Double3.Dot(node, position);
+            trueAnomaly = KeplerSolver.NormalizeAngle(Math.Atan2(y, x));
+        }
+        else
+        {
+            // 圆赤道轨道：直接取方位角。
+            trueAnomaly = KeplerSolver.NormalizeAngle(Math.Atan2(position.Y, position.X));
+        }
+
+        double eccentricAnomaly = KeplerSolver.EccentricFromTrueAnomaly(trueAnomaly, e);
+        double meanAnomaly = KeplerSolver.NormalizeAngle(eccentricAnomaly - e * Math.Sin(eccentricAnomaly));
+
+        var elements = new OrbitalElements(a, e, inclination, ascendingNode, argumentOfPeriapsis, meanAnomaly);
+        return new Orbit(elements, mu, epoch);
+    }
+
+    private static double Clamp(double v, double lo, double hi) => v < lo ? lo : (v > hi ? hi : v);
+
+    public override string ToString() => $"Orbit[{Elements}] μ={GravitationalParameter:G6} t0={Epoch:G9}";
+}

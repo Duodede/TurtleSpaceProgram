@@ -1,0 +1,115 @@
+using System;
+
+namespace TSP.Core.Orbital;
+
+/// <summary>
+/// 开普勒方程求解器。
+///
+/// 核心方程（椭圆）：M = E − e·sin E
+/// 求解方式：牛顿迭代，配 Danby 初值；不收敛时退化为二分法兜底。
+/// 之所以要兜底，是因为 e → 1 时牛顿法在 M ≈ 0 附近会剧烈超调，
+/// 而"偶发的轨道解不出来"在游戏里表现为偶发的飞船瞬移，极难复现。
+/// </summary>
+public static class KeplerSolver
+{
+    private const double TwoPi = Math.PI * 2.0;
+    private const int NewtonMaxIterations = 50;
+    private const int BisectionMaxIterations = 200;
+    private const double ConvergenceTolerance = 1e-13;
+
+    /// <summary>把角度规范化到 [0, 2π)。</summary>
+    public static double NormalizeAngle(double angle)
+    {
+        double a = angle % TwoPi;
+        if (a < 0.0) a += TwoPi;
+        return a;
+    }
+
+    /// <summary>
+    /// 由平近点角 M 求偏近点角 E。仅支持椭圆轨道（0 ≤ e &lt; 1）。
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">e 不在 [0, 1) 内。</exception>
+    public static double SolveEccentricAnomaly(double meanAnomaly, double eccentricity)
+    {
+        if (eccentricity < 0.0 || eccentricity >= 1.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(eccentricity),
+                eccentricity,
+                "当前仅支持椭圆轨道（0 ≤ e < 1）。双曲线轨道尚未实现。");
+        }
+
+        double m = NormalizeAngle(meanAnomaly);
+
+        // e = 0 时 E ≡ M，直接返回，避免无谓迭代。
+        if (eccentricity < 1e-14) return m;
+
+        // Danby 初值：小偏心率用 M + e·sin M；大偏心率用 M + 0.85e·sign(sin M)。
+        double e = eccentricity;
+        double e0 = e < 0.8
+            ? m + e * Math.Sin(m)
+            : m + 0.85 * e * (Math.Sin(m) >= 0.0 ? 1.0 : -1.0);
+
+        double ek = e0;
+        for (int iter = 0; iter < NewtonMaxIterations; iter++)
+        {
+            double f = ek - e * Math.Sin(ek) - m;
+            if (Math.Abs(f) < ConvergenceTolerance) return ek;
+
+            double fp = 1.0 - e * Math.Cos(ek);
+            if (Math.Abs(fp) < 1e-15) break; // 导数趋零，牛顿法失效
+
+            double step = f / fp;
+            ek -= step;
+
+            if (Math.Abs(step) < ConvergenceTolerance) return ek;
+        }
+
+        // 兜底：E 必然落在 [M − e, M + e] 内（因为 |E − e·sin E − M| = 0 且 |E − M| ≤ e）。
+        return SolveByBisection(m, e);
+    }
+
+    private static double SolveByBisection(double m, double e)
+    {
+        double lo = m - e;
+        double hi = m + e;
+
+        // 保证 f(lo) ≤ 0 ≤ f(hi)
+        if (lo - e * Math.Sin(lo) - m > 0.0) lo = m - e - 1e-9;
+        if (hi - e * Math.Sin(hi) - m < 0.0) hi = m + e + 1e-9;
+
+        for (int iter = 0; iter < BisectionMaxIterations; iter++)
+        {
+            double mid = 0.5 * (lo + hi);
+            double f = mid - e * Math.Sin(mid) - m;
+
+            if (Math.Abs(f) < ConvergenceTolerance || (hi - lo) < 1e-15) return mid;
+
+            if (f < 0.0) lo = mid;
+            else hi = mid;
+        }
+
+        return 0.5 * (lo + hi);
+    }
+
+    /// <summary>
+    /// 由偏近点角 E 求真近点角 ν。
+    /// 使用 atan2 的半角形式，四个象限自动正确，无需额外符号判断。
+    /// </summary>
+    public static double TrueAnomalyFromEccentric(double eccentricAnomaly, double eccentricity)
+    {
+        double halfE = eccentricAnomaly * 0.5;
+        double y = Math.Sqrt(1.0 + eccentricity) * Math.Sin(halfE);
+        double x = Math.Sqrt(1.0 - eccentricity) * Math.Cos(halfE);
+        return NormalizeAngle(2.0 * Math.Atan2(y, x));
+    }
+
+    /// <summary>由真近点角 ν 求偏近点角 E。</summary>
+    public static double EccentricFromTrueAnomaly(double trueAnomaly, double eccentricity)
+    {
+        double halfNu = trueAnomaly * 0.5;
+        double y = Math.Sqrt(1.0 - eccentricity) * Math.Sin(halfNu);
+        double x = Math.Sqrt(1.0 + eccentricity) * Math.Cos(halfNu);
+        return NormalizeAngle(2.0 * Math.Atan2(y, x));
+    }
+}

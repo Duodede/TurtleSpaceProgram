@@ -36,6 +36,7 @@
 
 - 地基：**BRUTAL**（RocketWerkz 开源，.NET 10，Vulkan 1.3，MIT 风格带署名）。只取地基，**渲染器自写**。
 - `Core` 层：纯 .NET 类库，零引擎 / 窗口 / 输入引用。输入抽象为语义轴（推力、俯仰…），不是按键码。
+- 当前 `Core` 目标框架为 `net10.0`（跨平台 TFM，禁止出现 `-windows` 后缀）；需要时再降级到 `net8.0` 或改多目标。
 - 不把 `Brutal.Numerics` 引入 Core，自写 `double3` / `float3` / `quat`，避免被其版本节奏绑定。
 
 ### 渲染
