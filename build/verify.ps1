@@ -32,6 +32,11 @@ function Invoke-Step {
     }
 }
 
+$logDir = Join-Path $root '_scratch'
+if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force $logDir | Out-Null }
+$transcript = Join-Path $logDir 'verify.log'
+try { Start-Transcript -Path $transcript -Force | Out-Null } catch { }
+
 Push-Location $root
 try {
     Invoke-Step "build ($configuration)" {
@@ -56,6 +61,7 @@ try {
 }
 finally {
     Pop-Location
+    try { Stop-Transcript | Out-Null } catch { }
 }
 
 # The framework writes debug.log into the process working directory; it is a byproduct, not a result.

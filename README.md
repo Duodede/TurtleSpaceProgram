@@ -41,6 +41,7 @@ dotnet run --project tests/ProjectTurtle.Smoke         # 冒烟检查，退出�
 ```
 
 本机是 Windows PowerShell 5.1（没有 `pwsh`）、执行策略 Restricted，所以脚本要带 `-ExecutionPolicy Bypass`。
+完整输出同时写到 `_scratch/verify.log`（已 gitignore），失败时把这个文件发出来即可。
 
 ## 结构
 
