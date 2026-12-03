@@ -58,6 +58,10 @@ static void RunHeadless(LaunchOptions options)
 
 static void RunWindowed(LaunchOptions options)
 {
+    // Vulkan owns the window's pixels; a fixed size means the swapchain never has to be rebuilt.
+    Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_NO_API);
+    Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
+
     using var window = Glfw.CreateWindow(new GlfwWindow.CreateInfo
     {
         Title = "ProjectTurtle",
@@ -71,6 +75,9 @@ static void RunWindowed(LaunchOptions options)
         if (key == GlfwKey.Escape)
             handle.ShouldClose = true;
     };
+
+    using var renderer = new VulkanRenderer(window);
+    Console.WriteLine($"vulkan: {renderer.Summary}");
 
     var turtle = CreateWorld(out var world);
     var clock = new FixedStepClock(options.FixedStepSeconds);
@@ -97,6 +104,8 @@ static void RunWindowed(LaunchOptions options)
 
             renderPositions[slot] = CameraRelative.ToLocal(positions[slot], focus);
         }
+
+        renderer.DrawFrame(new float4(0.04f, 0.06f, 0.10f, 1.0f));
 
         frames++;
         if (options.MaxFrames is { } max && frames >= max)

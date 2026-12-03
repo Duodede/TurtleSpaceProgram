@@ -12,7 +12,14 @@
 
   <ItemGroup>
     <PackageReference Include="Ahwoo.Brutal.Core" Version="2026.10.4" />
+    <PackageReference Include="Ahwoo.Brutal.Glfw" Version="2026.10.5" />
+    <PackageReference Include="Ahwoo.Brutal.Memory" Version="2026.10.2" />
     <PackageReference Include="Ahwoo.Brutal.Numerics" Version="2026.10.2" />
+    <PackageReference Include="Ahwoo.Brutal.ShaderC" Version="2026.10.3" />
+    <PackageReference Include="Ahwoo.Brutal.Strings" Version="2026.10.2" />
+    <PackageReference Include="Ahwoo.Brutal.Vulkan" Version="2026.10.3" />
+    <PackageReference Include="Ahwoo.Brutal.Vulkan.Abstractions" Version="2026.10.3" />
+    <PackageReference Include="Ahwoo.Brutal.Vulkan.Vma" Version="2026.10.3" />
   </ItemGroup>
 
 </Project>

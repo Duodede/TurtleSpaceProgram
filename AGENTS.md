@@ -11,10 +11,10 @@
 脚手架已落地并通过验收（`dotnet build` 0 警告 0 错误）：
 
 - `src/ProjectTurtle.Sim` — `SimWorld`（SoA + 空闲槽回收 + 代数句柄）、`FixedStepClock`、`EntityId`
-- `src/ProjectTurtle.Render` — `CameraRelative`，世界坐标→相机相对坐标的唯一转换点
-- `src/ProjectTurtle` — 入口、GLFW 窗口、帧循环、`--headless`/`--frames`/`--step`
+- `src/ProjectTurtle.Render` — `VulkanRenderer`（instance/device/swapchain/动态渲染，画一个三角形）、`CameraRelative`（世界坐标→相机相对坐标的唯一转换点）、`Vertex2D`、`ShaderSources`
+- `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`--headless`/`--frames`/`--step`
 - `tests/ProjectTurtle.Smoke` — 5 项 headless 检查，退出码即结果
-- 尚无渲染器（Vulkan 未接）、资产、玩法、UI
+- 窗口已出画面（实测 `1280x720, 2 swapchain images, B8G8R8A8UNorm`）；尚无相机/透视、资产、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
 
