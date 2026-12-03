@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>ProjectTurtle.Sim</RootNamespace>
+    <AssemblyName>ProjectTurtle.Sim</AssemblyName>
+    <!-- Headless by contract: no windowing or graphics references may appear here. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Ahwoo.Brutal.Core" Version="2026.10.4" />
+    <PackageReference Include="Ahwoo.Brutal.Numerics" Version="2026.10.2" />
+  </ItemGroup>
+
+</Project>

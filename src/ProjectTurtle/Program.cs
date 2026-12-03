@@ -1,0 +1,113 @@
+// Entry point: owns the window and the frame loop. Simulation lives in ProjectTurtle.Sim,
+// coordinates become render coordinates only through ProjectTurtle.Render.CameraRelative.
+using System.Diagnostics;
+using Brutal.GlfwApi;
+using Brutal.Numerics;
+using ProjectTurtle.App;
+using ProjectTurtle.Render;
+using ProjectTurtle.Sim;
+
+var options = LaunchOptions.Parse(args);
+
+if (options.Headless)
+{
+    RunHeadless(options);
+    return;
+}
+
+if (!Glfw.Init())
+    throw new InvalidOperationException("GLFW initialization failed");
+
+try
+{
+    RunWindowed(options);
+}
+finally
+{
+    Glfw.Terminate();
+}
+
+// The turtle starts in a 400 km circular orbit: r = 6 771 km, v = sqrt(mu / r).
+static EntityId CreateWorld(out SimWorld world)
+{
+    const double Radius = 6_771_000.0;
+
+    world = new SimWorld(64);
+    var speed = Math.Sqrt(SimWorld.Mu / Radius);
+    return world.Spawn(new double3(Radius, 0, 0), new double3(0, speed, 0));
+}
+
+// Fixed steps, no window, no GPU: the shape every automated check runs in.
+static void RunHeadless(LaunchOptions options)
+{
+    var turtle = CreateWorld(out var world);
+    var timer = Stopwatch.StartNew();
+    var allocatedAtStart = GC.GetAllocatedBytesForCurrentThread();
+
+    var targetSteps = options.MaxFrames ?? 1000;
+    for (var i = 0; i < targetSteps; i++)
+        world.Step(options.FixedStepSeconds);
+
+    var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedAtStart;
+    var position = world.PositionOf(turtle);
+    var radius = Math.Sqrt((position.X * position.X) + (position.Y * position.Y) + (position.Z * position.Z));
+
+    Console.WriteLine($"headless: steps={targetSteps} simSeconds={targetSteps * options.FixedStepSeconds:F3} wall={timer.Elapsed.TotalMilliseconds:F1}ms alloc={allocated}B");
+    Console.WriteLine($"orbit radius={radius:F1}m (started at 6771000m)");
+}
+
+static void RunWindowed(LaunchOptions options)
+{
+    using var window = Glfw.CreateWindow(new GlfwWindow.CreateInfo
+    {
+        Title = "ProjectTurtle",
+        Size = new int2(1280, 720),
+        Monitor = GlfwMonitor.Null,
+        Share = null,
+    });
+
+    window.OnKey += (handle, key, _, _, _) =>
+    {
+        if (key == GlfwKey.Escape)
+            handle.ShouldClose = true;
+    };
+
+    var turtle = CreateWorld(out var world);
+    var clock = new FixedStepClock(options.FixedStepSeconds);
+    var renderPositions = new float3[world.Capacity];
+    var timer = Stopwatch.StartNew();
+    var allocatedAtStart = GC.GetAllocatedBytesForCurrentThread();
+
+    long frames = 0;
+    while (!window.ShouldClose)
+    {
+        Glfw.PollEvents();
+
+        var steps = clock.Advance(timer.Elapsed.TotalSeconds);
+        for (var i = 0; i < steps; i++)
+            world.Step(clock.StepSeconds);
+
+        // The only world-space to render-space conversion in the program.
+        var positions = world.Positions;
+        var focus = world.Focus;
+        for (var slot = 0; slot < positions.Length; slot++)
+        {
+            if (!world.IsAliveAt(slot))
+                continue;
+
+            renderPositions[slot] = CameraRelative.ToLocal(positions[slot], focus);
+        }
+
+        frames++;
+        if (options.MaxFrames is { } max && frames >= max)
+            window.ShouldClose = true;
+
+        Thread.Sleep(1);
+    }
+
+    var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedAtStart;
+    var turtleLocal = renderPositions[turtle.Index];
+
+    Console.WriteLine($"window: frames={frames} simSteps={clock.StepCount} simSeconds={clock.StepCount * clock.StepSeconds:F3} wall={timer.Elapsed.TotalSeconds:F2}s alloc={allocated}B dropped={clock.DroppedSeconds:F3}s");
+    Console.WriteLine($"turtle in render space (camera-relative, float): {turtleLocal.X:F1}, {turtleLocal.Y:F1}, {turtleLocal.Z:F1}");
+}

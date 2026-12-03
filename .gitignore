@@ -1,0 +1,24 @@
+# ---- build output ----
+bin/
+obj/
+dist/
+*.user
+*.suo
+
+# ---- IDE ----
+.vs/
+.idea/
+.vscode/
+
+# ---- scratch / temporary ----
+_scratch/
+*.log
+debug.log
+*.tmp
+*.bak
+
+# ---- framework source snapshot (its own git repo, never committed here) ----
+Engine/
+
+# ---- local permission-fix backup (one-off, not project content) ----
+acl-recovery/

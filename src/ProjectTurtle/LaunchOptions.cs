@@ -1,0 +1,55 @@
+namespace ProjectTurtle.App;
+
+/// <summary>Command-line switches for the executable. Anything unknown is rejected loudly.</summary>
+internal sealed class LaunchOptions
+{
+    /// <summary>Simulate without opening a window; used by CI and by anything running on a build agent.</summary>
+    public bool Headless { get; private init; }
+
+    /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
+    public int? MaxFrames { get; private init; }
+
+    /// <summary>Fixed simulation step. 1/120 s by default, see AGENTS.md section 5.</summary>
+    public double FixedStepSeconds { get; private init; } = 1.0 / 120.0;
+
+    public static LaunchOptions Parse(string[] args)
+    {
+        var headless = false;
+        int? maxFrames = null;
+        var fixedStep = 1.0 / 120.0;
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--headless":
+                    headless = true;
+                    break;
+
+                case "--frames":
+                    if (i + 1 >= args.Length || !int.TryParse(args[++i], out var frames) || frames <= 0)
+                        throw new ArgumentException("--frames expects a positive integer", nameof(args));
+
+                    maxFrames = frames;
+                    break;
+
+                case "--step":
+                    if (i + 1 >= args.Length || !double.TryParse(args[++i], out var step) || step <= 0 || step > 1)
+                        throw new ArgumentException("--step expects seconds in (0, 1]", nameof(args));
+
+                    fixedStep = step;
+                    break;
+
+                default:
+                    throw new ArgumentException($"Unknown argument '{args[i]}'", nameof(args));
+            }
+        }
+
+        return new LaunchOptions
+        {
+            Headless = headless,
+            MaxFrames = maxFrames,
+            FixedStepSeconds = fixedStep,
+        };
+    }
+}

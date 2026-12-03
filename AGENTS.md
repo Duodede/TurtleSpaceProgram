@@ -1,0 +1,245 @@
+# AGENTS.md — ProjectTurtle
+
+乌龟为主角的航天模拟游戏。C# / .NET 10 + BRUTAL 框架，引擎层由我们自己在框架上搭。
+
+给所有在此仓库工作的编码 agent 的长期上下文与硬性规则。**动手前先读完本文件**。
+
+---
+
+## 1. 现状
+
+脚手架已落地并通过验收（`dotnet build` 0 警告 0 错误）：
+
+- `src/ProjectTurtle.Sim` — `SimWorld`（SoA + 空闲槽回收 + 代数句柄）、`FixedStepClock`、`EntityId`
+- `src/ProjectTurtle.Render` — `CameraRelative`，世界坐标→相机相对坐标的唯一转换点
+- `src/ProjectTurtle` — 入口、GLFW 窗口、帧循环、`--headless`/`--frames`/`--step`
+- `tests/ProjectTurtle.Smoke` — 5 项 headless 检查，退出码即结果
+- 尚无渲染器（Vulkan 未接）、资产、玩法、UI
+
+`Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
+
+## 2. 引擎：BRUTAL 是什么
+
+**BRUTAL 是框架，不是引擎。** 它没有编辑器、没有场景图、没有渲染器，上游明确拒绝往这个方向加东西（PR 会被拒）。它提供的是"内核级"底座：
+
+| 层 | 内容 |
+| --- | --- |
+| 互操作 | `Brutal.Interop` — C# 直连原生 API 的自定义 interop 层 |
+| 内存 | `Mem`（Alloc/Realloc/Free）、`Ptr`/`PtrOwner<T>`、非托管分配器 |
+| 容器/字符串 | `NativeList<T>`、`String8`、`StringBuilder<byte>`（UTF-8，零分配导向） |
+| 数学 | `Brutal.Numerics`（`float3`/`float4x4`/`int2`/`double3` …）、`Brutal.Maths`（随机数扩展） |
+| 并发 | `Brutal.Concurrency` — `JobScheduler` 作业系统 |
+| 窗口/UI | `Brutal.Glfw`、`Brutal.Sdl`、`Brutal.ImGui`（含 `[TerminalAction]` 游戏内控制台）、`ImPlot` |
+| 图形 | `Brutal.Vulkan`（含 `.Abstractions`/`.Vma`）、`Brutal.OpenGl`、`ShaderC`/`Slang`（SPIR-V 编译） |
+| 音频/物理/网络 | `Fmod`、`OpenAl`、`Jolt`、`Box2D`、`RakNet` |
+| 资源 | `Gltf`、`Texture`/`Ktx`/`Stb`、`Render.Mesh`（程序化网格）、`ZLib` |
+
+同框架产品：Kitten Space Agency（直接建在 BRUTAL 上）、RimWorld 的 Waylith 引擎。
+
+**这意味着：所有架构决策都是我们的。** 没有现成的 ECS、场景、序列化、资源管线、UI 布局、输入映射——需要什么就自己写，写之前先确认框架里是不是已经有了。
+
+## 3. 仓库与工具链
+
+### 目录约定
+
+```
+ProjectTurtle/
+├── AGENTS.md                 本文件（根目录白名单成员）
+├── README.md                 项目简介 + 构建/运行入口
+├── ProjectTurtle.sln         解决方案（4 个项目，含 tests）
+├── global.json / Directory.Build.props / NuGet.config / .editorconfig
+├── .gitignore / .gitattributes
+├── Engine/
+│   └── BRUTAL/               BRUTAL 上游源码快照，只读，不改不提交
+├── src/
+│   ├── ProjectTurtle/        可执行程序：入口、窗口、帧循环、启动画面
+│   ├── ProjectTurtle.Sim/    模拟层：时间、轨道、物理、实体（headless，不引用图形包）
+│   └── ProjectTurtle.Render/ 渲染层：Vulkan 设备、管线、资源上传
+├── assets/
+│   ├── models/               glTF 源文件
+│   ├── textures/             KTX2
+│   ├── shaders/              GLSL / Slang
+│   └── scenes/               场景、关卡、轨道初始条件（文本格式）
+├── tools/                    自建 CLI 工具（网格烘焙、场景转换、着色器编译）
+├── tests/                    测试工程与冒烟样例
+├── docs/                     设计文档；docs/adr/ 放架构决策记录
+├── build/                    构建脚本（是脚本，不是产物）
+└── _scratch/                 临时文件、一次性实验、抓取物（默认 gitignore，可随时清空）
+```
+
+### 文件放置规则（硬规定）
+
+**新建任何文件前，先回答"它属于哪个目录"。答不上来就先问，不要先写再找地方放。**
+
+根目录**白名单**，只允许这些：`AGENTS.md`、`README.md`、`LICENSE`、`.gitignore`、`.gitattributes`、`.editorconfig`、`*.sln`、`global.json`、`Directory.Build.props`、`NuGet.config`。**根目录出现白名单以外的文件，视为缺陷，必须修复。**
+
+| 目录 | 放什么 | 明确禁止 |
+| --- | --- | --- |
+| `Engine/BRUTAL/` | 上游源码快照，原样保留 | 游戏代码、补丁、我们的资产、"顺手改一下" |
+| `src/<项目>/` | 只放该项目的 `.cs` 与 `.csproj` | 资产、脚本、数据文件、别人的实验代码 |
+| `assets/` | 运行期要读的资产，按类型分四类子目录 | 源工程文件（.blend/.psd）、未压缩的百 MB 大图、临时导出物 |
+| `tools/` | 能独立 `dotnet run` 的 CLI 工具，一个工具一个子目录 | 游戏运行期代码、构建产物 |
+| `tests/` | 测试工程与冒烟样例 | 手工调试脚本（放 `_scratch/`） |
+| `docs/` | 设计文档、取舍记录、`adr/NNNN-<title>.md` | 代码、资产、截图以外的二进制 |
+| `build/` | `*.ps1`/`*.sh` 构建与打包脚本 | `bin/`/`obj/`/`dist/` 等产物 |
+| `_scratch/` | 一次性实验、临时日志、下载物、备份 | 任何被 `src/` 引用的东西 |
+
+补充细则：
+
+1. **一类东西一个位置。** 同一类文件出现第二个位置就是分类出了问题，先合并再写。
+2. **子目录按"用途"分，不按"来源/作者/日期"分。** 拆子目录的门槛：同类文件 ≥ 5 个，或语义明显不同（如 `assets/models` vs `assets/scenes`）。
+3. **临时产物只准待在 `_scratch/`**，它进 `.gitignore`，任何时候删掉都不该影响构建。
+4. **构建产物只准待在 `bin/` 与 `obj/`**，由 `.gitignore` 排除，禁止手工提交或复制到别处当"发布版"。
+5. **第三方源码只准进 `Engine/`（框架）或 `third_party/`（其它库）**，并在本文件登记：来源 URL、版本/commit、许可证。禁止拷进 `src/`。
+6. **单个二进制资产 > 10 MB 不进 git**，走 Git LFS 或在 `assets/` 里留说明 + 下载脚本。
+7. 命名：C# 文件 `PascalCase.cs`，文件名 = 主类型名；资产文件 `snake_case`；文档 `NNNN-title.md`；目录名 `PascalCase`（`src/` 下）或小写（`assets/`、`docs/` 下）。
+8. 一个文件一个主要类型；`Program.cs` 只做入口与依赖装配，逻辑进 `src/` 对应项目。
+9. **提交前自检**：`git status` 里不出现意外路径；根目录没有新增散文件；没有 `bin/`/`obj/`/`*.log`/`*.tmp` 被暂存。
+
+> 现状提醒：一次权限修复的备份已移入 `_scratch/acl-recovery/`（gitignore，随时可删），根目录保持白名单干净。
+
+### Engine/BRUTAL 的规则
+
+- **只读**：不改、不提交、不在里面放游戏代码。需要补框架缺口就在 `src/` 里包一层。
+- 它是独立 git 仓库（`origin` = GitCode 镜像，`upstream` = GitHub 真源），更新方式：
+  ```sh
+  git -C Engine/BRUTAL fetch upstream main
+  git -C Engine/BRUTAL merge --ff-only upstream/main
+  ```
+- 该仓库内设了 `http.sslVerify=false`（本机证书链不通，且全局 git 把 github.com 改写到 ghproxy 代理会超时），只影响这个仓库。
+- 更新后先看 `Engine/BRUTAL/README.md` 与 `samples/README.md` 有没有变化，再改我们的封装。
+
+### 工具链
+
+- **.NET 10 SDK**（必须）、C# 最新版
+- 渲染需要 **Vulkan 1.3** 显卡 + 新驱动；调试装 Vulkan SDK 开校验层
+- 平台：Windows x64 为主目标；包内含 Windows x64 / Linux x64 / macOS arm64 原生库
+- `AllowUnsafeBlocks=true`（BRUTAL 的 API 大量是 unsafe/指针）
+
+### 构建
+
+框架仓库里**没有 .sln**（上游只发 NuGet 包）；**我们的**解决方案是根目录的 `ProjectTurtle.sln`：
+
+```sh
+dotnet build ProjectTurtle.sln
+dotnet run --project src/ProjectTurtle -- --frames 240   # 开窗 240 帧后自动关
+dotnet run --project tests/ProjectTurtle.Smoke           # 冒烟检查，退出码 0 = 全过
+```
+
+**本机环境限制（踩过，别重复踩）：**
+
+1. **沙箱内没有外网**：`dotnet restore` 会卡在 TLS 握手（NU1301）。需要拉新包时，让用户用完整权限跑一次 restore，或把包预置到 NuGet 缓存。
+2. **沙箱内没有命名管道**：Roslyn 编译器与 MSBuild 需要 `\\.\pipe\`，受限模式下报 `MSB3883 / Access to the path '\\.\pipe\LOCAL\dotnet_...' is denied`。编译要么在用户自己的终端跑，要么用完整权限跑。**不要**为此改项目文件（`UseSharedCompilation=false` 实测无效）。
+3. `dotnet` 首次运行会写 `%USERPROFILE%\.dotnet\*.sentinel`，沙箱内被拒时把 `DOTNET_CLI_HOME` 指到 `_scratch/dotnet-home` 可绕过。
+4. 框架的日志会把 `debug.log` 写到**进程当前工作目录**，所以从仓库根启动就会在根目录出现 `debug.log`。它已进 `.gitignore`，发布版需另行配置日志目录。
+
+试跑框架自带样例（单文件、`#:package` 直引 NuGet，无需项目文件）：
+
+```sh
+cd Engine/BRUTAL
+dotnet run samples/Hello/HelloGlfw.cs
+dotnet run samples/Demo/DemoVulkan.cs     # 三角形 + Vulkan + VMA
+```
+
+引包方式（版本为 `YYYY.M.P` 日期戳，跟上游发版走，不要用浮动版本）：
+
+```xml
+<PackageReference Include="Ahwoo.Brutal.Core" Version="2026.10.4" />
+<PackageReference Include="Ahwoo.Brutal.Glfw" Version="2026.10.5" />
+<PackageReference Include="Ahwoo.Brutal.Numerics" Version="2026.10.2" />
+```
+
+单文件脚本里用 `#:package Ahwoo.Brutal.Glfw@2026.10.5`。
+
+### 最小启动骨架（已验证的写法）
+
+```csharp
+using Brutal.GlfwApi;
+using Brutal.Numerics;
+
+if (!Glfw.Init()) throw new InvalidOperationException("GLFW init failed");
+try {
+    using var window = Glfw.CreateWindow(new GlfwWindow.CreateInfo {
+        Title = "ProjectTurtle", Size = new int2(1280, 720),
+        Monitor = GlfwMonitor.Null, Share = null,
+    });
+    while (!window.ShouldClose) Glfw.PollEvents();
+} finally { Glfw.Terminate(); }
+```
+
+注意点（都踩过）：
+- 用 Vulkan 时先碰一下 `_ = Vulkan.GetInstanceProcAddr;`，否则 GLFW 找不到 BRUTAL 自带的 Vulkan loader（`libVulkanEx`，不是 `libvulkan.1`）。
+- 用 Vulkan 时窗口 hint 设 `Glfw.Constants.GLFW_NO_API`；窗口可缩放就要自己重建 swapchain，早期固定尺寸省事。
+- 对象用 `using` 并注意声明顺序（先声明的后释放）。
+
+## 4. 代码约定
+
+- **热路径零分配**：不允许每帧 new 引用类型、闭包、LINQ、字符串拼接、装箱。用 `NativeList<T>`、`Span<T>`、`String8`、池化的非托管内存。
+- **数据用 struct，逻辑用 static/非虚方法**，避免深继承层次；大型系统之间通过显式参数传依赖，不搞全局单例（单例只给日志、平台、断言这类）。
+- 非托管内存一律走 `Mem.Alloc` + `PtrOwner<T>`/`using`，禁止裸 `Marshal.AllocHGlobal`；分配器对称释放要有注释说明归属。
+- 命名空间 `ProjectTurtle.*`；文件级 namespace；4 空格缩进；Allman 大括号（与 BRUTAL 一致）。
+- 私有字段 `_camelCase`，公共成员 `PascalCase`，常量 `PascalCase`。
+- 错误处理：初始化/资源加载用异常（`InvalidOperationException`/`IOException`，消息带上下文）；帧内热路径不抛异常，用返回值/`bool` 并记日志。
+- 注释写英文，文档与对话用中文。**每条 unsafe 代码说明为什么必须 unsafe。**
+- 不引入第三方大依赖（除官方 `Ahwoo.Brutal.*` 包）。要加库先在本文件里记一笔理由。
+
+## 5. 本项目架构约定（必须遵守）
+
+1. **单位**：米、秒、千克、弧度。时间用 `double` 秒。角度只在 UI 层出现。
+2. **坐标系**：右手系、Y 向上、公制。世界坐标用 `double3` 表示（行星际量级），渲染坐标用 `float3`。
+3. **浮点原点（floating origin）是硬约束**：任何时刻只把相机附近的场景送进 GPU；世界坐标→相机相对坐标的转换只在一处做（`RenderExtract`），别处不得出现两套坐标换算。
+4. **double 矩阵不能指望框架**：`double3`/`double4` 向量齐全，但 `double2x2/3x3/4x4` 在 `Brutal.Numerics` 里是标注 "not well-supported" 的占位实现。轨道运算用向量 + 四元数/自身实现的矩阵，或先降到以焦点为原点的局部 float。**不要**直接调不存在的 double 矩阵方法。
+5. **固定步长模拟**：模拟 `1/120s` 固定步、渲染可变帧率；累加器 + 插值。物理（Jolt）在固定步内跑，不允许在渲染回调里推进世界。
+6. **模拟层可 headless**：`ProjectTurtle.Sim` 不引用任何窗口/图形包，能在无 GPU 环境下跑（测试、回放、加速模拟）。
+7. **场景表示**：无场景图，用扁平数组：实体 = `(index, generation)` 句柄；组件用 SoA 数组（`NativeList<Position>`、`NativeList<Velocity>` …）。句柄失效必须能检测（generation 不匹配即失效）。
+8. **资源管线**：glTF 2.0 静态网格 → 运行期/离线烘焙成二进制；纹理 KTX2；着色器 GLSL 或 Slang，构建期用 ShaderC 编成 SPIR-V 并缓存。资源加载失败要打印路径 + 成因，不要静默降级。
+9. **确定性**：模拟用固定步长 + 固定系统顺序（Input → Sim → RenderExtract → Render），随机数走 `Brutal.Maths` 的种子化随机，禁止用 `DateTime.Now`/`Guid.NewGuid` 影响模拟。
+10. **存档**：小端二进制，头部含 magic + 版本 + 校验和；升级路径写在一处。
+
+## 6. 游戏侧设定（乌龟主角）
+
+- 主角是一只乌龟：低重心、推进慢、耐冲击，壳既是装甲也是可挂载点（太阳能板、推进器、生命维持）。
+- 设计含义：运动数值偏"重且慢"，转向与加速有明显惯性；步行/攀爬与飞行是两套控制器；壳受损影响气密与结构强度。
+- 技术上：角色控制器与载具控制统一为`ICharacterController`式的参数化实现，别为乌龟另写一套物理。
+- 剧情、美术风格、关卡内容不在本文件范围内，见 `docs/`。
+
+## 7. 许可合规（发布前必须满足，别等到最后）
+
+BRUTAL 用 **BRUTAL License v1.0**：基于 MIT，但有署名条件。以 BRUTAL 构建并发布的产品必须：
+
+1. 在 Credits 里放 BRUTAL 版权声明；
+2. **游戏开始前显示 BRUTAL logo**（非营利项目、或展示 logo 会损害产品目的时可申请豁免）；
+3. 随产品分发 `NOTICE.txt`。
+
+- logo 源文件在 `Engine/BRUTAL/docs/branding/LOGO_BRUTAL_BLK.png`（4K 版），品牌页 <https://ahwoo.com/brutal-branding>。
+- 不想满足这几条就走商业授权。
+- 每个 NuGet 包内的 `LICENSES/` 目录是第三方组件许可，分发时保留。
+- **实现方式**：启动画面（splash）作为独立模块，logo 显示时长/尺寸可配置，不要硬编码在渲染器里。
+
+## 8. 验证
+
+没有现成测试框架，验证靠自己建的冒烟样例：
+
+- 每加一个子系统，配一个能用 `dotnet run` 直接跑的 headless 或单帧示例（参考 `Engine/BRUTAL/samples/Hello`）。
+- 提交前至少跑一遍：窗口能开、能关、模拟层 1000 步无异常。
+- 性能下限：稳态每帧 GC 分配 = 0（用 `GC.GetAllocatedBytesForCurrentThread` 自查）。
+
+## 9. 给 agent 的硬规则
+
+1. **不许凭记忆猜 BRUTAL 的 API。** 写之前先读 `Engine/BRUTAL/<Package>/` 下的源码确认类型与签名，或在 `samples/` 里找现成用法。猜错 API 是最常见的失败方式。
+2. **不许改 `Engine/BRUTAL/`。** 需要框架没有的能力，在 `src/` 里封装。
+3. **不许引入 Unity / Godot / MonoGame / ECS 库的概念与代码**。这里没有 GameObject、Scene、Prefab、MonoBehaviour。
+4. **不许写"编辑器"。** 上游不做，我们也不做；工具走 CLI（`tools/`）。
+5. **不许为绕过问题而降低精度**：航天尺度不接受悄悄改用 float 世界坐标。
+6. 大改动前先给方案（文件级清单 + 取舍），等确认再动手；小修补直接做并说明。
+7. 环境提示：shell 是 PowerShell（Windows）。工作区是 DSH 沙箱 `workspace-write`，写文件限定在 `D:\GameDevelopment\ProjectTurtle` 内。曾出现 `Engine` 目录 ACL 缺权限导致建文件失败（已修复，备份在 `_scratch/acl-recovery/`）。
+8. **文件放置遵守 §3 的分类规则**：根目录白名单之外不放东西，临时产物只进 `_scratch/`，新类型文件先定目录再写。拿不准就问。
+9. 与用户交流用中文，代码与注释用英文。
+
+## 10. 参考
+
+- 框架源码：`Engine/BRUTAL/`（`README.md`、`samples/README.md`、`CONTRIBUTING.md`）
+- 上游：<https://github.com/ahwootech/BRUTAL>
+- NuGet：<https://www.nuget.org/profiles/Ahwoo>
+- 论坛：<https://forums.ahwoo.com/forums/brutal/>
+- 同框架参考项目：Kitten Space Agency（<https://ahwoo.com/app/100000/kitten-space-agency/>）
