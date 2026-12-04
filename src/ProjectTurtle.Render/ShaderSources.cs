@@ -86,6 +86,11 @@ internal static class ShaderSources
         // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
         layout(set = 0, binding = 2) uniform sampler2D materialTextures[16];
 
+        // Image based lighting, generated at startup (see IblMaps).
+        layout(set = 0, binding = 3) uniform sampler2D irradianceMap;
+        layout(set = 0, binding = 4) uniform sampler2D prefilteredMap;
+        layout(set = 0, binding = 5) uniform sampler2D brdfLut;
+
         layout(location = 0) out vec4 outColor;
 
         const float PI = 3.14159265359;
@@ -146,11 +151,13 @@ internal static class ShaderSources
             return mix(1.0, lit, frame.shadowParams.y);
         }
 
-        // Cheap procedural sky: stands in for an irradiance probe so metal is not black.
-        vec3 SkyColor(vec3 dir)
+        // Equirectangular lookup; v = 0 is the bottom of the map, matching IblMaps.DirectionFromUv.
+        vec2 DirectionToEquirect(vec3 dir)
         {
-            float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-            return mix(vec3(0.04, 0.05, 0.07), vec3(0.34, 0.44, 0.62), t);
+            return vec2(
+                atan(dir.z, dir.x) * (0.5 / PI) + 0.5,
+                1.0 - acos(clamp(dir.y, -1.0, 1.0)) / PI
+            );
         }
 
         void main()
@@ -229,12 +236,17 @@ internal static class ShaderSources
                 color += (diffuse + specular) * radiance * nDotL * shadow;
             }
 
-            // Stand-in for image based lighting: sky irradiance on diffuse, sky reflection on specular.
+            // Image based lighting: diffuse irradiance plus the split-sum specular term.
             vec3 reflection = reflect(-v, n);
-            vec3 fresnelAmbient = FresnelSchlick(nDotV, f0);
-            color += frame.ambient.rgb * baseColor * (1.0 - metallic);
-            color += SkyColor(n) * baseColor * (1.0 - metallic) * 0.45;
-            color += SkyColor(reflection) * fresnelAmbient * (1.0 - roughness * 0.85);
+            vec3 irradiance = texture(irradianceMap, DirectionToEquirect(n)).rgb;
+            vec3 diffuseIbl = irradiance * baseColor * (1.0 - metallic);
+
+            float maxLod = float(max(textureQueryLevels(prefilteredMap) - 1, 0));
+            vec3 prefiltered = textureLod(prefilteredMap, DirectionToEquirect(reflection), roughness * maxLod).rgb;
+            vec2 environmentBrdf = texture(brdfLut, vec2(nDotV, roughness)).rg;
+            vec3 specularIbl = prefiltered * ((f0 * environmentBrdf.x) + environmentBrdf.y);
+
+            color += diffuseIbl + specularIbl + (frame.ambient.rgb * baseColor * (1.0 - metallic));
 
             color += pc.emissive;
 

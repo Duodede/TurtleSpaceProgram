@@ -11,12 +11,32 @@ internal static class DemoScene
 {
     public static Scene Create(GltfContent content)
     {
-        var groundIndex = content.Meshes.Length;
-        var meshes = new List<MeshData>(content.Meshes) { MeshPrimitives.Plane(14.0f, 1) };
+        // Mesh order below is: glTF meshes, then the sphere, then the plane.
+        var sphereIndex = content.Meshes.Length;
+        var groundIndex = content.Meshes.Length + 1;
+        var meshes = new List<MeshData>(content.Meshes)
+        {
+            MeshPrimitives.Sphere(0.5f, 48, 24),
+            MeshPrimitives.Plane(14.0f, 1),
+        };
 
         var objects = new List<SceneObject>(content.Objects);
         objects.AddRange(new[]
         {
+            // Polished metal sphere: the clearest read on the image based lighting.
+            new SceneObject
+            {
+                MeshIndex = sphereIndex,
+                Model = float4x4.CreateTranslation(0.0f, 0.0f, 1.1f),
+                Material = Material.Metal(new float3(0.95f, 0.93f, 0.88f), 0.18f),
+            },
+            // Emissive marker, so the emissive path stays exercised.
+            new SceneObject
+            {
+                MeshIndex = sphereIndex,
+                Model = float4x4.CreateTranslation(-1.6f, 0.05f, -1.4f) * float4x4.CreateScale(0.35f),
+                Material = Material.Glow(new float3(1.0f, 0.45f, 0.15f), 2.5f),
+            },
             // Ground.
             new SceneObject
             {

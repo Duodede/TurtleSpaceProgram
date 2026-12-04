@@ -56,6 +56,9 @@ public sealed class VulkanRenderer : IDisposable
     private readonly int _textureCount;
     private readonly int _queueFamily;
     private readonly bool _supportsAnisotropy;
+    private readonly GpuTexture _brdfLut;
+    private readonly GpuTexture _irradianceMap;
+    private readonly GpuTexture _prefilteredMap;
     private readonly ShaderStages _pbrStages;
     private readonly ShaderStages _shadowStages;
     private readonly VkSurfaceKHR _surface;
@@ -297,14 +300,15 @@ public sealed class VulkanRenderer : IDisposable
         {
             for (var i = 0; i < MaxTextures && i < textures.Length; i++)
                 _textures[i] = UploadPixels(
-                    textures[i].Rgba,
-                    textures[i].Width,
-                    textures[i].Height,
-                    VkFormat.R8G8B8A8SRGB,
-                    textures[i].Name,
-                    textures[i].Sampler
+                    textures[i],
+                    textures[i].Srgb ? VkFormat.R8G8B8A8SRGB : VkFormat.R8G8B8A8UNorm
                 );
         }
+
+        var ibl = IblMaps.Create();
+        _irradianceMap = UploadPixels(ibl.Irradiance, VkFormat.R8G8B8A8SRGB);
+        _prefilteredMap = UploadPixels(ibl.Prefiltered, VkFormat.R8G8B8A8SRGB);
+        _brdfLut = UploadPixels(ibl.BrdfLut, VkFormat.R8G8B8A8UNorm);
 
         // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
         _textureCount = Math.Min(Math.Max(textures.Length, 1), MaxTextures);
@@ -335,7 +339,7 @@ public sealed class VulkanRenderer : IDisposable
             _meshes[i] = CreateMesh(meshes[i]);
 
         // Descriptors: frame uniforms + shadow map.
-        var bindings = new VkDescriptorSetLayoutBinding[3];
+        var bindings = new VkDescriptorSetLayoutBinding[6];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -359,6 +363,17 @@ public sealed class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
+        for (var i = 3; i < 6; i++)
+        {
+            bindings[i] = new VkDescriptorSetLayoutBinding
+            {
+                Binding = i,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                DescriptorCount = 1,
+                StageFlags = VkShaderStageFlags.FragmentBit,
+            };
+        }
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -368,7 +383,7 @@ public sealed class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 1 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 1 + MaxTextures },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 4 + MaxTextures },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
             new DescriptorPoolEx.CreateInfo { MaxSets = 1, PoolSizes = poolSizes },
@@ -398,6 +413,25 @@ public sealed class VulkanRenderer : IDisposable
                 ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
             };
 
+        var irradianceInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _irradianceMap.Sampler,
+            ImageView = _irradianceMap.View.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+        var prefilteredInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _prefilteredMap.Sampler,
+            ImageView = _prefilteredMap.View.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+        var brdfInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _brdfLut.Sampler,
+            ImageView = _brdfLut.View.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         Span<VkWriteDescriptorSet> writes =
         [
             new()
@@ -417,6 +451,9 @@ public sealed class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&imageInfo,
             },
             default, // filled below, once the texture array is pinned
+            default,
+            default,
+            default,
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -428,6 +465,33 @@ public sealed class VulkanRenderer : IDisposable
                 DescriptorCount = MaxTextures,
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = textureInfoPtr,
+            };
+
+            writes[3] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 3,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&irradianceInfo,
+            };
+
+            writes[4] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 4,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&prefilteredInfo,
+            };
+
+            writes[5] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 5,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&brdfInfo,
             };
 
             _device.UpdateDescriptorSets(writes, []);
@@ -973,6 +1037,22 @@ public sealed class VulkanRenderer : IDisposable
     ///     shader-readable. Mips are box-filtered on the CPU: simple, deterministic, and good enough until
     ///     textures get large enough that the load cost matters.
     /// </summary>
+    private unsafe GpuTexture UploadPixels(TextureSource source, VkFormat format) =>
+        UploadLevels(BuildLevels(source), format, source.Name, source.Sampler);
+
+    private static MipLevel[] BuildLevels(TextureSource source)
+    {
+        if (source.Mips is not { Length: > 0 } mips)
+            return BuildMipChain(source.Rgba, source.Width, source.Height);
+
+        var levels = new MipLevel[mips.Length + 1];
+        levels[0] = new MipLevel(source.Rgba, source.Width, source.Height);
+        for (var i = 0; i < mips.Length; i++)
+            levels[i + 1] = new MipLevel(mips[i].Rgba, mips[i].Width, mips[i].Height);
+
+        return levels;
+    }
+
     private unsafe GpuTexture UploadPixels(
         ReadOnlySpan<byte> pixels,
         int width,
@@ -980,17 +1060,17 @@ public sealed class VulkanRenderer : IDisposable
         VkFormat format,
         string name,
         in TextureSampler sampler
-    )
-    {
-        var levels = BuildMipChain(pixels, width, height);
+    ) => UploadLevels(BuildMipChain(pixels, width, height), format, name, sampler);
 
+    private unsafe GpuTexture UploadLevels(MipLevel[] levels, VkFormat format, string name, in TextureSampler sampler)
+    {
         var gpuImage = _device.CreateImage(
             new ImageEx.CreateInfo
             {
                 Name = name,
                 ImageType = VkImageType._2D,
                 ImageFormat = format,
-                ImageExtent = new VkExtent3D(width, height, 1),
+                ImageExtent = new VkExtent3D(levels[0].Width, levels[0].Height, 1),
                 ImageMipLevels = levels.Length,
                 ImageArrayLayers = 1,
                 ImageSamples = VkSampleCountFlags._1Bit,
@@ -1201,6 +1281,13 @@ public sealed class VulkanRenderer : IDisposable
 
         for (var i = 0; i < _textureCount; i++)
             _device.DestroySampler(_textures[i].Sampler, null);
+
+        foreach (var ibl in new[] { _irradianceMap, _prefilteredMap, _brdfLut })
+        {
+            _device.DestroySampler(ibl.Sampler, null);
+            ibl.View.Dispose();
+            ibl.Image.Dispose();
+        }
 
         _device.DestroySampler(_shadowSampler, null);
         _shadowView.Dispose();

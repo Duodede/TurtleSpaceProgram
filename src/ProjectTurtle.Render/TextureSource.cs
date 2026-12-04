@@ -39,19 +39,49 @@ public readonly struct TextureSampler(
         TextureFilter.Linear,
         TextureFilter.Linear
     );
+
+    public static TextureSampler Clamped { get; } = new(
+        TextureWrap.ClampToEdge,
+        TextureWrap.ClampToEdge,
+        TextureFilter.Linear,
+        TextureFilter.Linear,
+        TextureFilter.Linear
+    );
+}
+
+/// <summary>One authored mip level. Supplying these replaces the auto-generated box chain.</summary>
+public readonly struct TextureMip(int width, int height, byte[] rgba)
+{
+    public readonly int Width = width;
+    public readonly int Height = height;
+    public readonly byte[] Rgba = rgba;
 }
 
 /// <summary>
-///     Decoded 8-bit RGBA pixels plus its sampler state, ready for the GPU. The importer produces these from
-///     files or from images embedded in a glTF buffer, so the renderer never needs to know where pixels came from.
+///     Decoded 8-bit RGBA pixels plus sampler state, ready for the GPU. The importer produces these from
+///     files or embedded glTF images; the IBL generator produces its own prefiltered chains.
 /// </summary>
-public readonly struct TextureSource(string name, int width, int height, byte[] rgba, TextureSampler sampler)
+public readonly struct TextureSource(
+    string name,
+    int width,
+    int height,
+    byte[] rgba,
+    TextureSampler sampler,
+    bool srgb = true,
+    TextureMip[]? mips = null
+)
 {
     public readonly string Name = name;
     public readonly int Width = width;
     public readonly int Height = height;
     public readonly byte[] Rgba = rgba;
     public readonly TextureSampler Sampler = sampler;
+
+    /// <summary>True for colour maps (hardware converts on sample), false for data like the BRDF LUT.</summary>
+    public readonly bool Srgb = srgb;
+
+    /// <summary>Authored mip levels beyond level 0, or null to box-filter at upload.</summary>
+    public readonly TextureMip[]? Mips = mips;
 
     public static unsafe TextureSource FromFile(string path, TextureSampler? sampler = null)
     {

@@ -219,6 +219,43 @@ Check("scene picks the first directional light as the shadow caster", () =>
     return pointOnly.ShadowCaster is null ? null : "a point light was picked as the shadow caster";
 });
 
+Check("IBL maps carry energy and a plausible BRDF integral", () =>
+{
+    var maps = IblMaps.Create();
+
+    var irradiance = AverageRgb(maps.Irradiance);
+    var prefiltered = AverageRgb(maps.Prefiltered);
+    var brdf = AverageRed(maps.BrdfLut);
+
+    Console.WriteLine(
+        $"        ibl: irradiance={irradiance:F1}, prefiltered={prefiltered:F1}, brdfRed={brdf:F1}"
+    );
+
+    var lowRow = BrdfRow(maps.BrdfLut, 0.12f);
+    Console.WriteLine($"        ibl: brdf red row at roughness 0.12 = {lowRow:F1}");
+
+    foreach (var probe in new[] { (0.5f, 0.12f), (0.5f, 0.5f), (0.9f, 0.5f), (0.9f, 0.05f) })
+    {
+        var px = (int)(probe.Item1 * (maps.BrdfLut.Width - 1));
+        var py = (int)(probe.Item2 * (maps.BrdfLut.Height - 1));
+        var offset = (((py * maps.BrdfLut.Width) + px) * 4);
+        Console.WriteLine(
+            $"        ibl lut(nDotV={probe.Item1}, r={probe.Item2}) = scale {maps.BrdfLut.Rgba[offset] / 255.0:F3}, bias {maps.BrdfLut.Rgba[offset + 1] / 255.0:F3}"
+        );
+    }
+
+    if (irradiance < 20)
+        return $"irradiance map is too dark (mean {irradiance:F1})";
+
+    if (prefiltered < 20)
+        return $"prefiltered map is too dark (mean {prefiltered:F1})";
+
+    if (brdf < 20)
+        return $"BRDF LUT looks empty (mean red {brdf:F1})";
+
+    return null;
+});
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 
@@ -261,4 +298,43 @@ static string FindRepositoryRoot()
         directory = directory.Parent;
 
     return directory?.FullName ?? throw new DirectoryNotFoundException("assets directory not found");
+}
+
+static double AverageRgb(TextureSource texture)
+{
+    long total = 0;
+    var count = 0;
+
+    for (var i = 0; i + 3 < texture.Rgba.Length; i += 4)
+    {
+        total += texture.Rgba[i] + texture.Rgba[i + 1] + texture.Rgba[i + 2];
+        count += 3;
+    }
+
+    return count == 0 ? 0 : (double)total / count;
+}
+
+static double AverageRed(TextureSource texture)
+{
+    long total = 0;
+    var count = 0;
+
+    for (var i = 0; i + 3 < texture.Rgba.Length; i += 4)
+    {
+        total += texture.Rgba[i];
+        count++;
+    }
+
+    return count == 0 ? 0 : (double)total / count;
+}
+
+static double BrdfRow(TextureSource lut, float roughness)
+{
+    var y = (int)Math.Clamp(roughness * lut.Height, 0, lut.Height - 1);
+    long total = 0;
+
+    for (var x = 0; x < lut.Width; x++)
+        total += lut.Rgba[(((y * lut.Width) + x) * 4)];
+
+    return (double)total / lut.Width;
 }

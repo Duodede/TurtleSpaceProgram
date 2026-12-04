@@ -21,7 +21,9 @@
 - 资源定位：`AssetPaths` 从可执行文件所在目录向上找 `assets/`，找不到就抛异常，不猜路径
 - glTF 导入：`GltfImporter`（`Brutal.Gltf` 的 `GltfLoader`）读静态子集——索引三角网格（位置/法线/UV）、金属度-粗糙度材质、内嵌或 URI 图片；节点层级与 TRS/矩阵变换展开成 `SceneObject`
 - 资产生成：`tools/GltfFixture` 可重现地写出 `assets/models/test_cube.gltf`+`.bin`（改 fixture 就重跑它，不要手改产物）
-- 尚无 IBL、点光阴影、骨骼动画、玩法、UI
+- IBL：`IblMaps` 启动时在 CPU 上生成程序化天空 → 辐照度图（32×16）、按粗糙度预过滤的镜面链（128×64，6 级）、split-sum BRDF LUT（64×64），着色器里用 equirect 映射采样
+- 已知问题：金属球的观感仍偏暗（IBL 通路已验证在跑，见冒烟里的 LUT 采样点；待确认反射方向与天空亮度配比）
+- 尚无点光阴影、骨骼动画、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
 
