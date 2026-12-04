@@ -189,6 +189,36 @@ Check("glTF fixture imports its meshes, nodes and texture", () =>
         : "material lost its base colour texture reference";
 });
 
+Check("scene picks the first directional light as the shadow caster", () =>
+{
+    var scene = new Scene
+    {
+        Meshes = [],
+        Objects = [],
+        Lights =
+        [
+            Light.Point(new float3(0, 2, 0), new float3(1, 0, 0), 5, 6),
+            Light.Sun(new float3(-0.3f, -1, -0.2f), new float3(1, 1, 1), 3),
+            Light.Point(new float3(1, 2, 1), new float3(0, 1, 0), 5, 6),
+        ],
+    };
+
+    if (scene.ShadowCaster is not { Type: LightType.Directional } caster)
+        return "no directional light was selected as the shadow caster";
+
+    var length = Math.Sqrt(
+        (caster.Direction.X * caster.Direction.X)
+            + (caster.Direction.Y * caster.Direction.Y)
+            + (caster.Direction.Z * caster.Direction.Z)
+    );
+
+    if (Math.Abs(length - 1.0f) > 1e-3f)
+        return $"sun direction was not normalised (length = {length})";
+
+    var pointOnly = new Scene { Meshes = [], Objects = [], Lights = [Light.Point(default, default, 1, 1)] };
+    return pointOnly.ShadowCaster is null ? null : "a point light was picked as the shadow caster";
+});
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 

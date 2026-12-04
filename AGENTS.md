@@ -13,14 +13,15 @@
 - `src/ProjectTurtle.Sim` — `SimWorld`（SoA + 空闲槽回收 + 代数句柄）、`FixedStepClock`、`EntityId`
 - `src/ProjectTurtle.Render` — `VulkanRenderer`（前向渲染：阴影 pass + PBR pass，动态渲染）、`Camera`、`MeshPrimitives`（立方体/球/平面）、`Material`（金属度-粗糙度）、`Scene`、`CameraRelative`、`ShaderSources`
 - `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`DemoScene`（临时演示内容，接入资产后删除）
-- `tests/ProjectTurtle.Smoke` — 8 项 headless 检查（模拟 + 几何 + 相机矩阵），退出码即结果
-- 已能出画面：棋盘贴图地面 + 贴图/纯色立方体 + 金属球 + 自发光，定向光阴影（2048² 深度图，3×3 PCF）
+- `tests/ProjectTurtle.Smoke` — 10 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择），退出码即结果
+- 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，3×3 PCF）+ 3 盏点光（窗口化反平方衰减）
+- 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；只有**第一盏定向光**投射阴影，点光不投影
 - 纹理管线：PNG → `Stb.Load` → CPU 生成 mip 链 → VMA 暂存一次上传全部层级 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
 - 采样器：每张贴图自带 wrap（Repeat/MirroredRepeat/ClampToEdge）与 min/mag/mip 过滤，来自 glTF `sampler`；设备支持时自动开 8× 各向异性（启动行会打印 `8x anisotropic sampling`）
 - 资源定位：`AssetPaths` 从可执行文件所在目录向上找 `assets/`，找不到就抛异常，不猜路径
 - glTF 导入：`GltfImporter`（`Brutal.Gltf` 的 `GltfLoader`）读静态子集——索引三角网格（位置/法线/UV）、金属度-粗糙度材质、内嵌或 URI 图片；节点层级与 TRS/矩阵变换展开成 `SceneObject`
 - 资产生成：`tools/GltfFixture` 可重现地写出 `assets/models/test_cube.gltf`+`.bin`（改 fixture 就重跑它，不要手改产物）
-- 尚无 IBL、多光源、骨骼动画、玩法、UI
+- 尚无 IBL、点光阴影、骨骼动画、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
 

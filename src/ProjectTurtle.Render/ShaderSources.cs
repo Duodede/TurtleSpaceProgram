@@ -14,14 +14,22 @@ namespace ProjectTurtle.Render;
 internal static class ShaderSources
 {
     private const string FrameBlock = """
+        struct LightData
+        {
+            vec4 positionAndType;    // xyz: point position, w: type (0 directional, 1 point)
+            vec4 directionAndRange;  // xyz: direction, w: point range
+            vec4 colorAndIntensity;  // rgb: colour, a: intensity
+        };
+
         layout(set = 0, binding = 0) uniform Frame
         {
             mat4 viewProj;
             mat4 lightViewProj;
             vec4 cameraPosition;
-            vec4 lightDirection;
-            vec4 lightColor;      // rgb, intensity in a
-            vec4 shadowParams;    // x: 1/shadowMapSize, y: strength, z: bias
+            vec4 shadowParams;   // x: 1/shadowMapSize, y: strength, z: bias
+            vec4 ambient;        // rgb: constant ambient
+            vec4 lightCount;     // x: active light count
+            LightData lights[8];
         } frame;
         """;
 
@@ -149,8 +157,6 @@ internal static class ShaderSources
         {
             vec3 n = normalize(vNormal);
             vec3 v = normalize(frame.cameraPosition.xyz - vWorldPosition);
-            vec3 l = normalize(-frame.lightDirection.xyz);
-            vec3 h = normalize(v + l);
 
             vec3 baseColor = pc.baseColor.rgb;
             if (pc.baseColorTexture >= 0)
@@ -169,28 +175,66 @@ internal static class ShaderSources
             metallic = clamp(metallic, 0.0, 1.0);
             roughness = clamp(roughness, 0.045, 1.0);
 
-            float nDotL = max(dot(n, l), 0.0);
             float nDotV = max(dot(n, v), 0.0);
-
             vec3 f0 = mix(vec3(0.04), baseColor, metallic);
-            vec3 fresnel = FresnelSchlick(max(dot(h, v), 0.0), f0);
+            vec3 color = vec3(0.0);
 
-            float distribution = DistributionGGX(n, h, roughness);
-            float geometry = GeometrySmith(n, v, l, roughness);
+            int lightCount = int(frame.lightCount.x);
+            for (int i = 0; i < lightCount; i++)
+            {
+                LightData light = frame.lights[i];
+                bool directional = light.positionAndType.w < 0.5;
 
-            vec3 specular = (distribution * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1e-4);
-            vec3 diffuseWeight = (vec3(1.0) - fresnel) * (1.0 - metallic);
-            vec3 diffuse = (diffuseWeight * baseColor) / PI;
+                vec3 l;
+                vec3 radiance;
 
-            float shadow = nDotL > 0.0 ? SampleShadow(vWorldPosition, nDotL) : 0.0;
-            vec3 radiance = frame.lightColor.rgb * frame.lightColor.a * nDotL * shadow;
+                if (directional)
+                {
+                    l = normalize(-light.directionAndRange.xyz);
+                    radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.a;
+                }
+                else
+                {
+                    vec3 toLight = light.positionAndType.xyz - vWorldPosition;
+                    float distance = length(toLight);
+                    float range = max(light.directionAndRange.w, 1e-3);
+                    if (distance >= range)
+                        continue;
 
-            vec3 color = (diffuse + specular) * radiance;
+                    l = toLight / max(distance, 1e-4);
+
+                    // Windowed inverse-square: reaches exactly zero at range, so lights can be culled.
+                    float falloff = clamp(1.0 - pow(distance / range, 4.0), 0.0, 1.0);
+                    radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.a
+                             * (falloff * falloff) / (distance * distance + 1.0);
+                }
+
+                float nDotL = max(dot(n, l), 0.0);
+                if (nDotL <= 0.0)
+                    continue;
+
+                vec3 h = normalize(v + l);
+                vec3 fresnel = FresnelSchlick(max(dot(h, v), 0.0), f0);
+                float distribution = DistributionGGX(n, h, roughness);
+                float geometry = GeometrySmith(n, v, l, roughness);
+
+                vec3 specular = (distribution * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1e-4);
+                vec3 diffuse = ((vec3(1.0) - fresnel) * (1.0 - metallic) * baseColor) / PI;
+
+                // Only the first directional light owns the shadow map.
+                float shadow = 1.0;
+                if (directional && i == 0)
+                    shadow = SampleShadow(vWorldPosition, nDotL);
+
+                color += (diffuse + specular) * radiance * nDotL * shadow;
+            }
 
             // Stand-in for image based lighting: sky irradiance on diffuse, sky reflection on specular.
             vec3 reflection = reflect(-v, n);
-            color += SkyColor(n) * baseColor * (1.0 - metallic) * 0.55;
-            color += SkyColor(reflection) * fresnel * (1.0 - roughness * 0.85);
+            vec3 fresnelAmbient = FresnelSchlick(nDotV, f0);
+            color += frame.ambient.rgb * baseColor * (1.0 - metallic);
+            color += SkyColor(n) * baseColor * (1.0 - metallic) * 0.45;
+            color += SkyColor(reflection) * fresnelAmbient * (1.0 - roughness * 0.85);
 
             color += pc.emissive;
 
@@ -198,7 +242,7 @@ internal static class ShaderSources
             color = color / (color + vec3(1.0));
             color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
 
-            outColor = vec4(color, pc.baseColor.a);
+                        outColor = vec4(color, pc.baseColor.a);
         }
         """;
 

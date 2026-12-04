@@ -605,22 +605,57 @@ public sealed class VulkanRenderer : IDisposable
 
         var aspect = (float)_extent.Width / _extent.Height;
 
-        // Directional light: an orthographic frustum around the scene centre, looking along the light.
-        var lightDirection = float3.Normalize(scene.LightDirection);
+        // Shadow caster: the first directional light, or none. Its frustum is an orthographic box around the origin.
+        var caster = scene.ShadowCaster;
         var radius = scene.ShadowRadius;
-        var eye = -(lightDirection * (radius * 2.0f));
-        var lightView = float4x4.CreateLookTo(eye, lightDirection, new float3(0, 1, 0));
-        var lightProjection = float4x4.CreateOrthographicOffCenter(-radius, radius, -radius, radius, 0.1f, radius * 4.0f);
+        var lightViewProjection = float4x4.Identity;
+        var shadowStrength = 0.0f;
+
+        if (caster is { } shadowLight)
+        {
+            var lightDirection = float3.Normalize(shadowLight.Direction);
+            var eye = -(lightDirection * (radius * 2.0f));
+            var lightView = float4x4.CreateLookTo(eye, lightDirection, new float3(0, 1, 0));
+            var lightProjection = float4x4.CreateOrthographicOffCenter(
+                -radius,
+                radius,
+                -radius,
+                radius,
+                0.1f,
+                radius * 4.0f
+            );
+
+            lightViewProjection = lightView * lightProjection;
+            shadowStrength = scene.ShadowStrength;
+        }
 
         var uniforms = new FrameUniforms
         {
             ViewProjection = scene.Camera.ViewProjection(aspect),
-            LightViewProjection = lightView * lightProjection,
+            LightViewProjection = lightViewProjection,
             CameraPosition = new float4(scene.Camera.Position, 1),
-            LightDirection = new float4(lightDirection, 0),
-            LightColor = new float4(scene.LightColor, scene.LightIntensity),
-            ShadowParams = new float4(1.0f / ShadowMapSize, scene.ShadowStrength, 0.0008f, 0),
+            ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, 0.0008f, 0),
+            Ambient = new float4(scene.Ambient, 0),
+            LightCount = new float4(Math.Min(scene.Lights.Length, Scene.MaxLights), 0, 0, 0),
         };
+
+        var lightCount = Math.Min(scene.Lights.Length, Scene.MaxLights);
+        for (var i = 0; i < lightCount; i++)
+        {
+            var light = scene.Lights[i];
+            uniforms.Lights[(i * 12) + 0] = light.Position.X;
+            uniforms.Lights[(i * 12) + 1] = light.Position.Y;
+            uniforms.Lights[(i * 12) + 2] = light.Position.Z;
+            uniforms.Lights[(i * 12) + 3] = (float)light.Type;
+            uniforms.Lights[(i * 12) + 4] = light.Direction.X;
+            uniforms.Lights[(i * 12) + 5] = light.Direction.Y;
+            uniforms.Lights[(i * 12) + 6] = light.Direction.Z;
+            uniforms.Lights[(i * 12) + 7] = light.Range;
+            uniforms.Lights[(i * 12) + 8] = light.Color.X;
+            uniforms.Lights[(i * 12) + 9] = light.Color.Y;
+            uniforms.Lights[(i * 12) + 10] = light.Color.Z;
+            uniforms.Lights[(i * 12) + 11] = light.Intensity;
+        }
         *((FrameUniforms*)_frameUniformMapped) = uniforms;
         _allocator.FlushAllocation(_frameUniformAllocation, ByteSize.Zero, ByteSize.Of<FrameUniforms>());
 
@@ -1194,14 +1229,17 @@ public sealed class VulkanRenderer : IDisposable
     }
 
     /// <summary>Frame-wide constants; matches the <c>Frame</c> block in the shaders byte for byte.</summary>
-    private struct FrameUniforms
+    private unsafe struct FrameUniforms
     {
         public float4x4 ViewProjection;
         public float4x4 LightViewProjection;
         public float4 CameraPosition;
-        public float4 LightDirection;
-        public float4 LightColor;
         public float4 ShadowParams;
+        public float4 Ambient;
+        public float4 LightCount;
+
+        // Eight lights, twelve floats each: positionAndType, directionAndRange, colorAndIntensity.
+        public fixed float Lights[Scene.MaxLights * 12];
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>

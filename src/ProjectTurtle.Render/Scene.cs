@@ -13,23 +13,67 @@ public struct SceneObject
     public int MeshIndex;
 }
 
+/// <summary>How a light distributes its energy.</summary>
+public enum LightType
+{
+    /// <summary>Infinitely distant, single direction: the sun. Only the first directional light casts shadows.</summary>
+    Directional = 0,
+
+    /// <summary>Falls off with distance; no shadow casting yet.</summary>
+    Point = 1,
+}
+
+/// <summary>A single light. Field packing matches the shader's <c>LightData</c> block.</summary>
+public struct Light
+{
+    public LightType Type;
+
+    public float3 Position;
+
+    public float3 Direction;
+
+    public float3 Color;
+
+    public float Intensity;
+
+    /// <summary>Distance at which a point light's contribution reaches zero.</summary>
+    public float Range;
+
+    public static Light Sun(float3 direction, float3 color, float intensity) => new()
+    {
+        Type = LightType.Directional,
+        Direction = float3.Normalize(direction),
+        Color = color,
+        Intensity = intensity,
+        Range = 1,
+    };
+
+    public static Light Point(float3 position, float3 color, float intensity, float range) => new()
+    {
+        Type = LightType.Point,
+        Position = position,
+        Color = color,
+        Intensity = intensity,
+        Range = range,
+    };
+}
+
 /// <summary>
 ///     Everything the renderer needs for a frame. Flat arrays on purpose: no scene graph, per AGENTS.md.
 /// </summary>
 public sealed class Scene
 {
+    /// <summary>Matches the fixed-size light array in the frame uniform block and the shader.</summary>
+    public const int MaxLights = 8;
+
     public required MeshData[] Meshes { get; init; }
 
     public required SceneObject[] Objects { get; init; }
 
     public Camera Camera { get; set; }
 
-    /// <summary>Direction the sunlight travels, normalised.</summary>
-    public float3 LightDirection { get; set; } = float3.Normalize(new float3(-0.4f, -0.8f, -0.45f));
-
-    public float3 LightColor { get; set; } = new(1.0f, 0.96f, 0.9f);
-
-    public float LightIntensity { get; set; } = 4.0f;
+    /// <summary>Lights to shade with; only the first <see cref="MaxLights" /> are uploaded.</summary>
+    public Light[] Lights { get; set; } = [];
 
     public float3 Ambient { get; set; } = new(0.05f, 0.06f, 0.08f);
 
@@ -38,4 +82,17 @@ public sealed class Scene
 
     /// <summary>How much of the shadow term to apply; 0 disables occlusion visually.</summary>
     public float ShadowStrength { get; set; } = 1.0f;
+
+    /// <summary>The directional light that drives the shadow map, or null when the scene has none.</summary>
+    public Light? ShadowCaster
+    {
+        get
+        {
+            foreach (var light in Lights)
+                if (light.Type == LightType.Directional)
+                    return light;
+
+            return null;
+        }
+    }
 }
