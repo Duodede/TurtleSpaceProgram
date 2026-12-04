@@ -57,18 +57,26 @@ static unsafe void Run()
         new GlfwWindow.CreateInfo { Title = "TSP Viewer — Aster System", Size = new int2(1100, 720) }
     );
 
+    // 窗口创建后主动抢焦点：否则键盘事件会全部落到别的窗口上，
+    // 表现为"按什么都没反应"，而鼠标点击一次之后又诡异地恢复正常。
+    Glfw.PInvoke.FocusWindow(window);
+
     // ── 星系与视角状态 ────────────────────────────────────────
     StarSystem system = AsterSystem.Create();
     CelestialBody focus = system.Require("chelonia");
 
-    double yaw = 0.8;
-    double pitch = 0.42;
+    // yaw=0 且 pitch 接近 90°，让轨道面基本平行于屏幕——KSP 地图模式的默认取景。
+    // 完全 90° 会让"前方"与世界上方共线、观察基退化，所以留一点倾斜。
+    double yaw = 0.0;
+    double pitch = 1.35;
     double distance = SuggestedViewDistance(focus, system);
 
     double simTime = 0.0;
     double timeScale = 6.0 * 3600.0;   // 现实 1 秒 = 模拟 6 小时
     bool paused = false;
     double lastTime = Glfw.Time;
+    double nextTitleUpdate = 0.0;
+    string lastKey = "-";
 
     bool dragging = false;
     double lastX = 0.0, lastY = 0.0;
@@ -79,9 +87,11 @@ static unsafe void Run()
         distance = SuggestedViewDistance(body, system);
     }
 
-    window.OnKey += (handle, key, action, _, _) =>
+    window.OnKey += (handle, key, _, action, _) =>
     {
-        if ((GlfwKeyAction)action != GlfwKeyAction.Press) return;
+        if (action != GlfwKeyAction.Press) return;
+
+        lastKey = key.ToString();
 
         switch (key)
         {
@@ -450,6 +460,17 @@ static unsafe void Run()
         double frameSeconds = Math.Max(0.0, now - lastTime);
         lastTime = now;
         if (!paused) simTime += Math.Min(frameSeconds, 0.1) * timeScale;
+
+        // 标题栏兼作调试读数：能直接看到时间、焦点、倍率，以及最近一次按键是否被收到。
+        // 键盘没有反馈时，这一行是判断"事件到底有没有进来"最快的手段。
+        if (now >= nextTitleUpdate)
+        {
+            nextTitleUpdate = now + 0.2;
+            window.Title =
+                $"TSP | t={simTime / 86400.0:F1}d | focus={focus.Id} | x{timeScale / 3600.0:F1}h"
+                + (paused ? " | PAUSED" : string.Empty)
+                + $" | key={lastKey}";
+        }
 
         Double3 focusPosition = focus.AbsolutePositionAt(simTime);
         var camera = Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
