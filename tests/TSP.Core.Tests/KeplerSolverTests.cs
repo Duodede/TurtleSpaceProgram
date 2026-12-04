@@ -68,6 +68,30 @@ public class KeplerSolverTests
     }
 
     [Fact]
+    public void 真近点角越过渐近线时不产生NaN()
+    {
+        // Atanh 在 |x| >= 1 时返回 NaN。真近点角一旦因数值误差略微越过
+        // 渐近线 acos(-1/e)，factor·tan(ν/2) 就会超过 1，
+        // 于是整条轨道的平近点角变 NaN，之后每次 StateAt 都是 NaN。
+        // 这是"偶发崩溃"的一个真实来源。
+        const double e = 1.87;
+        double asymptotic = Math.Acos(-1.0 / e);
+
+        foreach (double factor in new[] { 0.99, 1.0, 1.001, 1.05, 1.5 })
+        {
+            double h = KeplerSolver.HyperbolicFromTrueAnomaly(asymptotic * factor, e);
+            Assert.True(double.IsFinite(h), $"ν = {asymptotic * factor:F4} 时返回了 {h}");
+        }
+    }
+
+    [Fact]
+    public void 双曲平近点角极大时仍给出有限解()
+    {
+        double h = KeplerSolver.SolveHyperbolicAnomaly(1.0e40, 1.87);
+        Assert.True(double.IsFinite(h), $"返回了 {h}");
+    }
+
+    [Fact]
     public void 角度规范化到0到2π()
     {
         double[] inputs = { -7.0, -0.1, 0.0, 1.0, 6.5, 100.0 };

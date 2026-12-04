@@ -339,6 +339,39 @@ public class BurnTests
             $"推力方向 {direction} 与速度方向 {velocity} 偏差过大");
     }
 
+    [Fact]
+    public void 捕获点火穿过近抛物线时轨道拟合不抛异常()
+    {
+        // 捕获点火是从双曲线减速成椭圆，必然穿过 e = 1。
+        // Orbit.FromStateVectors 对 e ≈ 1 是显式拒绝的，所以这段必须每一步都试一遍，
+        // 否则"偶发崩溃"取决于帧率与步长：自检恰好跳过，手动操作撞上就崩。
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tunar = system.Require("tunar");
+
+        var orbit = new Orbit(
+            new OrbitalElements(-9.1e6, 1.87, 0.0, 0.0, 0.0, 0.0),
+            tunar.GravitationalParameter);
+
+        var vessel = new Vessel(
+            "probe", "Probe", tunar, orbit,
+            dryMass: 2_000.0, propellantMass: 1_500.0,
+            thrust: 60_000.0, exhaustVelocity: TestExhaustVelocity);
+
+        vessel.SetManeuverNode(new ManeuverNode(0.0, -600.0));
+        vessel.SyncTo(system, 0.0);
+
+        double time = 0.0;
+        while (vessel.IsBurning && time < 2_000.0)
+        {
+            time += 0.05;
+            vessel.SyncTo(system, time);   // 任何一步抛异常都会让这个测试失败
+        }
+
+        Assert.Equal(BurnPhase.Finished, vessel.BurnPhase);
+        Assert.True(vessel.Orbit.Elements.Eccentricity < 1.0,
+            $"减速后应当是椭圆，实际 e={vessel.Orbit.Elements.Eccentricity:F4}");
+    }
+
     private static double SpecificEnergy(Vessel vessel)
     {
         OrbitState state = vessel.Orbit.StateAt(vessel.PhysicsClock);

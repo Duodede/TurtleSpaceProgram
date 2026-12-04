@@ -61,9 +61,25 @@ if (!Glfw.Init())
 // GLFW 找不到 Brutal 自带的 Vulkan loader，先碰一下 Vulkan 让加载器就位。
 _ = Vulkan.GetInstanceProcAddr;
 
+// 崩溃诊断。原生崩溃（Vulkan 驱动、ImGui）绕不过这个，
+// 但托管异常（越界、NaN 传进 ImGui、轨道求解失败）会走这里。
+// 没有它的话窗口直接消失，什么线索都没有；这也是用户报告"崩溃"时
+// 我们唯一能拿到的东西。
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+{
+    Console.Error.WriteLine("[fatal] unhandled exception:");
+    Console.Error.WriteLine(e.ExceptionObject?.ToString() ?? "(null)");
+};
+
 try
 {
     Run();
+}
+catch (Exception exception)
+{
+    Console.Error.WriteLine("[fatal] Run() threw:");
+    Console.Error.WriteLine(exception);
+    throw;
 }
 finally
 {
@@ -105,6 +121,9 @@ static unsafe void Run()
     //   追尾（Chase）—— 视点跟着速度方向走，飞船始终在画面里朝前
     // C 键切换。KSP 的相机有 Auto/Free/Orbital/Chase/Locked 五种，我们先做最常用的两种。
     bool chaseCamera = false;
+
+    // --stress：相机与视图压力测试，用于逼出崩溃
+    bool stress = Environment.GetCommandLineArgs().Contains("--stress");
     double flightYaw = 0.65;
     double flightPitch = 0.18;
     double flightDistance = 24.0;
@@ -975,520 +994,575 @@ static unsafe void Run()
     var aspect = extent.Width / (float)extent.Height;
     const double fovY = 1.0;
 
+    int consecutiveErrors = 0;
+
     while (!window.ShouldClose)
     {
-        Glfw.PollEvents();
-
-        double now = Glfw.Time;
-        double frameSeconds = Math.Max(0.0, now - lastTime);
-        lastTime = now;
-
-        // 点火期间把时间加速压到 60x。
-        // 理由：有限推力积分是步进的，warp 到 1e5 意味着一帧要积 1600 秒，
-        // 既算不动也没有意义（燃烧本身只有几分钟）。60x 下 182 秒的点火约 3 秒真实时间，
-        // 刚好能看清"远点一点点抬起来"的过程。
-        double effectiveScale = vessel.IsBurning ? Math.Min(timeScale, 60.0) : timeScale;
-        if (!paused) simTime += Math.Min(frameSeconds, 0.1) * effectiveScale;
-
-        // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
-        vessel.SyncTo(system, simTime);
-
-        // 点火一结束就把时间加速交还给 1x。
-        //
-        // Execute 会把 warp 抬到 100x（否则 182 秒的燃烧要看三分钟），
-        // 但烧完之后如果还停在 100x，飞船会在几秒内冲过整个转移轨道，
-        // 玩家根本没机会看清"现在飞到哪了"。原地停住、由玩家自己决定什么时候再加速，
-        // 才是 KSP 的节奏。
-        if (vessel.ConsumeBurnCompletion())
+        try
         {
-            warpIndex = 0;
-            timeScale = warpRates[0];
+            Glfw.PollEvents();
 
-            if (demo)
-                Console.WriteLine("[demo] burn complete -> warp reset to 1x");
-            else
-                ui.Say("burn complete: warp reset to 1x", simTime);
-        }
+            double now = Glfw.Time;
+            double frameSeconds = Math.Max(0.0, now - lastTime);
+            lastTime = now;
 
-        if (demo && now >= nextDemoLog)
-        {
-            nextDemoLog = now + 1.0;
-            Console.WriteLine(
-                $"[demo] t={simTime:F0} body={vessel.Body.Id} " +
-                $"a={vessel.Orbit.Elements.SemiMajorAxis:E3} e={vessel.Orbit.Elements.Eccentricity:F4} " +
-                $"r={vessel.PositionAt(simTime).Length / 1000.0:F0}km " +
-                $"burn={vessel.BurnPhase} rem={vessel.BurnRemainingDeltaV:F0} " +
-                $"prop={vessel.PropellantMass:F1}");
-        }
-
-        // 自检状态机：转移点火 → 进 SOI → 设捕获节点 → 捕获完成
-        if (demo)
-        {
-            if (demoStage == 0 && vessel.BurnPhase == BurnPhase.Finished)
+            // --stress：每帧把两套相机推到边界，并在两种视图与两种飞行相机之间来回切。
+            // 存在的意义是把"某些相机/轨道组合下崩溃"这类问题逼出来——
+            // 手动拖动很难恰好撞上那个组合。
+            if (stress)
             {
-                demoStage = 1;
+                flightYaw = now * 3.0;
+                flightPitch = Math.Sin(now * 2.0) * 1.45;
+                flightDistance = 10.0 + 49_990.0 * (0.5 + 0.5 * Math.Sin(now * 1.3));
 
-                // 上一步的通用逻辑已经把 warp 拉回 1x 了；自检要跑完整任务，
-                // 这里自己再提速（真实玩家此时会按 . 手动加速）。
-                warpIndex = 5;
-                timeScale = warpRates[warpIndex];
+                yaw = now * 2.0;
+                pitch = Math.Sin(now * 1.7) * 1.45;
+                distance = 1.0e5 + (3.0e12 - 1.0e5) * (0.5 + 0.5 * Math.Sin(now * 0.7));
 
-                Console.WriteLine("[demo] transfer burn finished");
+                flightView = ((int)(now * 2.0) & 1) == 0;
+                chaseCamera = ((int)(now * 3.0) & 1) == 0;
             }
-            else if (demoStage == 1 && vessel.Body.Id == "tunar")
-            {
-                Console.WriteLine("[demo] entered Tunar SOI");
 
-                if (ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, simTime) is { } capture)
+            // 点火期间把时间加速压到 60x。
+            // 理由：有限推力积分是步进的，warp 到 1e5 意味着一帧要积 1600 秒，
+            // 既算不动也没有意义（燃烧本身只有几分钟）。60x 下 182 秒的点火约 3 秒真实时间，
+            // 刚好能看清"远点一点点抬起来"的过程。
+            double effectiveScale = vessel.IsBurning ? Math.Min(timeScale, 60.0) : timeScale;
+            if (!paused) simTime += Math.Min(frameSeconds, 0.1) * effectiveScale;
+
+            // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
+            vessel.SyncTo(system, simTime);
+
+            // 点火一结束就把时间加速交还给 1x。
+            //
+            // Execute 会把 warp 抬到 100x（否则 182 秒的燃烧要看三分钟），
+            // 但烧完之后如果还停在 100x，飞船会在几秒内冲过整个转移轨道，
+            // 玩家根本没机会看清"现在飞到哪了"。原地停住、由玩家自己决定什么时候再加速，
+            // 才是 KSP 的节奏。
+            if (vessel.ConsumeBurnCompletion())
+            {
+                warpIndex = 0;
+                timeScale = warpRates[0];
+
+                if (demo)
+                    Console.WriteLine("[demo] burn complete -> warp reset to 1x");
+                else
+                    ui.Say("burn complete: warp reset to 1x", simTime);
+            }
+
+            if (demo && now >= nextDemoLog)
+            {
+                nextDemoLog = now + 1.0;
+                Console.WriteLine(
+                    $"[demo] t={simTime:F0} body={vessel.Body.Id} " +
+                    $"a={vessel.Orbit.Elements.SemiMajorAxis:E3} e={vessel.Orbit.Elements.Eccentricity:F4} " +
+                    $"r={vessel.PositionAt(simTime).Length / 1000.0:F0}km " +
+                    $"burn={vessel.BurnPhase} rem={vessel.BurnRemainingDeltaV:F0} " +
+                    $"prop={vessel.PropellantMass:F1}");
+            }
+
+            // 自检状态机：转移点火 → 进 SOI → 设捕获节点 → 捕获完成
+            if (demo)
+            {
+                if (demoStage == 0 && vessel.BurnPhase == BurnPhase.Finished)
                 {
-                    vessel.SetManeuverNode(capture);
-                    demoStage = 2;
+                    demoStage = 1;
+
+                    // 上一步的通用逻辑已经把 warp 拉回 1x 了；自检要跑完整任务，
+                    // 这里自己再提速（真实玩家此时会按 . 手动加速）。
                     warpIndex = 5;
                     timeScale = warpRates[warpIndex];
-                    Console.WriteLine($"[demo] capture node dv={capture.Prograde:F0} at t={capture.Time:F0}");
+
+                    Console.WriteLine("[demo] transfer burn finished");
+                }
+                else if (demoStage == 1 && vessel.Body.Id == "tunar")
+                {
+                    Console.WriteLine("[demo] entered Tunar SOI");
+
+                    if (ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, simTime) is { } capture)
+                    {
+                        vessel.SetManeuverNode(capture);
+                        demoStage = 2;
+                        warpIndex = 5;
+                        timeScale = warpRates[warpIndex];
+                        Console.WriteLine($"[demo] capture node dv={capture.Prograde:F0} at t={capture.Time:F0}");
+                    }
+                }
+                else if (demoStage == 2 && vessel.BurnPhase == BurnPhase.Finished)
+                {
+                    demoStage = 3;
+                    paused = true;
+
+                    // 捕获完成后把镜头交给新天体，否则画面还停在 Tulth 那一帧，看不出发生了什么。
+                    // 同时切到飞行视图：这时飞船已经远离 Tulth、Tunar 就在面前，
+                    // 正好用来检查"离得远时星球渲染对不对"。
+                    flightView = true;
+                    focus = vessel.Body;
+
+                    // 7900 km 高度上 Tunar 在正下方 77° 之外，水平视角根本看不到它。
+                    // 这里把俯仰拉大，顺便验证"离星球远时渲染是否正确"。
+                    flightPitch = 1.15;
+                    flightYaw = 0.0;
+                    distance = Math.Max(
+                        SuggestedViewDistance(vessel.Body, system),
+                        vessel.Orbit.ApoapsisRadius * 3.0);
+
+                    Console.WriteLine(
+                        $"[demo] CAPTURED body={vessel.Body.Id} " +
+                        $"a={vessel.Orbit.Elements.SemiMajorAxis / 1000.0:F1}km " +
+                        $"e={vessel.Orbit.Elements.Eccentricity:F4} " +
+                        $"pe={vessel.Orbit.PeriapsisRadius / 1000.0:F0}km " +
+                        $"ap={vessel.Orbit.ApoapsisRadius / 1000.0:F0}km " +
+                        $"prop={vessel.PropellantMass:F1}kg");
                 }
             }
-            else if (demoStage == 2 && vessel.BurnPhase == BurnPhase.Finished)
+
+            // ── 相机与顶点 ──
+            // 地图视图绕焦点天体转，up 用世界 +Y。
+            // 真实视图绕飞船转，up 用地表径向——这样"下"就是地面，地平线才是水平的。
+            Double3 focusPosition = focus.AbsolutePositionAt(simTime);
+            Double3 vesselWorld = vessel.WorldPositionAt(simTime);
+
+            Double3 planetCenterNow = vessel.Body.AbsolutePositionAt(simTime);
+            Double3 radialNow = (vesselWorld - planetCenterNow).Normalized;
+            Double3 velocityNow = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
+
+            Camera camera;
+
+            if (flightView)
             {
-                demoStage = 3;
-                paused = true;
+                // 自由环绕：yaw 的零点固定在"北"（世界 +Z 投影到水平面），视点稳定。
+                // 追尾：yaw 的零点跟着速度反方向走，飞船始终在画面里朝前飞。
+                Double3 reference = chaseCamera
+                    ? -velocityNow
+                    : Double3.UnitZ - radialNow * Double3.Dot(Double3.UnitZ, radialNow);
 
-                // 捕获完成后把镜头交给新天体，否则画面还停在 Tulth 那一帧，看不出发生了什么。
-                // 同时切到飞行视图：这时飞船已经远离 Tulth、Tunar 就在面前，
-                // 正好用来检查"离得远时星球渲染对不对"。
-                flightView = true;
-                focus = vessel.Body;
-
-                // 7900 km 高度上 Tunar 在正下方 77° 之外，水平视角根本看不到它。
-                // 这里把俯仰拉大，顺便验证"离星球远时渲染是否正确"。
-                flightPitch = 1.15;
-                flightYaw = 0.0;
-                distance = Math.Max(
-                    SuggestedViewDistance(vessel.Body, system),
-                    vessel.Orbit.ApoapsisRadius * 3.0);
-
-                Console.WriteLine(
-                    $"[demo] CAPTURED body={vessel.Body.Id} " +
-                    $"a={vessel.Orbit.Elements.SemiMajorAxis / 1000.0:F1}km " +
-                    $"e={vessel.Orbit.Elements.Eccentricity:F4} " +
-                    $"pe={vessel.Orbit.PeriapsisRadius / 1000.0:F0}km " +
-                    $"ap={vessel.Orbit.ApoapsisRadius / 1000.0:F0}km " +
-                    $"prop={vessel.PropellantMass:F1}kg");
-            }
-        }
-
-        // ── 相机与顶点 ──
-        // 地图视图绕焦点天体转，up 用世界 +Y。
-        // 真实视图绕飞船转，up 用地表径向——这样"下"就是地面，地平线才是水平的。
-        Double3 focusPosition = focus.AbsolutePositionAt(simTime);
-        Double3 vesselWorld = vessel.WorldPositionAt(simTime);
-
-        Double3 planetCenterNow = vessel.Body.AbsolutePositionAt(simTime);
-        Double3 radialNow = (vesselWorld - planetCenterNow).Normalized;
-        Double3 velocityNow = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
-
-        Camera camera;
-
-        if (flightView)
-        {
-            // 自由环绕：yaw 的零点固定在"北"（世界 +Z 投影到水平面），视点稳定。
-            // 追尾：yaw 的零点跟着速度反方向走，飞船始终在画面里朝前飞。
-            Double3 reference = chaseCamera
-                ? -velocityNow
-                : Double3.UnitZ - radialNow * Double3.Dot(Double3.UnitZ, radialNow);
-
-            camera = Camera.FromOrbitAround(
-                vesselWorld, radialNow, reference, flightYaw, flightPitch, flightDistance, fovY);
-        }
-        else
-        {
-            camera = Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
-        }
-
-        double viewDistance = flightView ? flightDistance : distance;
-        int count = 0;
-
-        void EmitSegment(Double3 a, Double3 b, float3 color)
-        {
-            if (count + 1 >= MaxVertices) return;
-            if (!ClipSegment(a, b, camera, aspect, out var pa, out var pb)) return;
-            scratch[count++] = new Vertex(pa, color);
-            scratch[count++] = new Vertex(pb, color);
-        }
-
-        void EmitNdc(float x, float y, float3 color)
-        {
-            if (count >= MaxVertices) return;
-            scratch[count++] = new Vertex(new float2(x, y), color);
-        }
-
-        void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross)
-        {
-            float rx = 2.0f * radiusPixels / extent.Width;
-            float ry = 2.0f * radiusPixels / extent.Height;
-
-            const int segments = 14;
-            for (int i = 0; i < segments; i++)
-            {
-                float a1 = MathF.Tau * i / segments;
-                float a2 = MathF.Tau * (i + 1) / segments;
-                EmitNdc(center.X + MathF.Cos(a1) * rx, center.Y + MathF.Sin(a1) * ry, color);
-                EmitNdc(center.X + MathF.Cos(a2) * rx, center.Y + MathF.Sin(a2) * ry, color);
-            }
-
-            if (!withCross) return;
-
-            float cx = rx * 1.8f;
-            float cy = ry * 1.8f;
-            EmitNdc(center.X - cx, center.Y, color);
-            EmitNdc(center.X + cx, center.Y, color);
-            EmitNdc(center.X, center.Y - cy, color);
-            EmitNdc(center.X, center.Y + cy, color);
-        }
-
-        double skyDistance = viewDistance * 200.0;
-        foreach (var (starA, starB) in stars)
-            EmitSegment(camera.Eye + starA * skyDistance, camera.Eye + starB * skyDistance, new float3(0.42f, 0.45f, 0.55f));
-
-        // 真实视图里天体与轨道交给实体网格和专门的绘制，这里只保留星空。
-        if (!flightView)
-        {
-            foreach (CelestialBody body in system.All)
-            {
-            Double3 center = body.AbsolutePositionAt(simTime);
-            bool isFocus = ReferenceEquals(body, focus);
-
-            float3 color = body.IsRoot
-                ? new float3(1.00f, 0.82f, 0.35f)
-                : isFocus
-                    ? new float3(0.45f, 1.00f, 0.85f)
-                    : new float3(0.58f, 0.62f, 0.70f);
-
-            if (!Project(center, camera, aspect, out var centerNdc)) continue;
-
-            double distanceToCamera = (center - camera.Eye).Length;
-            double screenRadiusPixels = body.Radius / distanceToCamera * camera.Focal * (extent.Height * 0.5);
-
-            if (screenRadiusPixels < 5.0)
-            {
-                EmitScreenMarker(centerNdc, isFocus ? 9.0f : 5.0f, color, withCross: isFocus);
+                camera = Camera.FromOrbitAround(
+                    vesselWorld, radialNow, reference, flightYaw, flightPitch, flightDistance, fovY);
             }
             else
             {
-                foreach (var (unitA, unitB) in sphereSegments)
-                    EmitSegment(center + unitA * body.Radius, center + unitB * body.Radius, color);
+                camera = Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
             }
-        }
 
-        foreach (var (body, line, color, soiRadius) in orbitLines)
-        {
-            Double3 offset = body.Parent!.AbsolutePositionAt(simTime);
-            Double3[] points = line.Points;
+            double viewDistance = flightView ? flightDistance : distance;
+            int count = 0;
 
-            // 淡出判据用"SOI 在画面里占多大"，而不是"相机距离 / 轨道半径"。
-            //
-            // 理由：玩家关心的不是轨道多大，而是"我是不是已经贴在这个天体上了"。
-            // 当 SOI 撑满视野时，绕父天体的公转轨道本来就画不出有意义的东西，该退场；
-            // 当 SOI 只占画面一小块时，公转轨道必须完整可见。
-            // 用轨道半径做判据会错得很明显：距离只有轨道半径 0.6 倍时就开始淡，
-            // 而那时 SOI 可能才占画面 2%。
-            double soiAngle = Math.Atan(soiRadius / Math.Max(distance, 1.0));
-            double soiCoverage = soiAngle / (fovY * 0.5);   // 1.0 = SOI 恰好撑满半个视野
-            double alpha = 1.0 - SmoothStep(1.0, 2.5, soiCoverage);
-
-            if (alpha < 0.02) continue;
-
-            float3 faded = FadeToBackground(color, alpha);
-
-            for (int i = 0; i < points.Length - 1; i++)
-                EmitSegment(offset + points[i], offset + points[i + 1], faded);
-        }
-
-        // 飞船与它的计划轨道。
-        // 轨道每帧重算：点火期间密切轨道一直在变，节点预览也会随编辑立刻更新。
-        Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
-        var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
-        var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
-
-        for (int i = 0; i < vesselLine.Points.Length - 1; i++)
-            EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
-
-        // 机动节点：预测轨道 + 节点标记 + Δv 箭头
-        if (vessel.Node is { } node && !vessel.IsBurning)
-        {
-            var nodeColor = new float3(0.95f, 0.55f, 1.00f);
-
-            // 零 Δv 的草稿节点不画预测轨道——它会和现有轨道完全重合，
-            // 只会让那条线看起来突然变粗，反而看不出"这里有个节点"。
-            if (node.DeltaV > 1e-9)
+            void EmitSegment(Double3 a, Double3 b, float3 color)
             {
-                try
-                {
-                    Orbit predicted = node.PredictResult(vessel.Orbit);
-                    var predictedLine = OrbitPolyline.FromOrbit(predicted, segments: 320);
+                if (count + 1 >= MaxVertices) return;
+                if (!ClipSegment(a, b, camera, aspect, out var pa, out var pb)) return;
 
-                    for (int i = 0; i < predictedLine.Points.Length - 1; i++)
-                        EmitSegment(
-                            vesselParent + predictedLine.Points[i],
-                            vesselParent + predictedLine.Points[i + 1],
-                            nodeColor);
+                // NaN 会一路传进顶点缓冲和 ImGui 的 draw list，轻则画不出来，
+                // 重则在 ImGui 内部做分段计算时越界崩溃。宁可少画一条线。
+                if (!float.IsFinite(pa.X) || !float.IsFinite(pa.Y) ||
+                    !float.IsFinite(pb.X) || !float.IsFinite(pb.Y))
+                    return;
+
+                scratch[count++] = new Vertex(pa, color);
+                scratch[count++] = new Vertex(pb, color);
+            }
+
+            void EmitNdc(float x, float y, float3 color)
+            {
+                if (count >= MaxVertices) return;
+                if (!float.IsFinite(x) || !float.IsFinite(y)) return;
+                scratch[count++] = new Vertex(new float2(x, y), color);
+            }
+
+            void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross)
+            {
+                float rx = 2.0f * radiusPixels / extent.Width;
+                float ry = 2.0f * radiusPixels / extent.Height;
+
+                const int segments = 14;
+                for (int i = 0; i < segments; i++)
+                {
+                    float a1 = MathF.Tau * i / segments;
+                    float a2 = MathF.Tau * (i + 1) / segments;
+                    EmitNdc(center.X + MathF.Cos(a1) * rx, center.Y + MathF.Sin(a1) * ry, color);
+                    EmitNdc(center.X + MathF.Cos(a2) * rx, center.Y + MathF.Sin(a2) * ry, color);
                 }
-                catch (ArgumentException)
+
+                if (!withCross) return;
+
+                float cx = rx * 1.8f;
+                float cy = ry * 1.8f;
+                EmitNdc(center.X - cx, center.Y, color);
+                EmitNdc(center.X + cx, center.Y, color);
+                EmitNdc(center.X, center.Y - cy, color);
+                EmitNdc(center.X, center.Y + cy, color);
+            }
+
+            double skyDistance = viewDistance * 200.0;
+            foreach (var (starA, starB) in stars)
+                EmitSegment(camera.Eye + starA * skyDistance, camera.Eye + starB * skyDistance, new float3(0.42f, 0.45f, 0.55f));
+
+            // 真实视图里天体与轨道交给实体网格和专门的绘制，这里只保留星空。
+            if (!flightView)
+            {
+                foreach (CelestialBody body in system.All)
                 {
-                    // 极端节点（比如把速度减到接近零）会造出退化轨道，画不出来就跳过
+                Double3 center = body.AbsolutePositionAt(simTime);
+                bool isFocus = ReferenceEquals(body, focus);
+
+                float3 color = body.IsRoot
+                    ? new float3(1.00f, 0.82f, 0.35f)
+                    : isFocus
+                        ? new float3(0.45f, 1.00f, 0.85f)
+                        : new float3(0.58f, 0.62f, 0.70f);
+
+                if (!Project(center, camera, aspect, out var centerNdc)) continue;
+
+                double distanceToCamera = (center - camera.Eye).Length;
+                double screenRadiusPixels = body.Radius / distanceToCamera * camera.Focal * (extent.Height * 0.5);
+
+                if (screenRadiusPixels < 5.0)
+                {
+                    EmitScreenMarker(centerNdc, isFocus ? 9.0f : 5.0f, color, withCross: isFocus);
                 }
-            }
-
-            Double3 nodeLocal = vessel.Orbit.StateAt(node.Time).Position;
-            Double3 nodeWorld = vesselParent + nodeLocal;
-
-            if (Project(nodeWorld, camera, aspect, out var nodeNdc))
-                EmitScreenMarker(nodeNdc, node.DeltaV > 1e-9 ? 7.0f : 5.0f, nodeColor, withCross: true);
-
-            // Δv 箭头：方向真实，长度按轨道尺度缩放，否则 3000 m/s 会画到屏幕外
-            Double3 deltaV = node.DeltaVVector(vessel.Orbit);
-            if (deltaV.Length > 1e-6)
-            {
-                double scale = nodeLocal.Length * 0.12 / Math.Max(deltaV.Length, 1.0);
-                EmitSegment(nodeWorld, nodeWorld + deltaV * scale, nodeColor);
-            }
-        }
-
-        if (Project(vesselWorld, camera, aspect, out var vesselNdc))
-        {
-            // 点火中把标记画大一点、换成橙色，一眼能看出"在烧"
-            bool burning = vessel.IsBurning;
-            EmitScreenMarker(
-                vesselNdc,
-                burning ? 9.0f : 6.0f,
-                burning ? new float3(1.0f, 0.65f, 0.25f) : new float3(1.0f, 1.0f, 1.0f),
-                withCross: true);
-        }
-        }
-
-        // ── 真实视图的实体网格 ──
-        int drawCount = 0;
-        int planetDrawCount = 0;
-        var draws = new MeshDraw[system.All.Count + partSpans.Length];
-        var bodyOrder = new CelestialBody[system.All.Count];
-        var bodyDistances = new double[system.All.Count];
-        float4x4 viewProjection = default;
-
-        // 飞船当前的轴：点火时是推力方向，滑行时是速度方向。
-        // 让"船头"始终朝着它在去的地方——这是太空里唯一说得通的朝向。
-        Double3 shipAxis = vessel.ActiveThrustDirection;
-        if (shipAxis.LengthSquared < 0.5)
-            shipAxis = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
-
-        if (flightView)
-        {
-            // 投影：near 随相机距离缩放，否则拉远之后飞船会被 z-fighting 撕碎；
-            // far 必须覆盖到星球远侧，因为星球用的是同一个投影矩阵。
-            double planetFar = (planetCenterNow - camera.Eye).Length + vessel.Body.Radius;
-            float near = (float)Math.Max(0.05, camera.Eye.DistanceTo(vesselWorld) * 0.01);
-            float far = (float)Math.Max(camera.Eye.DistanceTo(vesselWorld) * 100.0, planetFar * 1.5);
-
-            var view = float4x4.CreateLookAt(
-                new float3(0f, 0f, 0f),
-                new float3(
-                    (float)(vesselWorld.X - camera.Eye.X),
-                    (float)(vesselWorld.Y - camera.Eye.Y),
-                    (float)(vesselWorld.Z - camera.Eye.Z)),
-                new float3(
-                    (float)camera.Up.X,
-                    (float)camera.Up.Y,
-                    (float)camera.Up.Z));
-
-            viewProjection = view * PerspectiveVulkan((float)fovY, aspect, near, far);
-
-            var shipUp = new Float3((float)shipAxis.X, (float)shipAxis.Y, (float)shipAxis.Z);
-            var shipRoll = new Float3((float)radialNow.X, (float)radialNow.Y, (float)radialNow.Z);
-
-            // 全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到 Tunar 升起，
-            // 那是飞行视图最有说服力的画面。
-            // 无深度管线靠绘制顺序遮挡，所以必须按"从远到近"排好。
-            int bodyCount = 0;
-            foreach (CelestialBody body in system.All)
-            {
-                bodyOrder[bodyCount] = body;
-                bodyDistances[bodyCount] = (body.AbsolutePositionAt(simTime) - camera.Eye).LengthSquared;
-                bodyCount++;
-            }
-
-            for (int i = 0; i < bodyCount - 1; i++)
-            {
-                for (int j = i + 1; j < bodyCount; j++)
+                else
                 {
-                    if (bodyDistances[j] <= bodyDistances[i]) continue;
-
-                    (bodyOrder[i], bodyOrder[j]) = (bodyOrder[j], bodyOrder[i]);
-                    (bodyDistances[i], bodyDistances[j]) = (bodyDistances[j], bodyDistances[i]);
+                    foreach (var (unitA, unitB) in sphereSegments)
+                        EmitSegment(center + unitA * body.Radius, center + unitB * body.Radius, color);
                 }
             }
 
-            for (int i = 0; i < bodyCount; i++)
+            foreach (var (body, line, color, soiRadius) in orbitLines)
             {
-                CelestialBody body = bodyOrder[i];
-                if (!bodySpans.TryGetValue(body.Id, out var span)) continue;
+                Double3 offset = body.Parent!.AbsolutePositionAt(simTime);
+                Double3[] points = line.Points;
 
-                draws[drawCount++] = new MeshDraw(
-                    span,
-                    body.AbsolutePositionAt(simTime),
-                    Float3.UnitY,
-                    Float3.UnitZ);
+                // 淡出判据用"SOI 在画面里占多大"，而不是"相机距离 / 轨道半径"。
+                //
+                // 理由：玩家关心的不是轨道多大，而是"我是不是已经贴在这个天体上了"。
+                // 当 SOI 撑满视野时，绕父天体的公转轨道本来就画不出有意义的东西，该退场；
+                // 当 SOI 只占画面一小块时，公转轨道必须完整可见。
+                // 用轨道半径做判据会错得很明显：距离只有轨道半径 0.6 倍时就开始淡，
+                // 而那时 SOI 可能才占画面 2%。
+                double soiAngle = Math.Atan(soiRadius / Math.Max(distance, 1.0));
+                double soiCoverage = soiAngle / (fovY * 0.5);   // 1.0 = SOI 恰好撑满半个视野
+                double alpha = 1.0 - SmoothStep(1.0, 2.5, soiCoverage);
+
+                if (alpha < 0.02) continue;
+
+                float3 faded = FadeToBackground(color, alpha);
+
+                for (int i = 0; i < points.Length - 1; i++)
+                    EmitSegment(offset + points[i], offset + points[i + 1], faded);
             }
 
-            planetDrawCount = drawCount;
+            // 飞船与它的计划轨道。
+            // 轨道每帧重算：点火期间密切轨道一直在变，节点预览也会随编辑立刻更新。
+            Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
+            var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
+            var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
 
-            // 飞船零件：装配体原点是船体最底部，把质心对齐到轨道位置——
-            // 否则飞船会绕着屁股转，点火时看起来像在翻跟头。
-            Double3 baseWorld = vesselWorld - shipAxis * assembly.CenterOfMassHeight;
+            for (int i = 0; i < vesselLine.Points.Length - 1; i++)
+                EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
 
-            foreach (GpuMesh span in partSpans)
-                draws[drawCount++] = new MeshDraw(span, baseWorld, shipUp, shipRoll);
-        }
-
-        if (count > 0)
-        {
-            fixed (Vertex* src = scratch)
+            // 机动节点：预测轨道 + 节点标记 + Δv 箭头
+            if (vessel.Node is { } node && !vessel.IsBurning)
             {
-                Buffer.MemoryCopy(src, mappedVertices, vertexCapacityBytes, (long)count * Vertex.SizeInBytes);
-            }
-        }
+                var nodeColor = new float3(0.95f, 0.55f, 1.00f);
 
-        // ── ImGui 帧 ──
-        glfwBackend.NewFrame();
-        ImGui.NewFrame();
-        ImString.SharedStorage.Reset();
-
-        DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates, flightView, chaseCamera);
-
-        // 导航球只在飞行视图里出现——地图视图已经有轨道线提供方位信息了
-        if (flightView)
-            DrawNavBall(camera, radialNow, velocityNow, shipAxis, extent);
-
-        ImGui.Render();
-        var drawData = ImGui.GetDrawData();
-
-        // ── 提交 GPU ──
-        device.WaitForFence(frameFence, -1);
-        device.ResetFences([frameFence]);
-
-        device.AcquireNextImageKHR(swapchain, -1, imageAvailable, VkFence.NullHandle, out var imageIndex);
-
-        commandBuffer.Reset();
-        commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
-
-        var clearColor = BackgroundColor();
-        var clearValue = new VkClearValue
-        {
-            Color = new VkClearColorValue
-            {
-                Float32 = new float4(clearColor.X, clearColor.Y, clearColor.Z, 1.0f),
-            },
-        };
-
-        // 深度清成 1.0（Vulkan 的"最远"）。两个清空值必须一起传，顺序与附件顺序一致。
-        var clearValues = stackalloc VkClearValue[2];
-        clearValues[0] = clearValue;
-        clearValues[1] = new VkClearValue { DepthStencil = new VkClearDepthStencilValue { Depth = 1.0f, Stencil = 0 } };
-
-        commandBuffer.BeginRenderPass(
-            new VkRenderPassBeginInfo
-            {
-                RenderPass = renderPass,
-                Framebuffer = framebuffers[imageIndex],
-                RenderArea = new VkRect2D(extent),
-                ClearValueCount = 2,
-                ClearValues = clearValues,
-            },
-            VkSubpassContents.Inline
-        );
-
-        // 先画线（星空）。线框管线关掉了深度，所以它不会挡住后面的实体，
-        // 但会被后画的星球与飞船盖住——这正是"星空在最后面"的效果。
-        if (count > 0)
-        {
-            commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, pipeline);
-            commandBuffer.BindVertexBuffers(0, [vertexBuffer], [new ByteSize64(0)]);
-            commandBuffer.Draw(count, 1, 0, 0);
-        }
-
-        // 再画实体：星球用无深度 + 背面剔除的管线先铺底，飞船再叠在上面。
-        if (drawCount > 0)
-        {
-            commandBuffer.BindVertexBuffers(0, [meshBuffer], [new ByteSize64(0)]);
-
-            // 指向太阳的单位向量。光方向用飞船所在的位置算一次即可——
-            // 飞船与它周围的天体距离远小于到恒星的距离，误差可以忽略。
-            Double3 toSun = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Normalized;
-            var lightDir = new float3((float)toSun.X, (float)toSun.Y, (float)toSun.Z);
-
-            Span<float> pushConstants = stackalloc float[32];
-            Span<byte> pushBytes = MemoryMarshal.AsBytes(pushConstants);
-
-            int boundPipeline = -1;
-
-            for (int i = 0; i < drawCount; i++)
-            {
-                // 前 planetDrawCount 个是星球（无深度 + 剔除），其余是飞船（有深度）
-                int wanted = i < planetDrawCount ? 0 : 1;
-                if (wanted != boundPipeline)
+                // 零 Δv 的草稿节点不画预测轨道——它会和现有轨道完全重合，
+                // 只会让那条线看起来突然变粗，反而看不出"这里有个节点"。
+                if (node.DeltaV > 1e-9)
                 {
-                    commandBuffer.BindPipeline(
-                        VkPipelineBindPoint.Graphics,
-                        wanted == 0 ? planetPipeline : meshPipeline);
+                    try
+                    {
+                        Orbit predicted = node.PredictResult(vessel.Orbit);
+                        var predictedLine = OrbitPolyline.FromOrbit(predicted, segments: 320);
 
-                    boundPipeline = wanted;
+                        for (int i = 0; i < predictedLine.Points.Length - 1; i++)
+                            EmitSegment(
+                                vesselParent + predictedLine.Points[i],
+                                vesselParent + predictedLine.Points[i + 1],
+                                nodeColor);
+                    }
+                    catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+                    {
+                        // 极端节点（把速度减到接近零、或恰好变成近抛物线）造不出轨道，
+                        // 画不出预览就跳过，不能因此让整个程序崩掉
+                    }
                 }
 
-                MeshDraw draw = draws[i];
+                Double3 nodeLocal = vessel.Orbit.StateAt(node.Time).Position;
+                Double3 nodeWorld = vesselParent + nodeLocal;
 
-                var translation = new float3(
-                    (float)(draw.Origin.X - camera.Eye.X),
-                    (float)(draw.Origin.Y - camera.Eye.Y),
-                    (float)(draw.Origin.Z - camera.Eye.Z));
+                if (Project(nodeWorld, camera, aspect, out var nodeNdc))
+                    EmitScreenMarker(nodeNdc, node.DeltaV > 1e-9 ? 7.0f : 5.0f, nodeColor, withCross: true);
 
-                float4x4 model = ModelMatrix(
-                    translation, draw.Mesh.Scale, draw.Up, draw.Forward, lightDir);
+                // Δv 箭头：方向真实，长度按轨道尺度缩放，否则 3000 m/s 会画到屏幕外
+                Double3 deltaV = node.DeltaVVector(vessel.Orbit);
+                if (deltaV.Length > 1e-6)
+                {
+                    double scale = nodeLocal.Length * 0.12 / Math.Max(deltaV.Length, 1.0);
+                    EmitSegment(nodeWorld, nodeWorld + deltaV * scale, nodeColor);
+                }
+            }
 
-                MemoryMarshal.Write(pushBytes, in viewProjection);
-                MemoryMarshal.Write(pushBytes[64..], in model);
+            if (Project(vesselWorld, camera, aspect, out var vesselNdc))
+            {
+                // 点火中把标记画大一点、换成橙色，一眼能看出"在烧"
+                bool burning = vessel.IsBurning;
+                EmitScreenMarker(
+                    vesselNdc,
+                    burning ? 9.0f : 6.0f,
+                    burning ? new float3(1.0f, 0.65f, 0.25f) : new float3(1.0f, 1.0f, 1.0f),
+                    withCross: true);
+            }
+            }
 
-                commandBuffer.PushConstants(
-                    meshPipelineLayout,
-                    VkShaderStageFlags.VertexBit,
-                    0,
-                    pushBytes);
+            // ── 真实视图的实体网格 ──
+            int drawCount = 0;
+            int planetDrawCount = 0;
+            var draws = new MeshDraw[system.All.Count + partSpans.Length];
+            var bodyOrder = new CelestialBody[system.All.Count];
+            var bodyDistances = new double[system.All.Count];
+            float4x4 viewProjection = default;
 
-                commandBuffer.Draw(draw.Mesh.VertexCount, 1, draw.Mesh.FirstVertex, 0);
+            // 飞船当前的轴：点火时是推力方向，滑行时是速度方向。
+            // 让"船头"始终朝着它在去的地方——这是太空里唯一说得通的朝向。
+            Double3 shipAxis = vessel.ActiveThrustDirection;
+            if (shipAxis.LengthSquared < 0.5)
+                shipAxis = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
+
+            if (flightView)
+            {
+                // 投影：near 随相机距离缩放，否则拉远之后飞船会被 z-fighting 撕碎；
+                // far 必须覆盖到星球远侧，因为星球用的是同一个投影矩阵。
+                double planetFar = (planetCenterNow - camera.Eye).Length + vessel.Body.Radius;
+                float near = (float)Math.Max(0.05, camera.Eye.DistanceTo(vesselWorld) * 0.01);
+                float far = (float)Math.Max(camera.Eye.DistanceTo(vesselWorld) * 100.0, planetFar * 1.5);
+
+                var view = float4x4.CreateLookAt(
+                    new float3(0f, 0f, 0f),
+                    new float3(
+                        (float)(vesselWorld.X - camera.Eye.X),
+                        (float)(vesselWorld.Y - camera.Eye.Y),
+                        (float)(vesselWorld.Z - camera.Eye.Z)),
+                    new float3(
+                        (float)camera.Up.X,
+                        (float)camera.Up.Y,
+                        (float)camera.Up.Z));
+
+                viewProjection = view * PerspectiveVulkan((float)fovY, aspect, near, far);
+
+                var shipUp = new Float3((float)shipAxis.X, (float)shipAxis.Y, (float)shipAxis.Z);
+                var shipRoll = new Float3((float)radialNow.X, (float)radialNow.Y, (float)radialNow.Z);
+
+                // 全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到 Tunar 升起，
+                // 那是飞行视图最有说服力的画面。
+                // 无深度管线靠绘制顺序遮挡，所以必须按"从远到近"排好。
+                int bodyCount = 0;
+                foreach (CelestialBody body in system.All)
+                {
+                    bodyOrder[bodyCount] = body;
+                    bodyDistances[bodyCount] = (body.AbsolutePositionAt(simTime) - camera.Eye).LengthSquared;
+                    bodyCount++;
+                }
+
+                for (int i = 0; i < bodyCount - 1; i++)
+                {
+                    for (int j = i + 1; j < bodyCount; j++)
+                    {
+                        if (bodyDistances[j] <= bodyDistances[i]) continue;
+
+                        (bodyOrder[i], bodyOrder[j]) = (bodyOrder[j], bodyOrder[i]);
+                        (bodyDistances[i], bodyDistances[j]) = (bodyDistances[j], bodyDistances[i]);
+                    }
+                }
+
+                for (int i = 0; i < bodyCount; i++)
+                {
+                    CelestialBody body = bodyOrder[i];
+                    if (!bodySpans.TryGetValue(body.Id, out var span)) continue;
+
+                    draws[drawCount++] = new MeshDraw(
+                        span,
+                        body.AbsolutePositionAt(simTime),
+                        Float3.UnitY,
+                        Float3.UnitZ);
+                }
+
+                planetDrawCount = drawCount;
+
+                // 飞船零件：装配体原点是船体最底部，把质心对齐到轨道位置——
+                // 否则飞船会绕着屁股转，点火时看起来像在翻跟头。
+                Double3 baseWorld = vesselWorld - shipAxis * assembly.CenterOfMassHeight;
+
+                foreach (GpuMesh span in partSpans)
+                    draws[drawCount++] = new MeshDraw(span, baseWorld, shipUp, shipRoll);
+            }
+
+            if (count > 0)
+            {
+                fixed (Vertex* src = scratch)
+                {
+                    Buffer.MemoryCopy(src, mappedVertices, vertexCapacityBytes, (long)count * Vertex.SizeInBytes);
+                }
+            }
+
+            // ── ImGui 帧 ──
+            glfwBackend.NewFrame();
+            ImGui.NewFrame();
+            ImString.SharedStorage.Reset();
+
+            DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates, flightView, chaseCamera);
+
+            // 导航球只在飞行视图里出现——地图视图已经有轨道线提供方位信息了。
+            // 它显示飞船自身的姿态，与相机无关，所以拖动视角不会让它转动。
+            if (flightView)
+            {
+                Double3? nodeDirection = vessel.Node is { } activeNode && !vessel.IsBurning
+                    ? activeNode.DeltaVVector(vessel.Orbit)
+                    : vessel.IsBurning
+                        ? vessel.ActiveThrustDirection
+                        : null;
+
+                DrawNavBall(shipAxis, radialNow, velocityNow, nodeDirection, extent);
+            }
+
+            ImGui.Render();
+            var drawData = ImGui.GetDrawData();
+
+            // ── 提交 GPU ──
+            device.WaitForFence(frameFence, -1);
+            device.ResetFences([frameFence]);
+
+            device.AcquireNextImageKHR(swapchain, -1, imageAvailable, VkFence.NullHandle, out var imageIndex);
+
+            commandBuffer.Reset();
+            commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+            var clearColor = BackgroundColor();
+            var clearValue = new VkClearValue
+            {
+                Color = new VkClearColorValue
+                {
+                    Float32 = new float4(clearColor.X, clearColor.Y, clearColor.Z, 1.0f),
+                },
+            };
+
+            // 深度清成 1.0（Vulkan 的"最远"）。两个清空值必须一起传，顺序与附件顺序一致。
+            var clearValues = stackalloc VkClearValue[2];
+            clearValues[0] = clearValue;
+            clearValues[1] = new VkClearValue { DepthStencil = new VkClearDepthStencilValue { Depth = 1.0f, Stencil = 0 } };
+
+            commandBuffer.BeginRenderPass(
+                new VkRenderPassBeginInfo
+                {
+                    RenderPass = renderPass,
+                    Framebuffer = framebuffers[imageIndex],
+                    RenderArea = new VkRect2D(extent),
+                    ClearValueCount = 2,
+                    ClearValues = clearValues,
+                },
+                VkSubpassContents.Inline
+            );
+
+            // 先画线（星空）。线框管线关掉了深度，所以它不会挡住后面的实体，
+            // 但会被后画的星球与飞船盖住——这正是"星空在最后面"的效果。
+            if (count > 0)
+            {
+                commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, pipeline);
+                commandBuffer.BindVertexBuffers(0, [vertexBuffer], [new ByteSize64(0)]);
+                commandBuffer.Draw(count, 1, 0, 0);
+            }
+
+            // 再画实体：星球用无深度 + 背面剔除的管线先铺底，飞船再叠在上面。
+            if (drawCount > 0)
+            {
+                commandBuffer.BindVertexBuffers(0, [meshBuffer], [new ByteSize64(0)]);
+
+                // 指向太阳的单位向量。光方向用飞船所在的位置算一次即可——
+                // 飞船与它周围的天体距离远小于到恒星的距离，误差可以忽略。
+                Double3 toSun = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Normalized;
+                var lightDir = new float3((float)toSun.X, (float)toSun.Y, (float)toSun.Z);
+
+                Span<float> pushConstants = stackalloc float[32];
+                Span<byte> pushBytes = MemoryMarshal.AsBytes(pushConstants);
+
+                int boundPipeline = -1;
+
+                for (int i = 0; i < drawCount; i++)
+                {
+                    // 前 planetDrawCount 个是星球（无深度 + 剔除），其余是飞船（有深度）
+                    int wanted = i < planetDrawCount ? 0 : 1;
+                    if (wanted != boundPipeline)
+                    {
+                        commandBuffer.BindPipeline(
+                            VkPipelineBindPoint.Graphics,
+                            wanted == 0 ? planetPipeline : meshPipeline);
+
+                        boundPipeline = wanted;
+                    }
+
+                    MeshDraw draw = draws[i];
+
+                    var translation = new float3(
+                        (float)(draw.Origin.X - camera.Eye.X),
+                        (float)(draw.Origin.Y - camera.Eye.Y),
+                        (float)(draw.Origin.Z - camera.Eye.Z));
+
+                    float4x4 model = ModelMatrix(
+                        translation, draw.Mesh.Scale, draw.Up, draw.Forward, lightDir);
+
+                    MemoryMarshal.Write(pushBytes, in viewProjection);
+                    MemoryMarshal.Write(pushBytes[64..], in model);
+
+                    commandBuffer.PushConstants(
+                        meshPipelineLayout,
+                        VkShaderStageFlags.VertexBit,
+                        0,
+                        pushBytes);
+
+                    commandBuffer.Draw(draw.Mesh.VertexCount, 1, draw.Mesh.FirstVertex, 0);
+                }
+            }
+
+            vulkanBackend.RenderDrawData(drawData, commandBuffer);
+
+            commandBuffer.EndRenderPass();
+            commandBuffer.End();
+
+            var signalSemaphore = renderFinished[imageIndex];
+            queue.Submit(
+                [imageAvailable],
+                [VkPipelineStageFlags.ColorAttachmentOutputBit],
+                [commandBuffer],
+                [signalSemaphore],
+                frameFence
+            );
+
+            queue.PresentKHR(
+                new VkPresentInfoKHR
+                {
+                    WaitSemaphoreCount = 1,
+                    WaitSemaphores = &signalSemaphore,
+                    SwapchainCount = 1,
+                    Swapchains = &swapchain,
+                    ImageIndices = &imageIndex,
+                }
+            );
+        }
+        catch (Exception exception)
+        {
+            // 单帧失败通常是一时的数值边界问题：某一步恰好落在近抛物线上、
+            // 某条轨道恰好退化。下一帧位置变了多半就恢复正常。
+            // 所以这里只记录、不退出——窗口直接消失的话玩家什么线索都拿不到。
+            consecutiveErrors++;
+            Console.Error.WriteLine($"[error] frame failed ({consecutiveErrors} in a row):");
+            Console.Error.WriteLine(exception);
+
+            if (consecutiveErrors >= 30)
+            {
+                Console.Error.WriteLine("[fatal] too many consecutive failures, giving up");
+                break;
             }
         }
-
-        vulkanBackend.RenderDrawData(drawData, commandBuffer);
-
-        commandBuffer.EndRenderPass();
-        commandBuffer.End();
-
-        var signalSemaphore = renderFinished[imageIndex];
-        queue.Submit(
-            [imageAvailable],
-            [VkPipelineStageFlags.ColorAttachmentOutputBit],
-            [commandBuffer],
-            [signalSemaphore],
-            frameFence
-        );
-
-        queue.PresentKHR(
-            new VkPresentInfoKHR
-            {
-                WaitSemaphoreCount = 1,
-                WaitSemaphores = &signalSemaphore,
-                SwapchainCount = 1,
-                Swapchains = &swapchain,
-                ImageIndices = &imageIndex,
-            }
-        );
     }
 
     device.WaitIdle();
@@ -1532,6 +1606,27 @@ static void DrawPanel(
     bool flightView,
     bool chaseCamera)
 {
+    // 面板上的每个按钮都可能踩到数值边界（轨道恰好退化、拱点时刻算出来是 NaN）。
+    // 异常从 ImGui 回调里直接冒泡会杀死整个循环，所以统一兜一层，
+    // 把错误显示在状态行而不是让窗口消失。
+    //
+    // 注意 lambda 里不能碰 ref 参数（simTime / warpIndex / timeScale），
+    // 所以只读的场合用 currentTime 这个副本，要写的地方用显式 try/catch。
+    double currentTime = simTime;
+
+    void Guarded(string action, Action body)
+    {
+        try
+        {
+            body();
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or InvalidOperationException)
+        {
+            ui.Say($"{action}: {exception.Message}", currentTime);
+        }
+    }
+
     ImGui.SetNextWindowPos(new float2(12, 12), ImGuiCond.FirstUseEver);
     ImGui.SetNextWindowSize(new float2(404, 870), ImGuiCond.FirstUseEver);
 
@@ -1630,41 +1725,34 @@ static void DrawPanel(
             ImGui.Text($"  radial    {ZeroIfTiny(node.Radial),10:N0}");
             ImGui.Text($"  burn      {burnDuration,10:F1} s");
 
-            ManeuverNode? edited = null;
+            if (ImGui.SmallButton("-100"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(-100.0, 0.0, 0.0)));
+            ImGui.SameLine();
+            if (ImGui.SmallButton("-10"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(-10.0, 0.0, 0.0)));
+            ImGui.SameLine();
+            if (ImGui.SmallButton("+10"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(10.0, 0.0, 0.0)));
+            ImGui.SameLine();
+            if (ImGui.SmallButton("+100"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(100.0, 0.0, 0.0)));
 
-            if (ImGui.SmallButton("-100"u8)) edited = node.Offset(-100.0, 0.0, 0.0);
+            if (ImGui.SmallButton("nrm-10"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(0.0, -10.0, 0.0)));
             ImGui.SameLine();
-            if (ImGui.SmallButton("-10"u8)) edited = node.Offset(-10.0, 0.0, 0.0);
+            if (ImGui.SmallButton("nrm+10"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(0.0, 10.0, 0.0)));
             ImGui.SameLine();
-            if (ImGui.SmallButton("+10"u8)) edited = node.Offset(10.0, 0.0, 0.0);
+            if (ImGui.SmallButton("rad-10"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(0.0, 0.0, -10.0)));
             ImGui.SameLine();
-            if (ImGui.SmallButton("+100"u8)) edited = node.Offset(100.0, 0.0, 0.0);
-
-            if (ImGui.SmallButton("nrm-10"u8)) edited = node.Offset(0.0, -10.0, 0.0);
-            ImGui.SameLine();
-            if (ImGui.SmallButton("nrm+10"u8)) edited = node.Offset(0.0, 10.0, 0.0);
-            ImGui.SameLine();
-            if (ImGui.SmallButton("rad-10"u8)) edited = node.Offset(0.0, 0.0, -10.0);
-            ImGui.SameLine();
-            if (ImGui.SmallButton("rad+10"u8)) edited = node.Offset(0.0, 0.0, 10.0);
-
-            if (edited is { } change)
-                vessel.SetManeuverNode(change);
+            if (ImGui.SmallButton("rad+10"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(0.0, 0.0, 10.0)));
 
             // 节点时刻微调 + 吸附。
             // 没有这几个按钮，"手动建节点"等于只能建在近点或远点上；
             // 有了它就能把点火放在任意相位，这是 KSP 里最基本的一件事。
-            if (ImGui.SmallButton("t-1m"u8)) vessel.SetManeuverNode(ShiftNode(node, -60.0));
+            if (ImGui.SmallButton("t-1m"u8)) Guarded("shift", () => vessel.SetManeuverNode(ShiftNode(node, -60.0)));
             ImGui.SameLine();
-            if (ImGui.SmallButton("t+1m"u8)) vessel.SetManeuverNode(ShiftNode(node, 60.0));
+            if (ImGui.SmallButton("t+1m"u8)) Guarded("shift", () => vessel.SetManeuverNode(ShiftNode(node, 60.0)));
             ImGui.SameLine();
-            if (ImGui.SmallButton("t+10m"u8)) vessel.SetManeuverNode(ShiftNode(node, 600.0));
+            if (ImGui.SmallButton("t+10m"u8)) Guarded("shift", () => vessel.SetManeuverNode(ShiftNode(node, 600.0)));
             ImGui.SameLine();
-            if (ImGui.SmallButton("pe"u8))
-                vessel.SetManeuverNode(ShiftNode(node, vessel.Orbit.TimeToPeriapsis(simTime)));
+            if (ImGui.SmallButton("pe"u8)) Guarded("snap pe", () => vessel.SetManeuverNode(ShiftNode(node, vessel.Orbit.TimeToPeriapsis(currentTime))));
             ImGui.SameLine();
-            if (ImGui.SmallButton("ap"u8))
-                vessel.SetManeuverNode(ShiftNode(node, vessel.Orbit.TimeToApoapsis(simTime)));
+            if (ImGui.SmallButton("ap"u8)) Guarded("snap ap", () => vessel.SetManeuverNode(ShiftNode(node, vessel.Orbit.TimeToApoapsis(currentTime))));
 
             // 零 Δv 的草稿节点不能执行——点了也只会跳过时间，什么都不会发生
             bool hasDeltaV = node.DeltaV > 1e-9;
@@ -1672,19 +1760,28 @@ static void DrawPanel(
 
             if (ImGui.Button("Execute"u8))
             {
-                // 直接跳到点火起点：点火会自动触发，warp 同时抬到 100x，
-                // 否则 182 秒的燃烧在 1x 下要看三分钟。
-                simTime = Math.Max(simTime, node.Time - burnDuration * 0.5);
-                warpIndex = Math.Max(warpIndex, 2);
-                timeScale = warpRates[warpIndex];
-                ui.Say("burn started", simTime);
+                // 这里要写 ref 参数，不能用 lambda，只能显式 try/catch。
+                try
+                {
+                    // 直接跳到点火起点：点火会自动触发，warp 同时抬到 100x，
+                    // 否则 182 秒的燃烧在 1x 下要看三分钟。
+                    simTime = Math.Max(simTime, node.Time - burnDuration * 0.5);
+                    warpIndex = Math.Max(warpIndex, 2);
+                    timeScale = warpRates[warpIndex];
+                    ui.Say("burn started", simTime);
+                }
+                catch (Exception exception) when (
+                    exception is ArgumentException or NotSupportedException or InvalidOperationException)
+                {
+                    ui.Say($"execute: {exception.Message}", simTime);
+                }
             }
 
             if (!hasDeltaV) ImGui.EndDisabled();
 
             ImGui.SameLine();
             if (ImGui.Button("Clear"u8))
-                vessel.ClearManeuverNode();
+                Guarded("clear", vessel.ClearManeuverNode);
 
             if (!hasDeltaV)
                 ImGui.TextColored(new float4(0.85f, 0.75f, 0.35f, 1.0f), "  draft: use +/- to add dv"u8);
@@ -1694,17 +1791,15 @@ static void DrawPanel(
             ImGui.Text("  (no node)"u8);
 
             if (ImGui.Button("Node @ periapsis"u8))
-            {
-                ManeuverNode draft = vessel.PlaceDraftNode(simTime, atApoapsis: false);
-                ui.Say($"draft node at {FormatDuration(draft.Time - simTime)}", simTime);
-            }
+                Guarded("draft pe", () => ui.Say(
+                    $"draft node at {FormatDuration(vessel.PlaceDraftNode(currentTime, atApoapsis: false).Time - currentTime)}",
+                    currentTime));
 
             ImGui.SameLine();
             if (ImGui.Button("Node @ apoapsis"u8))
-            {
-                ManeuverNode draft = vessel.PlaceDraftNode(simTime, atApoapsis: true);
-                ui.Say($"draft node at {FormatDuration(draft.Time - simTime)}", simTime);
-            }
+                Guarded("draft ap", () => ui.Say(
+                    $"draft node at {FormatDuration(vessel.PlaceDraftNode(currentTime, atApoapsis: true).Time - currentTime)}",
+                    currentTime));
         }
 
         // ── 转移规划 ──
@@ -1722,19 +1817,22 @@ static void DrawPanel(
 
             if (ImGui.Button($"Plan to {target.DisplayName}"))
             {
-                TransferPlan? plan = TransferPlanner.Plan(vessel.Orbit, vessel.Body, target, simTime);
+                Guarded("plan", () =>
+                {
+                    TransferPlan? plan = TransferPlanner.Plan(vessel.Orbit, vessel.Body, target, currentTime);
 
-                if (plan is { } p)
-                {
-                    ui.Plan = p;
-                    ui.PlanTime = simTime;
-                    vessel.SetManeuverNode(p.ToManeuverNode(vessel.Orbit));
-                    ui.Say($"node set, miss {p.MissDistance / 1000.0:F0} km", simTime);
-                }
-                else
-                {
-                    ui.Say("no transfer window", simTime);
-                }
+                    if (plan is { } p)
+                    {
+                        ui.Plan = p;
+                        ui.PlanTime = currentTime;
+                        vessel.SetManeuverNode(p.ToManeuverNode(vessel.Orbit));
+                        ui.Say($"node set, miss {p.MissDistance / 1000.0:F0} km", currentTime);
+                    }
+                    else
+                    {
+                        ui.Say("no transfer window", currentTime);
+                    }
+                });
             }
 
             if (ui.Plan is { } shown)
@@ -1773,17 +1871,20 @@ static void DrawPanel(
         {
             if (ImGui.Button("Circularize @ periapsis"u8))
             {
-                ManeuverNode? capture = ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, simTime);
+                Guarded("circularize", () =>
+                {
+                    ManeuverNode? capture = ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, currentTime);
 
-                if (capture is { } c)
-                {
-                    vessel.SetManeuverNode(c);
-                    ui.Say($"capture dv {c.Prograde:F0} m/s", simTime);
-                }
-                else
-                {
-                    ui.Say("already circular", simTime);
-                }
+                    if (capture is { } c)
+                    {
+                        vessel.SetManeuverNode(c);
+                        ui.Say($"capture dv {c.Prograde:F0} m/s", currentTime);
+                    }
+                    else
+                    {
+                        ui.Say("already circular", currentTime);
+                    }
+                });
             }
         }
 
@@ -1830,20 +1931,34 @@ static string FormatDeltaV(double metersPerSecond) => metersPerSecond >= 10_000.
     : $"{metersPerSecond:N0} m/s";
 
 /// <summary>
-/// 把一个方向投影到导航球的圆盘上。返回 false 表示这个方向在相机背后
+/// 把一个方向投影到导航球的圆盘上。返回 false 表示这个方向在船头后方
 /// （此时它被钉在圆周上，告诉你"它在那边，但看不到"）。
 /// </summary>
-static bool ProjectDirection(Double3 direction, in Camera camera, float radius, out float2 offset)
+static bool ProjectToNavBall(
+    Double3 direction,
+    Double3 right,
+    Double3 up,
+    Double3 forward,
+    float radius,
+    out float2 offset)
 {
-    double x = Double3.Dot(direction, camera.Right);
-    double y = Double3.Dot(direction, camera.Up);
-    double z = Double3.Dot(direction, camera.Forward);
+    double x = Double3.Dot(direction, right);
+    double y = Double3.Dot(direction, up);
+    double z = Double3.Dot(direction, forward);
 
     double planar = Math.Sqrt(x * x + y * y);
 
     if (planar < 1e-6)
     {
-        // 正对或正背着相机，屏幕上没有唯一投影。钉到底部，至少方向大致可读。
+        // 方向正好沿着船头轴：正前方就是圆盘正中心，正后方钉到圆周底部。
+        // （注意不能一律钉到底部——滑行时船头本来就等于 prograde，
+        //   那样会把前进方向标记画到最下面去。）
+        if (z >= 0.0)
+        {
+            offset = new float2(0f, 0f);
+            return true;
+        }
+
         offset = new float2(0f, radius);
         return false;
     }
@@ -1860,16 +1975,42 @@ static bool ProjectDirection(Double3 direction, in Camera camera, float radius, 
 }
 
 /// <summary>
-/// 导航球（KSP 的核心 HUD）。这里给的是最小可用版本：
-/// 圆盘代表当前视角下的天球，告诉你"地面在哪、前进方向在哪、船头指向哪"。
+/// 导航球（KSP 的核心 HUD）。
 ///
-/// 为什么不用真正的球面网格：导航球只需要读方位，不需要球面精度；
-/// 三个方向标记 + 一条地平线已经足够回答玩家实际会问的问题。
+/// **它是固定仪表，显示的是飞船自身的姿态，与相机无关。** 拖动视角、
+/// 切到追尾相机都不该让它动——它回答的是"我的船头相对地面、前进方向、
+/// 节点方向偏了多少"，这个问题和观察者站在哪没关系。
+/// 上一版用相机的朝向做投影，结果拖动视角时整个球跟着转，那是错的。
+///
+/// 投影基：
+///   forward = 船头方向（圆盘正中心）
+///   up      = 飞船的滚转参考（径向在垂直于船头的平面上的投影）
+///   right   = forward × up
 /// </summary>
-static void DrawNavBall(in Camera camera, Double3 radial, Double3 prograde, Double3 shipAxis, VkExtent2D extent)
+static void DrawNavBall(
+    Double3 shipAxis,
+    Double3 radial,
+    Double3 prograde,
+    Double3? nodeDirection,
+    VkExtent2D extent)
 {
     const float radius = 84f;
     var center = new float2(extent.Width - radius - 40f, extent.Height - radius - 40f);
+
+    Double3 forward = shipAxis.Normalized;
+    if (forward.LengthSquared < 1e-12) forward = Double3.UnitY;
+
+    // up = 径向去掉船头方向的分量。船头正好是径向（垂直起飞/垂直下落）时
+    // 这个投影会退化，此时随便挑一个不共线的轴当滚转参考。
+    Double3 up = radial - forward * Double3.Dot(radial, forward);
+    if (up.LengthSquared < 1e-8)
+    {
+        Double3 fallback = Math.Abs(forward.Y) > 0.9 ? Double3.UnitZ : Double3.UnitY;
+        up = fallback - forward * Double3.Dot(fallback, forward);
+    }
+
+    up = up.Normalized;
+    Double3 right = Double3.Cross(forward, up);
 
     ImDrawListPtr list = ImGui.GetForegroundDrawList();
 
@@ -1878,13 +2019,14 @@ static void DrawNavBall(in Camera camera, Double3 radial, Double3 prograde, Doub
     var horizon = new ImColor8(235, 240, 250, 255);
     var groundMark = new ImColor8(196, 150, 96, 255);
     var progradeColor = new ImColor8(90, 235, 120, 255);
+    var nodeColor = new ImColor8(245, 120, 250, 255);
     var shipColor = new ImColor8(250, 205, 70, 255);
 
     list.AddCircleFilled(center, radius, sky, 48);
     list.AddCircle(center, radius, ring, 48, 1.5f);
 
     // ── 地平线：把"地面方向"投影出来，地平线就是垂直于它的那条线 ──
-    bool downVisible = ProjectDirection(-radial, camera, radius, out var downOffset);
+    bool downVisible = ProjectToNavBall(-radial, right, up, forward, radius, out var downOffset);
     double downPlanar = Math.Sqrt(downOffset.X * downOffset.X + downOffset.Y * downOffset.Y) / radius;
 
     if (downPlanar > 0.06)
@@ -1907,8 +2049,10 @@ static void DrawNavBall(in Camera camera, Double3 radial, Double3 prograde, Doub
     }
     else
     {
-        // 相机正对地心或背对地心：整个圆盘都是地面（或都是天空），画个提示
-        list.AddText(new float2(center.X - 22f, center.Y - 6f), groundMark, downVisible ? "DOWN"u8 : "UP"u8);
+        list.AddText(
+            new float2(center.X - 22f, center.Y - 6f),
+            groundMark,
+            downVisible ? "DOWN"u8 : "UP"u8);
     }
 
     if (downVisible)
@@ -1917,8 +2061,8 @@ static void DrawNavBall(in Camera camera, Double3 radial, Double3 prograde, Doub
         list.AddCircleFilled(downPoint, 4.5f, groundMark, 12);
     }
 
-    // ── 前进方向（prograde）；在背后时画成叉 ──
-    bool progradeVisible = ProjectDirection(prograde, camera, radius, out var progradeOffset);
+    // ── 前进方向；船头已经在中心，所以在背后时画成叉并钉到圆周 ──
+    bool progradeVisible = ProjectToNavBall(prograde, right, up, forward, radius, out var progradeOffset);
     var progradePoint = new float2(center.X + progradeOffset.X, center.Y + progradeOffset.Y);
 
     if (progradeVisible)
@@ -1941,17 +2085,27 @@ static void DrawNavBall(in Camera camera, Double3 radial, Double3 prograde, Doub
             1.5f);
     }
 
-    // ── 船头朝向 ──
-    bool shipVisible = ProjectDirection(shipAxis, camera, radius, out var shipOffset);
-    if (shipVisible)
+    // ── 节点方向：点火前把船头对准它，点火期间它会一直停在正中心 ──
+    if (nodeDirection is { } node && node.LengthSquared > 1e-12)
     {
-        var shipPoint = new float2(center.X + shipOffset.X, center.Y + shipOffset.Y);
-        list.AddTriangleFilled(
-            new float2(shipPoint.X, shipPoint.Y - 8f),
-            new float2(shipPoint.X - 6f, shipPoint.Y + 5f),
-            new float2(shipPoint.X + 6f, shipPoint.Y + 5f),
-            shipColor);
+        bool nodeVisible = ProjectToNavBall(node.Normalized, right, up, forward, radius, out var nodeOffset);
+        var nodePoint = new float2(center.X + nodeOffset.X, center.Y + nodeOffset.Y);
+
+        if (nodeVisible)
+        {
+            list.AddCircle(nodePoint, 5.5f, nodeColor, 4, 2.0f);
+            list.AddCircleFilled(nodePoint, 1.6f, nodeColor, 8);
+        }
+        else
+        {
+            list.AddCircle(nodePoint, 5f, nodeColor, 4, 1.6f);
+        }
     }
+
+    // ── 船头：圆盘正中心固定不动 ──
+    list.AddCircleFilled(center, 3.2f, shipColor, 12);
+    list.AddLine(new float2(center.X - 9f, center.Y), new float2(center.X + 9f, center.Y), shipColor, 1.2f);
+    list.AddLine(new float2(center.X, center.Y - 9f), new float2(center.X, center.Y + 9f), shipColor, 1.2f);
 
     list.AddText(new float2(center.X - 26f, center.Y + radius + 6f), ring, "NAVBALL"u8);
 }
@@ -2235,9 +2389,10 @@ readonly struct Camera
         Double3 reference = referenceDir - up * Double3.Dot(referenceDir, up);
         if (reference.LengthSquared < 1e-12)
         {
+            // referenceDir 恰好与 up 共线（例如速度方向正好是径向）。
+            // 换个必然不共线的参考轴。
             Double3 fallback = Math.Abs(up.Y) > 0.9 ? Double3.UnitX : Double3.UnitY;
-            reference -= up * Double3.Dot(reference, up);
-            if (reference.LengthSquared < 1e-12) reference = fallback - up * Double3.Dot(fallback, up);
+            reference = fallback - up * Double3.Dot(fallback, up);
         }
 
         reference = reference.Normalized;

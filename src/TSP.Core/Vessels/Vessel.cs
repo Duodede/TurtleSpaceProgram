@@ -298,7 +298,7 @@ public sealed class Vessel
 
         BurnPhase = BurnPhase.Finished;
         Node = null;
-        Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+        RefitOrbit();
     }
 
     /// <summary>
@@ -339,6 +339,28 @@ public sealed class Vessel
         UpdateSoi(system, time);
     }
 
+    /// <summary>
+    /// 由当前物理状态拟合密切轨道。
+    ///
+    /// 拟合可能失败：近抛物线（e ≈ 1）时 <see cref="Orbit.FromStateVectors"/> 会显式拒绝。
+    /// 而**捕获点火必然穿过 e = 1**（双曲线减速成椭圆），所以这条路径真的会被走到，
+    /// 只是一个取决于帧率与步长的概率问题——手动操作时撞上就崩，自检时恰好跳过。
+    ///
+    /// 失败时保留上一条轨道：轨道线只用于显示，真正的物理状态在
+    /// <c>_position / _velocity</c> 里，不受影响。
+    /// </summary>
+    private void RefitOrbit()
+    {
+        try
+        {
+            Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+        }
+        catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
+        {
+            // 轨道线这一帧画旧值
+        }
+    }
+
     private void BeginBurn(ManeuverNode node, double startTime)
     {
         OrbitState state = Orbit.StateAt(startTime);
@@ -354,7 +376,7 @@ public sealed class Vessel
         BurnPhase = BurnPhase.Burning;
         Node = node;
 
-        Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+        RefitOrbit();
     }
 
     private void AdvanceBurn(double target)
@@ -371,7 +393,7 @@ public sealed class Vessel
 
         // 点火结束后不再需要每步拟合，但当前这一步必须拟合一次，
         // 否则 Orbit 的历元还停在更早的时刻，画出的轨道会错位。
-        Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+        RefitOrbit();
     }
 
     /// <summary>单个物理步：RK4 积分引力 + 推力。</summary>
@@ -447,7 +469,7 @@ public sealed class Vessel
         BurnRemainingDeltaV = Math.Max(0.0, BurnRemainingDeltaV);
         BurnPhase = BurnPhase.Finished;
         Node = null;
-        Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+        RefitOrbit();
         _burnJustCompleted = true;
     }
 
@@ -595,36 +617,50 @@ public sealed class Vessel
         // 200 秒的点火几乎不可能跨 SOI，等烧完再切。
         if (IsBurning) return false;
 
-        if (IsAncestorOf(dominant, Body))
-        {
-            // 离开：逐级向上切到父天体，直到抵达目标
-            while (!ReferenceEquals(Body, dominant))
-            {
-                if (Body.Parent is not { } parent) break;
-                Orbit = SoiTransition.ToParentFrame(Orbit, Body, time);
-                Body = parent;
-            }
+        // 先在临时变量里把整条切换链算完，成功了才提交。
+        // 半途失败却留下"Body 已换、Orbit 没换"的状态比不切换糟糕得多。
+        Orbit switched = Orbit;
+        CelestialBody newBody = Body;
 
-            SoiChangeCount++;
-            return true;
+        try
+        {
+            if (IsAncestorOf(dominant, Body))
+            {
+                // 离开：逐级向上切到父天体，直到抵达目标
+                while (!ReferenceEquals(newBody, dominant))
+                {
+                    if (newBody.Parent is not { } parent) break;
+                    switched = SoiTransition.ToParentFrame(switched, newBody, time);
+                    newBody = parent;
+                }
+            }
+            else if (IsDescendantOf(dominant, Body))
+            {
+                // 进入：逐级向下切到子天体
+                while (!ReferenceEquals(newBody, dominant))
+                {
+                    CelestialBody next = FindChildTowards(newBody, dominant);
+                    switched = SoiTransition.ToChildFrame(switched, next, time);
+                    newBody = next;
+                }
+            }
+            else
+            {
+                // 既不是祖先也不是后代，说明天体树和位置不自洽，保持原状更安全
+                return false;
+            }
+        }
+        catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
+        {
+            // 切换时刻恰好落在近抛物线上，轨道拟合被拒绝。这一帧不切，
+            // 下一帧位置变了多半就落在正常区间了。
+            return false;
         }
 
-        if (IsDescendantOf(dominant, Body))
-        {
-            // 进入：逐级向下切到子天体
-            while (!ReferenceEquals(Body, dominant))
-            {
-                CelestialBody next = FindChildTowards(Body, dominant);
-                Orbit = SoiTransition.ToChildFrame(Orbit, next, time);
-                Body = next;
-            }
-
-            SoiChangeCount++;
-            return true;
-        }
-
-        // 既不是祖先也不是后代，说明天体树和位置不自洽，保持原状更安全
-        return false;
+        Orbit = switched;
+        Body = newBody;
+        SoiChangeCount++;
+        return true;
     }
 
     private static bool IsAncestorOf(CelestialBody candidate, CelestialBody node)

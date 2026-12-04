@@ -137,6 +137,12 @@ public static class KeplerSolver
 
         if (Math.Abs(m) < 1e-12) return 0.0;
 
+        // M 超过 ~1e30 时 sinh 会溢出成 Infinity，位置随之变成 NaN。
+        // 双曲线飞到这个距离早已不在任何天体的 SOI 里，没人会看它，
+        // 但必须保证返回值是有限数，否则会污染整条链路。
+        if (!double.IsFinite(m) || Math.Abs(m) > 1e30)
+            m = Math.Clamp(m, -1e30, 1e30);
+
         double absM = Math.Abs(m);
         double sign = m > 0.0 ? 1.0 : -1.0;
 
@@ -176,6 +182,16 @@ public static class KeplerSolver
     {
         double e = eccentricity;
         double factor = Math.Sqrt((e - 1.0) / (e + 1.0));
-        return 2.0 * Math.Atanh(factor * Math.Tan(trueAnomaly * 0.5));
+        double argument = factor * Math.Tan(trueAnomaly * 0.5);
+
+        // 真近点角接近渐近线 ν∞ = acos(−1/e) 时 tan(ν/2) 趋于无穷，
+        // factor·tan 会越过 ±1，而 Atanh 在 |x| ≥ 1 时返回 NaN。
+        // 一旦这里出 NaN，整条轨道的平近点角就是 NaN，
+        // 之后的每一次 StateAt 都是 NaN——这正是"偶发崩溃"的来源。
+        // 渐近线之外本来就没有对应的 H，钉在最接近的边界上即可。
+        const double limit = 1.0 - 1e-12;
+        argument = Math.Clamp(argument, -limit, limit);
+
+        return 2.0 * Math.Atanh(argument);
     }
 }
