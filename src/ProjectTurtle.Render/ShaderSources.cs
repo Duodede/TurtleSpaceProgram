@@ -351,7 +351,9 @@ internal static class ShaderSources
                 + (frame.cameraUp.xyz * (-vNdc.y * tanHalfFov))
             );
 
-            vec3 color = texture(skyMap, DirectionToEquirect(direction)).rgb;
+            // Explicit LOD 0: the equirect u wraps from +PI to -PI behind the camera, and letting the hardware
+            // pick a mip from those derivatives draws a seam down the sky.
+            vec3 color = textureLod(skyMap, DirectionToEquirect(direction), 0.0).rgb;
 
             // Reinhard tone map then sRGB, matching the PBR pass so the sky sits behind the geometry.
             color = color / (color + vec3(1.0));
