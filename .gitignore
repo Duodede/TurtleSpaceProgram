@@ -24,13 +24,41 @@ Desktop.ini
 *.tmp
 /tmp/
 
-# Viewer 的落盘日志与崩溃现场（last-stage.txt）
+# Viewer 的落盘日志与崩溃现场（last-stage.txt / stderr-*.txt / crash.txt）
 /logs/
 
-# ---- WorkBuddy：只保留 memory 日志，其余会话产物不入库 ----
-.workbuddy/*
-!.workbuddy/memory/
-!.workbuddy/memory/**
+# ---- WorkBuddy：agent 的会话产物与记忆，一律不入库 ----
+# 记忆里有内部讨论与排查过程，属于"我们自己的东西"，不该进共享仓库。
+# 需要的项目结论请写进 docs/，那是给所有人看的。
+/.workbuddy/
+
+# ---- 3D 资产：模型 / 贴图 / 音频不入库 ----
+# 仓库只放"能生成资产的脚本"和"资产清单"，成品走网盘或对象存储。
+# 理由：这些文件单个就可能几十 MB，进 git 历史后无法删除（只能重写历史），
+# 而且二进制的 diff 对协作毫无意义。
+*.blend
+*.blend1
+*.fbx
+*.glb
+*.gltf
+*.obj
+*.mtl
+*.dae
+*.3ds
+*.usd
+*.usda
+*.usdc
+*.ktx2
+*.dds
+*.tga
+*.exr
+*.hdr
+*.png
+*.jpg
+*.jpeg
+*.wav
+*.ogg
+*.mp3
 
 # ---- 第三方源码：只读参考，不入库（需要时重新 clone） ----
 /vendor/
