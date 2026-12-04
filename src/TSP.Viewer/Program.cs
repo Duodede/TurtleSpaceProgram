@@ -14,6 +14,8 @@ using Brutal.VulkanApi.Vma;
 using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
+using TSP.Core.Parts;
+using TSP.Core.Rendering;
 using TSP.Core.Vessels;
 using TSP.Core.World;
 
@@ -32,6 +34,10 @@ using TSP.Core.World;
 // ─────────────────────────────────────────────────────────────
 
 const int MaxVertices = 1 << 16;
+
+/// <summary>实体网格顶点上限。单位球（24×48）约 6.9k 顶点，三个星球 + 飞船零件远低于这个数。</summary>
+const int MaxMeshVertices = 1 << 17;
+
 const double TwoPi = Math.PI * 2.0;
 const double SecondsPerDay = 86_400.0;
 const double StandardGravity = 9.80665;
@@ -88,6 +94,14 @@ static unsafe void Run()
     double pitch = 0.45;
     double distance = SuggestedViewDistance(focus, system);
 
+    // 真实视图（KSP 里叫 Flight View，轨道视图是 Map View）。
+    // 两套相机状态分开存，切换视图时各自的取景不会被对方覆盖。
+    // --flight 让程序直接从真实视图启动，用于无人值守截图检查。
+    bool flightView = Environment.GetCommandLineArgs().Contains("--flight");
+    double flightYaw = 0.65;
+    double flightPitch = 0.18;
+    double flightDistance = 24.0;
+
     double simTime = 0.0;
 
     // 时间加速档位，键位对齐 KSP：, 降档 / . 升档 / / 暂停。
@@ -141,6 +155,11 @@ static unsafe void Run()
                 paused = !paused;
                 break;
 
+            case GlfwKey.M:
+                // KSP 同款：M 在地图视图与飞行视图之间切换
+                flightView = !flightView;
+                break;
+
             case GlfwKey.Tab:
                 CycleFocus();
                 break;
@@ -170,8 +189,16 @@ static unsafe void Run()
         // ImGui 捕获鼠标时（拖面板、拉滚动条）不要同时转相机
         if (dragging && !ImGui.GetIO().WantCaptureMouse)
         {
-            yaw -= (pos.X - lastX) * 0.006;
-            pitch = Math.Clamp(pitch + (pos.Y - lastY) * 0.006, -1.45, 1.45);
+            if (flightView)
+            {
+                flightYaw -= (pos.X - lastX) * 0.006;
+                flightPitch = Math.Clamp(flightPitch + (pos.Y - lastY) * 0.006, -1.45, 1.45);
+            }
+            else
+            {
+                yaw -= (pos.X - lastX) * 0.006;
+                pitch = Math.Clamp(pitch + (pos.Y - lastY) * 0.006, -1.45, 1.45);
+            }
         }
         lastX = pos.X;
         lastY = pos.Y;
@@ -180,16 +207,28 @@ static unsafe void Run()
     window.OnScroll += (_, offset) =>
     {
         if (ImGui.GetIO().WantCaptureMouse) return;
-        distance = Math.Clamp(distance * Math.Pow(1.15, -offset.Y), 1.0e5, 3.0e12);
+
+        if (flightView)
+        {
+            // 真实视图：10 m 到 50 km。再远飞船就只剩一个像素，没有意义。
+            flightDistance = Math.Clamp(flightDistance * Math.Pow(1.15, -offset.Y), 10.0, 50_000.0);
+        }
+        else
+        {
+            distance = Math.Clamp(distance * Math.Pow(1.15, -offset.Y), 1.0e5, 3.0e12);
+        }
     };
 
-    // ── 飞船（数据占位符）──────────────────────────────────
-    // 200 km 圆轨道，倾角与 Tunar 一致（0.0895 rad）—— 真实任务也是"发射进入目标轨道面"，
-    // 否则面内转移会在到达时偏出 33,000 km，正好把 SOI 吃掉一半。
+    // ── 飞船 ────────────────────────────────────────────────
+    // 从零件目录装配：发动机 + 贮箱 + 控制模块，从下往上叠。
+    // 干重、推力、比冲全部由模块汇总出来，不再手填数字。
     //
-    // 比冲临时设为 100000 s（ve ≈ 980 km/s），推进剂几乎烧不完，方便反复试机动；
-    // 推力保持 60 kN，所以加速度、点火时长与正式版一致。
+    // 轨道参数与上一批保持一致（200 km、倾角 0.0895），推进剂加满，
+    // 所以换成零件装配之后飞行表现逐位不变——否则"只是重构了一下，
+    // 结果轨道全变了"这种偏差没法排查。
     CelestialBody homeBody = system.Require("tulth");
+
+    VesselAssembly assembly = VesselAssembly.Default();
 
     var vessel = new Vessel(
         id: "tulsat-1",
@@ -198,10 +237,8 @@ static unsafe void Run()
         orbit: new Orbit(
             new OrbitalElements(6_371_000.0 + 200_000.0, 0.0, TunarInclination, 0.0, 0.0, 0.0),
             homeBody.GravitationalParameter),
-        dryMass: 2_000.0,
-        propellantMass: 1_500.0,
-        thrust: 60_000.0,
-        exhaustVelocity: TestExhaustVelocity);
+        assembly: assembly,
+        propellantMass: assembly.PropellantCapacity);
 
     var ui = new ViewerState();
 
@@ -355,6 +392,70 @@ static unsafe void Run()
 
     void* mappedVertices = vertexAllocationInfo.PMappedData;
 
+    // 实体网格的顶点缓冲。整块一次性写好、之后只读——所有物体（天体、飞船零件）
+    // 的几何都静态地放在这里，每帧只改 push constant 里的平移，不再上传顶点。
+    var meshCapacityBytes = (long)MaxMeshVertices * MeshVertexGpu.SizeInBytes;
+    allocator.CreateBuffer(
+        new VkBufferCreateInfo { Size = new ByteSize64((ulong)meshCapacityBytes), Usage = VkBufferUsageFlags.VertexBufferBit },
+        new VmaAllocationCreateInfo
+        {
+            Usage = VmaMemoryUsage.Auto,
+            Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+        },
+        out var meshBuffer,
+        out var meshAllocation,
+        out var meshAllocationInfo
+    );
+
+    void* mappedMeshVertices = meshAllocationInfo.PMappedData;
+
+    // ── 场景网格（一次性上传）──────────────────────────────
+    // 顶点放到"物体局部坐标"里，之后再也不动。每帧只改 push constant 里的
+    // 平移与缩放——星球半径 6.4e6 m，飞船零件 3 m，用同一套 float 顶点是可行的，
+    // 因为真正的精度压力在"相机相对平移"上，而那是每帧用 double 算出来再转 float 的。
+    var meshVertices = (MeshVertexGpu*)mappedMeshVertices;
+    int meshCursor = 0;
+
+    GpuMesh UploadMesh(MeshData mesh, float scale)
+    {
+        int start = meshCursor;
+
+        foreach (int index in mesh.Indices)
+        {
+            MeshVertex vertex = mesh.Vertices[index];
+            meshVertices[meshCursor++] = new MeshVertexGpu(
+                new float3(vertex.Position.X, vertex.Position.Y, vertex.Position.Z),
+                new float3(vertex.Normal.X, vertex.Normal.Y, vertex.Normal.Z),
+                new float3(vertex.Color.X, vertex.Color.Y, vertex.Color.Z));
+        }
+
+        return new GpuMesh(start, mesh.Indices.Length, scale);
+    }
+
+    // 天体：单位球，半径靠 scale。颜色写进顶点，所以每个天体单独占一段。
+    var bodySpans = new Dictionary<string, GpuMesh>(StringComparer.Ordinal);
+    foreach (CelestialBody body in system.All)
+    {
+        Float3 tint = body.IsRoot
+            ? new Float3(1.00f, 0.80f, 0.36f)     // 恒星：暖黄
+            : body.Id == "tunar"
+                ? new Float3(0.62f, 0.60f, 0.57f) // 卫星：灰褐
+                : new Float3(0.30f, 0.52f, 0.80f); // 母星：海蓝
+
+        MeshData sphere = ProceduralMesh.Sphere(1f, rings: 48, segments: 96, tint);
+        bodySpans[body.Id] = UploadMesh(sphere, (float)body.Radius);
+    }
+
+    // 飞船零件：装配体已经按"底部为原点、沿 +Y 堆叠"生成好了
+    MeshData[] partMeshes = assembly.BuildMeshes(segments: 28);
+    var partSpans = new GpuMesh[partMeshes.Length];
+    for (int i = 0; i < partMeshes.Length; i++)
+        partSpans[i] = UploadMesh(partMeshes[i], 1f);
+
+    // 把场景铺满整个顶点缓冲的话会越界，这里留一道保险
+    if (meshCursor > MaxMeshVertices)
+        throw new InvalidOperationException($"网格顶点超出预算：{meshCursor} > {MaxMeshVertices}");
+
     // ── 交换链 ──────────────────────────────────────────────
     var capabilities = physicalDevice.GetSurfaceCapabilitiesKHR(surface);
     var extent = capabilities.CurrentExtent;
@@ -424,8 +525,50 @@ static unsafe void Run()
             null
         );
 
+    // ── 深度缓冲 ────────────────────────────────────────────
+    // 线框视图不需要深度（线之间重叠无所谓），但真实视图必须有：
+    // 飞船的圆柱侧面、端盖、零件之间会大量互相遮挡。
+    //
+    // 用 D32_SFLOAT 而不是 D24S8：我们没有模板需求，而 32 位浮点在
+    // 近处（飞船 10 m 尺度）能给出亚毫米精度，正是最需要的地方。
+    using var depthImage = allocator.CreateImage(
+        new ImageEx.CreateInfo
+        {
+            Name = "depth",
+            ImageType = VkImageType._2D,
+            ImageFormat = VkFormat.D32SFloat,
+            ImageExtent = new VkExtent3D { Width = extent.Width, Height = extent.Height, Depth = 1 },
+            ImageMipLevels = 1,
+            ImageArrayLayers = 1,
+            ImageSamples = VkSampleCountFlags._1Bit,
+            ImageTiling = VkImageTiling.Optimal,
+            ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
+            ImageSharingMode = VkSharingMode.Exclusive,
+            ImageInitialLayout = VkImageLayout.Undefined,
+        }
+    );
+
+    var depthView = device.CreateImageView(
+        new VkImageViewCreateInfo
+        {
+            Image = depthImage.VkImage,
+            ViewType = VkImageViewType._2D,
+            Format = VkFormat.D32SFloat,
+            SubresourceRange = new VkImageSubresourceRange
+            {
+                AspectMask = VkImageAspectFlags.DepthBit,
+                LevelCount = 1,
+                LayerCount = 1,
+            },
+        },
+        null
+    );
+
     // ── Render pass 与 framebuffer ──────────────────────────
     // 不用 dynamic rendering 的原因：BRUTAL 的 ImGui Vulkan 后端只接受传统 render pass。
+    //
+    // 深度附件只用于真实视图。线框管线与 ImGui 都显式关掉深度测试，
+    // 所以同一个 pass 能同时服务两种视图，不需要两套 render pass。
     var attachment = new VkAttachmentDescription
     {
         Format = format,
@@ -438,10 +581,28 @@ static unsafe void Run()
         FinalLayout = VkImageLayout.PresentSrcKHR,
     };
 
+    var depthAttachment = new VkAttachmentDescription
+    {
+        Format = VkFormat.D32SFloat,
+        Samples = VkSampleCountFlags._1Bit,
+        LoadOp = VkAttachmentLoadOp.Clear,
+        StoreOp = VkAttachmentStoreOp.DontCare,
+        StencilLoadOp = VkAttachmentLoadOp.DontCare,
+        StencilStoreOp = VkAttachmentStoreOp.DontCare,
+        InitialLayout = VkImageLayout.Undefined,
+        FinalLayout = VkImageLayout.DepthStencilAttachmentOptimal,
+    };
+
     var colorReference = new VkAttachmentReference
     {
         Attachment = 0,
         Layout = VkImageLayout.ColorAttachmentOptimal,
+    };
+
+    var depthReference = new VkAttachmentReference
+    {
+        Attachment = 1,
+        Layout = VkImageLayout.DepthStencilAttachmentOptimal,
     };
 
     var subpass = new VkSubpassDescription
@@ -449,23 +610,28 @@ static unsafe void Run()
         PipelineBindPoint = VkPipelineBindPoint.Graphics,
         ColorAttachmentCount = 1,
         ColorAttachments = &colorReference,
+        DepthStencilAttachment = &depthReference,
     };
 
     var dependency = new VkSubpassDependency
     {
         SrcSubpass = VK.SUBPASS_EXTERNAL,
         DstSubpass = 0,
-        SrcStageMask = VkPipelineStageFlags.ColorAttachmentOutputBit,
-        DstStageMask = VkPipelineStageFlags.ColorAttachmentOutputBit,
+        SrcStageMask = VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.EarlyFragmentTestsBit,
+        DstStageMask = VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.EarlyFragmentTestsBit,
         SrcAccessMask = VkAccessFlags.None,
-        DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+        DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit | VkAccessFlags.DepthStencilAttachmentWriteBit,
     };
+
+    var attachments = stackalloc VkAttachmentDescription[2];
+    attachments[0] = attachment;
+    attachments[1] = depthAttachment;
 
     var renderPass = device.CreateRenderPass(
         new VkRenderPassCreateInfo
         {
-            AttachmentCount = 1,
-            Attachments = &attachment,
+            AttachmentCount = 2,
+            Attachments = attachments,
             SubpassCount = 1,
             Subpasses = &subpass,
             DependencyCount = 1,
@@ -477,13 +643,17 @@ static unsafe void Run()
     var framebuffers = new VkFramebuffer[imageViews.Length];
     for (var i = 0; i < imageViews.Length; i++)
     {
-        var view = imageViews[i];
+        var colorView = imageViews[i];
+        var framebufferAttachments = stackalloc VkImageView[2];
+        framebufferAttachments[0] = colorView;
+        framebufferAttachments[1] = depthView;
+
         framebuffers[i] = device.CreateFramebuffer(
             new VkFramebufferCreateInfo
             {
                 RenderPass = renderPass,
-                AttachmentCount = 1,
-                Attachments = &view,
+                AttachmentCount = 2,
+                Attachments = framebufferAttachments,
                 Width = extent.Width,
                 Height = extent.Height,
                 Layers = 1,
@@ -555,6 +725,16 @@ static unsafe void Run()
     };
 
     var pipelineLayout = device.CreatePipelineLayout([], [], null);
+
+    // 线框管线不带深度：轨道线互相重叠时不该互相遮挡，而且地图视图里
+    // 相机的 near/far 跨越九个数量级，开深度只会得到一堆 z-fighting。
+    var lineDepthState = new VkPipelineDepthStencilStateCreateInfo
+    {
+        DepthTestEnable = false,
+        DepthWriteEnable = false,
+        DepthCompareOp = VkCompareOp.Always,
+    };
+
     var pipeline = device.CreateGraphicsPipeline(
         VkPipelineCache.NullHandle,
         new VkGraphicsPipelineCreateInfo
@@ -566,8 +746,115 @@ static unsafe void Run()
             ViewportState = &viewportState,
             RasterizationState = Presets.Rasterization.Fill.CullNone,
             MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &lineDepthState,
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = pipelineLayout,
+            RenderPass = renderPass,
+            Subpass = 0,
+        },
+        null
+    );
+
+    // ── 实体网格管线（真实视图）────────────────────────────
+    // 顶点着色器把"物体局部坐标"乘上模型矩阵搬到相机相对空间，再乘投影。
+    // 相机相对坐标是刻意的：飞船在星球表面 6.4e6 m 处，直接用世界坐标的 float
+    // 会只剩 0.5 m 精度，3 m 直径的贮箱会被量化得坑坑洼洼。
+    using var meshStages = new ShaderStages(
+        device,
+        [
+            Presets.ShaderStage.Vertex(
+                CompileShader(
+                    """
+                    #version 450
+                    layout(location = 0) in vec3 position;
+                    layout(location = 1) in vec3 normal;
+                    layout(location = 2) in vec3 inColor;
+
+                    layout(push_constant) uniform Push {
+                        mat4 viewProj;
+                        mat4 model;
+                    } push;
+
+                    layout(location = 0) out vec3 vNormal;
+                    layout(location = 1) out vec3 vColor;
+
+                    void main()
+                    {
+                        gl_Position = push.viewProj * (push.model * vec4(position, 1.0));
+                        vNormal = normal;
+                        vColor = inColor;
+                    }
+                    """u8,
+                    ShaderKind.VertexShader
+                )
+            ),
+            Presets.ShaderStage.Fragment(
+                CompileShader(
+                    """
+                    #version 450
+                    layout(location = 0) in vec3 vNormal;
+                    layout(location = 1) in vec3 vColor;
+                    layout(location = 0) out vec4 outColor;
+
+                    void main()
+                    {
+                        // 光方向写死在这里。太阳的方向随飞船位置变化，但这是
+                        // "半兰伯特 + 环境光"的简易着色，方向不准看不出来；
+                        // 真要做日照与昼夜线时，再把它换成正经的 uniform。
+                        vec3 lightDir = normalize(vec3(0.45, 0.72, -0.52));
+
+                        float n = dot(normalize(vNormal), lightDir);
+                        float diffuse = clamp(n * 0.5 + 0.5, 0.0, 1.0);
+                        float shade = 0.16 + 0.84 * diffuse * diffuse;
+
+                        outColor = vec4(vColor * shade, 1.0);
+                    }
+                    """u8,
+                    ShaderKind.FragmentShader
+                )
+            ),
+        ],
+        null
+    );
+
+    var meshPushRange = new VkPushConstantRange
+    {
+        StageFlags = VkShaderStageFlags.VertexBit,
+        Offset = ByteSize.Zero,
+        Size = ByteSize.Of<float>(32),   // 两个 mat4 = 128 字节
+    };
+
+    var meshPipelineLayout = device.CreatePipelineLayout([], [meshPushRange], null);
+
+    var meshDepthState = new VkPipelineDepthStencilStateCreateInfo
+    {
+        DepthTestEnable = true,
+        DepthWriteEnable = true,
+        DepthCompareOp = VkCompareOp.LessOrEqual,
+    };
+
+    // 不剔除背面：球面与圆柱的绕序各写各的，靠深度测试解决遮挡更省心，
+    // 而且我们的三角形数量少到剔除带来的收益可以忽略。
+    var meshVertexInput = new VertexInput(1, 3).AddBindingWithAttributes<MeshVertexGpu>(
+        0,
+        0,
+        VkVertexInputRate.Vertex
+    );
+
+    var meshPipeline = device.CreateGraphicsPipeline(
+        VkPipelineCache.NullHandle,
+        new VkGraphicsPipelineCreateInfo
+        {
+            StageCount = meshStages.Count,
+            Stages = meshStages,
+            VertexInputState = meshVertexInput,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &viewportState,
+            RasterizationState = Presets.Rasterization.Fill.CullNone,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &meshDepthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = meshPipelineLayout,
             RenderPass = renderPass,
             Subpass = 0,
         },
@@ -634,6 +921,23 @@ static unsafe void Run()
         // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
         vessel.SyncTo(system, simTime);
 
+        // 点火一结束就把时间加速交还给 1x。
+        //
+        // Execute 会把 warp 抬到 100x（否则 182 秒的燃烧要看三分钟），
+        // 但烧完之后如果还停在 100x，飞船会在几秒内冲过整个转移轨道，
+        // 玩家根本没机会看清"现在飞到哪了"。原地停住、由玩家自己决定什么时候再加速，
+        // 才是 KSP 的节奏。
+        if (vessel.ConsumeBurnCompletion())
+        {
+            warpIndex = 0;
+            timeScale = warpRates[0];
+
+            if (demo)
+                Console.WriteLine("[demo] burn complete -> warp reset to 1x");
+            else
+                ui.Say("burn complete: warp reset to 1x", simTime);
+        }
+
         if (demo && now >= nextDemoLog)
         {
             nextDemoLog = now + 1.0;
@@ -651,6 +955,12 @@ static unsafe void Run()
             if (demoStage == 0 && vessel.BurnPhase == BurnPhase.Finished)
             {
                 demoStage = 1;
+
+                // 上一步的通用逻辑已经把 warp 拉回 1x 了；自检要跑完整任务，
+                // 这里自己再提速（真实玩家此时会按 . 手动加速）。
+                warpIndex = 5;
+                timeScale = warpRates[warpIndex];
+
                 Console.WriteLine("[demo] transfer burn finished");
             }
             else if (demoStage == 1 && vessel.Body.Id == "tunar")
@@ -687,9 +997,16 @@ static unsafe void Run()
             }
         }
 
-        // ── 顶点 ──
+        // ── 相机与顶点 ──
+        // 地图视图绕焦点天体转；真实视图绕飞船转，而且距离是米级而不是十万公里级。
         Double3 focusPosition = focus.AbsolutePositionAt(simTime);
-        var camera = Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
+        Double3 vesselWorld = vessel.WorldPositionAt(simTime);
+
+        var camera = flightView
+            ? Camera.FromOrbit(vesselWorld, flightYaw, flightPitch, flightDistance, fovY)
+            : Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
+
+        double viewDistance = flightView ? flightDistance : distance;
         int count = 0;
 
         void EmitSegment(Double3 a, Double3 b, float3 color)
@@ -730,12 +1047,15 @@ static unsafe void Run()
             EmitNdc(center.X, center.Y + cy, color);
         }
 
-        double skyDistance = distance * 200.0;
+        double skyDistance = viewDistance * 200.0;
         foreach (var (starA, starB) in stars)
             EmitSegment(camera.Eye + starA * skyDistance, camera.Eye + starB * skyDistance, new float3(0.42f, 0.45f, 0.55f));
 
-        foreach (CelestialBody body in system.All)
+        // 真实视图里天体与轨道交给实体网格和专门的绘制，这里只保留星空。
+        if (!flightView)
         {
+            foreach (CelestialBody body in system.All)
+            {
             Double3 center = body.AbsolutePositionAt(simTime);
             bool isFocus = ReferenceEquals(body, focus);
 
@@ -835,7 +1155,6 @@ static unsafe void Run()
             }
         }
 
-        Double3 vesselWorld = vessel.WorldPositionAt(simTime);
         if (Project(vesselWorld, camera, aspect, out var vesselNdc))
         {
             // 点火中把标记画大一点、换成橙色，一眼能看出"在烧"
@@ -845,6 +1164,51 @@ static unsafe void Run()
                 burning ? 9.0f : 6.0f,
                 burning ? new float3(1.0f, 0.65f, 0.25f) : new float3(1.0f, 1.0f, 1.0f),
                 withCross: true);
+        }
+        }
+
+        // ── 真实视图的实体网格 ──
+        int drawCount = 0;
+        var draws = new MeshDraw[1 + partSpans.Length];
+        float4x4 viewProjection = default;
+
+        if (flightView)
+        {
+            // 投影：near 随相机距离缩放，否则拉远之后飞船会被 z-fighting 撕碎；
+            // far 必须覆盖到星球远侧，因为星球用的是同一个投影矩阵。
+            Double3 planetCenter = vessel.Body.AbsolutePositionAt(simTime);
+            double planetFar = (planetCenter - camera.Eye).Length + vessel.Body.Radius;
+            float near = (float)Math.Max(0.05, camera.Eye.DistanceTo(vesselWorld) * 0.01);
+            float far = (float)Math.Max(camera.Eye.DistanceTo(vesselWorld) * 100.0, planetFar * 1.5);
+
+            var view = float4x4.CreateLookAt(
+                new float3(0f, 0f, 0f),
+                new float3(
+                    (float)(vesselWorld.X - camera.Eye.X),
+                    (float)(vesselWorld.Y - camera.Eye.Y),
+                    (float)(vesselWorld.Z - camera.Eye.Z)),
+                new float3(0f, 1f, 0f));
+
+            viewProjection = view * PerspectiveVulkan((float)fovY, aspect, near, far);
+
+            // 飞船的"上"取径向向外：低轨时看起来就是竖直向上的火箭
+            Double3 radial = (vesselWorld - planetCenter).Normalized;
+            var up = new Float3((float)radial.X, (float)radial.Y, (float)radial.Z);
+
+            Double3 velocity = vessel.WorldVelocityAt(simTime);
+            var forward = new Float3((float)velocity.X, (float)velocity.Y, (float)velocity.Z).Normalized;
+
+            // 星球：凸体，正面三角形互不遮挡，所以绘制时关掉深度写入，
+            // 只让飞船参与深度测试。这避开了"飞船 10 m / 星球 10⁷ m"的深度精度冲突。
+            if (bodySpans.TryGetValue(vessel.Body.Id, out var planetSpan))
+                draws[drawCount++] = new MeshDraw(planetSpan, planetCenter, Float3.UnitY, Float3.UnitZ);
+
+            // 飞船零件：装配体的原点是船体最底部，所以整体下移半个质心高度，
+            // 让飞船的质心与轨道位置重合——否则旋转时飞船会绕着屁股转。
+            Double3 baseWorld = vesselWorld - radial * (assembly.CenterOfMassHeight - assembly.Length * 0.5);
+
+            foreach (GpuMesh span in partSpans)
+                draws[drawCount++] = new MeshDraw(span, baseWorld, up, forward);
         }
 
         if (count > 0)
@@ -860,7 +1224,7 @@ static unsafe void Run()
         ImGui.NewFrame();
         ImString.SharedStorage.Reset();
 
-        DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates);
+        DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates, flightView);
 
         ImGui.Render();
         var drawData = ImGui.GetDrawData();
@@ -882,23 +1246,64 @@ static unsafe void Run()
                 Float32 = new float4(clearColor.X, clearColor.Y, clearColor.Z, 1.0f),
             },
         };
+
+        // 深度清成 1.0（Vulkan 的"最远"）。两个清空值必须一起传，顺序与附件顺序一致。
+        var clearValues = stackalloc VkClearValue[2];
+        clearValues[0] = clearValue;
+        clearValues[1] = new VkClearValue { DepthStencil = new VkClearDepthStencilValue { Depth = 1.0f, Stencil = 0 } };
+
         commandBuffer.BeginRenderPass(
             new VkRenderPassBeginInfo
             {
                 RenderPass = renderPass,
                 Framebuffer = framebuffers[imageIndex],
                 RenderArea = new VkRect2D(extent),
-                ClearValueCount = 1,
-                ClearValues = &clearValue,
+                ClearValueCount = 2,
+                ClearValues = clearValues,
             },
             VkSubpassContents.Inline
         );
 
+        // 先画线（星空）。线框管线关掉了深度，所以它不会挡住后面的实体，
+        // 但会被后画的星球与飞船盖住——这正是"星空在最后面"的效果。
         if (count > 0)
         {
             commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, pipeline);
             commandBuffer.BindVertexBuffers(0, [vertexBuffer], [new ByteSize64(0)]);
             commandBuffer.Draw(count, 1, 0, 0);
+        }
+
+        // 再画实体：星球在前、飞船在后，靠深度测试保证遮挡关系。
+        if (drawCount > 0)
+        {
+            commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, meshPipeline);
+            commandBuffer.BindVertexBuffers(0, [meshBuffer], [new ByteSize64(0)]);
+
+            Span<float> pushConstants = stackalloc float[32];
+            Span<byte> pushBytes = MemoryMarshal.AsBytes(pushConstants);
+
+            for (int i = 0; i < drawCount; i++)
+            {
+                MeshDraw draw = draws[i];
+
+                var translation = new float3(
+                    (float)(draw.Origin.X - camera.Eye.X),
+                    (float)(draw.Origin.Y - camera.Eye.Y),
+                    (float)(draw.Origin.Z - camera.Eye.Z));
+
+                float4x4 model = ModelMatrix(translation, draw.Mesh.Scale, draw.Up, draw.Forward);
+
+                MemoryMarshal.Write(pushBytes, in viewProjection);
+                MemoryMarshal.Write(pushBytes[64..], in model);
+
+                commandBuffer.PushConstants(
+                    meshPipelineLayout,
+                    VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+                    0,
+                    pushBytes);
+
+                commandBuffer.Draw(draw.Mesh.VertexCount, 1, draw.Mesh.FirstVertex, 0);
+            }
         }
 
         vulkanBackend.RenderDrawData(drawData, commandBuffer);
@@ -930,6 +1335,10 @@ static unsafe void Run()
     device.WaitIdle();
 
     allocator.DestroyBuffer(vertexBuffer, vertexAllocation);
+    allocator.DestroyBuffer(meshBuffer, meshAllocation);
+    device.DestroyPipeline(meshPipeline, null);
+    device.DestroyPipelineLayout(meshPipelineLayout, null);
+    device.DestroyImageView(depthView, null);
     device.DestroyVmaAllocator(allocator);
     device.DestroyFence(frameFence, null);
     device.DestroySemaphore(imageAvailable, null);
@@ -960,7 +1369,8 @@ static void DrawPanel(
     ref int warpIndex,
     ref double timeScale,
     bool paused,
-    double[] warpRates)
+    double[] warpRates,
+    bool flightView)
 {
     ImGui.SetNextWindowPos(new float2(12, 12), ImGuiCond.FirstUseEver);
     ImGui.SetNextWindowSize(new float2(404, 870), ImGuiCond.FirstUseEver);
@@ -969,6 +1379,7 @@ static void DrawPanel(
     {
         ImGui.Text($"T+ {simTime / SecondsPerDay,10:F3} d");
         ImGui.Text($"warp  {FormatWarp(timeScale)}x  [{warpIndex + 1}/{warpRates.Length}]{(paused ? "  PAUSED" : "")}");
+        ImGui.Text($"view  {(flightView ? "Flight" : "Map")}    (M to toggle)");
 
         ImGui.Separator();
 
@@ -1012,6 +1423,21 @@ static void DrawPanel(
 
         if (vessel.Orbit.ApoapsisRadius is double apo && double.IsFinite(apo))
             ImGui.Text($"  apoapsis  {apo / 1000.0,12:N0} km");
+
+        // 零件清单。这一批之后，飞船的重量与推力从这个列表里算出来，
+        // 所以它不只是"好看"，是这艘船的物理来源。
+        if (vessel.Assembly is { } parts && ImGui.CollapsingHeader("Parts"u8))
+        {
+            foreach (PartInstance instance in parts.Parts)
+            {
+                PartDefinition part = instance.Definition;
+                ImGui.Text($"  {part.DisplayName}");
+                ImGui.Text($"    {part.DryMass,8:N0} kg   {part.Diameter:F1} x {part.Length:F1} m");
+            }
+
+            ImGui.Text($"  thrust    {parts.Thrust / 1000.0,10:F1} kN");
+            ImGui.Text($"  torque    {parts.Torque,10:N0} Nm");
+        }
 
         // ── 机动节点 / 点火 ──
         ImGui.Separator();
@@ -1240,6 +1666,49 @@ static string FormatDeltaV(double metersPerSecond) => metersPerSecond >= 10_000.
     ? $"{metersPerSecond / 1000.0:N1} km/s"
     : $"{metersPerSecond:N0} m/s";
 
+/// <summary>
+/// Vulkan 风格的透视投影（右手系，-Z 为前方，深度映射到 [0, 1]）。
+/// System.Numerics 的 CreatePerspectiveFieldOfView 给的是 OpenGL 的 [-1, 1]，
+/// 直接用会让深度测试和远平面裁剪都不对，所以自己写一个。
+/// </summary>
+static float4x4 PerspectiveVulkan(float fovY, float aspect, float near, float far)
+{
+    float f = 1.0f / MathF.Tan(fovY * 0.5f);
+
+    return new float4x4(
+        f / aspect, 0f, 0f, 0f,
+        0f, f, 0f, 0f,
+        0f, 0f, far / (near - far), -1f,
+        0f, 0f, near * far / (near - far), 0f);
+}
+
+/// <summary>
+/// 构造"局部 → 相机相对"的模型矩阵：先缩放，再旋转（局部 +Y 对齐 up，+Z 对齐 forward），
+/// 最后平移。行向量约定，与 viewProj 一致。
+/// </summary>
+static float4x4 ModelMatrix(float3 translation, float scale, Float3 up, Float3 forward)
+{
+    Float3 y = up.Normalized;
+    if (y.LengthSquared < 1e-12f) y = Float3.UnitY;
+
+    // forward 只用来确定滚转，先正交化到 up 的垂直平面
+    Float3 z = forward - y * Float3.Dot(forward, y);
+    if (z.LengthSquared < 1e-8f)
+    {
+        Float3 reference = MathF.Abs(y.Y) > 0.9f ? Float3.UnitX : Float3.UnitY;
+        z = reference - y * Float3.Dot(reference, y);
+    }
+
+    z = z.Normalized;
+    Float3 x = Float3.Cross(y, z);
+
+    return new float4x4(
+        x.X * scale, x.Y * scale, x.Z * scale, 0f,
+        y.X * scale, y.Y * scale, y.Z * scale, 0f,
+        z.X * scale, z.Y * scale, z.Z * scale, 0f,
+        translation.X, translation.Y, translation.Z, 1f);
+}
+
 /// <summary>背景色。轨道的淡出是把颜色往这个值上插值实现的，所以两边必须一致。</summary>
 static float3 BackgroundColor() => new(0.015f, 0.02f, 0.045f);
 
@@ -1451,6 +1920,34 @@ struct Vertex(float2 position, float3 color)
 
     public const int SizeInBytes = sizeof(float) * 5;
 }
+
+/// <summary>实体网格顶点。必须与 mesh 着色器的 location 0/1/2 一一对应。</summary>
+struct MeshVertexGpu(float3 position, float3 normal, float3 color)
+{
+    public float3 Position = position;
+    public float3 Normal = normal;
+    public float3 Color = color;
+
+    public const int SizeInBytes = sizeof(float) * 9;
+}
+
+/// <summary>顶点缓冲里的一段，以及它的缩放（星球用单位球，缩放填半径）。</summary>
+readonly struct GpuMesh(int firstVertex, int vertexCount, float scale)
+{
+    public readonly int FirstVertex = firstVertex;
+    public readonly int VertexCount = vertexCount;
+    public readonly float Scale = scale;
+}
+
+/// <summary>一次网格绘制：哪一段顶点、放在哪、朝哪。</summary>
+readonly struct MeshDraw(GpuMesh mesh, Double3 origin, Float3 up, Float3 forward)
+{
+    public readonly GpuMesh Mesh = mesh;
+    public readonly Double3 Origin = origin;
+    public readonly Float3 Up = up;
+    public readonly Float3 Forward = forward;
+}
+
 
 partial class Program
 {

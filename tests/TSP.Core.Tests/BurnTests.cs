@@ -295,6 +295,29 @@ public class BurnTests
         Assert.Equal(expected, draft.Time, 3);
     }
 
+    [Fact]
+    public void 点火完成标志只被消费一次()
+    {
+        (StarSystem system, Vessel vessel) = Create();
+
+        vessel.SetManeuverNode(new ManeuverNode(0.0, 100.0));
+        vessel.SyncTo(system, 0.0);
+
+        Assert.False(vessel.ConsumeBurnCompletion(), "还在点火时不该报完成");
+
+        double time = 0.0;
+        while (vessel.IsBurning && time < 5_000.0)
+        {
+            time += 0.5;
+            vessel.SyncTo(system, time);
+        }
+
+        // 界面靠这个标志把 warp 拉回 1x。高倍时间加速下点火可能在一帧内烧完，
+        // 于是"比较 BurnPhase 前后值"根本看不到 Burning —— 必须由 Core 打标记。
+        Assert.True(vessel.ConsumeBurnCompletion());
+        Assert.False(vessel.ConsumeBurnCompletion(), "标志应当只返回一次 true");
+    }
+
     private static double SpecificEnergy(Vessel vessel)
     {
         OrbitState state = vessel.Orbit.StateAt(vessel.PhysicsClock);

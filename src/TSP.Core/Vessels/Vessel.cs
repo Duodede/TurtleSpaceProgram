@@ -2,6 +2,7 @@ using System;
 using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
+using TSP.Core.Parts;
 using TSP.Core.World;
 
 namespace TSP.Core.Vessels;
@@ -106,6 +107,7 @@ public sealed class Vessel
     private Double3 _position;
     private Double3 _velocity;
     private ManeuverNode _activeBurn;
+    private bool _burnJustCompleted;
 
     public double TotalMass => DryMass + PropellantMass;
 
@@ -133,6 +135,44 @@ public sealed class Vessel
         double propellantMass,
         double thrust,
         double exhaustVelocity)
+        : this(id, displayName, body, orbit, dryMass, propellantMass, thrust, exhaustVelocity, assembly: null)
+    {
+    }
+
+    /// <summary>
+    /// 由零件装配体创建飞船。干重、推力、排气速度全部从零件模块汇总，
+    /// 不再由调用方手填——这是"零件阶段"的意义：换发动机就是换一个零件。
+    /// </summary>
+    public Vessel(
+        string id,
+        string displayName,
+        CelestialBody body,
+        Orbit orbit,
+        VesselAssembly assembly,
+        double propellantMass)
+        : this(
+            id,
+            displayName,
+            body,
+            orbit,
+            assembly.DryMass,
+            propellantMass,
+            assembly.Thrust,
+            assembly.ExhaustVelocity,
+            assembly)
+    {
+    }
+
+    private Vessel(
+        string id,
+        string displayName,
+        CelestialBody body,
+        Orbit orbit,
+        double dryMass,
+        double propellantMass,
+        double thrust,
+        double exhaustVelocity,
+        VesselAssembly? assembly)
     {
         ArgumentNullException.ThrowIfNull(body);
 
@@ -149,6 +189,13 @@ public sealed class Vessel
                 nameof(orbit));
         }
 
+        if (assembly is not null && propellantMass > assembly.PropellantCapacity + 1e-6)
+        {
+            throw new ArgumentException(
+                $"加注 {propellantMass:F0} kg 超过贮箱容量 {assembly.PropellantCapacity:F0} kg。",
+                nameof(propellantMass));
+        }
+
         Id = id;
         DisplayName = displayName;
         Body = body;
@@ -157,11 +204,15 @@ public sealed class Vessel
         PropellantMass = propellantMass;
         Thrust = thrust;
         ExhaustVelocity = exhaustVelocity;
+        Assembly = assembly;
 
         _clock = orbit.Epoch;
         _position = orbit.StateAt(_clock).Position;
         _velocity = orbit.StateAt(_clock).Velocity;
     }
+
+    /// <summary>零件装配体。用旧构造函数创建的测试舰船没有这个字段。</summary>
+    public VesselAssembly? Assembly { get; }
 
     // ─────────────────────────────────────────────────────────
     // 状态查询
@@ -397,6 +448,22 @@ public sealed class Vessel
         BurnPhase = BurnPhase.Finished;
         Node = null;
         Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+        _burnJustCompleted = true;
+    }
+
+    /// <summary>
+    /// "本次点火刚刚结束"的一次性标志。
+    ///
+    /// 为什么要这个而不是让调用方比较 <see cref="BurnPhase"/> 的前后值：
+    /// 时间加速很高时，一次 182 秒的点火可能在**一帧之内**烧完，
+    /// 于是 Burning 状态永远不会出现在帧边界上，前后比较永远看不到它。
+    /// 由 Core 在结束的那一刻打标记，调用方取一次就清掉，才是可靠的。
+    /// </summary>
+    public bool ConsumeBurnCompletion()
+    {
+        if (!_burnJustCompleted) return false;
+        _burnJustCompleted = false;
+        return true;
     }
 
     /// <summary>当前推力方向（单位向量，相对当前天体惯性系）。</summary>
