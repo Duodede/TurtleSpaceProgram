@@ -19,6 +19,7 @@ using TSP.Core.Parts;
 using TSP.Core.Rendering;
 using TSP.Core.Vessels;
 using TSP.Core.World;
+using TSP.Viewer;
 
 // ─────────────────────────────────────────────────────────────
 // TSP Viewer · 星系视图 + 工程面板
@@ -52,10 +53,16 @@ const double TestExhaustVelocity = 100_000.0 * StandardGravity;
 /// <summary>Tunar 的轨道倾角，与 TolarSystem 中的定义一致。飞船发射进这个平面。</summary>
 const double TunarInclination = 0.0895;
 
+// 日志必须最先打开：窗口崩溃时 cmd 会跟着消失，控制台里的堆栈等于没写。
+// 这里之后的任何一步（包括 GLFW 初始化）出问题都要有落盘记录。
+Log.Open(args);
+
 if (!Glfw.Init())
 {
     var errorCode = Glfw.GetError(out var errorMessage);
-    throw new InvalidOperationException($"Failed to initialize GLFW: {errorCode}, {errorMessage}");
+    var failure = new InvalidOperationException($"Failed to initialize GLFW: {errorCode}, {errorMessage}");
+    Log.Error(failure.ToString());
+    throw failure;
 }
 
 // GLFW 找不到 Brutal 自带的 Vulkan loader，先碰一下 Vulkan 让加载器就位。
@@ -67,8 +74,8 @@ _ = Vulkan.GetInstanceProcAddr;
 // 我们唯一能拿到的东西。
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
 {
-    Console.Error.WriteLine("[fatal] unhandled exception:");
-    Console.Error.WriteLine(e.ExceptionObject?.ToString() ?? "(null)");
+    Log.Error("[fatal] unhandled exception:");
+    Log.Error(e.ExceptionObject?.ToString() ?? "(null)");
 };
 
 try
@@ -77,13 +84,14 @@ try
 }
 catch (Exception exception)
 {
-    Console.Error.WriteLine("[fatal] Run() threw:");
-    Console.Error.WriteLine(exception);
+    Log.Error("[fatal] Run() threw:");
+    Log.Error(exception.ToString());
     throw;
 }
 finally
 {
     Glfw.Terminate();
+    Log.Close();
 }
 
 static unsafe void Run()
@@ -295,7 +303,7 @@ static unsafe void Run()
             ui.Plan = p;
             ui.PlanTime = simTime;
 
-            Console.WriteLine(
+            Log.Info(
                 $"[demo] plan dv1={p.DeltaV1:F1} dv2={p.DeltaV2:F1} " +
                 $"transit={p.TransferTime / SecondsPerDay:F2}d miss={p.MissDistance / 1000.0:F0}km " +
                 $"node={p.DepartureTime:F0}s");
@@ -307,7 +315,7 @@ static unsafe void Run()
             paused = true;
             warpIndex = 0;
             timeScale = warpRates[0];
-            Console.WriteLine("[demo] holding at node");
+            Log.Info("[demo] holding at node");
         }
     }
 
@@ -995,11 +1003,14 @@ static unsafe void Run()
     const double fovY = 1.0;
 
     int consecutiveErrors = 0;
+    string lastStateSignature = string.Empty;
+    double nextSnapshot = 0.0;
 
     while (!window.ShouldClose)
     {
         try
         {
+            Log.Stage("poll events");
             Glfw.PollEvents();
 
             double now = Glfw.Time;
@@ -1031,7 +1042,34 @@ static unsafe void Run()
             if (!paused) simTime += Math.Min(frameSeconds, 0.1) * effectiveScale;
 
             // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
+            Log.Stage("sim sync");
             vessel.SyncTo(system, simTime);
+
+            // 状态变化立刻落盘。崩溃前最后一条状态记录就是最有力的线索：
+            // "进 Tunar SOI 之后下一帧崩了"比"某处崩了"有用得多。
+            string signature =
+                $"body={vessel.Body.Id} burn={vessel.BurnPhase} " +
+                $"node={(vessel.Node is null ? "no" : "yes")} " +
+                $"view={(flightView ? "flight" : "map")} cam={(chaseCamera ? "chase" : "free")} " +
+                $"warp={warpIndex}{(paused ? " paused" : "")}";
+
+            if (signature != lastStateSignature)
+            {
+                lastStateSignature = signature;
+                Log.Info($"state  {signature}");
+            }
+
+            // 每 5 秒一条快照：崩溃时能看到"最后正常的数值是什么"。
+            if (now >= nextSnapshot)
+            {
+                nextSnapshot = now + 5.0;
+                OrbitalElements snapshot = vessel.Orbit.Elements;
+
+                Log.Info(
+                    $"snap   t={simTime:F0}s r={vessel.PositionAt(simTime).Length / 1000.0:F0}km " +
+                    $"a={snapshot.SemiMajorAxis:E4} e={snapshot.Eccentricity:F5} " +
+                    $"prop={vessel.PropellantMass:F1}kg rem={vessel.BurnRemainingDeltaV:F0}m/s");
+            }
 
             // 点火一结束就把时间加速交还给 1x。
             //
@@ -1045,7 +1083,7 @@ static unsafe void Run()
                 timeScale = warpRates[0];
 
                 if (demo)
-                    Console.WriteLine("[demo] burn complete -> warp reset to 1x");
+                    Log.Info("[demo] burn complete -> warp reset to 1x");
                 else
                     ui.Say("burn complete: warp reset to 1x", simTime);
             }
@@ -1053,7 +1091,7 @@ static unsafe void Run()
             if (demo && now >= nextDemoLog)
             {
                 nextDemoLog = now + 1.0;
-                Console.WriteLine(
+                Log.Info(
                     $"[demo] t={simTime:F0} body={vessel.Body.Id} " +
                     $"a={vessel.Orbit.Elements.SemiMajorAxis:E3} e={vessel.Orbit.Elements.Eccentricity:F4} " +
                     $"r={vessel.PositionAt(simTime).Length / 1000.0:F0}km " +
@@ -1073,11 +1111,11 @@ static unsafe void Run()
                     warpIndex = 5;
                     timeScale = warpRates[warpIndex];
 
-                    Console.WriteLine("[demo] transfer burn finished");
+                    Log.Info("[demo] transfer burn finished");
                 }
                 else if (demoStage == 1 && vessel.Body.Id == "tunar")
                 {
-                    Console.WriteLine("[demo] entered Tunar SOI");
+                    Log.Info("[demo] entered Tunar SOI");
 
                     if (ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, simTime) is { } capture)
                     {
@@ -1085,7 +1123,7 @@ static unsafe void Run()
                         demoStage = 2;
                         warpIndex = 5;
                         timeScale = warpRates[warpIndex];
-                        Console.WriteLine($"[demo] capture node dv={capture.Prograde:F0} at t={capture.Time:F0}");
+                        Log.Info($"[demo] capture node dv={capture.Prograde:F0} at t={capture.Time:F0}");
                     }
                 }
                 else if (demoStage == 2 && vessel.BurnPhase == BurnPhase.Finished)
@@ -1107,7 +1145,7 @@ static unsafe void Run()
                         SuggestedViewDistance(vessel.Body, system),
                         vessel.Orbit.ApoapsisRadius * 3.0);
 
-                    Console.WriteLine(
+                    Log.Info(
                         $"[demo] CAPTURED body={vessel.Body.Id} " +
                         $"a={vessel.Orbit.Elements.SemiMajorAxis / 1000.0:F1}km " +
                         $"e={vessel.Orbit.Elements.Eccentricity:F4} " +
@@ -1147,6 +1185,7 @@ static unsafe void Run()
 
             double viewDistance = flightView ? flightDistance : distance;
             int count = 0;
+            Log.Stage("build lines");
 
             void EmitSegment(Double3 a, Double3 b, float3 color)
             {
@@ -1316,6 +1355,7 @@ static unsafe void Run()
             }
 
             // ── 真实视图的实体网格 ──
+            Log.Stage("build meshes");
             int drawCount = 0;
             int planetDrawCount = 0;
             var draws = new MeshDraw[system.All.Count + partSpans.Length];
@@ -1406,6 +1446,7 @@ static unsafe void Run()
             }
 
             // ── ImGui 帧 ──
+            Log.Stage("imgui panel");
             glfwBackend.NewFrame();
             ImGui.NewFrame();
             ImString.SharedStorage.Reset();
@@ -1425,10 +1466,12 @@ static unsafe void Run()
                 DrawNavBall(shipAxis, radialNow, velocityNow, nodeDirection, extent);
             }
 
+            Log.Stage("imgui render");
             ImGui.Render();
             var drawData = ImGui.GetDrawData();
 
             // ── 提交 GPU ──
+            Log.Stage("gpu submit");
             device.WaitForFence(frameFence, -1);
             device.ResetFences([frameFence]);
 
@@ -1537,6 +1580,7 @@ static unsafe void Run()
                 frameFence
             );
 
+            Log.Stage("gpu present");
             queue.PresentKHR(
                 new VkPresentInfoKHR
                 {
@@ -1547,6 +1591,9 @@ static unsafe void Run()
                     ImageIndices = &imageIndex,
                 }
             );
+
+            // 一帧完整走完，之前的失败是偶发的，清零。
+            consecutiveErrors = 0;
         }
         catch (Exception exception)
         {
@@ -1554,12 +1601,12 @@ static unsafe void Run()
             // 某条轨道恰好退化。下一帧位置变了多半就恢复正常。
             // 所以这里只记录、不退出——窗口直接消失的话玩家什么线索都拿不到。
             consecutiveErrors++;
-            Console.Error.WriteLine($"[error] frame failed ({consecutiveErrors} in a row):");
-            Console.Error.WriteLine(exception);
+            Log.Error($"[error] frame failed ({consecutiveErrors} in a row), last stage = {Log.LastStage}:");
+            Log.Error(exception.ToString());
 
             if (consecutiveErrors >= 30)
             {
-                Console.Error.WriteLine("[fatal] too many consecutive failures, giving up");
+                Log.Error("[fatal] too many consecutive failures, giving up");
                 break;
             }
         }

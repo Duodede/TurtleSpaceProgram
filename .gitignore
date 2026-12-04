@@ -24,6 +24,9 @@ Desktop.ini
 *.tmp
 /tmp/
 
+# Viewer 的落盘日志与崩溃现场（last-stage.txt）
+/logs/
+
 # ---- WorkBuddy：只保留 memory 日志，其余会话产物不入库 ----
 .workbuddy/*
 !.workbuddy/memory/
