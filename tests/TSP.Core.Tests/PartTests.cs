@@ -86,7 +86,10 @@ public class PartTests
         VesselAssembly assembly = VesselAssembly.Default();
 
         Assert.True(assembly.IsCommandable);
-        Assert.Equal(5_000.0, assembly.Torque, 6);
+        // Torque 是"姿控力矩合计"：反作用轮 5000 + RCS 2000
+        Assert.Equal(5_000.0, assembly.ReactionWheelTorque, 6);
+        Assert.Equal(2_000.0, assembly.RcsTorque, 6);
+        Assert.Equal(7_000.0, assembly.Torque, 6);
     }
 
     [Fact]

@@ -68,6 +68,43 @@ public readonly struct Quat : IEquatable<Quat>
 
     public double LengthSquared => X * X + Y * Y + Z * Z + W * W;
 
+    /// <summary>
+    /// 由旋转向量（轴 × 角，长度即角度）构造四元数。
+    ///
+    /// 姿态积分用它：ω·dt 就是一小段时间内的旋转向量。角度很小时直接走
+    /// 一阶形式（sin(θ/2) ≈ θ/2），避免 θ̂ 在零附近除零。
+    /// </summary>
+    public static Quat FromRotationVector(Double3 rotation)
+    {
+        double angle = rotation.Length;
+
+        if (angle < 1e-12)
+            return new Quat(rotation.X * 0.5, rotation.Y * 0.5, rotation.Z * 0.5, 1.0).Normalized;
+
+        return FromAxisAngle(rotation / angle, angle);
+    }
+
+    /// <summary>
+    /// 转成旋转向量（最短路径，角度落在 [0, π]）。用于姿态误差 → 控制力矩。
+    /// 返回的是同一个坐标系下的向量：q 表示哪两个系之间的旋转，结果就在目标系里。
+    /// </summary>
+    public Double3 ToRotationVector()
+    {
+        // q 与 -q 表示同一个旋转，取 w ≥ 0 的那一半才是最短路径
+        Quat q = W < 0.0 ? new Quat(-X, -Y, -Z, -W) : this;
+
+        double sinHalf = Math.Sqrt(q.X * q.X + q.Y * q.Y + q.Z * q.Z);
+
+        if (sinHalf < 1e-12)
+            return new Double3(2.0 * q.X, 2.0 * q.Y, 2.0 * q.Z);
+
+        double angle = 2.0 * Math.Atan2(sinHalf, q.W);
+        return new Double3(q.X, q.Y, q.Z) * (angle / sinHalf);
+    }
+
+    /// <summary>两个姿态之间的最短旋转（a⁻¹·b），用于算姿态误差。</summary>
+    public static Quat Difference(Quat from, Quat to) => (from.Conjugate * to).Normalized;
+
     public Quat Normalized
     {
         get

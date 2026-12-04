@@ -33,7 +33,11 @@ public static class PartCatalog
         diameter: 3.0,       // 底面（喷管出口，朝外）
         length: 2.4,
         topDiameter: 1.2)    // 顶面（接贮箱）
-        .With(new EngineModule(thrust: 60_000.0, isp: 100_000.0));
+        .With(new EngineModule(thrust: 60_000.0, isp: 100_000.0))
+        // 矢量：±5°、最快 20°/s、响应带宽 12 rad/s。
+        // 参考现实中的上面级发动机（±3°~±8°），太小控制不了大船，
+        // 太大又会像 KSP 那样"晃一下就把船甩过去"。
+        .With(new GimbalModule(rangeDegrees: 5.0, slewRateDegreesPerSecond: 20.0, response: 12.0));
 
     /// <summary>3 m 贮箱：6 m 长，装 1500 kg 推进剂。</summary>
     public static PartDefinition Tank => new PartDefinition(
@@ -45,7 +49,13 @@ public static class PartCatalog
         length: 6.0)
         .With(new TankModule(capacity: 1_500.0));
 
-    /// <summary>3 m 控制模块：扁柱，含指令舱与反作用轮。</summary>
+    /// <summary>
+    /// 3 m 控制模块：扁柱，含指令舱、反作用轮与 RCS。
+    ///
+    /// 反作用轮 5000 N·m、可存 4000 N·m·s——满力矩下 0.8 秒就饱和，
+    /// 逼玩家在大角度机动时改用 RCS。这是刻意的：KSP 原版轮子无限用，
+    /// 结果"只要堆轮子就能转"，姿态控制失去了成本。
+    /// </summary>
     public static PartDefinition Control => new PartDefinition(
         id: "tsp-control-3m",
         displayName: "Tulsat Control 3m",
@@ -54,7 +64,10 @@ public static class PartCatalog
         diameter: StandardDiameter,
         length: 1.2)
         .With(new CommandModule(crewed: true))
-        .With(new ControlModule(torque: 5_000.0));
+        .With(new ReactionWheelModule(torque: 5_000.0, maxMomentum: 4_000.0))
+        // RCS 每轴 2000 N·m、力臂 2 m、单组元推进剂 ve 2900 m/s
+        // → 满力矩流量约 0.34 kg/s。主发动机比冲虽高，RCS 是另一套系统。
+        .With(new RcsModule(torquePerAxis: 2_000.0, exhaustVelocity: 2_900.0, armLength: 2.0));
 
     /// <summary>按 Id 取零件，供数据文件与存档引用。</summary>
     public static PartDefinition? Find(string id) => id switch

@@ -97,5 +97,23 @@ Console.WriteLine($"    超出逃逸速度 {peri.Speed - localEscapeSpeed:F1} m/
 Console.WriteLine($"    渐近线方向 ν∞ = ±{asymptote:F2}°");
 Console.WriteLine($"    1000 s 后距地心 {escape.StateAt(1000.0).Radius / 1000.0:F0} km");
 
+// ── 7. 姿态能力体检 ───────────────────────────────────────
+var ship = TSP.Core.Parts.VesselAssembly.Default();
+var wet = ship.MomentOfInertia(1_500.0);
+var dry = ship.MomentOfInertia(0.0);
+double armTorque = ship.Thrust * ship.GimbalArm;
+
+Console.WriteLine($"\n[7] 姿态能力（3 m 标准船：干重 {ship.DryMass:F0} kg / 满载 3500 kg）");
+Console.WriteLine($"    质心高度 {ship.CenterOfMassHeight:F2} m   总长 {ship.Length:F1} m");
+Console.WriteLine($"    惯量（满油）横轴 {wet.Transverse:N0} / 纵轴 {wet.Axial:N0} kg·m²");
+Console.WriteLine($"    惯量（空箱）横轴 {dry.Transverse:N0} / 纵轴 {dry.Axial:N0} kg·m²");
+Console.WriteLine($"    反作用轮 {ship.ReactionWheelTorque:F0} N·m（储能 {ship.ReactionWheelMomentum:F0} N·m·s）");
+Console.WriteLine($"    RCS        {ship.RcsTorque:F0} N·m（流量 {ship.RcsMassFlow:F2} kg/s）");
+Console.WriteLine($"    矢量        ±{ship.GimbalRange * 180.0 / Math.PI:F1}°，力臂 {ship.GimbalArm:F2} m");
+Console.WriteLine($"    角加速度（满油）：滚转 {ship.ReactionWheelTorque / wet.Axial:F2} rad/s²" +
+                  $"  俯仰 {ship.ReactionWheelTorque / wet.Transverse:F2}" +
+                  $"  矢量满偏 {armTorque * ship.GimbalRange / wet.Transverse:F2}");
+Console.WriteLine($"    轮子满力矩饱和时间 {ship.ReactionWheelMomentum / ship.ReactionWheelTorque:F2} s");
+
 Console.WriteLine("\n" + new string('=', 58));
 Console.WriteLine("体检结束。上面任何一项和手算不符，就不要往下写渲染。");

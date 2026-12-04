@@ -41,7 +41,7 @@ public class TransferPlannerTests
     }
 
     [Fact]
-    public void 转移轨道远点落在目标轨道半径附近()
+    public void 转移轨道远点落在瞄准点半径上()
     {
         (_, CelestialBody tulth, CelestialBody tunar) = World();
         Orbit orbit = ParkingOrbit(tulth);
@@ -51,11 +51,21 @@ public class TransferPlannerTests
         double targetRadius = tunar.OrbitAroundParent!.Value
             .StateAt(plan.ArrivalTime).Position.Length;
 
+        double aimRadius = plan.AimPoint.Length;
         double apoapsis = plan.TransferOrbit.ApoapsisRadius;
-        double relative = Math.Abs(apoapsis - targetRadius) / targetRadius;
 
-        Assert.True(relative < 0.01,
-            $"远点 {apoapsis:E5}，目标半径 {targetRadius:E5}，相对差 {relative:E3}");
+        Assert.True(Math.Abs(apoapsis - aimRadius) / aimRadius < 0.01,
+            $"远点 {apoapsis:E5}，瞄准点半径 {aimRadius:E5}");
+
+        // 瞄准点必须比天体中心**偏开一个撞击参数**：这才是"擦过去"而不是"撞上去"。
+        // 只对着中心打的转移，脱靶量一旦变小，到达近点就掉到地表以下，捕获点火无处可做。
+        double offset = Math.Abs(aimRadius - targetRadius);
+        Assert.True(Math.Abs(offset - plan.AimOffset) < 0.01 * targetRadius,
+            $"瞄准点偏离 {offset / 1000.0:F0}km，应为撞击参数 {plan.AimOffset / 1000.0:F0}km");
+
+        Assert.True(plan.AimOffset > 0.0);
+        Assert.True(plan.TargetPeriapsis > tunar.Radius,
+            "目标近点必须在地表以上");
     }
 
     [Fact]

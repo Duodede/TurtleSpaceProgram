@@ -190,9 +190,38 @@ static unsafe void Run()
         FocusOn(system.All[(index + 1) % system.All.Count]);
     }
 
+    // ── 输入状态 ────────────────────────────────────────────
+    // 处理器只记录"意图"，不直接改飞船：输入层与仿真层解耦，
+    // 以后接手柄/触屏只需要把事件映射到这些量。
+    bool keyPitchUp = false, keyPitchDown = false;
+    bool keyYawLeft = false, keyYawRight = false;
+    bool keyRollLeft = false, keyRollRight = false;
+    bool keyThrottleUp = false, keyThrottleDown = false;
+    double throttle = 0.0;
+    bool toggleSasRequested = false;
+    bool toggleRcsRequested = false;
+
     window.OnKey += (handle, key, _, action, _) =>
     {
-        if (action != GlfwKeyAction.Press) return;
+        // 轴类按键（WASD/QE/Shift/Ctrl）要区分按下与松开；
+        // 其余按键只在 Press 时触发一次，否则会连发。
+        bool pressed = action == GlfwKeyAction.Press;
+        bool released = action == GlfwKeyAction.Release;
+
+        switch (key)
+        {
+            case GlfwKey.W: keyPitchUp = pressed; return;
+            case GlfwKey.S: keyPitchDown = pressed; return;
+            case GlfwKey.A: keyYawLeft = pressed; return;
+            case GlfwKey.D: keyYawRight = pressed; return;
+            case GlfwKey.Q: keyRollLeft = pressed; return;
+            case GlfwKey.E: keyRollRight = pressed; return;
+            case GlfwKey.LeftShift: keyThrottleUp = pressed; return;
+            case GlfwKey.LeftControl: keyThrottleDown = pressed; return;
+        }
+
+        if (released) return;
+        if (!pressed) return;
 
         switch (key)
         {
@@ -238,6 +267,22 @@ static unsafe void Run()
 
             case GlfwKey.Number3:
                 FocusOn(system.Require("tunar"));
+                break;
+
+            case GlfwKey.T:
+                toggleSasRequested = true;
+                break;
+
+            case GlfwKey.R:
+                toggleRcsRequested = true;
+                break;
+
+            case GlfwKey.Z:
+                throttle = 1.0;
+                break;
+
+            case GlfwKey.X:
+                throttle = 0.0;
                 break;
         }
     };
@@ -306,6 +351,17 @@ static unsafe void Run()
 
     var ui = new ViewerState();
 
+    // ── 姿态物理 ────────────────────────────────────────────
+    // 默认开启；--no-attitude 回到"推力直接沿节点方向"的旧行为（排查用）。
+    vessel.AttitudePhysicsEnabled = !Environment.GetCommandLineArgs().Contains("--no-attitude");
+    vessel.Control.RcsEnabled = true;
+
+    // 初始姿态：船头朝当前速度方向。不这么做的话，第一次点火前要先转 90°，
+    // 玩家一上来就看见火箭横着飞。
+    vessel.AlignThrustAxis(vessel.Orbit.StateAt(simTime).Velocity.Normalized);
+
+
+
     // ── 命令行自检 ──────────────────────────────────────────
     // --demo：启动即规划一次 Tulth → Tunar 转移并执行点火。
     // 存在的理由不是"演示"，是"能无人值守地验证交互链路"——
@@ -317,7 +373,10 @@ static unsafe void Run()
     if (demo)
     {
         CelestialBody demoTarget = system.Require("tunar");
-        TransferPlan? demoPlan = TransferPlanner.Plan(vessel.Orbit, homeBody, demoTarget, 0.0);
+        TransferPlan? demoPlan = TransferPlanner.Plan(
+            vessel.Orbit, homeBody, demoTarget, 0.0,
+            targetPeriapsis: demoTarget.Radius + TransferPlanner.DefaultArrivalAltitude,
+            burn: vessel.BurnProfile);
 
         if (demoPlan is { } p)
         {
@@ -331,7 +390,8 @@ static unsafe void Run()
             Log.Info(
                 $"[demo] plan dv1={p.DeltaV1:F1} dv2={p.DeltaV2:F1} " +
                 $"transit={p.TransferTime / SecondsPerDay:F2}d miss={p.MissDistance / 1000.0:F0}km " +
-                $"node={p.DepartureTime:F0}s");
+                $"node={p.DepartureTime:F0}s " +
+                $"periapsis={p.TargetPeriapsis / 1000.0:F0}km aim={p.AimOffset / 1000.0:F0}km");
         }
 
         // --hold：只规划不动手，停在节点上一次画面，用来目检节点标记与预测轨道
@@ -1092,12 +1152,117 @@ static unsafe void Run()
             // 理由：有限推力积分是步进的，warp 到 1e5 意味着一帧要积 1600 秒，
             // 既算不动也没有意义（燃烧本身只有几分钟）。60x 下 182 秒的点火约 3 秒真实时间，
             // 刚好能看清"远点一点点抬起来"的过程。
-            double effectiveScale = vessel.IsBurning ? Math.Min(timeScale, 60.0) : timeScale;
-            if (!paused) simTime += Math.Min(frameSeconds, 0.1) * effectiveScale;
+            // 接近节点时把 warp 压下来。
+            // 理由：姿态用真实时间积分，warp 1e5 下"120 秒后点火"只有 1 毫秒真实时间，
+            // 飞船根本来不及转过去——点火方向就歪了。KSP 玩家本来也是提前降速对准的，
+            // 这里把它做成自动的，避免每次转移都要手动算提前量。
+            // 注意这里是**局部**限速，不能写回 timeScale：
+            // 写回去的话，对准结束后 1x 会一直留着，182 秒的点火要烧三分钟真实时间。
+            // （这个 bug 真的出现过——自检里点火烧了 74 秒才烧掉四分之一。）
+            double effectiveScale = timeScale;
+
+            if (vessel.Node is { IsEmpty: false } pendingNode)
+            {
+                double untilIgnition = pendingNode.Time - simTime;
+
+                if (untilIgnition is > -120.0 and < 600.0)
+                    effectiveScale = Math.Min(effectiveScale, 10.0);
+
+                // 对准本身要花真实时间。10x 下"转 110°"要 100 秒游戏时间，
+                // 于是飞船越过节点还在转 —— 点火点偏了 6°，四天后就是两万公里。
+                // 所以误差大时直接降到 1x：对准是几秒钟的事，值得等。
+                if (vessel.BurnAlignmentError() > 2.0 * Math.PI / 180.0)
+                    effectiveScale = Math.Min(effectiveScale, 1.0);
+            }
+
+            if (vessel.IsBurning)
+                effectiveScale = Math.Min(effectiveScale, 60.0);
+
+            // 手动油门点火只准 1x。理由不是性能，是**操作**：
+            // 手动飞行是"看着高度速度一点点动、随时修"的活，
+            // 时间一加速就变成盲飞。KSP 也是推油门就禁 warp。
+            if (vessel.IsManualThrusting)
+                effectiveScale = 1.0;
+
+            // ── 不越过节点 ──
+            // 高 warp 下一步就能跨过整个转移（1e5 × 0.1 s = 1e4 s 游戏时间），
+            // 于是"设了节点却没烧"——捕获点火尤其明显。
+            // 这里把步长钳到"节点前 2 分钟"落到一帧上，之后交给上面的降速规则去对准。
+            if (!paused)
+            {
+                double advance = Math.Min(frameSeconds, 0.1) * effectiveScale;
+
+                if (vessel.Node is { IsEmpty: false } nextNode)
+                {
+                    double stopAt = nextNode.Time - 120.0;
+                    double remaining = stopAt - simTime;
+
+                    if (remaining > 0.0 && advance > remaining)
+                        advance = remaining;
+                }
+
+                simTime += advance;
+            }
+
+            // ── 手动控制输入 ──
+            // 输入是语义量（-1..1），键位只在这里映射一次；以后接手柄/触屏只改这一段。
+            double frameSecondsForControl = Math.Min(frameSeconds, 0.1);
+
+            if (keyThrottleUp) throttle = Math.Min(1.0, throttle + frameSecondsForControl);
+            if (keyThrottleDown) throttle = Math.Max(0.0, throttle - frameSecondsForControl);
+
+            if (toggleSasRequested)
+            {
+                toggleSasRequested = false;
+
+                if (vessel.Sas == SasMode.Hold)
+                {
+                    vessel.Sas = SasMode.Manual;
+                    ui.Say("sas off", simTime);
+                }
+                else
+                {
+                    vessel.EngageHold();
+                    ui.Say("sas hold", simTime);
+                }
+            }
+
+            if (toggleRcsRequested)
+            {
+                toggleRcsRequested = false;
+                vessel.Control.RcsEnabled = !vessel.Control.RcsEnabled;
+                ui.Say(vessel.Control.RcsEnabled ? "rcs on" : "rcs off", simTime);
+            }
+
+            vessel.Control.Pitch = (keyPitchUp ? 1.0 : 0.0) - (keyPitchDown ? 1.0 : 0.0);
+            vessel.Control.Yaw = (keyYawLeft ? 1.0 : 0.0) - (keyYawRight ? 1.0 : 0.0);
+            vessel.Control.Roll = (keyRollLeft ? 1.0 : 0.0) - (keyRollRight ? 1.0 : 0.0);
+            vessel.Control.Throttle = throttle;
+
+            // 有节点时自动对准：把船头指向点火方向。
+            // 这不是"辅助作弊"，是 KSP 里 SAS 的 hold-target 行为；
+            // 没有它，每次转移点火都得手动把船转到位，碎片时间玩不动。
+            if (vessel.Node is { IsEmpty: false } burnNode)
+            {
+                // 用 PendingBurnDirection（当前时刻的节点方向），
+                // 不是 DeltaVVector（历元时刻的向量）——见 Vessel 里的注释。
+                vessel.SasTargetDirection = vessel.PendingBurnDirection();
+                vessel.Sas = SasMode.TrackDirection;
+            }
+            else if (vessel.Sas == SasMode.TrackDirection)
+            {
+                vessel.Sas = SasMode.Manual;
+            }
 
             // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
             Log.Stage("sim sync");
             vessel.SyncTo(system, simTime);
+
+            // 姿态积分用**真实时间**（不是游戏时间）：转两秒就是转两秒，
+            // 与时间加速无关。这不是偷懒——KSP 在高时间加速下直接禁止姿控，
+            // 我们的自动驾驶需要在节点前把船对准，所以改成"一直可转"，
+            // 但转速仍受真实作动力矩限制，不会因为 warp 1e5 就瞬间转头。
+            vessel.StepAttitude(frameSecondsForControl);
 
             // 状态变化立刻落盘。崩溃前最后一条状态记录就是最有力的线索：
             // "进 Tunar SOI 之后下一帧崩了"比"某处崩了"有用得多。
@@ -1150,7 +1315,11 @@ static unsafe void Run()
                     $"a={vessel.Orbit.Elements.SemiMajorAxis:E3} e={vessel.Orbit.Elements.Eccentricity:F4} " +
                     $"r={vessel.PositionAt(simTime).Length / 1000.0:F0}km " +
                     $"burn={vessel.BurnPhase} rem={vessel.BurnRemainingDeltaV:F0} " +
-                    $"prop={vessel.PropellantMass:F1}");
+                    $"prop={vessel.PropellantMass:F1} " +
+                    $"aim={vessel.BurnAlignmentError() * 180.0 / Math.PI:F2}deg " +
+                    $"sas={vessel.Sas} w={vessel.Attitude.AngularVelocity.Length:F4} " +
+                    $"gim={vessel.Gimbal.Deflection.Length * 180.0 / Math.PI:F2}deg " +
+                    $"tq={vessel.LastAttitudeTorque:F0}");
             }
 
             // 自检状态机：转移点火 → 进 SOI → 设捕获节点 → 捕获完成
@@ -1168,6 +1337,27 @@ static unsafe void Run()
                     Log.Info(coast
                         ? "[demo] transfer burn finished -> coasting at 1e4"
                         : "[demo] transfer burn finished");
+
+                    // ── 转移精度自检 ──
+                    // "计划扔了 7,901 km、实际到了 20,922 km"这种偏差必须能定位到
+                    // 是**时刻**错还是**方向**错，否则只能瞎调参数。
+                    // 到达点对时刻极敏感：Tunar 走 1018 m/s，晚到 1 小时位置就差 3,700 km。
+                    if (ui.Plan is { } planned)
+                    {
+                        OrbitalElements actual = vessel.Orbit.Elements;
+                        double apActual = actual.ApoapsisRadius;
+                        double apPlanned = planned.TransferOrbit.ApoapsisRadius;
+                        double arrivalShift =
+                            simTime + vessel.Orbit.TimeToApoapsis(simTime) - planned.ArrivalTime;
+
+                        Log.Info(
+                            $"[demo] xfer apo actual={apActual / 1000.0:F0}km " +
+                            $"planned={apPlanned / 1000.0:F0}km " +
+                            $"Δ={(apActual - apPlanned) / 1000.0:F0}km " +
+                            $"arrivalShift={arrivalShift:F0}s " +
+                            $"dv={vessel.BurnTotalDeltaV:F1}/{planned.DeltaV1:F1} " +
+                            $"plane={planned.PlaneMismatch * 180.0 / Math.PI:F2}deg");
+                    }
                 }
                 else if (demoStage == 1 && coast)
                 {
@@ -1175,7 +1365,14 @@ static unsafe void Run()
                 }
                 else if (demoStage == 1 && vessel.Body.Id == "tunar")
                 {
-                    Log.Info("[demo] entered Tunar SOI");
+                    // 进 SOI 的那一刻，相对 Tunar 的双曲线近点就是"真正到达近点"。
+                    // 和计划值一比，就知道转移精度到底修好了没有。
+                    Log.Info(
+                        $"[demo] entered Tunar SOI  periapsis={vessel.Orbit.PeriapsisRadius / 1000.0:F0}km" +
+                        (ui.Plan is { } planned
+                            ? $" planned={planned.TargetPeriapsis / 1000.0:F0}km " +
+                              $"Δ={(vessel.Orbit.PeriapsisRadius - planned.TargetPeriapsis) / 1000.0:+0;-0}km"
+                            : string.Empty));
 
                     if (ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, simTime) is { } capture)
                     {
@@ -1425,9 +1622,18 @@ static unsafe void Run()
 
             // 飞船当前的轴：点火时是推力方向，滑行时是速度方向。
             // 让"船头"始终朝着它在去的地方——这是太空里唯一说得通的朝向。
-            Double3 shipAxis = vessel.ActiveThrustDirection;
+            // 船体朝向：姿态物理开启时用真实姿态（船头 = 体 +Y，滚转参考 = 体 +Z）；
+            // 关闭时退回"朝推力方向/速度方向"的旧行为。
+            Double3 shipAxis = vessel.AttitudePhysicsEnabled
+                ? vessel.Attitude.ThrustAxisWorld
+                : vessel.ActiveThrustDirection;
+
             if (shipAxis.LengthSquared < 0.5)
                 shipAxis = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
+
+            Double3 shipRollAxis = vessel.AttitudePhysicsEnabled
+                ? vessel.Attitude.ToWorld(Double3.UnitZ)
+                : radialNow;
 
             if (flightView)
             {
@@ -1451,7 +1657,7 @@ static unsafe void Run()
                 viewProjection = view * PerspectiveVulkan((float)fovY, aspect, near, far);
 
                 var shipUp = new Float3((float)shipAxis.X, (float)shipAxis.Y, (float)shipAxis.Z);
-                var shipRoll = new Float3((float)radialNow.X, (float)radialNow.Y, (float)radialNow.Z);
+                var shipRoll = new Float3((float)shipRollAxis.X, (float)shipRollAxis.Y, (float)shipRollAxis.Z);
 
                 // 全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到 Tunar 升起，
                 // 那是飞行视图最有说服力的画面。
@@ -1524,7 +1730,7 @@ static unsafe void Run()
                         : null;
 
                 Log.Stage("navball");
-                DrawNavBall(shipAxis, radialNow, velocityNow, nodeDirection, extent);
+                DrawNavBall(shipAxis, shipRollAxis, radialNow, velocityNow, nodeDirection, extent);
             }
 
             Log.Stage("imgui render");
@@ -1793,6 +1999,32 @@ static void DrawPanel(
         ImGui.Text($"  a         {Num(vessel.Orbit.Elements.SemiMajorAxis / 1000.0, "N0"),12} km");
         ImGui.Text($"  e         {Num(vessel.Orbit.Elements.Eccentricity, "F5"),12}");
 
+        // ── 姿态 ──
+        // 这几个数是"手感"的唯一客观依据：轮子饱和了就转不动，矢量偏到头就没了，
+        // 对准误差决定点火会不会打偏。
+        if (vessel.AttitudePhysicsEnabled)
+        {
+            double wheelCapacity = vessel.Assembly?.ReactionWheelMomentum ?? 0.0;
+            double wheelUsed = wheelCapacity > 0.0
+                ? vessel.ReactionWheels.Momentum.Length / wheelCapacity
+                : 0.0;
+
+            double error = vessel.BurnAlignmentError() * 180.0 / Math.PI;
+            double gimbal = vessel.Gimbal.Deflection.Length * 180.0 / Math.PI;
+
+            ImGui.Separator();
+            ImGui.Text($"att  w {vessel.Attitude.AngularVelocity.Length,7:F3} rad/s");
+            ImGui.Text($"wheel {wheelUsed * 100.0,6:F0}%   tq {vessel.LastAttitudeTorque,7:F0} N.m");
+            ImGui.Text($"gim  {gimbal,6:F1} deg   aim {error,5:F1} deg");
+            ImGui.Text($"sas  {vessel.Sas}   rcs {(vessel.Control.RcsEnabled ? "ON" : "OFF")}");
+
+            // 油门的显示要把"真的在烧"和"只是把杆推上去了"分开：
+            // 没有这个区分，玩家看到 100% 却不动，会以为是 bug（那确实是）。
+            string engine = vessel.IsManualThrusting ? "MANUAL" : vessel.BurnPhase.ToString();
+            ImGui.Text($"thr  {vessel.Control.Throttle * 100.0,6:F0}%   {engine}");
+            ImGui.TextDisabled("Z full / X cut / Shift,Ctrl ramp");
+        }
+
         if (vessel.Orbit.ApoapsisRadius is double apo && double.IsFinite(apo))
             ImGui.Text($"  apoapsis  {Num(apo / 1000.0, "N0"),12} km");
 
@@ -1933,14 +2165,19 @@ static void DrawPanel(
             {
                 Guarded("plan", () =>
                 {
-                    TransferPlan? plan = TransferPlanner.Plan(vessel.Orbit, vessel.Body, target, currentTime);
+                    // 一定要把发动机参数交进去：规划器不知道这一发要烧多久，
+                    // 就只能按脉冲算，近抛物线转移上远点会差 6%（实测 -22,934 km）。
+                    TransferPlan? plan = TransferPlanner.Plan(
+                        vessel.Orbit, vessel.Body, target, currentTime,
+                        targetPeriapsis: target.Radius + TransferPlanner.DefaultArrivalAltitude,
+                        burn: vessel.BurnProfile);
 
                     if (plan is { } p)
                     {
                         ui.Plan = p;
                         ui.PlanTime = currentTime;
                         vessel.SetManeuverNode(p.ToManeuverNode(vessel.Orbit));
-                        ui.Say($"node set, miss {p.MissDistance / 1000.0:F0} km", currentTime);
+                        ui.Say($"node set, aim miss {p.MissDistance / 1000.0:F0} km", currentTime);
                     }
                     else
                     {
@@ -1957,7 +2194,8 @@ static void DrawPanel(
                 ImGui.Text($"  dv1       {Num(shown.DeltaV1, "N0"),10} m/s");
                 ImGui.Text($"  dv2       {Num(shown.DeltaV2, "N0"),10} m/s");
                 ImGui.Text($"  transit   {FormatDuration(shown.TransferTime),12}");
-                ImGui.Text($"  miss      {Num(shown.MissDistance / 1000.0, "N0"),10} km");
+                ImGui.Text($"  periapsis {Num(shown.TargetPeriapsis / 1000.0, "N0"),10} km");
+                ImGui.Text($"  aim miss  {Num(shown.MissDistance / 1000.0, "N0"),10} km");
 
                 if (shown.NeedsPlaneChange)
                 {
@@ -2141,6 +2379,7 @@ static bool ProjectToNavBall(
 /// </summary>
 static void DrawNavBall(
     Double3 shipAxis,
+    Double3 rollAxis,
     Double3 radial,
     Double3 prograde,
     Double3? nodeDirection,
@@ -2152,9 +2391,10 @@ static void DrawNavBall(
     Double3 forward = shipAxis.Normalized;
     if (forward.LengthSquared < 1e-12) forward = Double3.UnitY;
 
-    // up = 径向去掉船头方向的分量。船头正好是径向（垂直起飞/垂直下落）时
-    // 这个投影会退化，此时随便挑一个不共线的轴当滚转参考。
-    Double3 up = radial - forward * Double3.Dot(radial, forward);
+    // up = 飞船自己的滚转参考（体 +Z）去掉船头分量。
+    // 这比用"地面径向"正确：导航球是仪表，显示的是飞船姿态，
+    // 飞船滚转时球上的地平线应当跟着转，用径向就永远不转。
+    Double3 up = rollAxis - forward * Double3.Dot(rollAxis, forward);
     if (up.LengthSquared < 1e-8)
     {
         Double3 fallback = Math.Abs(forward.Y) > 0.9 ? Double3.UnitZ : Double3.UnitY;

@@ -25,8 +25,29 @@ public struct AssemblyStats
     /// <summary>总质量流量（kg/s）。推力 / 排气速度。</summary>
     public double MassFlow;
 
-    /// <summary>姿控力矩（N·m）。现阶段只用于显示，姿态动力学还没做。</summary>
+    /// <summary>姿控力矩合计（N·m）。反作用轮与 RCS 都算进来，供面板显示"这船转得动吗"。</summary>
     public double Torque;
+
+    /// <summary>反作用轮力矩（N·m，每轴）。</summary>
+    public double ReactionWheelTorque;
+
+    /// <summary>反作用轮可储存的角动量（N·m·s）。到顶之后就没有力矩了，必须用 RCS 卸载。</summary>
+    public double ReactionWheelMomentum;
+
+    /// <summary>RCS 力矩（N·m，每轴）。</summary>
+    public double RcsTorque;
+
+    /// <summary>RCS 满力矩时的推进剂消耗（kg/s）。</summary>
+    public double RcsMassFlow;
+
+    /// <summary>发动机矢量最大摆角（rad，单侧）。</summary>
+    public double GimbalRange;
+
+    /// <summary>发动机矢量最大偏转角速度（rad/s）。</summary>
+    public double GimbalSlewRate;
+
+    /// <summary>发动机矢量二阶响应的自然频率（rad/s）。</summary>
+    public double GimbalResponse;
 }
 
 /// <summary>
@@ -136,6 +157,133 @@ public sealed class CommandModule : PartModule
 
     // 目前不贡献任何统计量——它标记的是"这艘船是飞船，不是一块砖"。
     public override void Accumulate(ref AssemblyStats stats) { }
+}
+
+/// <summary>
+/// 反作用轮。靠动量交换产生力矩，**不消耗推进剂**，但会饱和。
+///
+/// 饱和是这个系统最重要的性质：轮子攒够角动量之后就没有控制能力了，
+/// 必须用 RCS 反喷把动量卸掉。KSP 原版没有建模它（轮子无限用），
+/// 所以原版的姿控"强得不真实"；我们建它，因为它给玩家一个真实的决策：
+/// 什么时候该省着用轮子、什么时候必须开 RCS。
+/// </summary>
+public sealed class ReactionWheelModule : PartModule
+{
+    public ReactionWheelModule(double torque, double maxMomentum = 4_000.0, double powerDraw = 400.0)
+    {
+        if (torque < 0.0) throw new ArgumentOutOfRangeException(nameof(torque));
+        if (maxMomentum <= 0.0) throw new ArgumentOutOfRangeException(nameof(maxMomentum));
+
+        Torque = torque;
+        MaxMomentum = maxMomentum;
+        PowerDraw = powerDraw;
+    }
+
+    public override string Name => "reaction-wheel";
+
+    /// <summary>每轴最大力矩（N·m）。</summary>
+    public double Torque { get; }
+
+    /// <summary>可储存的最大角动量（N·m·s）。</summary>
+    public double MaxMomentum { get; }
+
+    /// <summary>满力矩时的电功率（W）。电力系统做好之前只做记录。</summary>
+    public double PowerDraw { get; }
+
+    public override void Accumulate(ref AssemblyStats stats)
+    {
+        stats.ReactionWheelTorque += Torque;
+        stats.ReactionWheelMomentum += MaxMomentum;
+        stats.Torque += Torque;
+    }
+}
+
+/// <summary>
+/// 发动机矢量（万向节）。参数取物理量：最大摆角、最大偏转角速度、响应带宽。
+///
+/// 特意不学 KSP 的 <c>gimbalResponseSpeed</c>——那是个和物理步长耦合的插值比例，
+/// 官方论坛里连作者都说调不出手感。KSA 用的是速率上限 + 二阶响应，这里照它。
+/// </summary>
+public sealed class GimbalModule : PartModule
+{
+    private const double DegreesToRadians = Math.PI / 180.0;
+
+    public GimbalModule(
+        double rangeDegrees,
+        double slewRateDegreesPerSecond = 20.0,
+        double response = 12.0)
+    {
+        if (rangeDegrees < 0.0) throw new ArgumentOutOfRangeException(nameof(rangeDegrees));
+
+        Range = rangeDegrees * DegreesToRadians;
+        SlewRate = slewRateDegreesPerSecond * DegreesToRadians;
+        Response = response;
+    }
+
+    public override string Name => "gimbal";
+
+    /// <summary>最大摆角（rad，单侧）。</summary>
+    public double Range { get; }
+
+    /// <summary>最大偏转角速度（rad/s）。</summary>
+    public double SlewRate { get; }
+
+    /// <summary>二阶响应自然频率（rad/s）。</summary>
+    public double Response { get; }
+
+    public override void Accumulate(ref AssemblyStats stats)
+    {
+        // 多个发动机时取最强的那个作为整船能力——单链堆叠很少出现多机，
+        // 真要多机时这里应该改成"逐机独立偏转"，那时再拆。
+        if (Range > stats.GimbalRange) stats.GimbalRange = Range;
+        if (SlewRate > stats.GimbalSlewRate) stats.GimbalSlewRate = SlewRate;
+        if (Response > stats.GimbalResponse) stats.GimbalResponse = Response;
+    }
+}
+
+/// <summary>
+/// RCS。这里的模型是"每轴力矩 + 推进剂消耗"，而不是逐个喷口求解。
+///
+/// 为什么先这么简化：逐喷口分配（给定三轴力矩求各阀门的开关与脉宽）
+/// 是姿态 + 平移共用的一套分配问题，等做对接（需要平移）时一次性做对。
+/// 现在只要保证两件事是真的：力矩有上限、烧的是推进剂。
+/// </summary>
+public sealed class RcsModule : PartModule
+{
+    public RcsModule(
+        double torquePerAxis,
+        double exhaustVelocity = 2_900.0,
+        double armLength = 2.0)
+    {
+        if (torquePerAxis < 0.0) throw new ArgumentOutOfRangeException(nameof(torquePerAxis));
+        if (exhaustVelocity <= 0.0) throw new ArgumentOutOfRangeException(nameof(exhaustVelocity));
+        if (armLength <= 0.0) throw new ArgumentOutOfRangeException(nameof(armLength));
+
+        Torque = torquePerAxis;
+        ExhaustVelocity = exhaustVelocity;
+        ArmLength = armLength;
+    }
+
+    public override string Name => "rcs";
+
+    /// <summary>每轴力矩（N·m）。</summary>
+    public double Torque { get; }
+
+    /// <summary>单组元推进剂排气速度（m/s）。</summary>
+    public double ExhaustVelocity { get; }
+
+    /// <summary>喷口到质心的有效力臂（m）。</summary>
+    public double ArmLength { get; }
+
+    /// <summary>满力矩时的质量流量：ṁ = τ / (臂长 · ve)。</summary>
+    public double MassFlow => Torque / (ArmLength * ExhaustVelocity);
+
+    public override void Accumulate(ref AssemblyStats stats)
+    {
+        stats.RcsTorque += Torque;
+        stats.RcsMassFlow += MassFlow;
+        stats.Torque += Torque;
+    }
 }
 
 /// <summary>模块的小工具。</summary>

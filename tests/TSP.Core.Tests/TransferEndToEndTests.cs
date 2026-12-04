@@ -44,13 +44,21 @@ public class TransferEndToEndTests
             dryMass: 2_000.0, propellantMass: 1_500.0,
             thrust: 60_000.0, exhaustVelocity: TestExhaustVelocity);
 
-        TransferPlan? maybePlan = TransferPlanner.Plan(vessel.Orbit, tulth, tunar, 0.0);
+        // 交给规划器发动机参数：它才知道"这一发要烧 182 秒、期间速度方向转过 12°"，
+        // 才能把有限推力的余弦损失预先补进 Δv。不传的话按脉冲算，
+        // 近抛物线转移上远点会差两万多公里（实测）。
+        TransferPlan? maybePlan = TransferPlanner.Plan(
+            vessel.Orbit, tulth, tunar, 0.0,
+            targetPeriapsis: tunar.Radius + TransferPlanner.DefaultArrivalAltitude,
+            burn: vessel.BurnProfile);
         Assert.NotNull(maybePlan);
         TransferPlan plan = maybePlan!.Value;
 
         _output.WriteLine($"计划：出发 t={plan.DepartureTime:F0}s  Δv1={plan.DeltaV1:F1}  " +
                           $"Δv2={plan.DeltaV2:F1}  转移 {plan.TransferTime / 86400.0:F2}d  " +
-                          $"脱靶 {plan.MissDistance / 1000.0:F0}km");
+                          $"脱靶 {plan.MissDistance / 1000.0:F0}km  " +
+                          $"到达近点 {plan.TargetPeriapsis / 1000.0:F0}km  " +
+                          $"瞄准偏移 {plan.AimOffset / 1000.0:F0}km");
 
         Assert.True(plan.IsIntercept, "规划阶段就该判断能进 SOI");
 
@@ -79,6 +87,19 @@ public class TransferEndToEndTests
 
         Assert.True(vessel.Orbit.ApoapsisRadius > tunar.OrbitAroundParent!.Value.PeriapsisRadius * 0.9,
             "远点应接近卫星轨道");
+
+        // 有限推力补偿到底有没有用，就看这一条：
+        // 计划远点和实际远点的相对差。补偿生效时在 1% 以内；
+        // 退化成纯脉冲解时会到 6%（实测 -22,934 km / 376,024 km）。
+        double apoSigned = (vessel.Orbit.ApoapsisRadius - plan.TransferOrbit.ApoapsisRadius)
+                           / plan.TransferOrbit.ApoapsisRadius;
+
+        _output.WriteLine($"远点：实际 {vessel.Orbit.ApoapsisRadius / 1000.0:F0}km / " +
+                          $"计划 {plan.TransferOrbit.ApoapsisRadius / 1000.0:F0}km  " +
+                          $"偏差 {apoSigned:P2}");
+
+        Assert.True(Math.Abs(apoSigned) < 0.01,
+            $"转移远点偏了 {apoSigned:P2}——有限推力补偿失效了？");
 
         // ── 滑行到进入 SOI ──
         double minimumDistance = double.MaxValue;
@@ -112,6 +133,18 @@ public class TransferEndToEndTests
         _output.WriteLine($"相对 Tunar：a={vessel.Orbit.Elements.SemiMajorAxis:E4} " +
                           $"e={vessel.Orbit.Elements.Eccentricity:F3} " +
                           $"近点 {vessel.Orbit.PeriapsisRadius / 1000.0:N0}km");
+
+        // 到达近点：这就是"转移精度"的最终答案。
+        // 计划值经过 4.9 天滑行、跨 SOI 之后还能落在近点附近，才算真的打准了。
+        double arrivalPeriapsis = vessel.Orbit.PeriapsisRadius;
+        _output.WriteLine($"到达近点：{arrivalPeriapsis / 1000.0:N0}km / " +
+                          $"计划 {plan.TargetPeriapsis / 1000.0:N0}km  " +
+                          $"偏差 {(arrivalPeriapsis - plan.TargetPeriapsis) / 1000.0:N0}km");
+
+        Assert.True(arrivalPeriapsis > tunar.Radius,
+            $"到达近点 {arrivalPeriapsis / 1000.0:N0}km 掉到地表 {tunar.Radius / 1000.0:N0}km 以下");
+        Assert.True(Math.Abs(arrivalPeriapsis - plan.TargetPeriapsis) < plan.TargetPeriapsis * 0.5,
+            $"到达近点偏了 {(arrivalPeriapsis - plan.TargetPeriapsis) / 1000.0:N0}km");
 
         // ── 近点捕获点火：从"飞过去"变成"留下来" ──
         ManeuverNode? capture = ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, capturedAt);

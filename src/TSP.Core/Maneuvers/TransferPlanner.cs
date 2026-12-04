@@ -43,6 +43,31 @@ public readonly struct TransferPlan
     /// </summary>
     public readonly double PlaneMismatch;
 
+    /// <summary>
+    /// 计划中的**到达近点半径**（相对目标天体中心，m）。
+    ///
+    /// 为什么规划器要指定它而不是直接对着天体中心打：
+    /// 对着中心打的转移，本质上是"规划一次撞击"。真实航行不会这么做——
+    /// 目标是掠过时留下一个可用的近点。而且对中心打的脱靶量一旦变小，
+    /// 近点就会掉到地表以下，捕获点火无处可做。
+    ///
+    /// 改用"瞄准点"之后，脱靶量 = 瞄准点的偏离，近点则由撞击参数唯一确定：
+    /// 偏 1,000 km 只让近点变 400 km，而不是让飞船撞上或者飞出去。
+    /// </summary>
+    public readonly double TargetPeriapsis;
+
+    /// <summary>瞄准点偏离目标天体中心的距离（撞击参数 b，m）。</summary>
+    public readonly double AimOffset;
+
+    /// <summary>
+    /// 转移远点要对准的位置（相对 Tulth 一类公共父天体的惯性系，m）。
+    ///
+    /// 它偏离目标天体中心一个 <see cref="AimOffset"/>，方向在轨道面内、
+    /// 与到达时的相对速度垂直。飞船的转移远点就落在这里，然后"擦着"掠过目标。
+    /// 界面画瞄准标记、测试判断远点对不对，都用这个向量，不要再去推几何。
+    /// </summary>
+    public readonly Double3 AimPoint;
+
     public TransferPlan(
         double departureTime,
         double arrivalTime,
@@ -51,7 +76,10 @@ public readonly struct TransferPlan
         double missDistance,
         Orbit transferOrbit,
         double targetSphereOfInfluence,
-        double planeMismatch = 0.0)
+        double planeMismatch = 0.0,
+        double targetPeriapsis = 0.0,
+        double aimOffset = 0.0,
+        Double3 aimPoint = default)
     {
         DepartureTime = departureTime;
         ArrivalTime = arrivalTime;
@@ -62,6 +90,9 @@ public readonly struct TransferPlan
         TransferOrbit = transferOrbit;
         TargetSphereOfInfluence = targetSphereOfInfluence;
         PlaneMismatch = planeMismatch;
+        TargetPeriapsis = targetPeriapsis;
+        AimOffset = aimOffset;
+        AimPoint = aimPoint;
     }
 
     /// <summary>面外偏差是否已经大到需要先做倾角调整。</summary>
@@ -73,7 +104,8 @@ public readonly struct TransferPlan
     public double TotalDeltaV => Math.Abs(DeltaV1) + Math.Abs(DeltaV2);
 
     public override string ToString() =>
-        $"Transfer Δv={DeltaV1:F0}+{DeltaV2:F0} t={TransferTime / 86400.0:F2}d miss={MissDistance / 1000.0:F0}km";
+        $"Transfer Δv={DeltaV1:F0}+{DeltaV2:F0} t={TransferTime / 86400.0:F2}d " +
+        $"miss={MissDistance / 1000.0:F0}km periapsis={TargetPeriapsis / 1000.0:F0}km";
 }
 
 /// <summary>
@@ -95,7 +127,10 @@ public static class TransferPlanner
 {
     private const int PhaseSamples = 900;
     private const int RefineSamples = 220;
-    private const int RadiusIterations = 4;
+    private const int RadiusIterations = 5;
+
+    /// <summary>默认的到达近点高度（距目标天体地表，m）。</summary>
+    public const double DefaultArrivalAltitude = 1_000_000.0;
 
     /// <summary>
     /// 规划一次转移。返回 null 表示不可行（参考系不匹配、飞船不在椭圆轨道等）。
@@ -104,7 +139,20 @@ public static class TransferPlanner
     /// <param name="body">飞船当前的中心天体。</param>
     /// <param name="target">目标天体，必须是 <paramref name="body"/> 的子天体。</param>
     /// <param name="fromTime">最早的出发时刻。</param>
-    public static TransferPlan? Plan(Orbit vesselOrbit, CelestialBody body, CelestialBody target, double fromTime)
+    /// <param name="targetPeriapsis">
+    /// 期望的到达近点半径（相对目标天体**中心**）。null 取
+    /// <see cref="DefaultArrivalAltitude"/>。
+    /// </param>
+    /// <param name="burn">
+    /// 发动机点火能力。给了就按有限推力做补偿（推荐）；不给则退化成纯脉冲解。
+    /// </param>
+    public static TransferPlan? Plan(
+        Orbit vesselOrbit,
+        CelestialBody body,
+        CelestialBody target,
+        double fromTime,
+        double? targetPeriapsis = null,
+        BurnProfile? burn = null)
     {
         ArgumentNullException.ThrowIfNull(body);
         ArgumentNullException.ThrowIfNull(target);
@@ -114,6 +162,10 @@ public static class TransferPlanner
         if (!vesselOrbit.Elements.IsElliptic) return null;
 
         double mu = body.GravitationalParameter;
+        double periapsis = targetPeriapsis ?? target.Radius + DefaultArrivalAltitude;
+
+        // 近点不能在地表以下，也不能比 SOI 还大。
+        periapsis = Math.Clamp(periapsis, target.Radius * 1.02, target.SphereOfInfluence * 0.9);
 
         // 扫描窗口：1.15 个飞船周期。飞船绕一圈 90 分钟，相对相位也在这一圈内转满，
         // 所以窗口一定落在这个区间里。
@@ -123,7 +175,7 @@ public static class TransferPlanner
         TransferPlan? best = null;
 
         for (int i = 0; i <= PhaseSamples; i++)
-            Consider(vesselOrbit, targetOrbit, target, mu, fromTime + i * step, ref best);
+            Consider(vesselOrbit, targetOrbit, target, mu, fromTime + i * step, periapsis, burn, ref best);
 
         if (best is null) return null;
 
@@ -131,7 +183,7 @@ public static class TransferPlanner
         double center = best.Value.DepartureTime;
         double fineStep = 2.0 * step / RefineSamples;
         for (int i = 0; i <= RefineSamples; i++)
-            Consider(vesselOrbit, targetOrbit, target, mu, center - step + i * fineStep, ref best);
+            Consider(vesselOrbit, targetOrbit, target, mu, center - step + i * fineStep, periapsis, burn, ref best);
 
         if (best is null) return null;
 
@@ -146,7 +198,23 @@ public static class TransferPlanner
             final.MissDistance,
             final.TransferOrbit,
             final.TargetSphereOfInfluence,
-            planeMismatch);
+            planeMismatch,
+            final.TargetPeriapsis,
+            final.AimOffset,
+            final.AimPoint);
+    }
+
+    /// <summary>
+    /// 要让掠过时的近点为 <paramref name="periapsisRadius"/>，撞击参数该取多大。
+    ///
+    /// 双曲线关系 b = r_p · sqrt(1 + 2μ/(r_p·v∞²))。b 大于这个值就飞过去，小于就撞上。
+    /// </summary>
+    public static double ImpactParameter(double periapsisRadius, double vInfinity, double mu)
+    {
+        if (vInfinity <= 1e-9 || periapsisRadius <= 0.0) return 0.0;
+
+        double ratio = 2.0 * mu / (periapsisRadius * vInfinity * vInfinity);
+        return periapsisRadius * Math.Sqrt(1.0 + ratio);
     }
 
     /// <summary>两条轨道的轨道面夹角（rad）。</summary>
@@ -168,9 +236,12 @@ public static class TransferPlanner
         CelestialBody target,
         double mu,
         double departure,
+        double targetPeriapsis,
+        BurnProfile? burn,
         ref TransferPlan? best)
     {
-        TransferPlan? candidate = Evaluate(vesselOrbit, targetOrbit, target, mu, departure);
+        TransferPlan? candidate =
+            Evaluate(vesselOrbit, targetOrbit, target, mu, departure, targetPeriapsis, burn);
         if (candidate is not { } plan) return;
         if (best is null || plan.MissDistance < best.Value.MissDistance) best = plan;
     }
@@ -180,7 +251,9 @@ public static class TransferPlanner
         Orbit targetOrbit,
         CelestialBody target,
         double mu,
-        double departure)
+        double departure,
+        double targetPeriapsis,
+        BurnProfile? burn)
     {
         if (!double.IsFinite(departure)) return null;
 
@@ -203,17 +276,29 @@ public static class TransferPlanner
         double arrivalGuess = departure;
         Orbit transfer = default;
         double arrival = departure;
-        double dv1 = 0.0;
+        double dvIdeal = 0.0;
+
+        // 瞄准点 = 目标位置 + 侧向偏置。侧向偏置让飞船"擦着过去"而不是撞上去，
+        // 偏多少由撞击参数决定，而撞击参数要靠到达时的相对速度算，
+        // 所以第一轮先打中心，拿到相对速度后再把偏置加进来。
+        Double3 lateral = default;
+        double aimOffset = 0.0;
+        bool haveAim = false;
 
         for (int iteration = 0; iteration < RadiusIterations; iteration++)
         {
-            double r2 = targetOrbit.StateAt(iteration == 0 ? departure : arrivalGuess).Position.Length;
+            OrbitState targetAt = targetOrbit.StateAt(iteration == 0 ? departure : arrivalGuess);
+
+            Double3 aim = targetAt.Position;
+            if (haveAim && aimOffset > 0.0) aim += lateral * aimOffset;
+
+            double r2 = aim.Length;
             if (r2 <= r1) return null;
 
             double aTransfer = (r1 + r2) * 0.5;
             double vTransferAtR1 = Math.Sqrt(mu * (2.0 / r1 - 1.0 / aTransfer));
-            dv1 = vTransferAtR1 - state.Velocity.Length;
-            if (dv1 <= 1e-6) return null;
+            dvIdeal = vTransferAtR1 - state.Velocity.Length;
+            if (dvIdeal <= 1e-6) return null;
 
             Double3 direction = state.Velocity.Normalized;
 
@@ -221,7 +306,7 @@ public static class TransferPlanner
             {
                 transfer = Orbit.FromStateVectors(
                     state.Position,
-                    state.Velocity + direction * dv1,
+                    state.Velocity + direction * dvIdeal,
                     mu,
                     departure);
             }
@@ -232,16 +317,46 @@ public static class TransferPlanner
 
             arrival = departure + TimeToApoapsis(transfer, departure);
             arrivalGuess = arrival;
+
+            // 用本轮到达状态估计"擦过多近"：相对速度决定撞击参数，
+            // 侧向方向取轨道面内与相对速度垂直的那一支。
+            OrbitState atArrivalGuess = transfer.StateAt(arrival);
+            Double3 relativeVelocity =
+                atArrivalGuess.Velocity - targetOrbit.StateAt(arrival).Velocity;
+
+            double vInfinity = relativeVelocity.Length;
+            if (vInfinity > 1e-6)
+            {
+                Double3 normal = Double3.Cross(atArrivalGuess.Position, atArrivalGuess.Velocity).Normalized;
+                Double3 perpendicular = Double3.Cross(normal, relativeVelocity);
+
+                if (perpendicular.LengthSquared > 1e-18)
+                {
+                    lateral = perpendicular.Normalized;
+                    aimOffset = ImpactParameter(targetPeriapsis, vInfinity, target.GravitationalParameter);
+                    haveAim = true;
+                }
+            }
         }
 
         OrbitState atArrival = transfer.StateAt(arrival);
-        OrbitState targetAtArrival = targetOrbit.StateAt(arrival);
+        OrbitState targetAtArrival2 = targetOrbit.StateAt(arrival);
 
-        double miss = atArrival.Position.DistanceTo(targetAtArrival.Position);
+        // 脱靶量对着**瞄准点**算，不是对着天体中心：对着中心算的话，
+        // 一个完美的转移反而会显示"脱靶 0 km"，而那意味着撞毁。
+        Double3 finalAim = targetAtArrival2.Position;
+        if (haveAim && aimOffset > 0.0) finalAim += lateral * aimOffset;
+
+        double miss = atArrival.Position.DistanceTo(finalAim);
 
         double vArrival = atArrival.Velocity.Length;
         double rArrival = atArrival.Position.Length;
         double dv2 = Math.Sqrt(mu / rArrival) - vArrival;
+
+        // 有限推力补偿：实际要烧的 Δv 比脉冲解多一点，多出来的部分正好被
+        // "点火期间速度方向在转"吃掉，于是**实到的轨道**与脉冲解重合。
+        double orbitalRate = Math.Sqrt(mu / (r1 * r1 * r1));
+        double dv1 = burn is { } profile ? profile.Compensate(dvIdeal, orbitalRate) : dvIdeal;
 
         return new TransferPlan(
             departure,
@@ -250,7 +365,11 @@ public static class TransferPlanner
             dv2,
             miss,
             transfer,
-            target.SphereOfInfluence);
+            target.SphereOfInfluence,
+            0.0,
+            targetPeriapsis,
+            aimOffset,
+            finalAim);
     }
 
     /// <summary>从 time 时刻起，到转移轨道远点的时间（沿运动方向）。</summary>

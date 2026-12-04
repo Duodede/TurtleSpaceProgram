@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Text;
 using TSP.Core.Numerics;
 using TSP.Core.Rendering;
+using TSP.Core.Vessels;
 
 namespace TSP.Core.Parts;
 
@@ -65,8 +66,36 @@ public sealed class VesselAssembly
     /// <summary>质量流量合计（kg/s）。</summary>
     public double MassFlow { get; private set; }
 
-    /// <summary>姿控力矩合计（N·m）。</summary>
+    /// <summary>姿控力矩合计（N·m）。反作用轮 + RCS，面板显示用。</summary>
     public double Torque { get; private set; }
+
+    /// <summary>反作用轮力矩（N·m，每轴）。</summary>
+    public double ReactionWheelTorque { get; private set; }
+
+    /// <summary>反作用轮可储存角动量（N·m·s）。</summary>
+    public double ReactionWheelMomentum { get; private set; }
+
+    /// <summary>RCS 力矩（N·m，每轴）。</summary>
+    public double RcsTorque { get; private set; }
+
+    /// <summary>RCS 满力矩时的推进剂流量（kg/s）。</summary>
+    public double RcsMassFlow { get; private set; }
+
+    /// <summary>发动机矢量最大摆角（rad）。</summary>
+    public double GimbalRange { get; private set; }
+
+    /// <summary>发动机矢量最大偏转角速度（rad/s）。</summary>
+    public double GimbalSlewRate { get; private set; }
+
+    /// <summary>发动机矢量二阶响应自然频率（rad/s）。</summary>
+    public double GimbalResponse { get; private set; }
+
+    /// <summary>
+    /// 发动机喷口到质心的轴向距离（m，恒为正）。
+    /// 矢量偏转产生的力矩 = 推力 × 摆角 × 这个力臂，所以它同时是
+    /// "发动机能提供多少姿控能力"的分子。
+    /// </summary>
+    public double GimbalArm { get; private set; }
 
     /// <summary>总长（m）。</summary>
     public double Length => _parts.Count == 0 ? 0.0 : _parts[^1].BaseOffset + _parts[^1].Definition.Length;
@@ -134,13 +163,40 @@ public sealed class VesselAssembly
         Thrust = stats.Thrust;
         MassFlow = stats.MassFlow;
         Torque = stats.Torque;
+        ReactionWheelTorque = stats.ReactionWheelTorque;
+        ReactionWheelMomentum = stats.ReactionWheelMomentum;
+        RcsTorque = stats.RcsTorque;
+        RcsMassFlow = stats.RcsMassFlow;
+        GimbalRange = stats.GimbalRange;
+        GimbalSlewRate = stats.GimbalSlewRate;
+        GimbalResponse = stats.GimbalResponse;
 
         double moment = 0.0;
         foreach (PartInstance instance in _parts)
             moment += instance.Definition.DryMass * instance.CenterOffset;
 
         CenterOfMassHeight = DryMass > 0.0 ? moment / DryMass : 0.0;
+
+        // 矢量力臂：取第一个带发动机的零件（单链堆叠里它总在最底下）
+        GimbalArm = 0.0;
+        foreach (PartInstance instance in _parts)
+        {
+            bool hasEngine = false;
+            foreach (PartModule module in instance.Definition.Modules)
+                if (module is EngineModule) hasEngine = true;
+
+            if (!hasEngine) continue;
+
+            GimbalArm = Math.Abs(instance.CenterOffset - CenterOfMassHeight);
+            break;
+        }
     }
+
+    /// <summary>
+    /// 当前装载下的转动惯量。加注量会影响质心，所以满油和空箱转起来完全两样。
+    /// </summary>
+    public InertiaTensor MomentOfInertia(double propellantMass) =>
+        InertiaTensor.FromAssembly(this, propellantMass);
 
     /// <summary>
     /// 生成整船的网格（相对船体原点 = 最底部，沿 +Y）。
