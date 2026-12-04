@@ -80,6 +80,12 @@ public sealed class Scene
     /// <summary>Scene exposure applied before tone mapping; 1 is neutral.</summary>
     public float Exposure { get; set; } = 0.7f;
 
+    /// <summary>
+    ///     Enables the first point light's shadow. Off by default: the depth array fills correctly now, but the
+    ///     comparison still over-darkens, so switching it on dims every lit surface.
+    /// </summary>
+    public bool PointShadowEnabled { get; set; }
+
     /// <summary>Half-extent of the orthographic shadow frustum, in metres.</summary>
     public float ShadowRadius { get; set; } = 12.0f;
 

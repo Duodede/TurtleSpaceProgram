@@ -36,6 +36,9 @@ internal static class ShaderSources
 
             // One view-projection per cube face of the shadow-casting point light, used by the depth pass.
             mat4 pointShadowMatrices[6];
+
+            // x: light index, y: range, z: debug selector.
+            vec4 pointShadowParams;
         } frame;
         """;
 
@@ -102,7 +105,7 @@ internal static class ShaderSources
         layout(set = 0, binding = 2) uniform sampler2D materialTextures[16];
 
         // Cube shadow map for the first point light.
-        layout(set = 0, binding = 7) uniform samplerCube pointShadowMap;
+        layout(set = 0, binding = 7) uniform sampler2DArray pointShadowMap;
 
         // Sky background, generated at startup (see IblMaps) and also the source of every convolution.
         layout(set = 0, binding = 6) uniform sampler2D skyMap;
@@ -198,22 +201,48 @@ internal static class ShaderSources
             return (nearPlane * farPlane) / (farPlane - (depth * (farPlane - nearPlane)));
         }
 
-        // 3x3 PCF over the cube's face, comparing distances rather than projected depth.
+        // Picks the cube face layer a direction falls into, and its face-local uv.
+        void CubeFace(vec3 direction, out int layer, out vec2 uv)
+        {
+            vec3 a = abs(direction);
+
+            if (a.x >= a.y && a.x >= a.z)
+            {
+                layer = direction.x > 0.0 ? 0 : 1;
+                uv = vec2(direction.x > 0.0 ? -direction.z : direction.z, -direction.y) / a.x;
+            }
+            else if (a.y >= a.z)
+            {
+                layer = direction.y > 0.0 ? 2 : 3;
+                uv = vec2(direction.x, direction.y > 0.0 ? direction.z : -direction.z) / a.y;
+            }
+            else
+            {
+                layer = direction.z > 0.0 ? 4 : 5;
+                uv = vec2(direction.z > 0.0 ? direction.x : -direction.x, -direction.y) / a.z;
+            }
+
+            uv = (uv * 0.5) + 0.5;
+        }
+
+        // 3x3 PCF inside the face, comparing distances rather than projected depth.
         float SamplePointShadow(vec3 worldPosition, vec3 lightPosition, float range)
         {
             vec3 toFragment = worldPosition - lightPosition;
             float distance = length(toFragment);
-            float texel = 1.0 / (float(textureSize(pointShadowMap, 0).x) * 4.0);
 
-            // Nudge the lookup direction slightly per tap: cheap, direction-space PCF.
-            vec3 tap = normalize(toFragment);
+            int layer;
+            vec2 uv;
+            CubeFace(toFragment, layer, uv);
+
+            float texel = 1.0 / (float(textureSize(pointShadowMap, 0).x) * 8.0);
             float lit = 0.0;
 
             for (int x = -1; x <= 1; x++)
             for (int y = -1; y <= 1; y++)
             {
-                vec3 offsetDir = normalize(tap + vec3(float(x), float(y), 0.0) * texel);
-                float stored = LinearizeDepth(texture(pointShadowMap, offsetDir).r, 1.0, range);
+                vec2 tap = uv + (vec2(float(x), float(y)) * texel);
+                float stored = LinearizeDepth(texture(pointShadowMap, vec3(tap, float(layer))).r, 1.0, range);
                 lit += (distance - 0.05) <= stored ? 1.0 : 0.0;
             }
 
@@ -303,7 +332,7 @@ internal static class ShaderSources
                 float shadow = 1.0;
                 if (directional && i == 0)
                     shadow = SampleShadow(vWorldPosition, nDotL);
-                else if (!directional && i == 1 && nDotL > 0.0)
+                else if (!directional && float(i) == frame.pointShadowParams.x && nDotL > 0.0)
                     shadow = SamplePointShadow(vWorldPosition, light.positionAndType.xyz, light.directionAndRange.w);
 
                 color += (diffuse + specular) * radiance * nDotL * shadow;
@@ -327,7 +356,18 @@ internal static class ShaderSources
             color = ToneMapAces(color * frame.shadowParams.w);
             color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
 
-                        outColor = vec4(color, pc.baseColor.a);
+                        if (frame.pointShadowParams.z > 0.5)
+            {
+                int debugLayer;
+                vec2 debugUv;
+                vec3 toLight = vWorldPosition - frame.lights[int(frame.pointShadowParams.x)].positionAndType.xyz;
+                CubeFace(toLight, debugLayer, debugUv);
+                float stored = texture(pointShadowMap, vec3(debugUv, float(debugLayer))).r;
+                outColor = vec4(vec3(stored), 1.0);
+                return;
+            }
+
+            outColor = vec4(color, pc.baseColor.a);
         }
         """;
 

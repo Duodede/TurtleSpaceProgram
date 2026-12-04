@@ -37,8 +37,10 @@
   1. **立方图是空的**——用调试视图把 cube map 当全景画出来，整屏白（采样恒为 1.0），说明六个面的绘制一个深度都没写进去；问题在 pass 产出，不在比较公式
   2. 已排除（都做过实验）：pass 确实在跑（把 clear 深度改成 0.3，全景就显示 0.3）；draw 本身有效（把立方 pass 改用太阳的矩阵，全景立刻出现物体深度）；UBO 布局正确（着色器里 `frame.pointShadowMatrices[0][3][3]` 读回 1.9，与 CPU 端一致）
   3. **根因方向已确定：往 cube image view 里写深度在这台机器上静默不生效。** 证据：把同一份面矩阵拿去驱动主 pass 的顶点着色（`gl_Position = pointShadowMatrices[0] * world`），画面立刻变成从光源看出去的视角，说明矩阵、UBO、push constant 全是对的；换成普通 2D 深度目标就写得出深度，用 cube view 就一个片元都不写
-  4. 修法：把点光阴影目标从 cube image 改成 **6 层 2D array**（取样时按主方向自己选 layer + 面内 uv），绕开 cube view 这条渲染路径；这次已改到能编译，但取样端的 `sampler2DArray` 描述符还没验证通过，留给下一轮
-  5. 已确认**不是**的：着色器分支、光源索引、背面剔除、push constant 索引、UBO 布局（都在上面逐条实验过）
+  4. 修法已落地：目标从 cube image 改成 **6 层 2D array**（渲染仍用分层 2D 视图，取样用 `sampler2DArray` + 自己算 face/layer/uv）。实测深度**写得进去了**——调试视图（`pointShadowParams.z = 1` 时把采样到的深度当颜色输出）能看到物体的深度轮廓
+  5. 还没解决的：打开 `Scene.PointShadowEnabled` 后整片地面被压暗（和"无阴影"版本逐像素对比，317k 像素有差异，不是一小块阴影），说明距离比较/bias 还不成立；因此默认关闭，等调好再开
+  6. 已确认**不是**的：着色器分支、光源索引、背面剔除、push constant 索引、UBO 布局（都逐条实验过）
+  7. 下一轮：先用调试视图确认"某个已知点"的 stored 与 distance 关系，再定 bias；bias 调好之前不要打开开关
   6. 调 bias 之前先修这一条；另外只有第一盏点光投影，PCF 是方向空间近似，默认场景 IBL 太亮，需要暗场景才看得清
 - 尚无骨骼动画、玩法、UI
 

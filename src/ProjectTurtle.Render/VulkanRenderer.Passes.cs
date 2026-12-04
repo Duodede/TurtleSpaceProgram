@@ -762,6 +762,9 @@ public sealed partial class VulkanRenderer
 
         // Six cube-face view-projections for the point-light shadow pass.
         public fixed float PointShadowMatrices[96];
+
+        // x: shadow-casting point light index (-1 when none), y: its range, z: debug selector.
+        public float4 PointShadowParams;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>

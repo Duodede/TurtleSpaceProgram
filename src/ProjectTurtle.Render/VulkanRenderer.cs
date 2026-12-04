@@ -211,7 +211,6 @@ public sealed partial class VulkanRenderer : IDisposable
             new ImageEx.CreateInfo
             {
                 Name = "point-shadow",
-                ImageFlags = VkImageCreateFlags.CubeCompatibleBit,
                 ImageType = VkImageType._2D,
                 ImageFormat = VkFormat.D32SFloat,
                 ImageExtent = new VkExtent3D(PointShadowSize, PointShadowSize, 1),
@@ -242,8 +241,10 @@ public sealed partial class VulkanRenderer : IDisposable
             );
         }
 
+        // Sampled as a 2D array: writing depth into cube views produced nothing on this machine, while a
+        // plain 2D target accepts the same draws.
         _pointShadowCubeView = _pointShadowImage.CreateImageView(
-            VkImageViewType.Cube,
+            VkImageViewType._2DArray,
             _pointShadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
             null
         );
@@ -1026,14 +1027,24 @@ public sealed partial class VulkanRenderer : IDisposable
 
         // First point light owns the cube shadow map; the pass below renders it before the main pass.
         var pointLightIndex = -1;
-        for (var i = 0; i < scene.Lights.Length && i < Scene.MaxLights; i++)
+        if (scene.PointShadowEnabled)
         {
-            if (scene.Lights[i].Type == LightType.Point)
+            for (var i = 0; i < scene.Lights.Length && i < Scene.MaxLights; i++)
             {
-                pointLightIndex = i;
-                break;
+                if (scene.Lights[i].Type == LightType.Point)
+                {
+                    pointLightIndex = i;
+                    break;
+                }
             }
         }
+
+        uniforms.PointShadowParams = new float4(
+            pointLightIndex,
+            pointLightIndex >= 0 ? scene.Lights[pointLightIndex].Range : 0,
+            0, // set to 1 to draw the sampled shadow depth
+            0
+        );
 
         if (pointLightIndex >= 0)
         {
