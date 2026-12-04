@@ -20,6 +20,8 @@
     <PackageReference Include="Ahwoo.Brutal.Vulkan.Abstractions" Version="2026.10.3" />
     <PackageReference Include="Ahwoo.Brutal.Vulkan.Vma" Version="2026.10.3" />
     <PackageReference Include="Ahwoo.Brutal.ShaderC" Version="2026.10.3" />
+    <PackageReference Include="Ahwoo.Brutal.ImGui" Version="2026.10.3" />
+    <PackageReference Include="Ahwoo.Brutal.ImGui.Backends" Version="2026.10.3" />
   </ItemGroup>
 
   <ItemGroup>

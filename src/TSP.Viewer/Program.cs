@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using Brutal;
 using Brutal.GlfwApi;
+using Brutal.ImGuiApi;
+using Brutal.ImGuiApi.Backends;
 using Brutal.Numerics;
 using Brutal.ShaderCApi;
 using Brutal.Strings;
@@ -13,22 +15,22 @@ using TSP.Core.Orbital;
 using TSP.Core.World;
 
 // ─────────────────────────────────────────────────────────────
-// TSP Viewer · 星系线框视图
+// TSP Viewer · 星系视图 + 工程面板
 //
-// 把 TSP.Core 的层级轨道系统画出来：恒星、行星、卫星各画球体线框，
-// 每条轨道按父天体位置偏移后绘制。相机可绕任意天体旋转，支持时间推进。
-//
-// 快捷键：
-//   1 / 2 / 3    聚焦 Aster / Chelonia / Testudo
-//   Space        暂停 / 继续
-//   - / =        时间倍率减半 / 加倍
-//   左键拖动      旋转
-//   滚轮          缩放
-//   ESC           退出
+// 把 TSP.Core 的层级轨道系统画出来，并用 ImGui 显示数值。
+// 键位对齐 KSP：
+//   ,  .     时间加速降档 / 升档
+//   /        暂停
+//   Tab      循环切换焦点天体
+//   1 2 3    直接选中 Aster / Chelonia / Testudo
+//   左键拖动  旋转
+//   滚轮      缩放
+//   ESC       退出
 // ─────────────────────────────────────────────────────────────
 
 const int MaxVertices = 1 << 16;
 const double TwoPi = Math.PI * 2.0;
+const double SecondsPerDay = 86_400.0;
 
 if (!Glfw.Init())
 {
@@ -54,29 +56,28 @@ static unsafe void Run()
     Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
 
     using var window = Glfw.CreateWindow(
-        new GlfwWindow.CreateInfo { Title = "TSP Viewer — Aster System", Size = new int2(1100, 720) }
+        new GlfwWindow.CreateInfo { Title = "TSP Viewer — Aster System", Size = new int2(1200, 760) }
     );
 
-    // 窗口创建后主动抢焦点：否则键盘事件会全部落到别的窗口上，
-    // 表现为"按什么都没反应"，而鼠标点击一次之后又诡异地恢复正常。
     Glfw.PInvoke.FocusWindow(window);
 
     // ── 星系与视角状态 ────────────────────────────────────────
     StarSystem system = AsterSystem.Create();
     CelestialBody focus = system.Require("chelonia");
 
-    // 轨道面现在位于 XZ 平面（法线 +Y），所以这里用常规的斜俯视即可：
-    // pitch 是相机在水平面之上的仰角，0.45 rad ≈ 26°，既能看到轨道的透视，又不至于压成一条线。
     double yaw = 0.6;
     double pitch = 0.45;
     double distance = SuggestedViewDistance(focus, system);
 
     double simTime = 0.0;
-    double timeScale = 6.0 * 3600.0;   // 现实 1 秒 = 模拟 6 小时
+
+    // 时间加速档位，键位对齐 KSP：, 降档 / . 升档 / / 暂停。
+    double[] warpRates = [1.0, 10.0, 100.0, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7];
+    int warpIndex = 5;
+    double timeScale = warpRates[warpIndex];
+
     bool paused = false;
     double lastTime = Glfw.Time;
-    double nextTitleUpdate = 0.0;
-    string lastKey = "-";
 
     bool dragging = false;
     double lastX = 0.0, lastY = 0.0;
@@ -87,34 +88,53 @@ static unsafe void Run()
         distance = SuggestedViewDistance(body, system);
     }
 
+    void CycleFocus()
+    {
+        int index = 0;
+        for (int i = 0; i < system.All.Count; i++)
+            if (ReferenceEquals(system.All[i], focus)) { index = i; break; }
+
+        FocusOn(system.All[(index + 1) % system.All.Count]);
+    }
+
     window.OnKey += (handle, key, _, action, _) =>
     {
         if (action != GlfwKeyAction.Press) return;
-
-        lastKey = key.ToString();
 
         switch (key)
         {
             case GlfwKey.Escape:
                 handle.ShouldClose = true;
                 break;
-            case GlfwKey.Space:
+
+            case GlfwKey.Comma:
+                warpIndex = Math.Max(0, warpIndex - 1);
+                timeScale = warpRates[warpIndex];
+                break;
+
+            case GlfwKey.Period:
+                warpIndex = Math.Min(warpRates.Length - 1, warpIndex + 1);
+                timeScale = warpRates[warpIndex];
+                break;
+
+            case GlfwKey.Slash:
                 paused = !paused;
                 break;
+
+            case GlfwKey.Tab:
+                CycleFocus();
+                break;
+
             case GlfwKey.Number1:
                 FocusOn(system.Root);
                 break;
+
             case GlfwKey.Number2:
                 FocusOn(system.Require("chelonia"));
                 break;
+
             case GlfwKey.Number3:
                 FocusOn(system.Require("testudo"));
-                break;
-            case GlfwKey.Minus:
-                timeScale = Math.Max(1.0, timeScale * 0.5);
-                break;
-            case GlfwKey.Equal:
-                timeScale = Math.Min(3.0e8, timeScale * 2.0);
                 break;
         }
     };
@@ -127,7 +147,8 @@ static unsafe void Run()
 
     window.OnCursorPos += (_, pos) =>
     {
-        if (dragging)
+        // ImGui 捕获鼠标时（拖面板、拉滚动条）不要同时转相机
+        if (dragging && !ImGui.GetIO().WantCaptureMouse)
         {
             yaw -= (pos.X - lastX) * 0.006;
             pitch = Math.Clamp(pitch + (pos.Y - lastY) * 0.006, -1.45, 1.45);
@@ -138,10 +159,11 @@ static unsafe void Run()
 
     window.OnScroll += (_, offset) =>
     {
+        if (ImGui.GetIO().WantCaptureMouse) return;
         distance = Math.Clamp(distance * Math.Pow(1.15, -offset.Y), 1.0e5, 3.0e12);
     };
 
-    // ── 预计算：轨道折线与球体线框 ────────────────────────────
+    // ── 预计算 ──────────────────────────────────────────────
     var orbitLines = new List<(CelestialBody Body, OrbitPolyline Line, float3 Color)>();
     var palette = new[]
     {
@@ -160,9 +182,6 @@ static unsafe void Run()
     }
 
     var sphereSegments = BuildSphereWireframe(meridians: 10, parallels: 6, segments: 18);
-
-    // 星空：单位球上的随机方向。渲染时放在相机前方极远处，
-    // 于是它只随相机旋转、不随相机平移，得到"无穷远"的观感。
     var stars = BuildStarField(count: 1400, seed: 20261204);
 
     // ── Vulkan 初始化 ────────────────────────────────────────
@@ -208,7 +227,6 @@ static unsafe void Run()
     VulkanHelpers.AddMandatoryIfSupportedDeviceExtensions(deviceExtensions, physicalDevice);
 
     var priority = 1.0f;
-    var vulkan13Features = new VkPhysicalDeviceVulkan13Features { DynamicRendering = true };
 
     using var device = physicalDevice.CreateDevice(
         new DeviceEx.CreateInfo
@@ -223,7 +241,6 @@ static unsafe void Run()
                     QueuePriorities = &priority,
                 },
             ],
-            Next = &vulkan13Features,
         }
     );
 
@@ -254,6 +271,7 @@ static unsafe void Run()
 
     void* mappedVertices = vertexAllocationInfo.PMappedData;
 
+    // ── 交换链 ──────────────────────────────────────────────
     var capabilities = physicalDevice.GetSurfaceCapabilitiesKHR(surface);
     var extent = capabilities.CurrentExtent;
     if (extent.Width == -1 && extent.Height == -1)
@@ -322,6 +340,75 @@ static unsafe void Run()
             null
         );
 
+    // ── Render pass 与 framebuffer ──────────────────────────
+    // 不用 dynamic rendering 的原因：BRUTAL 的 ImGui Vulkan 后端只接受传统 render pass。
+    var attachment = new VkAttachmentDescription
+    {
+        Format = format,
+        Samples = VkSampleCountFlags._1Bit,
+        LoadOp = VkAttachmentLoadOp.Clear,
+        StoreOp = VkAttachmentStoreOp.Store,
+        StencilLoadOp = VkAttachmentLoadOp.DontCare,
+        StencilStoreOp = VkAttachmentStoreOp.DontCare,
+        InitialLayout = VkImageLayout.Undefined,
+        FinalLayout = VkImageLayout.PresentSrcKHR,
+    };
+
+    var colorReference = new VkAttachmentReference
+    {
+        Attachment = 0,
+        Layout = VkImageLayout.ColorAttachmentOptimal,
+    };
+
+    var subpass = new VkSubpassDescription
+    {
+        PipelineBindPoint = VkPipelineBindPoint.Graphics,
+        ColorAttachmentCount = 1,
+        ColorAttachments = &colorReference,
+    };
+
+    var dependency = new VkSubpassDependency
+    {
+        SrcSubpass = VK.SUBPASS_EXTERNAL,
+        DstSubpass = 0,
+        SrcStageMask = VkPipelineStageFlags.ColorAttachmentOutputBit,
+        DstStageMask = VkPipelineStageFlags.ColorAttachmentOutputBit,
+        SrcAccessMask = VkAccessFlags.None,
+        DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+    };
+
+    var renderPass = device.CreateRenderPass(
+        new VkRenderPassCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &attachment,
+            SubpassCount = 1,
+            Subpasses = &subpass,
+            DependencyCount = 1,
+            Dependencies = &dependency,
+        },
+        null
+    );
+
+    var framebuffers = new VkFramebuffer[imageViews.Length];
+    for (var i = 0; i < imageViews.Length; i++)
+    {
+        var view = imageViews[i];
+        framebuffers[i] = device.CreateFramebuffer(
+            new VkFramebufferCreateInfo
+            {
+                RenderPass = renderPass,
+                AttachmentCount = 1,
+                Attachments = &view,
+                Width = extent.Width,
+                Height = extent.Height,
+                Layers = 1,
+            },
+            null
+        );
+    }
+
+    // ── 着色器与管线 ────────────────────────────────────────
     using var compiler = ShaderC.CreateCompiler();
     using var options = ShaderC.CreateCompilerOptions();
 
@@ -382,14 +469,12 @@ static unsafe void Run()
         ScissorCount = 1,
         Scissors = &scissor,
     };
-    var rendering = new VkPipelineRenderingCreateInfo { ColorAttachmentCount = 1, ColorAttachmentFormats = &format };
 
     var pipelineLayout = device.CreatePipelineLayout([], [], null);
     var pipeline = device.CreateGraphicsPipeline(
         VkPipelineCache.NullHandle,
         new VkGraphicsPipelineCreateInfo
         {
-            Next = &rendering,
             StageCount = shaderStages.Count,
             Stages = shaderStages,
             VertexInputState = vertexInput,
@@ -399,10 +484,13 @@ static unsafe void Run()
             MultisampleState = Presets.Multisample.None,
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = pipelineLayout,
+            RenderPass = renderPass,
+            Subpass = 0,
         },
         null
     );
 
+    // ── 命令与同步 ──────────────────────────────────────────
     var commandPool = device.CreateCommandPool(
         new VkCommandPoolCreateInfo
         {
@@ -419,33 +507,25 @@ static unsafe void Run()
     var renderFinished = images.Select(_ => device.CreateSemaphore(new VkSemaphoreCreateInfo(), null)).ToArray();
     var frameFence = device.CreateFence(VkFenceCreateFlags.SignaledBit, null);
 
-    void TransitionImage(
-        VkImage image,
-        VkImageLayout from,
-        VkImageLayout to,
-        VkPipelineStageFlags srcStage,
-        VkPipelineStageFlags dstStage,
-        VkAccessFlags srcAccess,
-        VkAccessFlags dstAccess
-    )
-    {
-        commandBuffer.PipelineBarrier(
-            srcStage, dstStage, VkDependencyFlags.None, [], [],
-            [
-                new VkImageMemoryBarrier
-                {
-                    SrcAccessMask = srcAccess,
-                    DstAccessMask = dstAccess,
-                    OldLayout = from,
-                    NewLayout = to,
-                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = image,
-                    SubresourceRange = colorRange,
-                },
-            ]
-        );
-    }
+    // ── ImGui ──────────────────────────────────────────────
+    var imguiContext = ImGui.CreateContext();
+    ImGui.GetIO().IniFilename = null;
+
+    using var glfwBackend = new GlfwBackend(window, GlfwBackend.ClientApi.Vulkan);
+    using var vulkanBackend = new VulkanBackend(
+        new VulkanBackend.CreateInfo
+        {
+            Device = device,
+            GraphicsQueue = queue,
+            RenderPass = renderPass,
+            SubPass = 0,
+            MinImageCount = imageCount,
+            ImageCount = imageViews.Length,
+            SampleCount = VkSampleCountFlags._1Bit,
+            DescriptorPoolSize = 64,
+            MinAllocationSize = new ByteSize64(1024 * 1024),
+        }
+    );
 
     // ── 主循环 ──────────────────────────────────────────────
     var scratch = new Vertex[MaxVertices];
@@ -461,17 +541,7 @@ static unsafe void Run()
         lastTime = now;
         if (!paused) simTime += Math.Min(frameSeconds, 0.1) * timeScale;
 
-        // 标题栏兼作调试读数：能直接看到时间、焦点、倍率，以及最近一次按键是否被收到。
-        // 键盘没有反馈时，这一行是判断"事件到底有没有进来"最快的手段。
-        if (now >= nextTitleUpdate)
-        {
-            nextTitleUpdate = now + 0.2;
-            window.Title =
-                $"TSP | t={simTime / 86400.0:F1}d | focus={focus.Id} | x{timeScale / 3600.0:F1}h"
-                + (paused ? " | PAUSED" : string.Empty)
-                + $" | key={lastKey}";
-        }
-
+        // ── 顶点 ──
         Double3 focusPosition = focus.AbsolutePositionAt(simTime);
         var camera = Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
         int count = 0;
@@ -491,10 +561,6 @@ static unsafe void Run()
             scratch[count++] = new Vertex(new float2(x, y), color);
         }
 
-        /// <summary>
-        /// 屏幕空间的圆形标记 + 十字。用于"球体投影后小于 5 像素"的天体，
-        /// 直接画十字会看不出是个球，加一圈轮廓就和地图模式里的行星图标接近了。
-        /// </summary>
         void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross)
         {
             float rx = 2.0f * radiusPixels / extent.Width;
@@ -519,13 +585,10 @@ static unsafe void Run()
             EmitNdc(center.X, center.Y + cy, color);
         }
 
-        // 星空
         double skyDistance = distance * 200.0;
         foreach (var (starA, starB) in stars)
             EmitSegment(camera.Eye + starA * skyDistance, camera.Eye + starB * skyDistance, new float3(0.42f, 0.45f, 0.55f));
 
-        // 天体：屏幕半径足够大就画球体线框，否则退化为固定尺寸十字。
-        // 没有这一步，焦点切到行星时球只有一两个像素，"看不见球"和"看不见卫星轨道"只能二选一。
         foreach (CelestialBody body in system.All)
         {
             Double3 center = body.AbsolutePositionAt(simTime);
@@ -553,7 +616,6 @@ static unsafe void Run()
             }
         }
 
-        // 轨道：相对父天体的点列 + 父天体绝对位置
         foreach (var (body, line, color) in orbitLines)
         {
             Double3 offset = body.Parent!.AbsolutePositionAt(simTime);
@@ -571,42 +633,36 @@ static unsafe void Run()
             }
         }
 
+        // ── ImGui 帧 ──
+        glfwBackend.NewFrame();
+        ImGui.NewFrame();
+        ImString.SharedStorage.Reset();
+
+        DrawPanel(system, ref focus, simTime, timeScale, paused, warpIndex, warpRates);
+
+        ImGui.Render();
+        var drawData = ImGui.GetDrawData();
+
+        // ── 提交 GPU ──
         device.WaitForFence(frameFence, -1);
         device.ResetFences([frameFence]);
 
         device.AcquireNextImageKHR(swapchain, -1, imageAvailable, VkFence.NullHandle, out var imageIndex);
-        var image = images[imageIndex];
 
         commandBuffer.Reset();
         commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
 
-        TransitionImage(
-            image,
-            VkImageLayout.Undefined,
-            VkImageLayout.ColorAttachmentOptimal,
-            VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkAccessFlags.None,
-            VkAccessFlags.ColorAttachmentWriteBit
-        );
-
-        var colorAttachment = new VkRenderingAttachmentInfo
-        {
-            ImageView = imageViews[imageIndex],
-            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
-            LoadOp = VkAttachmentLoadOp.Clear,
-            StoreOp = VkAttachmentStoreOp.Store,
-            ClearValue = new VkClearColorValue { Float32 = new float4(0.015f, 0.02f, 0.045f, 1.0f) },
-        };
-
-        commandBuffer.BeginRendering(
-            new VkRenderingInfo
+        var clearValue = new VkClearValue { Color = new VkClearColorValue { Float32 = new float4(0.015f, 0.02f, 0.045f, 1.0f) } };
+        commandBuffer.BeginRenderPass(
+            new VkRenderPassBeginInfo
             {
+                RenderPass = renderPass,
+                Framebuffer = framebuffers[imageIndex],
                 RenderArea = new VkRect2D(extent),
-                LayerCount = 1,
-                ColorAttachmentCount = 1,
-                ColorAttachments = &colorAttachment,
-            }
+                ClearValueCount = 1,
+                ClearValues = &clearValue,
+            },
+            VkSubpassContents.Inline
         );
 
         if (count > 0)
@@ -616,18 +672,9 @@ static unsafe void Run()
             commandBuffer.Draw(count, 1, 0, 0);
         }
 
-        commandBuffer.EndRendering();
+        vulkanBackend.RenderDrawData(drawData, commandBuffer);
 
-        TransitionImage(
-            image,
-            VkImageLayout.ColorAttachmentOptimal,
-            VkImageLayout.PresentSrcKHR,
-            VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkPipelineStageFlags.BottomOfPipeBit,
-            VkAccessFlags.ColorAttachmentWriteBit,
-            VkAccessFlags.None
-        );
-
+        commandBuffer.EndRenderPass();
         commandBuffer.End();
 
         var signalSemaphore = renderFinished[imageIndex];
@@ -662,11 +709,81 @@ static unsafe void Run()
     device.DestroyCommandPool(commandPool, null);
     device.DestroyPipeline(pipeline, null);
     device.DestroyPipelineLayout(pipelineLayout, null);
+    foreach (var framebuffer in framebuffers)
+        device.DestroyFramebuffer(framebuffer, null);
+    device.DestroyRenderPass(renderPass, null);
     foreach (var imageView in imageViews)
         device.DestroyImageView(imageView, null);
     device.DestroySwapchainKHR(swapchain, null);
     instance.DestroySurfaceKHR(surface, null);
 }
+
+/// <summary>
+/// 左上角面板：时间控制 + 天体列表 + 焦点天体的轨道要素。
+/// 文字用英文——ImGui 默认字体只有 ASCII 字形，中文会渲染成方块。
+/// </summary>
+static void DrawPanel(
+    StarSystem system,
+    ref CelestialBody focus,
+    double simTime,
+    double timeScale,
+    bool paused,
+    int warpIndex,
+    double[] warpRates)
+{
+    ImGui.SetNextWindowPos(new float2(12, 12), ImGuiCond.FirstUseEver);
+    ImGui.SetNextWindowSize(new float2(340, 430), ImGuiCond.FirstUseEver);
+
+    if (ImGui.Begin("TSP"u8))
+    {
+        ImGui.Text($"T+ {simTime / SecondsPerDay,10:F3} d");
+        ImGui.Text($"warp  {FormatWarp(timeScale)}x  [{warpIndex + 1}/{warpRates.Length}]{(paused ? "  PAUSED" : "")}");
+
+        ImGui.Separator();
+
+        ImGui.Text("Bodies"u8);
+        foreach (CelestialBody body in system.All)
+        {
+            bool selected = ReferenceEquals(body, focus);
+            if (ImGui.Selectable($"{body.DisplayName}##{body.Id}", selected))
+                focus = body;
+        }
+
+        ImGui.Separator();
+
+        ImGui.Text($"Radius    {focus.Radius / 1000.0,12:N0} km");
+        ImGui.Text($"mu        {focus.GravitationalParameter,12:G5}");
+
+        if (!focus.IsRoot)
+            ImGui.Text($"SOI       {focus.SphereOfInfluence / 1000.0,12:N0} km");
+
+        if (focus.OrbitAroundParent is { } orbit)
+        {
+            OrbitalElements elements = orbit.Elements;
+            ImGui.Separator();
+            ImGui.Text($"a         {elements.SemiMajorAxis / 1000.0,12:N0} km");
+            ImGui.Text($"e         {elements.Eccentricity,12:F5}");
+            ImGui.Text($"i         {elements.Inclination * 180.0 / Math.PI,12:F2} deg");
+            ImGui.Text($"period    {orbit.Period / SecondsPerDay,12:F3} d");
+            ImGui.Text($"periapsis {elements.PeriapsisRadius / 1000.0,12:N0} km");
+            ImGui.Text($"apoapsis  {elements.ApoapsisRadius / 1000.0,12:N0} km");
+        }
+
+        ImGui.Separator();
+        ImGui.Text(", .  warp    /  pause"u8);
+        ImGui.Text("Tab  cycle   drag  orbit"u8);
+    }
+
+    ImGui.End();
+}
+
+/// <summary>把时间倍率格式化成 1x / 100x / 1M 这样的短标签。</summary>
+static string FormatWarp(double rate) => rate switch
+{
+    >= 1.0e6 => $"{rate / 1.0e6:0.#}M",
+    >= 1.0e3 => $"{rate / 1.0e3:0.#}k",
+    _ => $"{rate:0}",
+};
 
 /// <summary>
 /// 该天体的建议观察距离：能同时看见它的球体和它的子天体轨道。
@@ -676,12 +793,12 @@ static double SuggestedViewDistance(CelestialBody body, StarSystem system)
 {
     double distance = body.Radius * 8.0;
 
-        foreach (CelestialBody child in system.All)
-        {
-            if (!ReferenceEquals(child.Parent, body)) continue;
-            if (child.OrbitAroundParent is { } orbit)
-                distance = Math.Max(distance, orbit.Elements.ApoapsisRadius * 2.2);
-        }
+    foreach (CelestialBody child in system.All)
+    {
+        if (!ReferenceEquals(child.Parent, body)) continue;
+        if (child.OrbitAroundParent is { } orbit)
+            distance = Math.Max(distance, orbit.Elements.ApoapsisRadius * 2.2);
+    }
 
     return distance;
 }
@@ -691,7 +808,6 @@ static (Double3 A, Double3 B)[] BuildSphereWireframe(int meridians, int parallel
 {
     var list = new List<(Double3, Double3)>();
 
-    // 经线：从南极到北极
     for (int m = 0; m < meridians; m++)
     {
         double lon = TwoPi * m / meridians;
@@ -703,7 +819,6 @@ static (Double3 A, Double3 B)[] BuildSphereWireframe(int meridians, int parallel
         }
     }
 
-    // 纬线：避开两极，那里所有经线重合
     for (int p = 1; p < parallels; p++)
     {
         double lat = -Math.PI / 2 + Math.PI * p / parallels;
@@ -736,7 +851,6 @@ static (Double3 A, Double3 B)[] BuildStarField(int count, int seed)
 
     for (int i = 0; i < count; i++)
     {
-        // 球面均匀采样：z 均匀 + 方位角均匀，避免两极堆积
         double z = random.NextDouble() * 2.0 - 1.0;
         double phi = random.NextDouble() * TwoPi;
         double ring = Math.Sqrt(Math.Max(0.0, 1.0 - z * z));
