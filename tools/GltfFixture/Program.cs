@@ -10,6 +10,7 @@ Directory.CreateDirectory(modelDir);
 var positions = new List<float>();
 var normals = new List<float>();
 var uvs = new List<float>();
+var tangents = new List<float>();
 var indices = new List<ushort>();
 
 (float3 Normal, float3 U, float3 V)[] faces =
@@ -37,6 +38,12 @@ foreach (var (normal, u, v) in faces)
         normals.Add(normal.Z);
         uvs.Add((s + 1) * 0.5f);
         uvs.Add((t + 1) * 0.5f);
+
+        // Tangent points along increasing u; w is the bitangent sign.
+        tangents.Add(u.X);
+        tangents.Add(u.Y);
+        tangents.Add(u.Z);
+        tangents.Add(1.0f);
     }
 
     indices.Add(baseIndex);
@@ -50,6 +57,7 @@ foreach (var (normal, u, v) in faces)
 var positionBytes = FloatsToBytes(positions);
 var normalBytes = FloatsToBytes(normals);
 var uvBytes = FloatsToBytes(uvs);
+var tangentBytes = FloatsToBytes(tangents);
 var indexBytes = UshortsToBytes(indices);
 
 var bin = new MemoryStream();
@@ -67,6 +75,7 @@ void Append(byte[] data, int target)
 Append(positionBytes, 34962);
 Append(normalBytes, 34962);
 Append(uvBytes, 34962);
+Append(tangentBytes, 34962);
 Append(indexBytes, 34963);
 
 var binPath = Path.Combine(modelDir, "test_cube.bin");
@@ -101,8 +110,8 @@ var gltf = new
             {
                 new
                 {
-                    attributes = new { POSITION = 0, NORMAL = 1, TEXCOORD_0 = 2 },
-                    indices = 3,
+                    attributes = new { POSITION = 0, NORMAL = 1, TEXCOORD_0 = 2, TANGENT = 3 },
+                    indices = 4,
                     material = 0,
                 },
             },
@@ -120,13 +129,22 @@ var gltf = new
                 metallicFactor = 0.15f,
                 roughnessFactor = 0.55f,
             },
+            normalTexture = new { index = 1, scale = 1.0f },
             emissiveFactor = new[] { 0.0f, 0.0f, 0.0f },
         },
     },
-    textures = new[] { new { sampler = 0, source = 0 } },
-    // ClampToEdge on purpose: the smoke check asserts this survives import.
-    samplers = new[] { new { magFilter = 9729, minFilter = 9987, wrapS = 33071, wrapT = 33071 } },
-    images = new[] { new { uri = "../textures/checker.png", mimeType = "image/png" } },
+    textures = new[] { new { sampler = 0, source = 0 }, new { sampler = 1, source = 1 } },
+    // Two samplers: the checker tiles, the normal map clamps. The smoke check asserts the second one.
+    samplers = new[]
+    {
+        new { magFilter = 9729, minFilter = 9987, wrapS = 10497, wrapT = 10497 },
+        new { magFilter = 9729, minFilter = 9987, wrapS = 33071, wrapT = 33071 },
+    },
+    images = new[]
+    {
+        new { uri = "../textures/checker.png", mimeType = "image/png" },
+        new { uri = "../textures/normal_bumps.bmp", mimeType = "image/bmp" },
+    },
     bufferViews = views.ToArray(),
     accessors = new object[]
     {
@@ -141,7 +159,8 @@ var gltf = new
         },
         new { bufferView = 1, componentType = 5126, count = normals.Count / 3, type = "VEC3" },
         new { bufferView = 2, componentType = 5126, count = uvs.Count / 2, type = "VEC2" },
-        new { bufferView = 3, componentType = 5123, count = indices.Count, type = "SCALAR" },
+        new { bufferView = 3, componentType = 5126, count = tangents.Count / 4, type = "VEC4" },
+        new { bufferView = 4, componentType = 5123, count = indices.Count, type = "SCALAR" },
     },
     buffers = new[] { new { uri = "test_cube.bin", byteLength = (int)bin.Length } },
 };
@@ -150,8 +169,13 @@ var json = JsonSerializer.Serialize(gltf, new JsonSerializerOptions { WriteInden
 var gltfPath = Path.Combine(modelDir, "test_cube.gltf");
 File.WriteAllText(gltfPath, json);
 
+// A tangent-space normal map, written as an uncompressed BMP that Stb can decode.
+var normalMapPath = Path.Combine(repositoryRoot, "assets", "textures", "normal_bumps.bmp");
+WriteNormalMap(normalMapPath, 256);
+
 Console.WriteLine($"wrote {gltfPath}");
 Console.WriteLine($"wrote {binPath} ({bin.Length} bytes, {indices.Count / 3} triangles)");
+Console.WriteLine($"wrote {normalMapPath}");
 
 static float[] QuaternionY(float degrees)
 {
@@ -180,6 +204,85 @@ static string FindRepositoryRoot()
         directory = directory.Parent;
 
     return directory?.FullName ?? throw new DirectoryNotFoundException("assets directory not found");
+}
+
+
+
+// Height field used by the normal map: a grid of rounded bumps, 0..1.
+static float BumpHeight(float u, float v, int bumps)
+{
+    var cellU = (u * bumps) - MathF.Floor(u * bumps);
+    var cellV = (v * bumps) - MathF.Floor(v * bumps);
+    var dx = (cellU - 0.5f) * 2.0f;
+    var dy = (cellV - 0.5f) * 2.0f;
+    var radiusSquared = (dx * dx) + (dy * dy);
+
+    if (radiusSquared >= 1.0f)
+        return 0;
+
+    // Spherical cap, so the shading has a rounded top rather than a cone.
+    return MathF.Sqrt(1.0f - radiusSquared) * 0.5f;
+}
+
+/// <summary>Writes a 24-bit BMP normal map; rows are bottom-up as BMP requires.</summary>
+static void WriteNormalMap(string path, int size)
+{
+    const int Bumps = 4;
+    const float Strength = 2.0f;
+    const float Epsilon = 1.0f / 512.0f;
+
+    var rowStride = ((size * 3) + 3) & ~3;
+    var pixelBytes = rowStride * size;
+    var fileSize = 54 + pixelBytes;
+
+    using var stream = new FileStream(path, FileMode.Create, FileAccess.Write);
+    using var writer = new BinaryWriter(stream);
+
+    // BITMAPFILEHEADER
+    writer.Write((byte)'B');
+    writer.Write((byte)'M');
+    writer.Write(fileSize);
+    writer.Write(0);
+    writer.Write(54);
+
+    // BITMAPINFOHEADER
+    writer.Write(40);
+    writer.Write(size);
+    writer.Write(size);
+    writer.Write((short)1);
+    writer.Write((short)24);
+    writer.Write(0);
+    writer.Write(pixelBytes);
+    writer.Write(2835);
+    writer.Write(2835);
+    writer.Write(0);
+    writer.Write(0);
+
+    var row = new byte[rowStride];
+    for (var y = size - 1; y >= 0; y--)
+    {
+        Array.Clear(row);
+        var v = (y + 0.5f) / size;
+
+        for (var x = 0; x < size; x++)
+        {
+            var u = (x + 0.5f) / size;
+
+            var dx = BumpHeight(u + Epsilon, v, Bumps) - BumpHeight(u - Epsilon, v, Bumps);
+            var dy = BumpHeight(u, v + Epsilon, Bumps) - BumpHeight(u, v - Epsilon, Bumps);
+
+            var nx = -dx * Strength * size * 0.5f;
+            var ny = -dy * Strength * size * 0.5f;
+            var length = MathF.Sqrt((nx * nx) + (ny * ny) + 1.0f);
+
+            // BMP stores BGR: blue is z, green is y, red is x.
+            row[x * 3] = (byte)Math.Clamp((int)((((1.0f / length) * 0.5f) + 0.5f) * 255), 0, 255);
+            row[(x * 3) + 1] = (byte)Math.Clamp((int)((((ny / length) * 0.5f) + 0.5f) * 255), 0, 255);
+            row[(x * 3) + 2] = (byte)Math.Clamp((int)((((nx / length) * 0.5f) + 0.5f) * 255), 0, 255);
+        }
+
+        writer.Write(row);
+    }
 }
 
 readonly record struct float3(float X, float Y, float Z);

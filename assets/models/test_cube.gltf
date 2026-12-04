@@ -52,9 +52,10 @@
           "attributes": {
             "POSITION": 0,
             "NORMAL": 1,
-            "TEXCOORD_0": 2
+            "TEXCOORD_0": 2,
+            "TANGENT": 3
           },
-          "indices": 3,
+          "indices": 4,
           "material": 0
         }
       ]
@@ -76,6 +77,10 @@
         "metallicFactor": 0.15,
         "roughnessFactor": 0.55
       },
+      "normalTexture": {
+        "index": 1,
+        "scale": 1
+      },
       "emissiveFactor": [
         0,
         0,
@@ -87,9 +92,19 @@
     {
       "sampler": 0,
       "source": 0
+    },
+    {
+      "sampler": 1,
+      "source": 1
     }
   ],
   "samplers": [
+    {
+      "magFilter": 9729,
+      "minFilter": 9987,
+      "wrapS": 10497,
+      "wrapT": 10497
+    },
     {
       "magFilter": 9729,
       "minFilter": 9987,
@@ -101,6 +116,10 @@
     {
       "uri": "../textures/checker.png",
       "mimeType": "image/png"
+    },
+    {
+      "uri": "../textures/normal_bumps.bmp",
+      "mimeType": "image/bmp"
     }
   ],
   "bufferViews": [
@@ -125,6 +144,12 @@
     {
       "buffer": 0,
       "byteOffset": 768,
+      "byteLength": 384,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 1152,
       "byteLength": 72,
       "target": 34963
     }
@@ -160,6 +185,12 @@
     },
     {
       "bufferView": 3,
+      "componentType": 5126,
+      "count": 24,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 4,
       "componentType": 5123,
       "count": 36,
       "type": "SCALAR"
@@ -168,7 +199,7 @@
   "buffers": [
     {
       "uri": "test_cube.bin",
-      "byteLength": 840
+      "byteLength": 1224
     }
   ]
 }

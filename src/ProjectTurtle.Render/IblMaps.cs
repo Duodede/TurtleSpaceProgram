@@ -27,10 +27,16 @@ public static class IblMaps
 {
     private const float Pi = MathF.PI;
 
-    private static readonly float3 SunDirection = float3.Normalize(new float3(0.35f, 0.75f, 0.55f));
+    // Direction towards the sun used by the generated sky; set from the scene's key light so the bright spot
+    // in the sky lines up with the shading.
+    private static float3 _sunDirection = float3.Normalize(new float3(0.35f, 0.75f, 0.55f));
 
-    public static IblTextureSet Create()
+    /// <summary>Builds the sky and the derived maps, placing the sky's sun opposite the light's travel direction.</summary>
+    public static IblTextureSet Create(float3 lightDirection)
     {
+        // lightDirection points the way the light travels, so the sun sits on the opposite side.
+        _sunDirection = float3.Normalize(-lightDirection);
+
         var sky = BuildSky(256, 128);
         var irradiance = BuildIrradiance(32, 16, 256);
         var prefiltered = BuildPrefiltered(128, 64, 6, 64);
@@ -80,7 +86,7 @@ public static class IblMaps
             );
         }
 
-        var alignment = MathF.Max(0, float3.Dot(direction, SunDirection));
+        var alignment = MathF.Max(0, float3.Dot(direction, _sunDirection));
         var disc = MathF.Pow(alignment, 300f) * 60f;
         var glow = MathF.Pow(alignment, 12f) * 1.2f;
         return color + (new float3(1.0f, 0.93f, 0.82f) * (disc + glow));

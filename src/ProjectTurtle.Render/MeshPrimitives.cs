@@ -31,7 +31,14 @@ public static class MeshPrimitives
             for (var c = 0; c < 4; c++)
             {
                 var p = (n * h) + (tangent * (corners[c].X * h)) + (bitangent * (corners[c].Y * h));
-                vertices[v++] = new MeshVertex(p, n, new float2((corners[c].X + 1) * 0.5f, (corners[c].Y + 1) * 0.5f));
+
+                vertices[v++] = new MeshVertex(
+                    p,
+                    n,
+                    new float2((corners[c].X + 1) * 0.5f, (corners[c].Y + 1) * 0.5f),
+                    // u runs along the face's own tangent and v along cross(normal, tangent).
+                    new float4(tangent, 1)
+                );
             }
 
             var baseIndex = (uint)(face * 4);
@@ -64,10 +71,14 @@ public static class MeshPrimitives
                 var phi = 2.0f * MathF.PI * segment / segments;
                 var normal = new float3(sinTheta * MathF.Cos(phi), cosTheta, sinTheta * MathF.Sin(phi));
 
+                // Tangent runs along the u direction (increasing phi); degenerate at the poles, where the
+                // fragment shader's Gram-Schmidt pass cleans it up.
+                var tangentDir = new float3(-MathF.Sin(phi), 0, MathF.Cos(phi));
                 vertices[v++] = new MeshVertex(
                     normal * radius,
                     normal,
-                    new float2((float)segment / segments, (float)ring / rings)
+                    new float2((float)segment / segments, (float)ring / rings),
+                    new float4(tangentDir, 1)
                 );
             }
         }
@@ -109,7 +120,10 @@ public static class MeshPrimitives
                 vertices[v++] = new MeshVertex(
                     new float3((fx - 0.5f) * size, 0, (fz - 0.5f) * size),
                     new float3(0, 1, 0),
-                    new float2(fx, fz)
+                    // One texture tile per 4 metres, so large planes do not stretch their maps.
+                    new float2(fx * size * 0.25f, fz * size * 0.25f),
+                    // v runs along +Z, which is -cross(normal, tangent): hence the negative handedness.
+                    new float4(1, 0, 0, -1)
                 );
             }
         }

@@ -46,6 +46,8 @@ internal static class ShaderSources
             float roughness;
             int baseColorTexture;
             int metallicRoughnessTexture;
+            int normalTexture;
+            float normalScale;
         } pc;
         """;
 
@@ -55,12 +57,14 @@ internal static class ShaderSources
         layout(location = 0) in vec3 position;
         layout(location = 1) in vec3 normal;
         layout(location = 2) in vec2 uv;
+        layout(location = 3) in vec4 tangent;
         """;
 
     private const string PbrVertexBody = """
         layout(location = 0) out vec3 vWorldPosition;
         layout(location = 1) out vec3 vNormal;
         layout(location = 2) out vec2 vUv;
+        layout(location = 3) out vec4 vTangent;
 
         void main()
         {
@@ -70,6 +74,9 @@ internal static class ShaderSources
             // Uniform scale only for now; a non-uniform scale would need the inverse transpose.
             vNormal = mat3(pc.model) * normal;
             vUv = uv;
+
+            vec3 tangentWorld = mat3(pc.model) * tangent.xyz;
+            vTangent = vec4(tangentWorld, tangent.w);
 
             gl_Position = frame.viewProj * world;
         }
@@ -81,6 +88,7 @@ internal static class ShaderSources
         layout(location = 0) in vec3 vWorldPosition;
         layout(location = 1) in vec3 vNormal;
         layout(location = 2) in vec2 vUv;
+        layout(location = 3) in vec4 vTangent;
         """;
 
     private const string PbrFragmentBody = """
@@ -183,6 +191,17 @@ internal static class ShaderSources
                 vec4 packed = texture(materialTextures[pc.metallicRoughnessTexture], vUv);
                 roughness *= packed.g;
                 metallic *= packed.b;
+            }
+
+            if (pc.normalTexture >= 0)
+            {
+                // Gram-Schmidt the interpolated tangent against the normal, then rebuild the bitangent.
+                vec3 tangent = normalize(vTangent.xyz - (n * dot(n, vTangent.xyz)));
+                vec3 bitangent = cross(n, tangent) * vTangent.w;
+
+                vec3 sampled = (texture(materialTextures[pc.normalTexture], vUv).xyz * 2.0) - 1.0;
+                sampled.xy *= pc.normalScale;
+                n = normalize(mat3(tangent, bitangent, n) * sampled);
             }
 
             metallic = clamp(metallic, 0.0, 1.0);

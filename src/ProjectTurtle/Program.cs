@@ -78,7 +78,8 @@ static void RunWindowed(LaunchOptions options)
 
     var content = GltfImporter.Load(AssetPaths.Resolve(Path.Combine("models", "test_cube.gltf")));
     var scene = DemoScene.Create(content);
-    using var renderer = new VulkanRenderer(window, scene.Meshes, content.Textures);
+    var keyLight = scene.ShadowCaster ?? Light.Sun(new float3(0, -1, 0), new float3(1, 1, 1), 1);
+    using var renderer = new VulkanRenderer(window, scene.Meshes, content.Textures, keyLight.Direction);
     Console.WriteLine($"vulkan: {renderer.Summary}");
 
     var turtle = CreateWorld(out var world);

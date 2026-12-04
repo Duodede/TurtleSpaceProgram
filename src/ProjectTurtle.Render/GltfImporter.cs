@@ -124,6 +124,8 @@ public static class GltfImporter
                 Roughness = pbr?.RoughnessFactor ?? 1.0f,
                 BaseColorTexture = pbr?.BaseColorTexture?.Index ?? -1,
                 MetallicRoughnessTexture = pbr?.MetallicRoughnessTexture?.Index ?? -1,
+                NormalTexture = source.NormalTexture?.Index ?? -1,
+                NormalScale = source.NormalTexture?.Scale ?? 1.0f,
             };
         }
 
@@ -248,13 +250,17 @@ public static class GltfImporter
         var uvs = primitive.Attributes.TryGetValue("TEXCOORD_0", out var uvAccessor)
             ? ReadVector2(loader, document, uvAccessor)
             : null;
+        var tangents = primitive.Attributes.TryGetValue("TANGENT", out var tangentAccessor)
+            ? ReadVector4(loader, document, tangentAccessor)
+            : null;
 
         var vertices = new MeshVertex[positions.Length];
         for (var i = 0; i < vertices.Length; i++)
             vertices[i] = new MeshVertex(
                 positions[i],
                 normals is null ? new float3(0, 1, 0) : normals[i],
-                uvs is null ? default : uvs[i]
+                uvs is null ? default : uvs[i],
+                tangents is null ? MeshVertex.DefaultTangent : tangents[i]
             );
 
         var indices = primitive.Indices is { } indexAccessor
@@ -278,6 +284,27 @@ public static class GltfImporter
                 BitConverter.ToSingle(element[..4]),
                 BitConverter.ToSingle(element.Slice(4, 4)),
                 BitConverter.ToSingle(element.Slice(8, 4))
+            );
+        }
+
+        return values;
+    }
+
+    private static float4[] ReadVector4(GltfLoader loader, Gltf document, int accessorIndex)
+    {
+        var accessor = document.Accessors[accessorIndex];
+        var stride = document.BufferViews[accessor.BufferView!.Value].ByteStride ?? 16;
+        var span = loader.GetAccessorBufferSpan(accessorIndex);
+
+        var values = new float4[accessor.Count];
+        for (var i = 0; i < values.Length; i++)
+        {
+            var element = span.Slice(i * stride, 16);
+            values[i] = new float4(
+                BitConverter.ToSingle(element[..4]),
+                BitConverter.ToSingle(element.Slice(4, 4)),
+                BitConverter.ToSingle(element.Slice(8, 4)),
+                BitConverter.ToSingle(element.Slice(12, 4))
             );
         }
 

@@ -71,7 +71,7 @@ public sealed partial class VulkanRenderer : IDisposable
     /// <summary>What was actually created, printed at startup. Cheaper than a debugger when something looks off.</summary>
     public string Summary { get; }
 
-    public unsafe VulkanRenderer(GlfwWindow window, MeshData[] meshes, TextureSource[] textures)
+    public unsafe VulkanRenderer(GlfwWindow window, MeshData[] meshes, TextureSource[] textures, float3 keyLightDirection)
     {
         // GLFW looks for a system Vulkan loader; Brutal ships its own (libVulkanEx), so touch it first.
         _ = Vulkan.GetInstanceProcAddr;
@@ -308,7 +308,7 @@ public sealed partial class VulkanRenderer : IDisposable
                 );
         }
 
-        var ibl = IblMaps.Create();
+        var ibl = IblMaps.Create(keyLightDirection);
         _irradianceMap = UploadPixels(ibl.Irradiance, VkFormat.R8G8B8A8SRGB);
         _prefilteredMap = UploadPixels(ibl.Prefiltered, VkFormat.R8G8B8A8SRGB);
         _brdfLut = UploadPixels(ibl.BrdfLut, VkFormat.R8G8B8A8UNorm);
@@ -557,7 +557,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var setLayoutHandle = _setLayout;
         _pipelineLayout = _device.CreatePipelineLayout([setLayoutHandle], [pushRange], null);
 
-        var vertexInput = new VertexInput(1, 3).AddBindingWithAttributes<MeshVertex>(0, 0, VkVertexInputRate.Vertex);
+        var vertexInput = new VertexInput(1, 4).AddBindingWithAttributes<MeshVertex>(0, 0, VkVertexInputRate.Vertex);
 
         var viewport = new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 };
         var scissor = new VkRect2D(_extent);

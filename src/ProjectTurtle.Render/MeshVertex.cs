@@ -4,13 +4,19 @@ namespace ProjectTurtle.Render;
 
 /// <summary>
 ///     Interleaved vertex layout shared by every mesh. Field order defines the shader attribute locations:
-///     position = 0, normal = 1, uv = 2. Changing this order breaks every shader in the project.
+///     position = 0, normal = 1, uv = 2, tangent = 3 (w carries the bitangent sign).
+///     Changing this order breaks every shader in the project.
 /// </summary>
-public struct MeshVertex(float3 position, float3 normal, float2 uv)
+public struct MeshVertex(float3 position, float3 normal, float2 uv, float4 tangent)
 {
     public float3 Position = position;
 
     public float3 Normal = normal;
 
     public float2 Uv = uv;
+
+    public float4 Tangent = tangent;
+
+    /// <summary>A vertex on a surface with no meaningful tangent frame.</summary>
+    public static float4 DefaultTangent => new(1, 0, 0, 1);
 }

@@ -69,6 +69,8 @@ public sealed partial class VulkanRenderer
                 Roughness = sceneObject.Material.Roughness,
                 BaseColorTexture = sceneObject.Material.BaseColorTexture,
                 MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
+                NormalTexture = sceneObject.Material.NormalTexture,
+                NormalScale = sceneObject.Material.NormalScale,
             };
 
             _commandBuffer.PushConstants(
@@ -199,6 +201,8 @@ public sealed partial class VulkanRenderer
                 Roughness = sceneObject.Material.Roughness,
                 BaseColorTexture = sceneObject.Material.BaseColorTexture,
                 MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
+                NormalTexture = sceneObject.Material.NormalTexture,
+                NormalScale = sceneObject.Material.NormalScale,
             };
 
             _commandBuffer.PushConstants(
@@ -603,6 +607,8 @@ public sealed partial class VulkanRenderer
         public float Roughness;
         public int BaseColorTexture;
         public int MetallicRoughnessTexture;
+        public int NormalTexture;
+        public float NormalScale;
     }
 
     private readonly struct MipLevel(byte[] pixels, int width, int height)

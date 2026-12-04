@@ -177,12 +177,15 @@ Check("glTF fixture imports its meshes, nodes and texture", () =>
     if (content.Objects.Length != 2)
         return $"expected 2 placed nodes, got {content.Objects.Length}";
 
-    if (content.Textures.Length != 1 || content.Textures[0].Width != 256)
+    if (content.Textures.Length != 2 || content.Textures[0].Width != 256)
         return $"unexpected textures: {content.Textures.Length}";
 
-    // The fixture declares ClampToEdge; the importer must carry glTF sampler state across.
-    if (content.Textures[0].Sampler.WrapU != TextureWrap.ClampToEdge)
-        return $"sampler wrap was not imported (got {content.Textures[0].Sampler.WrapU})";
+    // Two samplers in the fixture: the checker repeats, the normal map clamps.
+    if (content.Textures[0].Sampler.WrapU != TextureWrap.Repeat)
+        return $"checker wrap was not imported (got {content.Textures[0].Sampler.WrapU})";
+
+    if (content.Textures[1].Sampler.WrapU != TextureWrap.ClampToEdge)
+        return $"normal map wrap was not imported (got {content.Textures[1].Sampler.WrapU})";
 
     // The second node carries a rotation and a 0.7 scale, so its model matrix must not be a pure translation.
     var second = content.Objects[1];
@@ -226,7 +229,7 @@ Check("scene picks the first directional light as the shadow caster", () =>
 
 Check("IBL maps carry energy and a plausible BRDF integral", () =>
 {
-    var maps = IblMaps.Create();
+    var maps = IblMaps.Create(float3.Normalize(new float3(-0.35f, -0.75f, -0.55f)));
 
     var irradiance = AverageRgb(maps.Irradiance);
     var prefiltered = AverageRgb(maps.Prefiltered);

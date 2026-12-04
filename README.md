@@ -4,7 +4,7 @@
 
 ## 状态
 
-脚手架阶段：Vulkan 前向渲染器已出画面——程序化几何（立方体/球/平面）、金属度-粗糙度 PBR（Cook-Torrance）、PNG 纹理（baseColor / metallicRoughness，16 槽描述符数组）、天空盒背景 + IBL（程序化天空 + 预过滤镜面链 + split-sum BRDF LUT）、最多 8 盏光源（定向 + 点光，点光用窗口化反平方衰减）、定向光阴影（2048² 深度图 + 3×3 PCF）、glTF 2.0 静态导入（网格/材质/节点层级/贴图）、CPU mip 链 + 每贴图采样器（wrap/过滤，8× 各向异性）；固定步长模拟与相机相对坐标管线打通。尚无 IBL、点光阴影、骨骼动画、玩法。
+脚手架阶段：Vulkan 前向渲染器已出画面——程序化几何（立方体/球/平面）、金属度-粗糙度 PBR（Cook-Torrance）、PNG 纹理（baseColor / metallicRoughness，16 槽描述符数组）、天空盒背景 + IBL（程序化天空 + 预过滤镜面链 + split-sum BRDF LUT）、切线空间法线贴图、最多 8 盏光源（定向 + 点光，点光用窗口化反平方衰减）、定向光阴影（2048² 深度图 + 3×3 PCF）、glTF 2.0 静态导入（网格/材质/节点层级/贴图）、CPU mip 链 + 每贴图采样器（wrap/过滤，8× 各向异性）；固定步长模拟与相机相对坐标管线打通。尚无 IBL、点光阴影、骨骼动画、玩法。
 
 跑起来会打印实际创建的交换链：`vulkan: 1280x720, 2 swapchain images, B8G8R8A8UNorm, dynamic rendering`。
 

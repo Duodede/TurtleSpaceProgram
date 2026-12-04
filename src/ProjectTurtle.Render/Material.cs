@@ -22,6 +22,12 @@ public struct Material
     /// <summary>Index into the renderer texture table, or -1. Green is roughness, blue is metallic.</summary>
     public int MetallicRoughnessTexture;
 
+    /// <summary>Index into the renderer texture table, or -1. Tangent-space normal map.</summary>
+    public int NormalTexture;
+
+    /// <summary>Scales the tangent-space normal's xy before it is applied.</summary>
+    public float NormalScale;
+
     public static Material Dielectric(float3 color, float roughness = 0.8f, int baseColorTexture = -1) => new()
     {
         BaseColor = new float4(color, 1),
@@ -30,6 +36,8 @@ public struct Material
         Roughness = roughness,
         BaseColorTexture = baseColorTexture,
         MetallicRoughnessTexture = -1,
+        NormalTexture = -1,
+        NormalScale = 1,
     };
 
     public static Material Metal(float3 color, float roughness = 0.25f, int baseColorTexture = -1) => new()
@@ -40,6 +48,8 @@ public struct Material
         Roughness = roughness,
         BaseColorTexture = baseColorTexture,
         MetallicRoughnessTexture = -1,
+        NormalTexture = -1,
+        NormalScale = 1,
     };
 
     public static Material Glow(float3 color, float strength) => new()
@@ -50,5 +60,7 @@ public struct Material
         Roughness = 1,
         BaseColorTexture = -1,
         MetallicRoughnessTexture = -1,
+        NormalTexture = -1,
+        NormalScale = 1,
     };
 }

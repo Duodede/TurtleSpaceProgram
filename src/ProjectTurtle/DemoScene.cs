@@ -42,7 +42,7 @@ internal static class DemoScene
             {
                 MeshIndex = groundIndex,
                 Model = float4x4.CreateTranslation(0, -0.5f, 0),
-                Material = Material.Dielectric(new float3(0.9f, 0.9f, 0.9f), 0.85f, content.Textures.Length > 0 ? 0 : -1),
+                Material = GroundMaterial(content.Textures.Length),
             },
         });
 
@@ -66,6 +66,17 @@ internal static class DemoScene
 
         Update(scene, 0);
         return scene;
+    }
+
+    private static Material GroundMaterial(int textureCount)
+    {
+        var material = Material.Dielectric(
+            new float3(0.9f, 0.9f, 0.9f),
+            0.85f,
+            textureCount > 0 ? 0 : -1
+        );
+
+        return material;
     }
 
     /// <summary>Slowly orbits the camera so the lighting and the shadow stay readable.</summary>

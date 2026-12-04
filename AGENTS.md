@@ -24,7 +24,9 @@
 - IBL：`IblMaps` 启动时在 CPU 上生成程序化天空 → 辐照度图（32×16）、按粗糙度预过滤的镜面链（128×64，6 级）、split-sum BRDF LUT（64×64），着色器里用 equirect 映射采样
 - 天空盒：同一张 equirect 天空作为背景绘制（全屏三角形 + 相机基向量重建视线），既补上背景又验证映射方向
 - 渲染器拆成两个文件以避免工具截断：`VulkanRenderer.cs`（设备/交换链/管线/帧数据）与 `VulkanRenderer.Passes.cs`（两个 pass、资源上传、Dispose、内嵌结构）
-- 已知问题：金属球的观感仍偏暗（IBL 通路已验证在跑，见冒烟里的 LUT 采样点；待确认反射方向与天空亮度配比）
+- 法线贴图：材质带 `NormalTexture`/`NormalScale`，顶点新增切线（`float4`，w 是副切线手性）；着色器做 Gram-Schmidt 正交化后组 TBN
+- 朝向约定：网格三角面按「从外侧看逆时针」编写，管线 `FrontFace = CounterClockwise`；冒烟里逐三角形校验朝向，法线贴图的绿通道为 +Y（OpenGL 风格）
+- 天空与主光同向：`IblMaps.Create(lightDirection)` 用场景主光方向决定日面位置
 - 尚无点光阴影、骨骼动画、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
