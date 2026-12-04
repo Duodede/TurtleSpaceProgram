@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/TSP.Core/TSP.Core.csproj" />
+    <Project Path="src/TSP.Viewer/TSP.Viewer.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/TSP.Core.Tests/TSP.Core.Tests.csproj" />
