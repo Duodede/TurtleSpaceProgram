@@ -2,7 +2,6 @@ using Brutal;
 using Brutal.GlfwApi;
 using Brutal.Numerics;
 using Brutal.ShaderCApi;
-using Brutal.StbApi;
 using Brutal.Strings;
 using Brutal.VulkanApi;
 using Brutal.VulkanApi.Abstractions;
@@ -66,7 +65,7 @@ public sealed class VulkanRenderer : IDisposable
     /// <summary>What was actually created, printed at startup. Cheaper than a debugger when something looks off.</summary>
     public string Summary { get; }
 
-    public unsafe VulkanRenderer(GlfwWindow window, MeshData[] meshes, string[] texturePaths)
+    public unsafe VulkanRenderer(GlfwWindow window, MeshData[] meshes, TextureSource[] textures)
     {
         // GLFW looks for a system Vulkan loader; Brutal ships its own (libVulkanEx), so touch it first.
         _ = Vulkan.GetInstanceProcAddr;
@@ -297,21 +296,25 @@ public sealed class VulkanRenderer : IDisposable
         );
 
         _textures = new GpuTexture[MaxTextures];
-        if (texturePaths.Length == 0)
+        if (textures.Length == 0)
         {
             // The descriptor array must be fully populated, so seed an empty table with white.
             _textures[0] = CreateSolidTexture(new byte[] { 255, 255, 255, 255 });
         }
         else
         {
-            for (var i = 0; i < MaxTextures; i++)
-                _textures[i] = i < texturePaths.Length
-                    ? UploadTexture(texturePaths[i])
-                    : _textures[0];
+            for (var i = 0; i < MaxTextures && i < textures.Length; i++)
+                _textures[i] = UploadPixels(
+                    textures[i].Rgba,
+                    textures[i].Width,
+                    textures[i].Height,
+                    VkFormat.R8G8B8A8SRGB,
+                    textures[i].Name
+                );
         }
 
         // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
-        _textureCount = Math.Min(Math.Max(texturePaths.Length, 1), MaxTextures);
+        _textureCount = Math.Min(Math.Max(textures.Length, 1), MaxTextures);
         for (var i = _textureCount; i < MaxTextures; i++)
             _textures[i] = _textures[0];
 
@@ -923,23 +926,6 @@ public sealed class VulkanRenderer : IDisposable
         _allocator.FlushAllocation(indexAllocation, ByteSize.Zero, indexBytes);
 
         return new GpuMesh(vertexBuffer, vertexAllocation, indexBuffer, indexAllocation, data.Indices.Length);
-    }
-
-    private unsafe GpuTexture UploadTexture(string path, bool srgb = true)
-    {
-        using var image = Stb.Load(path, 4);
-        if (image.IsNull())
-            throw new InvalidOperationException($"Failed to load texture '{path}'");
-
-        var width = image.Width;
-        var height = image.Height;
-        return UploadPixels(
-            new ReadOnlySpan<byte>(image.Data, width * height * 4),
-            width,
-            height,
-            srgb ? VkFormat.R8G8B8A8SRGB : VkFormat.R8G8B8A8UNorm,
-            path
-        );
     }
 
     private GpuTexture CreateSolidTexture(byte[] rgba, bool srgb = true) =>

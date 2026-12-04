@@ -154,6 +154,37 @@ Check("camera projects its target to the centre of the screen", () =>
     return null;
 });
 
+Check("glTF fixture imports its meshes, nodes and texture", () =>
+{
+    var path = Path.Combine(FindRepositoryRoot(), "assets", "models", "test_cube.gltf");
+    if (!File.Exists(path))
+        return $"missing fixture: {path}";
+
+    var content = GltfImporter.Load(path);
+
+    if (content.Meshes.Length != 1)
+        return $"expected 1 mesh, got {content.Meshes.Length}";
+
+    var mesh = content.Meshes[0];
+    if (mesh.Vertices.Length != 24 || mesh.Indices.Length != 36)
+        return $"unexpected mesh size: {mesh.Vertices.Length} vertices, {mesh.Indices.Length} indices";
+
+    if (content.Objects.Length != 2)
+        return $"expected 2 placed nodes, got {content.Objects.Length}";
+
+    if (content.Textures.Length != 1 || content.Textures[0].Width != 256)
+        return $"unexpected textures: {content.Textures.Length}";
+
+    // The second node carries a rotation and a 0.7 scale, so its model matrix must not be a pure translation.
+    var second = content.Objects[1];
+    if (Math.Abs(second.Model.X.X - 1.0f) < 1e-3f && Math.Abs(second.Model.Z.Z - 1.0f) < 1e-3f)
+        return "node rotation/scale was not applied";
+
+    return content.Objects[0].Material.BaseColorTexture >= 0
+        ? null
+        : "material lost its base colour texture reference";
+});
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 
@@ -187,4 +218,13 @@ static string? InvalidIndices(MeshData mesh, int vertexCount)
     }
 
     return null;
+}
+
+static string FindRepositoryRoot()
+{
+    var directory = new DirectoryInfo(AppContext.BaseDirectory);
+    while (directory is not null && !Directory.Exists(Path.Combine(directory.FullName, "assets")))
+        directory = directory.Parent;
+
+    return directory?.FullName ?? throw new DirectoryNotFoundException("assets directory not found");
 }

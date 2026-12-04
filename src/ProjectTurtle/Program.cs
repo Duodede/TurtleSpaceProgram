@@ -76,9 +76,9 @@ static void RunWindowed(LaunchOptions options)
             handle.ShouldClose = true;
     };
 
-    var textures = new[] { AssetPaths.Resolve(Path.Combine("textures", "checker.png")) };
-    var scene = DemoScene.Create(textures);
-    using var renderer = new VulkanRenderer(window, scene.Meshes, textures);
+    var content = GltfImporter.Load(AssetPaths.Resolve(Path.Combine("models", "test_cube.gltf")));
+    var scene = DemoScene.Create(content);
+    using var renderer = new VulkanRenderer(window, scene.Meshes, content.Textures);
     Console.WriteLine($"vulkan: {renderer.Summary}");
 
     var turtle = CreateWorld(out var world);

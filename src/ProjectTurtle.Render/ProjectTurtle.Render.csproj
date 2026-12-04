@@ -13,6 +13,7 @@
   <ItemGroup>
     <PackageReference Include="Ahwoo.Brutal.Core" Version="2026.10.4" />
     <PackageReference Include="Ahwoo.Brutal.Glfw" Version="2026.10.5" />
+    <PackageReference Include="Ahwoo.Brutal.Gltf" Version="2026.10.3" />
     <PackageReference Include="Ahwoo.Brutal.Memory" Version="2026.10.2" />
     <PackageReference Include="Ahwoo.Brutal.Numerics" Version="2026.10.2" />
     <PackageReference Include="Ahwoo.Brutal.ShaderC" Version="2026.10.3" />
