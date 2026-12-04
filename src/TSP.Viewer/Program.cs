@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Brutal;
 using Brutal.GlfwApi;
 using Brutal.Numerics;
@@ -9,18 +10,25 @@ using Brutal.VulkanApi.Abstractions;
 using Brutal.VulkanApi.Vma;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
+using TSP.Core.World;
 
 // ─────────────────────────────────────────────────────────────
-// TSP Viewer · 3D 线框轨道视图
+// TSP Viewer · 星系线框视图
 //
-// 目的：把 TSP.Core 算出来的轨道画出来，确认"数学 → 画面"这条链路通。
-// 形态：一个窗口 + 一套最小 Vulkan 管线（line list），相机用 CPU 侧投影。
+// 把 TSP.Core 的层级轨道系统画出来：恒星、行星、卫星各画球体线框，
+// 每条轨道按父天体位置偏移后绘制。相机可绕任意天体旋转，支持时间推进。
 //
-// 这不是渲染器，只是一根探针。等确认能画线，再往上加行星球体、飞船、ImGui。
+// 快捷键：
+//   1 / 2 / 3    聚焦 Aster / Chelonia / Testudo
+//   Space        暂停 / 继续
+//   - / =        时间倍率减半 / 加倍
+//   左键拖动      旋转
+//   滚轮          缩放
+//   ESC           退出
 // ─────────────────────────────────────────────────────────────
 
-const double EarthMu = 3.986004418e14;
 const int MaxVertices = 1 << 16;
+const double TwoPi = Math.PI * 2.0;
 
 if (!Glfw.Init())
 {
@@ -28,7 +36,7 @@ if (!Glfw.Init())
     throw new InvalidOperationException($"Failed to initialize GLFW: {errorCode}, {errorMessage}");
 }
 
-// GLFW 找不到 Brutal 自带的 Vulkan loader（libVulkanEx），先碰一下 Vulkan 让加载器就位。
+// GLFW 找不到 Brutal 自带的 Vulkan loader，先碰一下 Vulkan 让加载器就位。
 _ = Vulkan.GetInstanceProcAddr;
 
 try
@@ -46,20 +54,59 @@ static unsafe void Run()
     Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
 
     using var window = Glfw.CreateWindow(
-        new GlfwWindow.CreateInfo { Title = "TSP Viewer — Orbit Wireframe", Size = new int2(960, 640) }
+        new GlfwWindow.CreateInfo { Title = "TSP Viewer — Aster System", Size = new int2(1100, 720) }
     );
 
-    // ── 相机状态 ────────────────────────────────────────────
-    double yaw = 0.7;
-    double pitch = 0.45;
-    double distance = 4.2e7;
+    // ── 星系与视角状态 ────────────────────────────────────────
+    StarSystem system = AsterSystem.Create();
+    CelestialBody focus = system.Require("chelonia");
+
+    double yaw = 0.8;
+    double pitch = 0.42;
+    double distance = SuggestedViewDistance(focus, system);
+
+    double simTime = 0.0;
+    double timeScale = 6.0 * 3600.0;   // 现实 1 秒 = 模拟 6 小时
+    bool paused = false;
+    double lastTime = Glfw.Time;
 
     bool dragging = false;
     double lastX = 0.0, lastY = 0.0;
 
-    window.OnKey += (handle, key, _, _, _) =>
+    void FocusOn(CelestialBody body)
     {
-        if (key == GlfwKey.Escape) handle.ShouldClose = true;
+        focus = body;
+        distance = SuggestedViewDistance(body, system);
+    }
+
+    window.OnKey += (handle, key, action, _, _) =>
+    {
+        if ((GlfwKeyAction)action != GlfwKeyAction.Press) return;
+
+        switch (key)
+        {
+            case GlfwKey.Escape:
+                handle.ShouldClose = true;
+                break;
+            case GlfwKey.Space:
+                paused = !paused;
+                break;
+            case GlfwKey.Number1:
+                FocusOn(system.Root);
+                break;
+            case GlfwKey.Number2:
+                FocusOn(system.Require("chelonia"));
+                break;
+            case GlfwKey.Number3:
+                FocusOn(system.Require("testudo"));
+                break;
+            case GlfwKey.Minus:
+                timeScale = Math.Max(1.0, timeScale * 0.5);
+                break;
+            case GlfwKey.Equal:
+                timeScale = Math.Min(3.0e8, timeScale * 2.0);
+                break;
+        }
     };
 
     window.OnMouseButton += (_, button, action, _) =>
@@ -72,8 +119,8 @@ static unsafe void Run()
     {
         if (dragging)
         {
-            yaw -= (pos.X - lastX) * 0.008;
-            pitch = Math.Clamp(pitch + (pos.Y - lastY) * 0.008, -1.4, 1.4);
+            yaw -= (pos.X - lastX) * 0.006;
+            pitch = Math.Clamp(pitch + (pos.Y - lastY) * 0.006, -1.45, 1.45);
         }
         lastX = pos.X;
         lastY = pos.Y;
@@ -81,10 +128,34 @@ static unsafe void Run()
 
     window.OnScroll += (_, offset) =>
     {
-        distance = Math.Clamp(distance * Math.Pow(1.12, -offset.Y), 1.0e6, 6.0e8);
+        distance = Math.Clamp(distance * Math.Pow(1.15, -offset.Y), 1.0e5, 3.0e12);
     };
 
-    // ── Vulkan 初始化（骨架取自 BRUTAL 的 DemoVulkan）──────────
+    // ── 预计算：轨道折线与球体线框 ────────────────────────────
+    var orbitLines = new List<(CelestialBody Body, OrbitPolyline Line, float3 Color)>();
+    var palette = new[]
+    {
+        new float3(0.35f, 0.85f, 1.00f),
+        new float3(1.00f, 0.62f, 0.28f),
+        new float3(0.62f, 1.00f, 0.55f),
+        new float3(0.95f, 0.45f, 0.75f),
+    };
+
+    int paletteIndex = 0;
+    foreach (CelestialBody body in system.All)
+    {
+        if (body.OrbitAroundParent is not { } orbit) continue;
+        orbitLines.Add((body, OrbitPolyline.FromOrbit(orbit, segments: 360), palette[paletteIndex % palette.Length]));
+        paletteIndex++;
+    }
+
+    var sphereSegments = BuildSphereWireframe(meridians: 10, parallels: 6, segments: 18);
+
+    // 星空：单位球上的随机方向。渲染时放在相机前方极远处，
+    // 于是它只随相机旋转、不随相机平移，得到"无穷远"的观感。
+    var stars = BuildStarField(count: 1400, seed: 20261204);
+
+    // ── Vulkan 初始化 ────────────────────────────────────────
     var instanceExtensions = new HashSet<string>();
     VulkanHelpers.AddPlatformRequiredExtensions(instanceExtensions);
     var glfwExtensions = Glfw.GetRequiredInstanceExtensions(out var glfwExtensionCount);
@@ -158,7 +229,6 @@ static unsafe void Run()
         }
     );
 
-    // ── 动态顶点缓冲：足够装下几条轨道 ──────────────────────
     var vertexCapacityBytes = (long)MaxVertices * Vertex.SizeInBytes;
     allocator.CreateBuffer(
         new VkBufferCreateInfo { Size = new ByteSize64((ulong)vertexCapacityBytes), Usage = VkBufferUsageFlags.VertexBufferBit },
@@ -174,7 +244,6 @@ static unsafe void Run()
 
     void* mappedVertices = vertexAllocationInfo.PMappedData;
 
-    // ── 交换链 ──────────────────────────────────────────────
     var capabilities = physicalDevice.GetSurfaceCapabilitiesKHR(surface);
     var extent = capabilities.CurrentExtent;
     if (extent.Width == -1 && extent.Height == -1)
@@ -243,7 +312,6 @@ static unsafe void Run()
             null
         );
 
-    // ── 着色器 ──────────────────────────────────────────────
     using var compiler = ShaderC.CreateCompiler();
     using var options = ShaderC.CreateCompilerOptions();
 
@@ -325,7 +393,6 @@ static unsafe void Run()
         null
     );
 
-    // ── 命令与同步 ──────────────────────────────────────────
     var commandPool = device.CreateCommandPool(
         new VkCommandPoolCreateInfo
         {
@@ -370,46 +437,110 @@ static unsafe void Run()
         );
     }
 
-    // ── 轨道数据 ────────────────────────────────────────────
-    // 两条轨道，验证椭圆与双曲都能画出来。
-    var elliptical = OrbitPolyline.FromOrbit(
-        new Orbit(new OrbitalElements(1.2e7, 0.35, 0.30, 0.5, 0.8, 0.0), EarthMu),
-        segments: 360
-    );
-
-    var hyperbolic = OrbitPolyline.FromOrbit(
-        new Orbit(new OrbitalElements(-8.0e6, 1.4, 1.0, 2.2, 0.4, 0.0), EarthMu),
-        segments: 240,
-        hyperbolicCutoff: 8.0
-    );
-
     // ── 主循环 ──────────────────────────────────────────────
     var scratch = new Vertex[MaxVertices];
     var aspect = extent.Width / (float)extent.Height;
-    const double fovY = 1.0; // 约 57°
+    const double fovY = 1.0;
 
     while (!window.ShouldClose)
     {
         Glfw.PollEvents();
 
-        // CPU 侧投影：世界坐标（米）→ NDC
-        var camera = Camera.FromOrbit(yaw, pitch, distance, fovY);
+        double now = Glfw.Time;
+        double frameSeconds = Math.Max(0.0, now - lastTime);
+        lastTime = now;
+        if (!paused) simTime += Math.Min(frameSeconds, 0.1) * timeScale;
+
+        Double3 focusPosition = focus.AbsolutePositionAt(simTime);
+        var camera = Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
         int count = 0;
 
-        void EmitPolyline(OrbitPolyline line, float3 color)
+        void EmitSegment(Double3 a, Double3 b, float3 color)
         {
-            var pts = line.Points;
-            for (int i = 0; i < pts.Length - 1 && count + 1 < MaxVertices; i++)
+            if (count + 1 >= MaxVertices) return;
+            if (!Project(a, camera, aspect, out var pa)) return;
+            if (!Project(b, camera, aspect, out var pb)) return;
+            scratch[count++] = new Vertex(pa, color);
+            scratch[count++] = new Vertex(pb, color);
+        }
+
+        void EmitNdc(float x, float y, float3 color)
+        {
+            if (count >= MaxVertices) return;
+            scratch[count++] = new Vertex(new float2(x, y), color);
+        }
+
+        /// <summary>
+        /// 屏幕空间的圆形标记 + 十字。用于"球体投影后小于 5 像素"的天体，
+        /// 直接画十字会看不出是个球，加一圈轮廓就和地图模式里的行星图标接近了。
+        /// </summary>
+        void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross)
+        {
+            float rx = 2.0f * radiusPixels / extent.Width;
+            float ry = 2.0f * radiusPixels / extent.Height;
+
+            const int segments = 14;
+            for (int i = 0; i < segments; i++)
             {
-                if (!Project(pts[i], camera, aspect, out var a)) continue;
-                if (!Project(pts[i + 1], camera, aspect, out var b)) continue;
-                scratch[count++] = new Vertex(a, color);
-                scratch[count++] = new Vertex(b, color);
+                float a1 = MathF.Tau * i / segments;
+                float a2 = MathF.Tau * (i + 1) / segments;
+                EmitNdc(center.X + MathF.Cos(a1) * rx, center.Y + MathF.Sin(a1) * ry, color);
+                EmitNdc(center.X + MathF.Cos(a2) * rx, center.Y + MathF.Sin(a2) * ry, color);
+            }
+
+            if (!withCross) return;
+
+            float cx = rx * 1.8f;
+            float cy = ry * 1.8f;
+            EmitNdc(center.X - cx, center.Y, color);
+            EmitNdc(center.X + cx, center.Y, color);
+            EmitNdc(center.X, center.Y - cy, color);
+            EmitNdc(center.X, center.Y + cy, color);
+        }
+
+        // 星空
+        double skyDistance = distance * 200.0;
+        foreach (var (starA, starB) in stars)
+            EmitSegment(camera.Eye + starA * skyDistance, camera.Eye + starB * skyDistance, new float3(0.42f, 0.45f, 0.55f));
+
+        // 天体：屏幕半径足够大就画球体线框，否则退化为固定尺寸十字。
+        // 没有这一步，焦点切到行星时球只有一两个像素，"看不见球"和"看不见卫星轨道"只能二选一。
+        foreach (CelestialBody body in system.All)
+        {
+            Double3 center = body.AbsolutePositionAt(simTime);
+            bool isFocus = ReferenceEquals(body, focus);
+
+            float3 color = body.IsRoot
+                ? new float3(1.00f, 0.82f, 0.35f)
+                : isFocus
+                    ? new float3(0.45f, 1.00f, 0.85f)
+                    : new float3(0.58f, 0.62f, 0.70f);
+
+            if (!Project(center, camera, aspect, out var centerNdc)) continue;
+
+            double distanceToCamera = (center - camera.Eye).Length;
+            double screenRadiusPixels = body.Radius / distanceToCamera * camera.Focal * (extent.Height * 0.5);
+
+            if (screenRadiusPixels < 5.0)
+            {
+                EmitScreenMarker(centerNdc, isFocus ? 9.0f : 5.0f, color, withCross: isFocus);
+            }
+            else
+            {
+                foreach (var (unitA, unitB) in sphereSegments)
+                    EmitSegment(center + unitA * body.Radius, center + unitB * body.Radius, color);
             }
         }
 
-        EmitPolyline(elliptical, new float3(0.35f, 0.85f, 1.0f));
-        EmitPolyline(hyperbolic, new float3(1.0f, 0.55f, 0.20f));
+        // 轨道：相对父天体的点列 + 父天体绝对位置
+        foreach (var (body, line, color) in orbitLines)
+        {
+            Double3 offset = body.Parent!.AbsolutePositionAt(simTime);
+            Double3[] points = line.Points;
+
+            for (int i = 0; i < points.Length - 1; i++)
+                EmitSegment(offset + points[i], offset + points[i + 1], color);
+        }
 
         if (count > 0)
         {
@@ -444,7 +575,7 @@ static unsafe void Run()
             ImageLayout = VkImageLayout.ColorAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Clear,
             StoreOp = VkAttachmentStoreOp.Store,
-            ClearValue = new VkClearColorValue { Float32 = new float4(0.02f, 0.03f, 0.06f, 1.0f) },
+            ClearValue = new VkClearColorValue { Float32 = new float4(0.015f, 0.02f, 0.045f, 1.0f) },
         };
 
         commandBuffer.BeginRendering(
@@ -516,6 +647,89 @@ static unsafe void Run()
     instance.DestroySurfaceKHR(surface, null);
 }
 
+/// <summary>
+/// 该天体的建议观察距离：能同时看见它的球体和它的子天体轨道。
+/// 只按半径算会看不见卫星轨道，只按父轨道算会把球缩成一个点。
+/// </summary>
+static double SuggestedViewDistance(CelestialBody body, StarSystem system)
+{
+    double distance = body.Radius * 8.0;
+
+        foreach (CelestialBody child in system.All)
+        {
+            if (!ReferenceEquals(child.Parent, body)) continue;
+            if (child.OrbitAroundParent is { } orbit)
+                distance = Math.Max(distance, orbit.Elements.ApoapsisRadius * 2.2);
+        }
+
+    return distance;
+}
+
+/// <summary>单位球上的经纬线框，返回成对的单位方向向量，渲染时再乘半径。</summary>
+static (Double3 A, Double3 B)[] BuildSphereWireframe(int meridians, int parallels, int segments)
+{
+    var list = new List<(Double3, Double3)>();
+
+    // 经线：从南极到北极
+    for (int m = 0; m < meridians; m++)
+    {
+        double lon = TwoPi * m / meridians;
+        for (int s = 0; s < segments; s++)
+        {
+            double lat1 = -Math.PI / 2 + Math.PI * s / segments;
+            double lat2 = -Math.PI / 2 + Math.PI * (s + 1) / segments;
+            list.Add((SpherePoint(lat1, lon), SpherePoint(lat2, lon)));
+        }
+    }
+
+    // 纬线：避开两极，那里所有经线重合
+    for (int p = 1; p < parallels; p++)
+    {
+        double lat = -Math.PI / 2 + Math.PI * p / parallels;
+        int ring = segments * 2;
+        for (int s = 0; s < ring; s++)
+        {
+            double lon1 = TwoPi * s / ring;
+            double lon2 = TwoPi * (s + 1) / ring;
+            list.Add((SpherePoint(lat, lon1), SpherePoint(lat, lon2)));
+        }
+    }
+
+    return list.ToArray();
+}
+
+static Double3 SpherePoint(double latitude, double longitude) => new(
+    Math.Cos(latitude) * Math.Cos(longitude),
+    Math.Sin(latitude),
+    Math.Cos(latitude) * Math.Sin(longitude)
+);
+
+/// <summary>
+/// 均匀分布的星空方向。返回成对的方向向量：两点相差约 0.0025 弧度，
+/// 在 720p 下投影出来约 1.5 像素，正好是一条可见的短线。
+/// </summary>
+static (Double3 A, Double3 B)[] BuildStarField(int count, int seed)
+{
+    var random = new Random(seed);
+    var field = new (Double3 A, Double3 B)[count];
+
+    for (int i = 0; i < count; i++)
+    {
+        // 球面均匀采样：z 均匀 + 方位角均匀，避免两极堆积
+        double z = random.NextDouble() * 2.0 - 1.0;
+        double phi = random.NextDouble() * TwoPi;
+        double ring = Math.Sqrt(Math.Max(0.0, 1.0 - z * z));
+
+        var direction = new Double3(ring * Math.Cos(phi), z, ring * Math.Sin(phi));
+        Double3 reference = Math.Abs(z) < 0.9 ? Double3.UnitY : Double3.UnitX;
+        Double3 tangent = Double3.Cross(direction, reference).Normalized;
+
+        field[i] = (direction, (direction + tangent * 0.0025).Normalized);
+    }
+
+    return field;
+}
+
 /// <summary>世界坐标 → NDC。返回 false 表示点在相机背后。</summary>
 static bool Project(Double3 world, in Camera camera, float aspect, out float2 ndc)
 {
@@ -531,12 +745,10 @@ static bool Project(Double3 world, in Camera camera, float aspect, out float2 nd
     }
 
     double inv = camera.Focal / z;
-    // Vulkan 的 NDC y 轴朝下，所以这里取负。
     ndc = new float2((float)(x * inv / aspect), (float)(-y * inv));
     return true;
 }
 
-/// <summary>绕原点看中心天体的轨道相机。</summary>
 readonly struct Camera
 {
     public readonly Double3 Eye;
@@ -556,23 +768,23 @@ readonly struct Camera
         Near = near;
     }
 
-    public static Camera FromOrbit(double yaw, double pitch, double distance, double fovY)
+    public static Camera FromOrbit(Double3 target, double yaw, double pitch, double distance, double fovY)
     {
         double cp = Math.Cos(pitch);
         double sp = Math.Sin(pitch);
         double cy = Math.Cos(yaw);
         double sy = Math.Sin(yaw);
 
-        var eye = new Double3(distance * cp * sy, distance * sp, distance * cp * cy);
-        var forward = (-eye).Normalized;
-        var right = Double3.Cross(forward, Double3.UnitY).Normalized;
-        var up = Double3.Cross(right, forward);
+        Double3 offset = new(distance * cp * sy, distance * sp, distance * cp * cy);
+        Double3 eye = target + offset;
+        Double3 forward = (-offset).Normalized;
+        Double3 right = Double3.Cross(forward, Double3.UnitY).Normalized;
+        Double3 up = Double3.Cross(right, forward);
 
-        return new Camera(eye, right, up, forward, 1.0 / Math.Tan(fovY * 0.5), distance * 1e-5);
+        return new Camera(eye, right, up, forward, 1.0 / Math.Tan(fovY * 0.5), distance * 1e-4);
     }
 }
 
-/// <summary>顶点：NDC 位置 + 颜色。字段顺序必须与着色器的 location 一致。</summary>
 struct Vertex(float2 position, float3 color)
 {
     public float2 Position = position;
