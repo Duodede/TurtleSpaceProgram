@@ -39,6 +39,7 @@ dotnet build ProjectTurtle.sln
 dotnet run --project src/ProjectTurtle                 # 开窗，Esc 退出
 dotnet run --project src/ProjectTurtle -- --frames 600 # 跑 600 帧后自动关，冒烟用
 dotnet run --project src/ProjectTurtle -- --orbit     # 轨道演示：行星 + 卫星，floating origin 实测
+# 窗口可自由缩放；WASD + 右键拖动飞行，R 复位，Esc 退出
 dotnet run --project src/ProjectTurtle -- --headless   # 不开窗，纯模拟
 dotnet run --project tests/ProjectTurtle.Smoke         # 冒烟检查，退出码 0 = 全过
 ```

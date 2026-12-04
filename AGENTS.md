@@ -30,6 +30,7 @@
 - 天空与主光同向：`IblMaps.Create(lightDirection)` 用场景主光方向决定日面位置
 - 轨道演示：`OrbitScene`（`--orbit`）用 `SimWorld` 跑 400 km 圆轨道，星球半径 6 371 km 放在 6.7e6 m 外，相机与物体全部在「焦点相对坐标」里提交——这条路径就是 AGENTS 里 floating origin 约束的活样例，相机近/远平面要显式放到 1 m / 2e7 m
 - 交互：`FlyCamera`（WASD/空格/左 Ctrl 移动，右键拖动视角，Shift 加速，R 复位），窗口标题显示实时 fps
+- 窗口可缩放：视口/剪刀是**动态状态**（管线不随尺寸重建），`VulkanRenderer.Resize` 重建交换链、image view、深度、MSAA 与每图信号量；`VK_ERROR_OUT_OF_DATE_KHR` 不再抛异常，而是置 `SwapchainOutOfDate`，下一帧重建
 - 色调映射：ACES 拟合曲线，`Scene.Exposure`（默认 0.7）在映射前乘到辐亮度上；天空与几何用同一条曲线
 - 分配约定：渲染循环本身零分配；标题栏 2 Hz 更新会分配几十字节字符串，属于显示层开销，不算破例
 - 尚无点光阴影、骨骼动画、玩法、UI

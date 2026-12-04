@@ -27,26 +27,27 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VmaAllocator _allocator;
     private readonly CommandBuffer _commandBuffer;
     private readonly VkCommandPool _commandPool;
-    private readonly VkImageSubresourceRange _colorRange;
-    private readonly ImageEx _depthImage;
-    private readonly ImageViewEx _depthView;
+    private VkImageSubresourceRange _colorRange;
+    private ImageEx _depthImage;
+    private ImageViewEx _depthView;
     private readonly DeviceEx _device;
+    private readonly PhysicalDevice _physicalDevice;
     private readonly DescriptorPoolEx _descriptorPool;
     private readonly VkDescriptorSet _descriptorSet;
-    private readonly VkExtent2D _extent;
+    private VkExtent2D _extent;
     private readonly VkFence _frameFence;
     private readonly VmaAllocation _frameUniformAllocation;
     private readonly VkBuffer _frameUniformBuffer;
-    private readonly VkFormat _format;
+    private VkFormat _format;
     private readonly VkSemaphore _imageAvailable;
-    private readonly VkImage[] _images;
-    private readonly VkImageView[] _imageViews;
+    private VkImage[] _images;
+    private VkImageView[] _imageViews;
     private readonly Instance _instance;
     private readonly GpuMesh[] _meshes;
     private readonly VkPipeline _pbrPipeline;
     private readonly VkPipelineLayout _pipelineLayout;
     private readonly Queue _queue;
-    private readonly VkSemaphore[] _renderFinished;
+    private VkSemaphore[] _renderFinished;
     private readonly VkDescriptorSetLayout _setLayout;
     private readonly ImageEx _shadowImage;
     private readonly VkSampler _shadowSampler;
@@ -61,14 +62,14 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly GpuTexture _prefilteredMap;
     private readonly GpuTexture _skyMap;
     private readonly VkPipeline _skyPipeline;
-    private readonly ImageEx _msaaColorImage;
-    private readonly ImageViewEx _msaaColorView;
+    private ImageEx _msaaColorImage;
+    private ImageViewEx _msaaColorView;
     private readonly VkSampleCountFlags _sampleCount;
     private readonly ShaderStages _skyStages;
     private readonly ShaderStages _pbrStages;
     private readonly ShaderStages _shadowStages;
     private readonly VkSurfaceKHR _surface;
-    private readonly VkSwapchainKHR _swapchain;
+    private VkSwapchainKHR _swapchain;
     private bool _disposed;
 
     /// <summary>What was actually created, printed at startup. Cheaper than a debugger when something looks off.</summary>
@@ -158,6 +159,7 @@ public sealed partial class VulkanRenderer : IDisposable
             ? VkSampleCountFlags._4Bit
             : VkSampleCountFlags._1Bit;
 
+        _physicalDevice = physicalDevice;
         _queueFamily = queueFamily;
         _queue = _device.GetQueue(queueFamily, 0);
 
@@ -171,125 +173,8 @@ public sealed partial class VulkanRenderer : IDisposable
             }
         );
 
-        // Swapchain.
-        var capabilities = physicalDevice.GetSurfaceCapabilitiesKHR(_surface);
-        var extent = capabilities.CurrentExtent;
-        if (extent.Width == -1 && extent.Height == -1)
-            extent = new VkExtent2D(
-                Math.Clamp(window.FramebufferSize.X, capabilities.MinImageExtent.Width, capabilities.MaxImageExtent.Width),
-                Math.Clamp(window.FramebufferSize.Y, capabilities.MinImageExtent.Height, capabilities.MaxImageExtent.Height)
-            );
-
-        _extent = extent;
-
-        var imageCount = Math.Max(capabilities.MinImageCount, 2);
-        if (capabilities.MaxImageCount > 0)
-            imageCount = Math.Min(imageCount, capabilities.MaxImageCount);
-
-        VkCompositeAlphaFlagsKHR[] alphaModes =
-        [
-            VkCompositeAlphaFlagsKHR.OpaqueBitKHR,
-            VkCompositeAlphaFlagsKHR.PreMultipliedBitKHR,
-            VkCompositeAlphaFlagsKHR.PostMultipliedBitKHR,
-            VkCompositeAlphaFlagsKHR.InheritBitKHR,
-        ];
-        var compositeAlpha = alphaModes.First(mode => (capabilities.SupportedCompositeAlpha & mode) != 0);
-
-        Span<VkSurfaceFormatKHR> surfaceFormats =
-            stackalloc VkSurfaceFormatKHR[physicalDevice.GetSurfaceFormatsKHR_Count(_surface)];
-        physicalDevice.GetSurfaceFormatsKHR_Write(_surface, surfaceFormats);
-
-        _format = surfaceFormats[0].Format;
-
-        _swapchain = _device.CreateSwapchainKHR(
-            new VkSwapchainCreateInfoKHR
-            {
-                Surface = _surface,
-                MinImageCount = imageCount,
-                ImageFormat = _format,
-                ImageColorSpace = surfaceFormats[0].ColorSpace,
-                ImageExtent = _extent,
-                ImageArrayLayers = 1,
-                ImageUsage = VkImageUsageFlags.ColorAttachmentBit,
-                ImageSharingMode = VkSharingMode.Exclusive,
-                PreTransform = capabilities.CurrentTransform,
-                CompositeAlpha = compositeAlpha,
-                PresentMode = VkPresentModeKHR.FifoKHR,
-                Clipped = true,
-            },
-            null
-        );
-
-        _images = new VkImage[_device.GetSwapchainImagesKHR_Count(_swapchain)];
-        _device.GetSwapchainImagesKHR_Write(_swapchain, _images);
-
-        _colorRange = new VkImageSubresourceRange
-        {
-            AspectMask = VkImageAspectFlags.ColorBit,
-            LevelCount = 1,
-            LayerCount = 1,
-        };
-
-        _imageViews = new VkImageView[_images.Length];
-        for (var i = 0; i < _images.Length; i++)
-            _imageViews[i] = _device.CreateImageView(
-                new VkImageViewCreateInfo
-                {
-                    Image = _images[i],
-                    ViewType = VkImageViewType._2D,
-                    Format = _format,
-                    SubresourceRange = _colorRange,
-                },
-                null
-            );
-
-        // Depth attachment for the main pass, and the shadow map the PBR shader samples.
-        _depthImage = _device.CreateImage(
-            new ImageEx.CreateInfo
-            {
-                Name = "main-depth",
-                ImageType = VkImageType._2D,
-                ImageFormat = VkFormat.D32SFloat,
-                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
-                ImageMipLevels = 1,
-                ImageArrayLayers = 1,
-                ImageSamples = _sampleCount,
-                ImageTiling = VkImageTiling.Optimal,
-                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
-                ImageSharingMode = VkSharingMode.Exclusive,
-                ImageInitialLayout = VkImageLayout.Undefined,
-            }
-        );
-        _depthView = _depthImage.CreateImageView(
-            VkImageViewType._2D,
-            _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
-            null
-        );
-
-        if (_sampleCount != VkSampleCountFlags._1Bit)
-        {
-            _msaaColorImage = _device.CreateImage(
-                new ImageEx.CreateInfo
-                {
-                    Name = "msaa-colour",
-                    ImageType = VkImageType._2D,
-                    ImageFormat = _format,
-                    ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
-                    ImageMipLevels = 1,
-                    ImageArrayLayers = 1,
-                    ImageSamples = _sampleCount,
-                    ImageTiling = VkImageTiling.Optimal,
-                    ImageUsage = VkImageUsageFlags.ColorAttachmentBit,
-                    ImageSharingMode = VkSharingMode.Exclusive,
-                    ImageInitialLayout = VkImageLayout.Undefined,
-                }
-            );
-            _msaaColorView = _msaaColorImage.CreateImageView(
-                VkImageViewType._2D,
-                _msaaColorImage.GetFullRange(VkImageAspectFlags.ColorBit),
-                null
-            );
-        }
+        // Swapchain-backed resources are rebuilt on resize; the ctor just does the first pass.
+        CreateSwapchainResources(window.FramebufferSize.X, window.FramebufferSize.Y);
 
         _shadowImage = _device.CreateImage(
             new ImageEx.CreateInfo
@@ -663,8 +548,24 @@ public sealed partial class VulkanRenderer : IDisposable
             MinSampleShading = 1,
         };
 
+        // Viewport and scissor are dynamic state, so a window resize only rebuilds the swapchain, not pipelines.
+        var dynamicStateArray = new[] { VkDynamicState.Viewport, VkDynamicState.Scissor };
+        VkPipelineDynamicStateCreateInfo dynamicState;
+        var pbrPipeline = VkPipeline.NullHandle;
+        var shadowPipeline = VkPipeline.NullHandle;
+        var skyPipeline = VkPipeline.NullHandle;
+
+        fixed (VkDynamicState* dynamicStatesPtr = dynamicStateArray)
+        {
+            dynamicState = new VkPipelineDynamicStateCreateInfo
+            {
+                DynamicStateCount = dynamicStateArray.Length,
+                DynamicStates = dynamicStatesPtr,
+            };
+
         var pbrInfo = new VkGraphicsPipelineCreateInfo
         {
+            DynamicState = &dynamicState,
             Next = &pbrRendering,
             StageCount = _pbrStages.Count,
             Stages = _pbrStages,
@@ -677,10 +578,11 @@ public sealed partial class VulkanRenderer : IDisposable
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = _pipelineLayout,
         };
-        _pbrPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrInfo, null);
+        pbrPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrInfo, null);
 
         var shadowInfo = new VkGraphicsPipelineCreateInfo
         {
+            DynamicState = &dynamicState,
             Next = &shadowRendering,
             StageCount = _shadowStages.Count,
             Stages = _shadowStages,
@@ -693,7 +595,7 @@ public sealed partial class VulkanRenderer : IDisposable
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = _pipelineLayout,
         };
-        _shadowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, shadowInfo, null);
+        shadowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, shadowInfo, null);
 
         _skyStages = new ShaderStages(
             _device,
@@ -732,6 +634,7 @@ public sealed partial class VulkanRenderer : IDisposable
 
         var skyPipelineInfo = new VkGraphicsPipelineCreateInfo
         {
+            DynamicState = &dynamicState,
             Next = &skyRendering,
             StageCount = _skyStages.Count,
             Stages = _skyStages,
@@ -744,7 +647,12 @@ public sealed partial class VulkanRenderer : IDisposable
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = _pipelineLayout,
         };
-        _skyPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, skyPipelineInfo, null);
+        skyPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, skyPipelineInfo, null);
+        }
+
+        _pbrPipeline = pbrPipeline;
+        _shadowPipeline = shadowPipeline;
+        _skyPipeline = skyPipeline;
 
         // Commands and synchronisation.
         _commandPool = _device.CreateCommandPool(
@@ -760,9 +668,6 @@ public sealed partial class VulkanRenderer : IDisposable
         );
 
         _imageAvailable = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
-        _renderFinished = new VkSemaphore[_images.Length];
-        for (var i = 0; i < _renderFinished.Length; i++)
-            _renderFinished[i] = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
 
         _frameFence = _device.CreateFence(VkFenceCreateFlags.SignaledBit, null);
 
@@ -777,12 +682,191 @@ public sealed partial class VulkanRenderer : IDisposable
             + ", dynamic rendering";
     }
 
+    /// <summary>
+    ///     Creates everything sized to the swapchain: the swapchain itself, per-image views, the depth and MSAA
+    ///     targets, and the per-image render-finished semaphores. Called once by the constructor and again on
+    ///     every resize, which is why these fields are not readonly.
+    /// </summary>
+    private void CreateSwapchainResources(int requestedWidth, int requestedHeight)
+    {
+        var capabilities = _physicalDevice.GetSurfaceCapabilitiesKHR(_surface);
+        var extent = capabilities.CurrentExtent;
+
+        if (extent.Width == -1 && extent.Height == -1)
+        {
+            extent = new VkExtent2D(
+                Math.Clamp(requestedWidth, capabilities.MinImageExtent.Width, capabilities.MaxImageExtent.Width),
+                Math.Clamp(requestedHeight, capabilities.MinImageExtent.Height, capabilities.MaxImageExtent.Height)
+            );
+        }
+
+        _extent = extent;
+
+        var imageCount = Math.Max(capabilities.MinImageCount, 2);
+        if (capabilities.MaxImageCount > 0)
+            imageCount = Math.Min(imageCount, capabilities.MaxImageCount);
+
+        VkCompositeAlphaFlagsKHR[] alphaModes =
+        [
+            VkCompositeAlphaFlagsKHR.OpaqueBitKHR,
+            VkCompositeAlphaFlagsKHR.PreMultipliedBitKHR,
+            VkCompositeAlphaFlagsKHR.PostMultipliedBitKHR,
+            VkCompositeAlphaFlagsKHR.InheritBitKHR,
+        ];
+        var compositeAlpha = alphaModes.First(mode => (capabilities.SupportedCompositeAlpha & mode) != 0);
+
+        Span<VkSurfaceFormatKHR> surfaceFormats =
+            stackalloc VkSurfaceFormatKHR[_physicalDevice.GetSurfaceFormatsKHR_Count(_surface)];
+        _physicalDevice.GetSurfaceFormatsKHR_Write(_surface, surfaceFormats);
+
+        _format = surfaceFormats[0].Format;
+
+        _swapchain = _device.CreateSwapchainKHR(
+            new VkSwapchainCreateInfoKHR
+            {
+                Surface = _surface,
+                MinImageCount = imageCount,
+                ImageFormat = _format,
+                ImageColorSpace = surfaceFormats[0].ColorSpace,
+                ImageExtent = _extent,
+                ImageArrayLayers = 1,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                PreTransform = capabilities.CurrentTransform,
+                CompositeAlpha = compositeAlpha,
+                PresentMode = VkPresentModeKHR.FifoKHR,
+                Clipped = true,
+            },
+            null
+        );
+
+        _images = new VkImage[_device.GetSwapchainImagesKHR_Count(_swapchain)];
+        _device.GetSwapchainImagesKHR_Write(_swapchain, _images);
+
+        _colorRange = new VkImageSubresourceRange
+        {
+            AspectMask = VkImageAspectFlags.ColorBit,
+            LevelCount = 1,
+            LayerCount = 1,
+        };
+
+        _imageViews = new VkImageView[_images.Length];
+        for (var i = 0; i < _images.Length; i++)
+            _imageViews[i] = _device.CreateImageView(
+                new VkImageViewCreateInfo
+                {
+                    Image = _images[i],
+                    ViewType = VkImageViewType._2D,
+                    Format = _format,
+                    SubresourceRange = _colorRange,
+                },
+                null
+            );
+
+        _depthImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "main-depth",
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.D32SFloat,
+                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = _sampleCount,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _depthView = _depthImage.CreateImageView(
+            VkImageViewType._2D,
+            _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            _msaaColorImage = _device.CreateImage(
+                new ImageEx.CreateInfo
+                {
+                    Name = "msaa-colour",
+                    ImageType = VkImageType._2D,
+                    ImageFormat = _format,
+                    ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                    ImageMipLevels = 1,
+                    ImageArrayLayers = 1,
+                    ImageSamples = _sampleCount,
+                    ImageTiling = VkImageTiling.Optimal,
+                    ImageUsage = VkImageUsageFlags.ColorAttachmentBit,
+                    ImageSharingMode = VkSharingMode.Exclusive,
+                    ImageInitialLayout = VkImageLayout.Undefined,
+                }
+            );
+            _msaaColorView = _msaaColorImage.CreateImageView(
+                VkImageViewType._2D,
+                _msaaColorImage.GetFullRange(VkImageAspectFlags.ColorBit),
+                null
+            );
+        }
+
+        // One semaphore per swapchain image, so presenting image N never waits on image N-1.
+        _renderFinished = new VkSemaphore[_images.Length];
+        for (var i = 0; i < _renderFinished.Length; i++)
+        {
+            _renderFinished[i] = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
+        }
+    }
+
+    /// <summary>Rebuilds the swapchain and everything sized to it. No-op when the size did not change.</summary>
+    public void Resize(int width, int height)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (width <= 0 || height <= 0 || (width == _extent.Width && height == _extent.Height))
+            return;
+
+        _device.WaitIdle();
+        SwapchainOutOfDate = false;
+
+        foreach (var semaphore in _renderFinished)
+            _device.DestroySemaphore(semaphore, null);
+
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            _msaaColorView.Dispose();
+            _msaaColorImage.Dispose();
+        }
+
+        _depthView.Dispose();
+        _depthImage.Dispose();
+
+        foreach (var imageView in _imageViews)
+            _device.DestroyImageView(imageView, null);
+
+        _device.DestroySwapchainKHR(_swapchain, null);
+
+        CreateSwapchainResources(width, height);
+    }
+
+    /// <summary>Current swapchain width in pixels, so the app can decide when to resize.</summary>
+    public int Width => _extent.Width;
+
+    /// <summary>Current swapchain height in pixels.</summary>
+    public int Height => _extent.Height;
+
     private unsafe void* _frameUniformMapped;
+
+    /// <summary>Set when the surface rejected a frame because the window changed; the app rebuilds on the next tick.</summary>
+    public bool SwapchainOutOfDate { get; private set; }
 
     /// <summary>Draws one frame of <paramref name="scene" /> and presents it.</summary>
     public unsafe void DrawFrame(Scene scene)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (SwapchainOutOfDate)
+            return;
 
         var aspect = (float)_extent.Width / _extent.Height;
 
@@ -871,7 +955,9 @@ public sealed partial class VulkanRenderer : IDisposable
         );
 
         var swapchain = _swapchain;
-        _queue.PresentKHR(
+        try
+        {
+            _queue.PresentKHR(
             new VkPresentInfoKHR
             {
                 WaitSemaphoreCount = 1,
@@ -879,8 +965,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 SwapchainCount = 1,
                 Swapchains = &swapchain,
                 ImageIndices = &imageIndex,
-            }
-        );
+                }
+            );
+        }
+        catch (VkResultError error) when (error.Result == VkResult.ErrorOutOfDateKHR)
+        {
+            // The window changed size between acquire and present; rebuild next tick instead of crashing.
+            SwapchainOutOfDate = true;
+        }
     }
 
 }

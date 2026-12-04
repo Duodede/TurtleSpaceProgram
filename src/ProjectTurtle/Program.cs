@@ -58,9 +58,8 @@ static void RunHeadless(LaunchOptions options)
 
 static void RunWindowed(LaunchOptions options)
 {
-    // Vulkan owns the window's pixels; a fixed size means the swapchain never has to be rebuilt.
+    // Vulkan owns the window's pixels; the window is resizable and the renderer rebuilds the swapchain.
     Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_NO_API);
-    Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
 
     using var window = Glfw.CreateWindow(new GlfwWindow.CreateInfo
     {
@@ -119,6 +118,11 @@ static void RunWindowed(LaunchOptions options)
     while (!window.ShouldClose)
     {
         Glfw.PollEvents();
+
+        // The swapchain is rebuilt whenever the framebuffer size changes; zero-sized frames (minimised) are ignored.
+        var framebuffer = window.FramebufferSize;
+        if (renderer.SwapchainOutOfDate || framebuffer.X != renderer.Width || framebuffer.Y != renderer.Height)
+            renderer.Resize(framebuffer.X, framebuffer.Y);
 
         var now = timer.Elapsed.TotalSeconds;
         var deltaSeconds = (float)Math.Min(now - lastFrameTime, 0.1);

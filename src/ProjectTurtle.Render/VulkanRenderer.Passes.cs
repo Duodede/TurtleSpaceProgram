@@ -55,6 +55,12 @@ public sealed partial class VulkanRenderer
             }
         );
 
+        _commandBuffer.SetViewport(
+            0,
+            [new VkViewport { Width = ShadowMapSize, Height = ShadowMapSize, MaxDepth = 1 }]
+        );
+        _commandBuffer.SetScissor(0, [new VkRect2D(new VkExtent2D(ShadowMapSize, ShadowMapSize))]);
+
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _shadowPipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
@@ -210,6 +216,9 @@ public sealed partial class VulkanRenderer
                 DepthAttachment = &depthAttachment,
             }
         );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
 
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
