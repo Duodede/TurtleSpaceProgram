@@ -142,7 +142,7 @@ var gltf = new
     },
     images = new[]
     {
-        new { uri = "../textures/checker.png", mimeType = "image/png" },
+        new { uri = "../textures/checker.bmp", mimeType = "image/bmp" },
         new { uri = "../textures/normal_bumps.bmp", mimeType = "image/bmp" },
     },
     bufferViews = views.ToArray(),
@@ -169,13 +169,17 @@ var json = JsonSerializer.Serialize(gltf, new JsonSerializerOptions { WriteInden
 var gltfPath = Path.Combine(modelDir, "test_cube.gltf");
 File.WriteAllText(gltfPath, json);
 
-// A tangent-space normal map, written as an uncompressed BMP that Stb can decode.
+// Textures as uncompressed BMPs so the fixture stays dependency-free and reproducible.
 var normalMapPath = Path.Combine(repositoryRoot, "assets", "textures", "normal_bumps.bmp");
 WriteNormalMap(normalMapPath, 256);
+
+var checkerPath = Path.Combine(repositoryRoot, "assets", "textures", "checker.bmp");
+WriteChecker(checkerPath, 256);
 
 Console.WriteLine($"wrote {gltfPath}");
 Console.WriteLine($"wrote {binPath} ({bin.Length} bytes, {indices.Count / 3} triangles)");
 Console.WriteLine($"wrote {normalMapPath}");
+Console.WriteLine($"wrote {checkerPath}");
 
 static float[] QuaternionY(float degrees)
 {
@@ -281,6 +285,71 @@ static void WriteNormalMap(string path, int size)
             row[(x * 3) + 2] = (byte)Math.Clamp((int)((((nx / length) * 0.5f) + 0.5f) * 255), 0, 255);
         }
 
+        writer.Write(row);
+    }
+}
+
+
+
+/// <summary>Eight by eight checker with a coloured corner marker, no border pixels.</summary>
+static void WriteChecker(string path, int size)
+{
+    const int Cells = 8;
+    var cell = size / Cells;
+    var pixels = new byte[size * size * 3];
+
+    for (var y = 0; y < size; y++)
+    for (var x = 0; x < size; x++)
+    {
+        var odd = (((x / cell) + (y / cell)) & 1) == 0;
+        var inMarker = x < cell * 2 && y < cell * 2;
+
+        // A colour marker in one corner makes the texture orientation readable at a glance.
+        var (r, g, b) = inMarker ? (60, 130, 230) : odd ? (110, 110, 118) : (210, 210, 210);
+
+        // BMP rows are bottom-up and stored BGR.
+        var row = size - 1 - y;
+        var offset = ((row * size) + x) * 3;
+        pixels[offset] = (byte)b;
+        pixels[offset + 1] = (byte)g;
+        pixels[offset + 2] = (byte)r;
+    }
+
+    WriteBmp(path, size, size, pixels);
+}
+
+/// <summary>Writes a 24-bit bottom-up BMP with the given RGB pixels already in file order.</summary>
+static void WriteBmp(string path, int width, int height, byte[] bgrPixels)
+{
+    var rowStride = ((width * 3) + 3) & ~3;
+    var pixelBytes = rowStride * height;
+
+    using var stream = new FileStream(path, FileMode.Create, FileAccess.Write);
+    using var writer = new BinaryWriter(stream);
+
+    writer.Write((byte)'B');
+    writer.Write((byte)'M');
+    writer.Write(54 + pixelBytes);
+    writer.Write(0);
+    writer.Write(54);
+
+    writer.Write(40);
+    writer.Write(width);
+    writer.Write(height);
+    writer.Write((short)1);
+    writer.Write((short)24);
+    writer.Write(0);
+    writer.Write(pixelBytes);
+    writer.Write(2835);
+    writer.Write(2835);
+    writer.Write(0);
+    writer.Write(0);
+
+    var row = new byte[rowStride];
+    for (var y = 0; y < height; y++)
+    {
+        Array.Clear(row);
+        Buffer.BlockCopy(bgrPixels, y * width * 3, row, 0, width * 3);
         writer.Write(row);
     }
 }

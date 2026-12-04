@@ -114,8 +114,8 @@
   ],
   "images": [
     {
-      "uri": "../textures/checker.png",
-      "mimeType": "image/png"
+      "uri": "../textures/checker.bmp",
+      "mimeType": "image/bmp"
     },
     {
       "uri": "../textures/normal_bumps.bmp",

@@ -110,6 +110,7 @@ public sealed partial class VulkanRenderer
 
     private unsafe void RecordPbrPass(Scene scene, VkImage swapchainImage, int imageIndex)
     {
+        var multisampled = _sampleCount != VkSampleCountFlags._1Bit;
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.ColorAttachmentOutputBit,
             VkPipelineStageFlags.ColorAttachmentOutputBit,
@@ -130,6 +131,31 @@ public sealed partial class VulkanRenderer
                 },
             ]
         );
+
+        if (multisampled)
+        {
+            var msaaImage = _msaaColorImage.VkImage;
+            _commandBuffer.PipelineBarrier(
+                VkPipelineStageFlags.ColorAttachmentOutputBit,
+                VkPipelineStageFlags.ColorAttachmentOutputBit,
+                VkDependencyFlags.None,
+                [],
+                [],
+                [
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.None,
+                        DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                        OldLayout = VkImageLayout.Undefined,
+                        NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = msaaImage,
+                        SubresourceRange = _colorRange,
+                    },
+                ]
+            );
+        }
 
         var depthImage = _depthImage.VkImage;
         _commandBuffer.PipelineBarrier(
@@ -155,11 +181,14 @@ public sealed partial class VulkanRenderer
 
         var colorAttachment = new VkRenderingAttachmentInfo
         {
-            ImageView = _imageViews[imageIndex],
+            ImageView = multisampled ? _msaaColorView.VkImageView : _imageViews[imageIndex],
             ImageLayout = VkImageLayout.ColorAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Clear,
             StoreOp = VkAttachmentStoreOp.Store,
             ClearValue = new VkClearColorValue { Float32 = new float4(0.04f, 0.06f, 0.10f, 1.0f) },
+            ResolveMode = VkResolveModeFlags.AverageBit,
+            ResolveImageView = _imageViews[imageIndex],
+            ResolveImageLayout = VkImageLayout.ColorAttachmentOptimal,
         };
 
         var depthAttachment = new VkRenderingAttachmentInfo
@@ -555,6 +584,12 @@ public sealed partial class VulkanRenderer
         _device.DestroySampler(_shadowSampler, null);
         _shadowView.Dispose();
         _shadowImage.Dispose();
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            _msaaColorView.Dispose();
+            _msaaColorImage.Dispose();
+        }
+
         _depthView.Dispose();
         _depthImage.Dispose();
         _descriptorPool.Dispose();

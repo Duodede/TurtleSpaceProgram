@@ -16,7 +16,8 @@
 - `tests/ProjectTurtle.Smoke` — 10 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择），退出码即结果
 - 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，3×3 PCF）+ 3 盏点光（窗口化反平方衰减）
 - 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；只有**第一盏定向光**投射阴影，点光不投影
-- 纹理管线：PNG → `Stb.Load` → CPU 生成 mip 链 → VMA 暂存一次上传全部层级 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
+- 纹理管线：图片（PNG/BMP，`Stb.Load`）→ CPU 生成 mip 链 → VMA 暂存一次上传全部层级 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
+- 抗锯齿：4× MSAA（颜色与深度同采样数，pass 结束时 resolve 到交换链图像）；设备不支持时自动退回 1×，启动行会打印 `4x MSAA`
 - 采样器：每张贴图自带 wrap（Repeat/MirroredRepeat/ClampToEdge）与 min/mag/mip 过滤，来自 glTF `sampler`；设备支持时自动开 8× 各向异性（启动行会打印 `8x anisotropic sampling`）
 - 资源定位：`AssetPaths` 从可执行文件所在目录向上找 `assets/`，找不到就抛异常，不猜路径
 - glTF 导入：`GltfImporter`（`Brutal.Gltf` 的 `GltfLoader`）读静态子集——索引三角网格（位置/法线/UV）、金属度-粗糙度材质、内嵌或 URI 图片；节点层级与 TRS/矩阵变换展开成 `SceneObject`

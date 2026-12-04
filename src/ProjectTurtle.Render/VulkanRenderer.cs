@@ -61,6 +61,9 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly GpuTexture _prefilteredMap;
     private readonly GpuTexture _skyMap;
     private readonly VkPipeline _skyPipeline;
+    private readonly ImageEx _msaaColorImage;
+    private readonly ImageViewEx _msaaColorView;
+    private readonly VkSampleCountFlags _sampleCount;
     private readonly ShaderStages _skyStages;
     private readonly ShaderStages _pbrStages;
     private readonly ShaderStages _shadowStages;
@@ -148,6 +151,12 @@ public sealed partial class VulkanRenderer : IDisposable
                 Next = &vulkan13Features,
             }
         );
+
+        var limits = physicalDevice.GetProperties().Limits;
+        var supportedSamples = limits.FramebufferColorSampleCounts & limits.FramebufferDepthSampleCounts;
+        _sampleCount = (supportedSamples & VkSampleCountFlags._4Bit) != 0
+            ? VkSampleCountFlags._4Bit
+            : VkSampleCountFlags._1Bit;
 
         _queueFamily = queueFamily;
         _queue = _device.GetQueue(queueFamily, 0);
@@ -244,7 +253,7 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
                 ImageMipLevels = 1,
                 ImageArrayLayers = 1,
-                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageSamples = _sampleCount,
                 ImageTiling = VkImageTiling.Optimal,
                 ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
                 ImageSharingMode = VkSharingMode.Exclusive,
@@ -256,6 +265,31 @@ public sealed partial class VulkanRenderer : IDisposable
             _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
             null
         );
+
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            _msaaColorImage = _device.CreateImage(
+                new ImageEx.CreateInfo
+                {
+                    Name = "msaa-colour",
+                    ImageType = VkImageType._2D,
+                    ImageFormat = _format,
+                    ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                    ImageMipLevels = 1,
+                    ImageArrayLayers = 1,
+                    ImageSamples = _sampleCount,
+                    ImageTiling = VkImageTiling.Optimal,
+                    ImageUsage = VkImageUsageFlags.ColorAttachmentBit,
+                    ImageSharingMode = VkSharingMode.Exclusive,
+                    ImageInitialLayout = VkImageLayout.Undefined,
+                }
+            );
+            _msaaColorView = _msaaColorImage.CreateImageView(
+                VkImageViewType._2D,
+                _msaaColorImage.GetFullRange(VkImageAspectFlags.ColorBit),
+                null
+            );
+        }
 
         _shadowImage = _device.CreateImage(
             new ImageEx.CreateInfo
@@ -622,6 +656,13 @@ public sealed partial class VulkanRenderer : IDisposable
             DepthBiasSlopeFactor = 1.75f,
         };
 
+        var multisampleState = new VkPipelineMultisampleStateCreateInfo
+        {
+            RasterizationSamples = _sampleCount,
+            SampleShadingEnable = false,
+            MinSampleShading = 1,
+        };
+
         var pbrInfo = new VkGraphicsPipelineCreateInfo
         {
             Next = &pbrRendering,
@@ -631,7 +672,7 @@ public sealed partial class VulkanRenderer : IDisposable
             InputAssemblyState = Presets.InputAssembly.TriangleList,
             ViewportState = &viewportState,
             RasterizationState = &mainRaster,
-            MultisampleState = Presets.Multisample.None,
+            MultisampleState = &multisampleState,
             DepthStencilState = &depthState,
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = _pipelineLayout,
@@ -698,7 +739,7 @@ public sealed partial class VulkanRenderer : IDisposable
             InputAssemblyState = Presets.InputAssembly.TriangleList,
             ViewportState = &viewportState,
             RasterizationState = &skyRaster,
-            MultisampleState = Presets.Multisample.None,
+            MultisampleState = &multisampleState,
             DepthStencilState = &skyDepthState,
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = _pipelineLayout,
@@ -725,10 +766,14 @@ public sealed partial class VulkanRenderer : IDisposable
 
         _frameFence = _device.CreateFence(VkFenceCreateFlags.SignaledBit, null);
 
+        var sampleText = _sampleCount == VkSampleCountFlags._4Bit ? "4x MSAA" : "no MSAA";
+
         Summary =
             $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
             + $"PBR + {ShadowMapSize}px shadow map, "
             + (_supportsAnisotropy ? "8x anisotropic sampling" : "no anisotropic sampling")
+            + ", "
+            + sampleText
             + ", dynamic rendering";
     }
 
