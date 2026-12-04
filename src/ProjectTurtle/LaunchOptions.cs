@@ -6,6 +6,9 @@ internal sealed class LaunchOptions
     /// <summary>Simulate without opening a window; used by CI and by anything running on a build agent.</summary>
     public bool Headless { get; private init; }
 
+    /// <summary>Render the orbital floating-origin demo instead of the asset showcase.</summary>
+    public bool Orbit { get; private init; }
+
     /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
     public int? MaxFrames { get; private init; }
 
@@ -15,6 +18,7 @@ internal sealed class LaunchOptions
     public static LaunchOptions Parse(string[] args)
     {
         var headless = false;
+        var orbit = false;
         int? maxFrames = null;
         var fixedStep = 1.0 / 120.0;
 
@@ -24,6 +28,10 @@ internal sealed class LaunchOptions
             {
                 case "--headless":
                     headless = true;
+                    break;
+
+                case "--orbit":
+                    orbit = true;
                     break;
 
                 case "--frames":
@@ -48,6 +56,7 @@ internal sealed class LaunchOptions
         return new LaunchOptions
         {
             Headless = headless,
+            Orbit = orbit,
             MaxFrames = maxFrames,
             FixedStepSeconds = fixedStep,
         };

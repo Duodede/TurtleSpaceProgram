@@ -27,6 +27,7 @@
 - 法线贴图：材质带 `NormalTexture`/`NormalScale`，顶点新增切线（`float4`，w 是副切线手性）；着色器做 Gram-Schmidt 正交化后组 TBN
 - 朝向约定：网格三角面按「从外侧看逆时针」编写，管线 `FrontFace = CounterClockwise`；冒烟里逐三角形校验朝向，法线贴图的绿通道为 +Y（OpenGL 风格）
 - 天空与主光同向：`IblMaps.Create(lightDirection)` 用场景主光方向决定日面位置
+- 轨道演示：`OrbitScene`（`--orbit`）用 `SimWorld` 跑 400 km 圆轨道，星球半径 6 371 km 放在 6.7e6 m 外，相机与物体全部在「焦点相对坐标」里提交——这条路径就是 AGENTS 里 floating origin 约束的活样例，相机近/远平面要显式放到 1 m / 2e7 m
 - 尚无点光阴影、骨骼动画、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。

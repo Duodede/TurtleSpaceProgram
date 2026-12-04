@@ -76,10 +76,26 @@ static void RunWindowed(LaunchOptions options)
             handle.ShouldClose = true;
     };
 
-    var content = GltfImporter.Load(AssetPaths.Resolve(Path.Combine("models", "test_cube.gltf")));
-    var scene = DemoScene.Create(content);
+    // Two scenes share the renderer: the asset showcase and the orbital floating-origin demo.
+    Scene scene;
+    TextureSource[] textures;
+    OrbitScene? orbit = null;
+
+    if (options.Orbit)
+    {
+        orbit = OrbitScene.Create();
+        scene = orbit.Scene;
+        textures = [];
+    }
+    else
+    {
+        var content = GltfImporter.Load(AssetPaths.Resolve(Path.Combine("models", "test_cube.gltf")));
+        scene = DemoScene.Create(content);
+        textures = content.Textures;
+    }
+
     var keyLight = scene.ShadowCaster ?? Light.Sun(new float3(0, -1, 0), new float3(1, 1, 1), 1);
-    using var renderer = new VulkanRenderer(window, scene.Meshes, content.Textures, keyLight.Direction);
+    using var renderer = new VulkanRenderer(window, scene.Meshes, textures, keyLight.Direction);
     Console.WriteLine($"vulkan: {renderer.Summary}");
 
     var turtle = CreateWorld(out var world);
@@ -108,7 +124,11 @@ static void RunWindowed(LaunchOptions options)
             renderPositions[slot] = CameraRelative.ToLocal(positions[slot], focus);
         }
 
-        DemoScene.Update(scene, (float)timer.Elapsed.TotalSeconds);
+        if (orbit is not null)
+            orbit.Update((float)timer.Elapsed.TotalSeconds);
+        else
+            DemoScene.Update(scene, (float)timer.Elapsed.TotalSeconds);
+
         renderer.DrawFrame(scene);
 
         frames++;
