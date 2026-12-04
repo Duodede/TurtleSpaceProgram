@@ -84,9 +84,9 @@ public class HyperbolicOrbitTests
         Assert.Equal(before.Radius, after.Radius, 6);
         Assert.Equal(before.Speed, after.Speed, 6);
 
-        // 轨道平面为 XY，对称意味着 z 分量相同、y 分量符号相反
-        Assert.Equal(before.Position.Z, after.Position.Z, 6);
-        Assert.Equal(-before.Position.Y, after.Position.Y, 3);
+        // 轨道平面为 XZ（法线 +Y），对称意味着 Y 分量相同、Z 分量符号相反
+        Assert.Equal(before.Position.Y, after.Position.Y, 6);
+        Assert.Equal(-before.Position.Z, after.Position.Z, 3);
     }
 
     [Fact]

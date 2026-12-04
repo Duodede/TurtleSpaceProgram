@@ -65,10 +65,10 @@ static unsafe void Run()
     StarSystem system = AsterSystem.Create();
     CelestialBody focus = system.Require("chelonia");
 
-    // yaw=0 且 pitch 接近 90°，让轨道面基本平行于屏幕——KSP 地图模式的默认取景。
-    // 完全 90° 会让"前方"与世界上方共线、观察基退化，所以留一点倾斜。
-    double yaw = 0.0;
-    double pitch = 1.35;
+    // 轨道面现在位于 XZ 平面（法线 +Y），所以这里用常规的斜俯视即可：
+    // pitch 是相机在水平面之上的仰角，0.45 rad ≈ 26°，既能看到轨道的透视，又不至于压成一条线。
+    double yaw = 0.6;
+    double pitch = 0.45;
     double distance = SuggestedViewDistance(focus, system);
 
     double simTime = 0.0;

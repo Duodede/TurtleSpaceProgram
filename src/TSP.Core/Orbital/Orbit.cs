@@ -138,15 +138,24 @@ public readonly struct Orbit
     }
 
     /// <summary>
-    /// PQW → 惯性系的旋转：先绕 Z 转 ω，再绕 X 转 i，最后绕 Z 转 Ω。
-    /// 四元数乘法左结合，因此按"最后施加的写在最左"排列。
+    /// PQW → 世界坐标的基准旋转：绕 X 轴 −90°，把 PQW 的轨道法线 Z 转到世界的 +Y，
+    /// 同时让近点方向仍落在 +X。
+    ///
+    /// 这一步是必需的：航天教材用 Z-up（轨道面 = XY 平面），而游戏世界与渲染层用 Y-up
+    /// （轨道面 = XZ 平面）。两边不做统一，倾角为 0 的轨道在画面上会是"立着"的。
+    /// </summary>
+    private static readonly Quat PqwToWorldUp = Quat.FromAxisAngle(Double3.UnitX, -Math.PI * 0.5);
+
+    /// <summary>
+    /// PQW → 世界坐标：先套用 Y-up 基准旋转，再按 Ω（绕 Y）、i（绕 X，即节点线）、
+    /// ω（绕 Y，即轨道法线）依次旋转。四元数左结合，最后施加的写在最左。
     /// </summary>
     private Quat PlaneOrientation()
     {
-        Quat rzNode = Quat.FromAxisAngle(Double3.UnitZ, Elements.AscendingNode);
+        Quat ryNode = Quat.FromAxisAngle(Double3.UnitY, Elements.AscendingNode);
         Quat rxInclination = Quat.FromAxisAngle(Double3.UnitX, Elements.Inclination);
-        Quat rzPeriapsis = Quat.FromAxisAngle(Double3.UnitZ, Elements.ArgumentOfPeriapsis);
-        return rzNode * rxInclination * rzPeriapsis;
+        Quat ryPeriapsis = Quat.FromAxisAngle(Double3.UnitY, Elements.ArgumentOfPeriapsis);
+        return ryNode * rxInclination * ryPeriapsis * PqwToWorldUp;
     }
 
     /// <summary>返回把历元平移到 time、其余根数不变的轨道。</summary>
@@ -189,7 +198,8 @@ public readonly struct Orbit
         if (hMag < 1e-9)
             throw new ArgumentException("角动量为零（纯径向运动），无法定义轨道。", nameof(velocity));
 
-        Double3 node = Double3.Cross(Double3.UnitZ, h);
+        // 参考平面为 XZ（法线 +Y），因此节点向量 = Y × h。
+        Double3 node = Double3.Cross(Double3.UnitY, h);
         double nodeMag = node.Length;
 
         Double3 eVec = ((v2 - mu / r) * position - Double3.Dot(position, velocity) * velocity) / mu;
@@ -203,10 +213,14 @@ public readonly struct Orbit
             throw new NotSupportedException("接近抛物线（e ≈ 1）的轨道数值不稳定，暂不支持。");
 
         double a = -mu / (2.0 * energy);
-        double inclination = Math.Acos(Clamp(h.Z / hMag, -1.0, 1.0));
 
+        // 倾角是轨道法线与参考法线（+Y）的夹角。
+        double inclination = Math.Acos(Clamp(h.Y / hMag, -1.0, 1.0));
+
+        // 升交点赤经：绕 Y 轴从 +X 量到节点向量。绕 +Y 正向旋转把 +X 转向 −Z，
+        // 所以这里取 atan2(−n.Z, n.X)。
         double ascendingNode = nodeMag > DegenerateEpsilon
-            ? KeplerSolver.NormalizeAngle(Math.Atan2(node.Y, node.X))
+            ? KeplerSolver.NormalizeAngle(Math.Atan2(-node.Z, node.X))
             : 0.0;
 
         double argumentOfPeriapsis;
@@ -218,8 +232,8 @@ public readonly struct Orbit
         }
         else if (e > DegenerateEpsilon)
         {
-            // 赤道轨道：节点无定义，近点方向直接取 e 向量的方位角。
-            argumentOfPeriapsis = KeplerSolver.NormalizeAngle(Math.Atan2(eVec.Y, eVec.X));
+            // 赤道轨道：节点无定义，近点方向直接取 e 向量在 XZ 平面内的方位角。
+            argumentOfPeriapsis = KeplerSolver.NormalizeAngle(Math.Atan2(-eVec.Z, eVec.X));
         }
         else
         {
@@ -244,8 +258,8 @@ public readonly struct Orbit
         }
         else
         {
-            // 圆赤道轨道：直接取方位角。
-            trueAnomaly = Math.Atan2(position.Y, position.X);
+            // 圆赤道轨道：直接取位置在 XZ 平面内的方位角。
+            trueAnomaly = Math.Atan2(-position.Z, position.X);
         }
 
         double meanAnomaly;
