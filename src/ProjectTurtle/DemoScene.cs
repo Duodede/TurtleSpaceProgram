@@ -57,9 +57,9 @@ internal static class DemoScene
                 Light.Sun(new float3(-0.35f, -0.75f, -0.55f), new float3(1.0f, 0.95f, 0.88f), 3.2f),
 
                 // Three point lights so the multi-light path is visible: warm, cyan, magenta.
-                Light.Point(new float3(-1.9f, 1.0f, 1.4f), new float3(1.0f, 0.45f, 0.15f), 9.0f, 6.0f),
-                Light.Point(new float3(2.2f, 1.0f, 1.0f), new float3(0.15f, 0.6f, 1.0f), 9.0f, 6.0f),
-                Light.Point(new float3(0.2f, 1.0f, -2.2f), new float3(0.9f, 0.25f, 0.9f), 7.0f, 5.5f),
+                Light.Point(new float3(-1.9f, 1.6f, 1.4f), new float3(1.0f, 0.45f, 0.15f), 14.0f, 7.0f),
+                Light.Point(new float3(2.2f, 1.2f, 1.0f), new float3(0.15f, 0.6f, 1.0f), 12.0f, 6.5f),
+                Light.Point(new float3(0.2f, 1.2f, -2.2f), new float3(0.9f, 0.25f, 0.9f), 10.0f, 6.0f),
             ],
             ShadowRadius = 9.0f,
             Exposure = 0.62f,

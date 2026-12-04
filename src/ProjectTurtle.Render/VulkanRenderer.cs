@@ -21,6 +21,9 @@ public sealed partial class VulkanRenderer : IDisposable
 {
     private const int ShadowMapSize = 2048;
 
+    /// <summary>Cube shadow map face size for the point light.</summary>
+    private const int PointShadowSize = 256;
+
     /// <summary>Fixed size of the material texture descriptor array; -1 in a material means "no map".</summary>
     public const int MaxTextures = 16;
 
@@ -57,6 +60,10 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly int _textureCount;
     private readonly int _queueFamily;
     private readonly bool _supportsAnisotropy;
+    private readonly ImageEx _pointShadowImage;
+    private readonly ImageViewEx _pointShadowCubeView;
+    private readonly ImageViewEx[] _pointShadowFaceViews;
+    private readonly VkSampler _pointShadowSampler;
     private readonly GpuTexture _brdfLut;
     private readonly GpuTexture _irradianceMap;
     private readonly GpuTexture _prefilteredMap;
@@ -130,6 +137,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var supportedFeatures = physicalDevice.GetFeatures();
         var enabledFeatures = supportedFeatures;
         enabledFeatures.SamplerAnisotropy = supportedFeatures.SamplerAnisotropy;
+        enabledFeatures.ImageCubeArray = supportedFeatures.ImageCubeArray;
         _supportsAnisotropy = supportedFeatures.SamplerAnisotropy;
 
         var priority = 1.0f;
@@ -198,6 +206,62 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        // Cube shadow map for the first point light: six faces, each 256x256.
+        _pointShadowImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "point-shadow",
+                ImageFlags = VkImageCreateFlags.CubeCompatibleBit,
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.D32SFloat,
+                ImageExtent = new VkExtent3D(PointShadowSize, PointShadowSize, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 6,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+
+        _pointShadowFaceViews = new ImageViewEx[6];
+        for (var face = 0; face < 6; face++)
+        {
+            _pointShadowFaceViews[face] = _pointShadowImage.CreateImageView(
+                VkImageViewType._2D,
+                new VkImageSubresourceRange
+                {
+                    AspectMask = VkImageAspectFlags.DepthBit,
+                    BaseMipLevel = 0,
+                    LevelCount = 1,
+                    BaseArrayLayer = face,
+                    LayerCount = 1,
+                },
+                null
+            );
+        }
+
+        _pointShadowCubeView = _pointShadowImage.CreateImageView(
+            VkImageViewType.Cube,
+            _pointShadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+
+        _pointShadowSampler = _device.CreateSampler(
+            new VkSamplerCreateInfo
+            {
+                MagFilter = VkFilter.Nearest,
+                MinFilter = VkFilter.Nearest,
+                MipmapMode = VkSamplerMipmapMode.Nearest,
+                AddressModeU = VkSamplerAddressMode.ClampToEdge,
+                AddressModeV = VkSamplerAddressMode.ClampToEdge,
+                AddressModeW = VkSamplerAddressMode.ClampToEdge,
+                MaxLod = 1,
+            },
+            null
+        );
+
         _shadowSampler = _device.CreateSampler(
             new VkSamplerCreateInfo
             {
@@ -262,7 +326,7 @@ public sealed partial class VulkanRenderer : IDisposable
             _meshes[i] = CreateMesh(meshes[i]);
 
         // Descriptors: frame uniforms + shadow map.
-        var bindings = new VkDescriptorSetLayoutBinding[7];
+        var bindings = new VkDescriptorSetLayoutBinding[8];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -286,7 +350,7 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
-        for (var i = 3; i < 7; i++)
+        for (var i = 3; i < 8; i++)
         {
             bindings[i] = new VkDescriptorSetLayoutBinding
             {
@@ -306,7 +370,7 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 1 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 5 + MaxTextures },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 6 + MaxTextures },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
             new DescriptorPoolEx.CreateInfo { MaxSets = 1, PoolSizes = poolSizes },
@@ -355,6 +419,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var pointShadowInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _pointShadowSampler,
+            ImageView = _pointShadowCubeView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         var skyInfo = new VkDescriptorImageInfo
         {
             Sampler = _skyMap.Sampler,
@@ -381,6 +452,7 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&imageInfo,
             },
             default, // filled below, once the texture array is pinned
+            default,
             default,
             default,
             default,
@@ -423,6 +495,15 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorCount = 1,
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&brdfInfo,
+            };
+
+            writes[7] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 7,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&pointShadowInfo,
             };
 
             writes[6] = new VkWriteDescriptorSet
@@ -855,6 +936,37 @@ public sealed partial class VulkanRenderer : IDisposable
     /// <summary>Current swapchain height in pixels.</summary>
     public int Height => _extent.Height;
 
+    /// <summary>Cube face directions in layer order: +X, -X, +Y, -Y, +Z, -Z.</summary>
+    private static readonly (float3 Direction, float3 Up)[] CubeFaces =
+    [
+        (new float3(1, 0, 0), new float3(0, -1, 0)),
+        (new float3(-1, 0, 0), new float3(0, -1, 0)),
+        (new float3(0, 1, 0), new float3(0, 0, 1)),
+        (new float3(0, -1, 0), new float3(0, 0, -1)),
+        (new float3(0, 0, 1), new float3(0, -1, 0)),
+        (new float3(0, 0, -1), new float3(0, -1, 0)),
+    ];
+
+    /// <summary>Builds the six 90-degree view-projections used to render a point light's cube shadow.</summary>
+    private static void BuildPointShadowMatrices(float3 position, float range, float4x4[] matrices)
+    {
+        var far = MathF.Max(range, 1.0f);
+
+        for (var face = 0; face < 6; face++)
+        {
+            var (direction, up) = CubeFaces[face];
+            var view = float4x4.CreateLookTo(position, direction, up);
+
+            // 90 degrees: the near-plane extent equals two near distances.
+            var projection = float4x4.CreatePerspective(2.0f, 2.0f, 1.0f, far);
+            projection.Y.Y = -projection.Y.Y;
+            matrices[face] = view * projection;
+        }
+    }
+
+    // Preallocated so the frame loop stays allocation free.
+    private readonly float4x4[] _pointShadowMatrices = new float4x4[6];
+
     private unsafe void* _frameUniformMapped;
 
     /// <summary>Set when the surface rejected a frame because the window changed; the app rebuilds on the next tick.</summary>
@@ -912,6 +1024,28 @@ public sealed partial class VulkanRenderer : IDisposable
             CameraUp = new float4(up, 0),
         };
 
+        // First point light owns the cube shadow map; the pass below renders it before the main pass.
+        var pointLightIndex = -1;
+        for (var i = 0; i < scene.Lights.Length && i < Scene.MaxLights; i++)
+        {
+            if (scene.Lights[i].Type == LightType.Point)
+            {
+                pointLightIndex = i;
+                break;
+            }
+        }
+
+        if (pointLightIndex >= 0)
+        {
+            var pointLight = scene.Lights[pointLightIndex];
+            BuildPointShadowMatrices(pointLight.Position, pointLight.Range, _pointShadowMatrices);
+
+            // The uniforms live on the stack, so the fixed buffer is already pinned.
+            var destination = uniforms.PointShadowMatrices;
+            for (var face = 0; face < 6; face++)
+                *(float4x4*)(destination + (face * 16)) = _pointShadowMatrices[face];
+        }
+
         var lightCount = Math.Min(scene.Lights.Length, Scene.MaxLights);
         for (var i = 0; i < lightCount; i++)
         {
@@ -941,6 +1075,7 @@ public sealed partial class VulkanRenderer : IDisposable
         _commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
 
         RecordShadowPass(scene);
+        RecordPointShadowPass(scene, pointLightIndex);
         RecordPbrPass(scene, swapchainImage, imageIndex);
 
         _commandBuffer.End();

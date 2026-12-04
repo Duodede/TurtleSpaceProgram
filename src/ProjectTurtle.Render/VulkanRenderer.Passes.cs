@@ -77,6 +77,7 @@ public sealed partial class VulkanRenderer
                 MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
                 NormalTexture = sceneObject.Material.NormalTexture,
                 NormalScale = sceneObject.Material.NormalScale,
+                ShadowMatrixIndex = -1,
             };
 
             _commandBuffer.PushConstants(
@@ -112,6 +113,124 @@ public sealed partial class VulkanRenderer
                 },
             ]
         );
+    }
+
+    /// <summary>
+    ///     Renders the six faces of the first point light's cube shadow map. Reuses the directional shadow
+    ///     pipeline: same vertex shader, same depth-only state, only the view-projection differs.
+    /// </summary>
+    private unsafe void RecordPointShadowPass(Scene scene, int lightIndex)
+    {
+        if (lightIndex < 0)
+            return;
+
+        var light = scene.Lights[lightIndex];
+        var range = MathF.Max(light.Range, 1.0f);
+        var cubeImage = _pointShadowImage.VkImage;
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.DepthAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = cubeImage,
+                    SubresourceRange = _pointShadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+
+        for (var face = 0; face < 6; face++)
+        {
+            var depthAttachment = new VkRenderingAttachmentInfo
+            {
+                ImageView = _pointShadowFaceViews[face].VkImageView,
+                ImageLayout = VkImageLayout.DepthAttachmentOptimal,
+                LoadOp = VkAttachmentLoadOp.Clear,
+                StoreOp = VkAttachmentStoreOp.Store,
+                ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
+            };
+
+            _commandBuffer.BeginRendering(
+                new VkRenderingInfo
+                {
+                    RenderArea = new VkRect2D(new VkExtent2D(PointShadowSize, PointShadowSize)),
+                    LayerCount = 1,
+                    ColorAttachmentCount = 0,
+                    DepthAttachment = &depthAttachment,
+                }
+            );
+
+            _commandBuffer.SetViewport(
+                0,
+                [new VkViewport { Width = PointShadowSize, Height = PointShadowSize, MaxDepth = 1 }]
+            );
+            _commandBuffer.SetScissor(0, [new VkRect2D(new VkExtent2D(PointShadowSize, PointShadowSize))]);
+
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _shadowPipeline);
+            _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+
+            foreach (var sceneObject in scene.Objects)
+            {
+                var push = new ObjectConstants
+                {
+                    Model = sceneObject.Model,
+                    BaseColor = sceneObject.Material.BaseColor,
+                    Emissive = sceneObject.Material.Emissive,
+                    Metallic = sceneObject.Material.Metallic,
+                    Roughness = sceneObject.Material.Roughness,
+                    BaseColorTexture = sceneObject.Material.BaseColorTexture,
+                    MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
+                    NormalTexture = sceneObject.Material.NormalTexture,
+                    NormalScale = sceneObject.Material.NormalScale,
+                    ShadowMatrixIndex = face,
+                };
+
+                _commandBuffer.PushConstants(
+                    _pipelineLayout,
+                    VkShaderStageFlags.VertexBit,
+                    new ByteSize(0),
+                    push
+                );
+
+                BindMesh(sceneObject.MeshIndex);
+                _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+            }
+
+            _commandBuffer.EndRendering();
+        }
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.DepthAttachmentOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = cubeImage,
+                    SubresourceRange = _pointShadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+
+        _ = range;
     }
 
     private unsafe void RecordPbrPass(Scene scene, VkImage swapchainImage, int imageIndex)
@@ -241,6 +360,7 @@ public sealed partial class VulkanRenderer
                 MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
                 NormalTexture = sceneObject.Material.NormalTexture,
                 NormalScale = sceneObject.Material.NormalScale,
+                ShadowMatrixIndex = -1,
             };
 
             _commandBuffer.PushConstants(
@@ -639,6 +759,9 @@ public sealed partial class VulkanRenderer
 
         // Eight lights, twelve floats each: positionAndType, directionAndRange, colorAndIntensity.
         public fixed float Lights[Scene.MaxLights * 12];
+
+        // Six cube-face view-projections for the point-light shadow pass.
+        public fixed float PointShadowMatrices[96];
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
@@ -653,6 +776,7 @@ public sealed partial class VulkanRenderer
         public int MetallicRoughnessTexture;
         public int NormalTexture;
         public float NormalScale;
+        public int ShadowMatrixIndex;
     }
 
     private readonly struct MipLevel(byte[] pixels, int width, int height)

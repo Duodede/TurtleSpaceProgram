@@ -33,6 +33,9 @@ internal static class ShaderSources
             vec4 cameraRight;    // xyz: right, w: aspect
             vec4 cameraUp;       // xyz: up
             LightData lights[8];
+
+            // One view-projection per cube face of the shadow-casting point light, used by the depth pass.
+            mat4 pointShadowMatrices[6];
         } frame;
         """;
 
@@ -48,6 +51,7 @@ internal static class ShaderSources
             int metallicRoughnessTexture;
             int normalTexture;
             float normalScale;
+            int shadowMatrixIndex; // -1 = directional/sun, 0..5 = cube face of the point light
         } pc;
         """;
 
@@ -96,6 +100,9 @@ internal static class ShaderSources
 
         // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
         layout(set = 0, binding = 2) uniform sampler2D materialTextures[16];
+
+        // Cube shadow map for the first point light.
+        layout(set = 0, binding = 7) uniform samplerCube pointShadowMap;
 
         // Sky background, generated at startup (see IblMaps) and also the source of every convolution.
         layout(set = 0, binding = 6) uniform sampler2D skyMap;
@@ -185,6 +192,34 @@ internal static class ShaderSources
             );
         }
 
+        // Converts the stored [0,1] depth back to a distance in metres.
+        float LinearizeDepth(float depth, float nearPlane, float farPlane)
+        {
+            return (nearPlane * farPlane) / (farPlane - (depth * (farPlane - nearPlane)));
+        }
+
+        // 3x3 PCF over the cube's face, comparing distances rather than projected depth.
+        float SamplePointShadow(vec3 worldPosition, vec3 lightPosition, float range)
+        {
+            vec3 toFragment = worldPosition - lightPosition;
+            float distance = length(toFragment);
+            float texel = 1.0 / (float(textureSize(pointShadowMap, 0).x) * 4.0);
+
+            // Nudge the lookup direction slightly per tap: cheap, direction-space PCF.
+            vec3 tap = normalize(toFragment);
+            float lit = 0.0;
+
+            for (int x = -1; x <= 1; x++)
+            for (int y = -1; y <= 1; y++)
+            {
+                vec3 offsetDir = normalize(tap + vec3(float(x), float(y), 0.0) * texel);
+                float stored = LinearizeDepth(texture(pointShadowMap, offsetDir).r, 1.0, range);
+                lit += (distance - 0.05) <= stored ? 1.0 : 0.0;
+            }
+
+            return lit / 9.0;
+        }
+
         void main()
         {
             vec3 n = normalize(vNormal);
@@ -264,10 +299,12 @@ internal static class ShaderSources
                 vec3 specular = (distribution * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1e-4);
                 vec3 diffuse = ((vec3(1.0) - fresnel) * (1.0 - metallic) * baseColor) / PI;
 
-                // Only the first directional light owns the shadow map.
+                // The first directional light owns the 2D shadow map; the first point light owns the cube.
                 float shadow = 1.0;
                 if (directional && i == 0)
                     shadow = SampleShadow(vWorldPosition, nDotL);
+                else if (!directional && i == 1 && nDotL > 0.0)
+                    shadow = SamplePointShadow(vWorldPosition, light.positionAndType.xyz, light.directionAndRange.w);
 
                 color += (diffuse + specular) * radiance * nDotL * shadow;
             }
@@ -303,7 +340,11 @@ internal static class ShaderSources
     private const string ShadowVertexBody = """
         void main()
         {
-            gl_Position = frame.lightViewProj * pc.model * vec4(position, 1.0);
+            mat4 shadowViewProj = pc.shadowMatrixIndex >= 0
+                ? frame.pointShadowMatrices[pc.shadowMatrixIndex]
+                : frame.lightViewProj;
+
+            gl_Position = shadowViewProj * pc.model * vec4(position, 1.0);
         }
         """;
 

@@ -15,7 +15,7 @@
 - `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`DemoScene`（临时演示内容，接入资产后删除）
 - `tests/ProjectTurtle.Smoke` — 10 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择），退出码即结果
 - 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，3×3 PCF）+ 3 盏点光（窗口化反平方衰减）
-- 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；只有**第一盏定向光**投射阴影，点光不投影
+- 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；第一盏定向光投射 2048² 阴影，**第一盏点光**投射 6×256² cube 阴影（每面一个 pass，6 个面矩阵进 UBO，push constant 里的 `shadowMatrixIndex` 选择用哪个）
 - 纹理管线：图片（PNG/BMP，`Stb.Load`）→ CPU 生成 mip 链 → VMA 暂存一次上传全部层级 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
 - 抗锯齿：4× MSAA（颜色与深度同采样数，pass 结束时 resolve 到交换链图像）；设备不支持时自动退回 1×，启动行会打印 `4x MSAA`
 - 采样器：每张贴图自带 wrap（Repeat/MirroredRepeat/ClampToEdge）与 min/mag/mip 过滤，来自 glTF `sampler`；设备支持时自动开 8× 各向异性（启动行会打印 `8x anisotropic sampling`）
@@ -33,7 +33,8 @@
 - 窗口可缩放：视口/剪刀是**动态状态**（管线不随尺寸重建），`VulkanRenderer.Resize` 重建交换链、image view、深度、MSAA 与每图信号量；`VK_ERROR_OUT_OF_DATE_KHR` 不再抛异常，而是置 `SwapchainOutOfDate`，下一帧重建
 - 色调映射：ACES 拟合曲线，`Scene.Exposure`（默认 0.7）在映射前乘到辐亮度上；天空与几何用同一条曲线
 - 分配约定：渲染循环本身零分配；标题栏 2 Hz 更新会分配几十字节字符串，属于显示层开销，不算破例
-- 尚无点光阴影、骨骼动画、玩法、UI
+- 点光阴影的已知不足：只有第一盏点光投影；PCF 是在方向空间上打偏移（近似），bias 0.05 m 未按场景调；默认场景里 IBL 很亮，阴影视觉上不明显，需要专门的阴影测试场景
+- 尚无骨骼动画、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
 
