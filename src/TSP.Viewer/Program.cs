@@ -12,6 +12,7 @@ using Brutal.VulkanApi.Abstractions;
 using Brutal.VulkanApi.Vma;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
+using TSP.Core.Vessels;
 using TSP.Core.World;
 
 // ─────────────────────────────────────────────────────────────
@@ -163,8 +164,22 @@ static unsafe void Run()
         distance = Math.Clamp(distance * Math.Pow(1.15, -offset.Y), 1.0e5, 3.0e12);
     };
 
+    // ── 飞船（数据占位符）──────────────────────────────────
+    // 200 km 圆轨道，干重 2 t、推进剂 1.5 t、60 kN 推力、ve = 3200 m/s。
+    // Δv ≈ 1791 m/s，够从近地轨道爬到同步轨道再回来一次。
+    var vessel = new Vessel(
+        id: "turtle-1",
+        displayName: "Turtle-1",
+        orbit: new Orbit(
+            new OrbitalElements(6_371_000.0 + 200_000.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            AsterSystem.CheloniaMu),
+        dryMass: 2_000.0,
+        propellantMass: 1_500.0,
+        thrust: 60_000.0,
+        exhaustVelocity: 3_200.0);
+
     // ── 预计算 ──────────────────────────────────────────────
-    var orbitLines = new List<(CelestialBody Body, OrbitPolyline Line, float3 Color)>();
+    var orbitLines = new List<(CelestialBody Body, OrbitPolyline Line, float3 Color, double Apoapsis)>();
     var palette = new[]
     {
         new float3(0.35f, 0.85f, 1.00f),
@@ -177,7 +192,11 @@ static unsafe void Run()
     foreach (CelestialBody body in system.All)
     {
         if (body.OrbitAroundParent is not { } orbit) continue;
-        orbitLines.Add((body, OrbitPolyline.FromOrbit(orbit, segments: 360), palette[paletteIndex % palette.Length]));
+        orbitLines.Add((
+            body,
+            OrbitPolyline.FromOrbit(orbit, segments: 360),
+            palette[paletteIndex % palette.Length],
+            orbit.Elements.ApoapsisRadius));
         paletteIndex++;
     }
 
@@ -549,8 +568,7 @@ static unsafe void Run()
         void EmitSegment(Double3 a, Double3 b, float3 color)
         {
             if (count + 1 >= MaxVertices) return;
-            if (!Project(a, camera, aspect, out var pa)) return;
-            if (!Project(b, camera, aspect, out var pb)) return;
+            if (!ClipSegment(a, b, camera, aspect, out var pa, out var pb)) return;
             scratch[count++] = new Vertex(pa, color);
             scratch[count++] = new Vertex(pb, color);
         }
@@ -616,14 +634,35 @@ static unsafe void Run()
             }
         }
 
-        foreach (var (body, line, color) in orbitLines)
+        foreach (var (body, line, color, apoapsis) in orbitLines)
         {
             Double3 offset = body.Parent!.AbsolutePositionAt(simTime);
             Double3[] points = line.Points;
 
+            // 相机越靠近，这条轨道越淡，直到完全融进背景。
+            // 这是 KSP 的行为：聚焦某天体时，它绕父天体的那条大轨道没必要继续占屏。
+            // 用"相机距离 / 轨道远点半径"做判据，比值小说明你已经在轨道内部了。
+            double orbitRadius = Math.Max(apoapsis, 1.0);
+            double alpha = SmoothStep(0.45, 2.0, distance / orbitRadius);
+            if (alpha < 0.02) continue;
+
+            float3 faded = FadeToBackground(color, alpha);
+
             for (int i = 0; i < points.Length - 1; i++)
-                EmitSegment(offset + points[i], offset + points[i + 1], color);
+                EmitSegment(offset + points[i], offset + points[i + 1], faded);
         }
+
+        // 飞船（数据占位符）：轨道每帧重算，因为玩家可能随时点按钮做机动
+        Double3 vesselParent = system.Require("chelonia").AbsolutePositionAt(simTime);
+        var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 240);
+        var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
+
+        for (int i = 0; i < vesselLine.Points.Length - 1; i++)
+            EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
+
+        Double3 vesselWorld = vesselParent + vessel.PositionAt(simTime);
+        if (Project(vesselWorld, camera, aspect, out var vesselNdc))
+            EmitScreenMarker(vesselNdc, 6.0f, new float3(1.0f, 1.0f, 1.0f), withCross: true);
 
         if (count > 0)
         {
@@ -638,7 +677,7 @@ static unsafe void Run()
         ImGui.NewFrame();
         ImString.SharedStorage.Reset();
 
-        DrawPanel(system, ref focus, simTime, timeScale, paused, warpIndex, warpRates);
+        DrawPanel(system, ref focus, vessel, simTime, timeScale, paused, warpIndex, warpRates);
 
         ImGui.Render();
         var drawData = ImGui.GetDrawData();
@@ -652,7 +691,14 @@ static unsafe void Run()
         commandBuffer.Reset();
         commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
 
-        var clearValue = new VkClearValue { Color = new VkClearColorValue { Float32 = new float4(0.015f, 0.02f, 0.045f, 1.0f) } };
+        var clearColor = BackgroundColor();
+        var clearValue = new VkClearValue
+        {
+            Color = new VkClearColorValue
+            {
+                Float32 = new float4(clearColor.X, clearColor.Y, clearColor.Z, 1.0f),
+            },
+        };
         commandBuffer.BeginRenderPass(
             new VkRenderPassBeginInfo
             {
@@ -725,6 +771,7 @@ static unsafe void Run()
 static void DrawPanel(
     StarSystem system,
     ref CelestialBody focus,
+    Vessel vessel,
     double simTime,
     double timeScale,
     bool paused,
@@ -732,7 +779,7 @@ static void DrawPanel(
     double[] warpRates)
 {
     ImGui.SetNextWindowPos(new float2(12, 12), ImGuiCond.FirstUseEver);
-    ImGui.SetNextWindowSize(new float2(340, 430), ImGuiCond.FirstUseEver);
+    ImGui.SetNextWindowSize(new float2(350, 600), ImGuiCond.FirstUseEver);
 
     if (ImGui.Begin("TSP"u8))
     {
@@ -769,12 +816,59 @@ static void DrawPanel(
             ImGui.Text($"apoapsis  {elements.ApoapsisRadius / 1000.0,12:N0} km");
         }
 
+        // ── 飞船 ──
+        ImGui.Separator();
+        ImGui.Text("Vessel"u8);
+        ImGui.Text($"  {vessel.DisplayName}");
+        ImGui.Text($"  mass      {vessel.TotalMass,12:N0} kg");
+        ImGui.Text($"  prop      {vessel.PropellantMass,12:N0} kg");
+        ImGui.Text($"  dv        {vessel.DeltaVRemaining,12:N0} m/s");
+        ImGui.Text($"  a         {vessel.Orbit.Elements.SemiMajorAxis / 1000.0,12:N0} km");
+        ImGui.Text($"  e         {vessel.Orbit.Elements.Eccentricity,12:F5}");
+
+        if (ImGui.Button("+100 m/s"u8))
+        {
+            try { vessel.DeltaVAlongPrograde(simTime, 100.0); }
+            catch (InvalidOperationException) { /* 推进剂不足 */ }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("-100 m/s"u8))
+        {
+            try { vessel.DeltaVAlongPrograde(simTime, -100.0); }
+            catch (InvalidOperationException) { /* 推进剂不足 */ }
+        }
+
         ImGui.Separator();
         ImGui.Text(", .  warp    /  pause"u8);
         ImGui.Text("Tab  cycle   drag  orbit"u8);
     }
 
     ImGui.End();
+}
+
+/// <summary>背景色。轨道的淡出是把颜色往这个值上插值实现的，所以两边必须一致。</summary>
+static float3 BackgroundColor() => new(0.015f, 0.02f, 0.045f);
+
+/// <summary>平滑阶跃：x 从 edge0 到 edge1 时返回值从 0 平滑过渡到 1。</summary>
+static double SmoothStep(double edge0, double edge1, double x)
+{
+    double t = Math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+/// <summary>
+/// 把颜色按 alpha 混向背景色。
+/// 用混背景代替真正的 alpha 混合：背景是纯色，视觉等价，
+/// 而且不必给顶点加 alpha 通道、改管线混合状态。
+/// </summary>
+static float3 FadeToBackground(float3 color, double alpha)
+{
+    float a = (float)Math.Clamp(alpha, 0.0, 1.0);
+    float3 bg = BackgroundColor();
+    return new float3(
+        color.X * a + bg.X * (1.0f - a),
+        color.Y * a + bg.Y * (1.0f - a),
+        color.Z * a + bg.Z * (1.0f - a));
 }
 
 /// <summary>把时间倍率格式化成 1x / 100x / 1M 这样的短标签。</summary>
@@ -863,6 +957,42 @@ static (Double3 A, Double3 B)[] BuildStarField(int count, int seed)
     }
 
     return field;
+}
+
+/// <summary>
+/// 把线段裁到近平面再投影。
+///
+/// 不能"任一端点在相机背后就丢弃整段"——那样相机一大，轨道会整段整段地
+/// 忽隐忽现（闪烁）。正确做法是把跨越近平面的线段截断到近平面，
+/// 保留仍在视野里的那一半。这是 3D 渲染器的标准做法，缺了它就会看到闪烁。
+/// </summary>
+static bool ClipSegment(Double3 a, Double3 b, in Camera camera, float aspect, out float2 pa, out float2 pb)
+{
+    double za = Double3.Dot(a - camera.Eye, camera.Forward);
+    double zb = Double3.Dot(b - camera.Eye, camera.Forward);
+    double near = camera.Near;
+
+    if (za <= near && zb <= near)
+    {
+        pa = default;
+        pb = default;
+        return false;
+    }
+
+    if (za <= near)
+    {
+        double t = (near - za) / (zb - za);
+        a += (b - a) * t;
+    }
+    else if (zb <= near)
+    {
+        double t = (near - zb) / (za - zb);
+        b += (a - b) * t;
+    }
+
+    bool okA = Project(a, camera, aspect, out pa);
+    bool okB = Project(b, camera, aspect, out pb);
+    return okA && okB;
 }
 
 /// <summary>世界坐标 → NDC。返回 false 表示点在相机背后。</summary>
