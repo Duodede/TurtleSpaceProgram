@@ -11,10 +11,10 @@
 脚手架已落地并通过验收（`dotnet build` 0 警告 0 错误）：
 
 - `src/ProjectTurtle.Sim` — `SimWorld`（SoA + 空闲槽回收 + 代数句柄）、`FixedStepClock`、`EntityId`
-- `src/ProjectTurtle.Render` — `VulkanRenderer`（instance/device/swapchain/动态渲染，画一个三角形）、`CameraRelative`（世界坐标→相机相对坐标的唯一转换点）、`Vertex2D`、`ShaderSources`
-- `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`--headless`/`--frames`/`--step`
-- `tests/ProjectTurtle.Smoke` — 5 项 headless 检查，退出码即结果
-- 窗口已出画面（实测 `1280x720, 2 swapchain images, B8G8R8A8UNorm`）；尚无相机/透视、资产、玩法、UI
+- `src/ProjectTurtle.Render` — `VulkanRenderer`（前向渲染：阴影 pass + PBR pass，动态渲染）、`Camera`、`MeshPrimitives`（立方体/球/平面）、`Material`（金属度-粗糙度）、`Scene`、`CameraRelative`、`ShaderSources`
+- `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`DemoScene`（临时演示内容，接入资产后删除）
+- `tests/ProjectTurtle.Smoke` — 8 项 headless 检查（模拟 + 几何 + 相机矩阵），退出码即结果
+- 已能出画面：地面 + 立方体 + 金属球 + 自发光，定向光阴影（2048² 深度图，3×3 PCF）；尚无纹理/PBR 贴图、IBL、多光源、资产加载、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
 

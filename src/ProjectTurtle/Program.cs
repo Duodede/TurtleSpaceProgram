@@ -76,7 +76,8 @@ static void RunWindowed(LaunchOptions options)
             handle.ShouldClose = true;
     };
 
-    using var renderer = new VulkanRenderer(window);
+    var scene = DemoScene.Create();
+    using var renderer = new VulkanRenderer(window, scene.Meshes);
     Console.WriteLine($"vulkan: {renderer.Summary}");
 
     var turtle = CreateWorld(out var world);
@@ -105,7 +106,8 @@ static void RunWindowed(LaunchOptions options)
             renderPositions[slot] = CameraRelative.ToLocal(positions[slot], focus);
         }
 
-        renderer.DrawFrame(new float4(0.04f, 0.06f, 0.10f, 1.0f));
+        DemoScene.Update(scene, (float)timer.Elapsed.TotalSeconds);
+        renderer.DrawFrame(scene);
 
         frames++;
         if (options.MaxFrames is { } max && frames >= max)

@@ -1,0 +1,134 @@
+using Brutal.Numerics;
+
+namespace ProjectTurtle.Render;
+
+/// <summary>
+///     Procedural primitives. Winding is counter-clockwise seen from outside; normals point outwards.
+///     Kept deliberately plain: no tangents yet, because no normal mapping exists.
+/// </summary>
+public static class MeshPrimitives
+{
+    public static MeshData Cube(float size = 1.0f)
+    {
+        var h = size * 0.5f;
+        var vertices = new MeshVertex[24];
+        var indices = new uint[36];
+
+        ReadOnlySpan<float3> normals =
+        [
+            new(0, 0, 1), new(0, 0, -1), new(1, 0, 0), new(-1, 0, 0), new(0, 1, 0), new(0, -1, 0),
+        ];
+
+        var v = 0;
+        for (var face = 0; face < 6; face++)
+        {
+            var n = normals[face];
+            var tangent = MathF.Abs(n.Y) > 0.9f ? new float3(1, 0, 0) : new float3(0, 1, 0);
+            var bitangent = float3.Cross(n, tangent);
+
+            // Four corners of the face, in the local frame of its normal.
+            ReadOnlySpan<float2> corners = [new(-1, -1), new(1, -1), new(1, 1), new(-1, 1)];
+            for (var c = 0; c < 4; c++)
+            {
+                var p = (n * h) + (tangent * (corners[c].X * h)) + (bitangent * (corners[c].Y * h));
+                vertices[v++] = new MeshVertex(p, n, new float2((corners[c].X + 1) * 0.5f, (corners[c].Y + 1) * 0.5f));
+            }
+
+            var baseIndex = (uint)(face * 4);
+            var i = face * 6;
+            indices[i + 0] = baseIndex + 0;
+            indices[i + 1] = baseIndex + 1;
+            indices[i + 2] = baseIndex + 2;
+            indices[i + 3] = baseIndex + 0;
+            indices[i + 4] = baseIndex + 2;
+            indices[i + 5] = baseIndex + 3;
+        }
+
+        return new MeshData("cube", vertices, indices);
+    }
+
+    public static MeshData Sphere(float radius = 0.5f, int segments = 32, int rings = 16)
+    {
+        var vertices = new MeshVertex[(segments + 1) * (rings + 1)];
+        var indices = new uint[segments * rings * 6];
+
+        var v = 0;
+        for (var ring = 0; ring <= rings; ring++)
+        {
+            var theta = MathF.PI * ring / rings;
+            var sinTheta = MathF.Sin(theta);
+            var cosTheta = MathF.Cos(theta);
+
+            for (var segment = 0; segment <= segments; segment++)
+            {
+                var phi = 2.0f * MathF.PI * segment / segments;
+                var normal = new float3(sinTheta * MathF.Cos(phi), cosTheta, sinTheta * MathF.Sin(phi));
+
+                vertices[v++] = new MeshVertex(
+                    normal * radius,
+                    normal,
+                    new float2((float)segment / segments, (float)ring / rings)
+                );
+            }
+        }
+
+        var i = 0;
+        for (var ring = 0; ring < rings; ring++)
+        {
+            for (var segment = 0; segment < segments; segment++)
+            {
+                var current = (uint)((ring * (segments + 1)) + segment);
+                var next = (uint)(((ring + 1) * (segments + 1)) + segment);
+
+                indices[i++] = current;
+                indices[i++] = next;
+                indices[i++] = current + 1;
+
+                indices[i++] = current + 1;
+                indices[i++] = next;
+                indices[i++] = next + 1;
+            }
+        }
+
+        return new MeshData("sphere", vertices, indices);
+    }
+
+    public static MeshData Plane(float size = 10.0f, int subdivisions = 4)
+    {
+        var vertices = new MeshVertex[(subdivisions + 1) * (subdivisions + 1)];
+        var indices = new uint[subdivisions * subdivisions * 6];
+
+        var v = 0;
+        for (var z = 0; z <= subdivisions; z++)
+        {
+            for (var x = 0; x <= subdivisions; x++)
+            {
+                var fx = (float)x / subdivisions;
+                var fz = (float)z / subdivisions;
+                vertices[v++] = new MeshVertex(
+                    new float3((fx - 0.5f) * size, 0, (fz - 0.5f) * size),
+                    new float3(0, 1, 0),
+                    new float2(fx, fz)
+                );
+            }
+        }
+
+        var i = 0;
+        for (var z = 0; z < subdivisions; z++)
+        {
+            for (var x = 0; x < subdivisions; x++)
+            {
+                var row = (uint)(z * (subdivisions + 1));
+                indices[i++] = row + (uint)x;
+                indices[i++] = row + (uint)x + (uint)(subdivisions + 1);
+                indices[i++] = row + (uint)x + 1;
+
+                indices[i++] = row + (uint)x + 1;
+                indices[i++] = row + (uint)x + (uint)(subdivisions + 1);
+                indices[i++] = row + (uint)x + (uint)(subdivisions + 1) + 1;
+            }
+        }
+
+        return new MeshData("plane", vertices, indices);
+    }
+}

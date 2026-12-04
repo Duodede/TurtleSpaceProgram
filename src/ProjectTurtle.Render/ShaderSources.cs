@@ -1,35 +1,208 @@
 namespace ProjectTurtle.Render;
 
 /// <summary>
-///     GLSL for the bootstrap pipeline. Compiled at startup by shaderc; there is no shader build step yet.
-///     Positions are already in clip space, so the vertex stage is a pass-through.
+///     GLSL for the forward PBR pass and the shadow pass, compiled at startup by shaderc.
+///     <para>
+///         Matrices are uploaded row-major from <c>float4x4</c>; GLSL reads that memory as column-major, so
+///         <c>M * v</c> in the shader is exactly <c>v * M</c> on the CPU side. Do not transpose.
+///     </para>
+///     <para>
+///         The shared blocks are concatenated rather than copy-pasted: the uniform layout must stay identical
+///         across the two passes, and the CPU-side structs must match it byte for byte.
+///     </para>
 /// </summary>
 internal static class ShaderSources
 {
-    public const string TriangleVertex = """
+    private const string FrameBlock = """
+        layout(set = 0, binding = 0) uniform Frame
+        {
+            mat4 viewProj;
+            mat4 lightViewProj;
+            vec4 cameraPosition;
+            vec4 lightDirection;
+            vec4 lightColor;      // rgb, intensity in a
+            vec4 shadowParams;    // x: 1/shadowMapSize, y: strength, z: bias
+        } frame;
+        """;
+
+    private const string PushBlock = """
+        layout(push_constant) uniform Push
+        {
+            mat4 model;
+            vec4 baseColor;
+            vec3 emissive;
+            float metallic;
+            float roughness;
+        } pc;
+        """;
+
+    private const string PbrVertexHead = """
         #version 450
 
-        layout(location = 0) in vec2 position;
-        layout(location = 1) in vec3 inColor;
+        layout(location = 0) in vec3 position;
+        layout(location = 1) in vec3 normal;
+        layout(location = 2) in vec2 uv;
+        """;
 
-        layout(location = 0) out vec3 color;
+    private const string PbrVertexBody = """
+        layout(location = 0) out vec3 vWorldPosition;
+        layout(location = 1) out vec3 vNormal;
+        layout(location = 2) out vec2 vUv;
 
         void main()
         {
-            gl_Position = vec4(position, 0.0, 1.0);
-            color = inColor;
+            vec4 world = pc.model * vec4(position, 1.0);
+
+            vWorldPosition = world.xyz;
+            // Uniform scale only for now; a non-uniform scale would need the inverse transpose.
+            vNormal = mat3(pc.model) * normal;
+            vUv = uv;
+
+            gl_Position = frame.viewProj * world;
         }
         """;
 
-    public const string TriangleFragment = """
+    private const string PbrFragmentHead = """
         #version 450
 
-        layout(location = 0) in vec3 color;
+        layout(location = 0) in vec3 vWorldPosition;
+        layout(location = 1) in vec3 vNormal;
+        layout(location = 2) in vec2 vUv;
+        """;
+
+    private const string PbrFragmentBody = """
+        layout(set = 0, binding = 1) uniform sampler2D shadowMap;
+
         layout(location = 0) out vec4 outColor;
 
+        const float PI = 3.14159265359;
+
+        // Cook-Torrance GGX, the model glTF 2.0 describes.
+        float DistributionGGX(vec3 n, vec3 h, float roughness)
+        {
+            float a = roughness * roughness;
+            float a2 = a * a;
+            float nDotH = max(dot(n, h), 0.0);
+            float d = (nDotH * nDotH) * (a2 - 1.0) + 1.0;
+            return a2 / max(PI * d * d, 1e-6);
+        }
+
+        float GeometrySchlickGGX(float nDotV, float roughness)
+        {
+            float r = roughness + 1.0;
+            float k = (r * r) / 8.0;
+            return nDotV / (nDotV * (1.0 - k) + k);
+        }
+
+        float GeometrySmith(vec3 n, vec3 v, vec3 l, float roughness)
+        {
+            return GeometrySchlickGGX(max(dot(n, v), 0.0), roughness)
+                 * GeometrySchlickGGX(max(dot(n, l), 0.0), roughness);
+        }
+
+        vec3 FresnelSchlick(float cosTheta, vec3 f0)
+        {
+            return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+        }
+
+        float SampleShadow(vec3 worldPosition, float nDotL)
+        {
+            vec4 lightSpace = frame.lightViewProj * vec4(worldPosition, 1.0);
+            vec3 projected = lightSpace.xyz / lightSpace.w;
+
+            if (projected.z <= 0.0 || projected.z >= 1.0)
+                return 1.0;
+
+            vec2 uv = projected.xy * 0.5 + 0.5;
+            if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
+                return 1.0;
+
+            float bias = frame.shadowParams.z + (1.0 - nDotL) * 0.0015;
+            float texel = frame.shadowParams.x;
+            float occluded = 0.0;
+
+            // 3x3 PCF; enough to take the staircase off a 2048 map at this scene scale.
+            for (int x = -1; x <= 1; x++)
+            for (int y = -1; y <= 1; y++)
+            {
+                float stored = texture(shadowMap, uv + vec2(x, y) * texel).r;
+                occluded += (projected.z - bias) > stored ? 0.0 : 1.0;
+            }
+
+            float lit = occluded / 9.0;
+            return mix(1.0, lit, frame.shadowParams.y);
+        }
+
+        // Cheap procedural sky: stands in for an irradiance probe so metal is not black.
+        vec3 SkyColor(vec3 dir)
+        {
+            float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+            return mix(vec3(0.04, 0.05, 0.07), vec3(0.34, 0.44, 0.62), t);
+        }
+
         void main()
         {
-            outColor = vec4(color, 1.0);
+            vec3 n = normalize(vNormal);
+            vec3 v = normalize(frame.cameraPosition.xyz - vWorldPosition);
+            vec3 l = normalize(-frame.lightDirection.xyz);
+            vec3 h = normalize(v + l);
+
+            vec3 baseColor = pc.baseColor.rgb;
+            float metallic = clamp(pc.metallic, 0.0, 1.0);
+            float roughness = clamp(pc.roughness, 0.045, 1.0);
+
+            float nDotL = max(dot(n, l), 0.0);
+            float nDotV = max(dot(n, v), 0.0);
+
+            vec3 f0 = mix(vec3(0.04), baseColor, metallic);
+            vec3 fresnel = FresnelSchlick(max(dot(h, v), 0.0), f0);
+
+            float distribution = DistributionGGX(n, h, roughness);
+            float geometry = GeometrySmith(n, v, l, roughness);
+
+            vec3 specular = (distribution * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1e-4);
+            vec3 diffuseWeight = (vec3(1.0) - fresnel) * (1.0 - metallic);
+            vec3 diffuse = (diffuseWeight * baseColor) / PI;
+
+            float shadow = nDotL > 0.0 ? SampleShadow(vWorldPosition, nDotL) : 0.0;
+            vec3 radiance = frame.lightColor.rgb * frame.lightColor.a * nDotL * shadow;
+
+            vec3 color = (diffuse + specular) * radiance;
+
+            // Stand-in for image based lighting: sky irradiance on diffuse, sky reflection on specular.
+            vec3 reflection = reflect(-v, n);
+            color += SkyColor(n) * baseColor * (1.0 - metallic) * 0.55;
+            color += SkyColor(reflection) * fresnel * (1.0 - roughness * 0.85);
+
+            color += pc.emissive;
+
+            // Reinhard tone map then sRGB, because the swapchain format is UNORM rather than sRGB.
+            color = color / (color + vec3(1.0));
+            color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+
+            outColor = vec4(color, pc.baseColor.a);
         }
         """;
+
+    private const string ShadowVertexHead = """
+        #version 450
+
+        layout(location = 0) in vec3 position;
+        """;
+
+    private const string ShadowVertexBody = """
+        void main()
+        {
+            gl_Position = frame.lightViewProj * pc.model * vec4(position, 1.0);
+        }
+        """;
+
+    public static readonly string PbrVertex =
+        string.Join(Environment.NewLine + Environment.NewLine, PbrVertexHead, FrameBlock, PushBlock, PbrVertexBody);
+
+    public static readonly string PbrFragment =
+        string.Join(Environment.NewLine + Environment.NewLine, PbrFragmentHead, FrameBlock, PushBlock, PbrFragmentBody);
+
+    public static readonly string ShadowVertex =
+        string.Join(Environment.NewLine + Environment.NewLine, ShadowVertexHead, FrameBlock, PushBlock, ShadowVertexBody);
 }

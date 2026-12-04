@@ -10,42 +10,55 @@ using Brutal.VulkanApi.Vma;
 namespace ProjectTurtle.Render;
 
 /// <summary>
-///     Bootstrap Vulkan renderer: instance, device, swapchain and a single dynamic-rendering pass that clears
-///     the window and draws one triangle. Fixed-size window, one frame in flight, no swapchain rebuilds.
+///     Forward renderer: a shadow pass into a depth map, then a metallic-roughness PBR pass with depth
+///     testing, both through dynamic rendering. Fixed-size window, one frame in flight, no swapchain rebuilds.
 ///     <para>
-///         Everything here mirrors the proven flow in <c>Engine/BRUTAL/samples/Demo/DemoVulkan.cs</c>; keep the
-///         calls in the same order when extending it, they are order-sensitive.
+///         The Vulkan call order mirrors <c>Engine/BRUTAL/samples/Demo/DemoVulkan.cs</c>; that order is
+///         load-bearing, so extend this file by copying its patterns rather than inventing new ones.
 ///     </para>
 /// </summary>
 public sealed class VulkanRenderer : IDisposable
 {
+    private const int ShadowMapSize = 2048;
+
     private readonly VmaAllocator _allocator;
     private readonly CommandBuffer _commandBuffer;
     private readonly VkCommandPool _commandPool;
     private readonly VkImageSubresourceRange _colorRange;
+    private readonly ImageEx _depthImage;
+    private readonly ImageViewEx _depthView;
     private readonly DeviceEx _device;
+    private readonly DescriptorPoolEx _descriptorPool;
+    private readonly VkDescriptorSet _descriptorSet;
     private readonly VkExtent2D _extent;
     private readonly VkFence _frameFence;
+    private readonly VmaAllocation _frameUniformAllocation;
+    private readonly VkBuffer _frameUniformBuffer;
     private readonly VkFormat _format;
     private readonly VkSemaphore _imageAvailable;
     private readonly VkImage[] _images;
     private readonly VkImageView[] _imageViews;
     private readonly Instance _instance;
-    private readonly VkPipeline _pipeline;
+    private readonly GpuMesh[] _meshes;
+    private readonly VkPipeline _pbrPipeline;
     private readonly VkPipelineLayout _pipelineLayout;
     private readonly Queue _queue;
     private readonly VkSemaphore[] _renderFinished;
-    private readonly ShaderStages _shaderStages;
+    private readonly VkDescriptorSetLayout _setLayout;
+    private readonly ImageEx _shadowImage;
+    private readonly VkSampler _shadowSampler;
+    private readonly ImageViewEx _shadowView;
+    private readonly VkPipeline _shadowPipeline;
+    private readonly ShaderStages _pbrStages;
+    private readonly ShaderStages _shadowStages;
     private readonly VkSurfaceKHR _surface;
     private readonly VkSwapchainKHR _swapchain;
-    private readonly VmaAllocation _vertexAllocation;
-    private readonly VkBuffer _vertexBuffer;
     private bool _disposed;
 
-    /// <summary>What was actually created, for the startup line. Cheaper than a debugger when something looks off.</summary>
+    /// <summary>What was actually created, printed at startup. Cheaper than a debugger when something looks off.</summary>
     public string Summary { get; }
 
-    public unsafe VulkanRenderer(GlfwWindow window)
+    public unsafe VulkanRenderer(GlfwWindow window, MeshData[] meshes)
     {
         // GLFW looks for a system Vulkan loader; Brutal ships its own (libVulkanEx), so touch it first.
         _ = Vulkan.GetInstanceProcAddr;
@@ -59,7 +72,6 @@ public sealed class VulkanRenderer : IDisposable
         _instance = Vulkan.CreateInstance(
             new Instance.CreateInfo
             {
-                // Dynamic rendering needs 1.3.
                 AppInfo = new VkApplicationInfo { ApiVersion = (int)VulkanHelpers.Api.VERSION_1_3 },
                 Flags = VulkanHelpers.GetPlatformRequiredInstanceCreateFlags(),
                 EnabledExtensions = instanceExtensions,
@@ -72,7 +84,6 @@ public sealed class VulkanRenderer : IDisposable
 
         _surface = new VkSurfaceKHR((nint)surfaceHandle);
 
-        // One queue draws and presents, so the device must have a family that does both.
         PhysicalDevice? physicalDevice = null;
         var queueFamily = -1;
         foreach (var candidate in _instance.PhysicalDevices)
@@ -131,29 +142,7 @@ public sealed class VulkanRenderer : IDisposable
             }
         );
 
-        ReadOnlySpan<Vertex2D> vertices =
-        [
-            new(new float2(0.0f, -0.4f), new float3(0.9f, 0.5f, 0.2f)),
-            new(new float2(0.4f, 0.4f), new float3(0.3f, 0.7f, 0.4f)),
-            new(new float2(-0.4f, 0.4f), new float3(0.2f, 0.5f, 0.9f)),
-        ];
-        var verticesSize = ByteSize.Of(vertices);
-
-        _allocator.CreateBuffer(
-            new VkBufferCreateInfo { Size = verticesSize, Usage = VkBufferUsageFlags.VertexBufferBit },
-            new VmaAllocationCreateInfo
-            {
-                Usage = VmaMemoryUsage.Auto,
-                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
-            },
-            out _vertexBuffer,
-            out _vertexAllocation,
-            out var vertexAllocationInfo
-        );
-
-        vertices.CopyTo(new Span<Vertex2D>((void*)vertexAllocationInfo.PMappedData, vertices.Length));
-        _allocator.FlushAllocation(_vertexAllocation, ByteSize.Zero, verticesSize);
-
+        // Swapchain.
         var capabilities = physicalDevice.GetSurfaceCapabilitiesKHR(_surface);
         var extent = capabilities.CurrentExtent;
         if (extent.Width == -1 && extent.Height == -1)
@@ -225,10 +214,161 @@ public sealed class VulkanRenderer : IDisposable
                 null
             );
 
+        // Depth attachment for the main pass, and the shadow map the PBR shader samples.
+        _depthImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "main-depth",
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.D32SFloat,
+                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _depthView = _depthImage.CreateImageView(
+            VkImageViewType._2D,
+            _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+
+        _shadowImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "shadow-map",
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.D32SFloat,
+                ImageExtent = new VkExtent3D(ShadowMapSize, ShadowMapSize, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _shadowView = _shadowImage.CreateImageView(
+            VkImageViewType._2D,
+            _shadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+
+        _shadowSampler = _device.CreateSampler(
+            new VkSamplerCreateInfo
+            {
+                MagFilter = VkFilter.Nearest,
+                MinFilter = VkFilter.Nearest,
+                MipmapMode = VkSamplerMipmapMode.Nearest,
+                AddressModeU = VkSamplerAddressMode.ClampToEdge,
+                AddressModeV = VkSamplerAddressMode.ClampToEdge,
+                AddressModeW = VkSamplerAddressMode.ClampToEdge,
+                MaxLod = 1,
+            },
+            null
+        );
+
+        // Frame uniforms: a small host-visible buffer that is rewritten every frame.
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo
+            {
+                Size = ByteSize.Of<FrameUniforms>(),
+                Usage = VkBufferUsageFlags.UniformBufferBit,
+            },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out _frameUniformBuffer,
+            out _frameUniformAllocation,
+            out var frameAllocationInfo
+        );
+        _frameUniformMapped = frameAllocationInfo.PMappedData;
+
+        // Meshes.
+        _meshes = new GpuMesh[meshes.Length];
+        for (var i = 0; i < meshes.Length; i++)
+            _meshes[i] = CreateMesh(meshes[i]);
+
+        // Descriptors: frame uniforms + shadow map.
+        var bindings = new VkDescriptorSetLayoutBinding[2];
+        bindings[0] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 0,
+            DescriptorType = VkDescriptorType.UniformBuffer,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+        };
+        bindings[1] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 1,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
+        var setLayoutEx = _device.CreateDescriptorSetLayout(
+            new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
+            null
+        );
+        _setLayout = setLayoutEx.Handle;
+
+        Span<VkDescriptorPoolSize> poolSizes =
+        [
+            new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 1 },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 1 },
+        ];
+        _descriptorPool = _device.CreateDescriptorPool(
+            new DescriptorPoolEx.CreateInfo { MaxSets = 1, PoolSizes = poolSizes },
+            null
+        );
+        _descriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
+
+        var bufferInfo = new VkDescriptorBufferInfo
+        {
+            Buffer = _frameUniformBuffer,
+            Offset = new ByteSize64(0),
+            Range = ByteSize.Of<FrameUniforms>(),
+        };
+        var imageInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _shadowSampler,
+            ImageView = _shadowView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
+        Span<VkWriteDescriptorSet> writes =
+        [
+            new()
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 0,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.UniformBuffer,
+                BufferInfo = (VkDescriptorBufferInfo*)&bufferInfo,
+            },
+            new()
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 1,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&imageInfo,
+            },
+        ];
+        _device.UpdateDescriptorSets(writes, []);
+
+        // Shaders.
         using var compiler = ShaderC.CreateCompiler();
         using var options = ShaderC.CreateCompilerOptions();
 
-        VkShaderModule CompileShader(string glsl, ShaderKind kind)
+        VkShaderModule Compile(string glsl, ShaderKind kind)
         {
             using var spirv = compiler.Compile(Utf8.GetBytes(glsl), kind, "shader"u8, "main"u8, options);
             return ShaderModuleExtensions.FromSpirv(
@@ -238,22 +378,34 @@ public sealed class VulkanRenderer : IDisposable
             );
         }
 
-        _shaderStages = new ShaderStages(
+        _pbrStages = new ShaderStages(
             _device,
             [
-                Presets.ShaderStage.Vertex(CompileShader(ShaderSources.TriangleVertex, ShaderKind.VertexShader)),
-                Presets.ShaderStage.Fragment(CompileShader(ShaderSources.TriangleFragment, ShaderKind.FragmentShader)),
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.PbrVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.PbrFragment, ShaderKind.FragmentShader)),
             ],
             null
         );
 
-        var vertexInput = new VertexInput(1, 2).AddBindingWithAttributes<Vertex2D>(0, 0, VkVertexInputRate.Vertex);
-        var viewport = new VkViewport
+        _shadowStages = new ShaderStages(
+            _device,
+            [Presets.ShaderStage.Vertex(Compile(ShaderSources.ShadowVertex, ShaderKind.VertexShader))],
+            null
+        );
+
+        // One pipeline layout for both passes: same descriptors, same push constants.
+        var pushRange = new VkPushConstantRange
         {
-            Width = _extent.Width,
-            Height = _extent.Height,
-            MaxDepth = 1,
+            StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+            Offset = new ByteSize32(0),
+            Size = new ByteSize32((uint)ByteSize.Of<ObjectConstants>().Bytes),
         };
+        var setLayoutHandle = _setLayout;
+        _pipelineLayout = _device.CreatePipelineLayout([setLayoutHandle], [pushRange], null);
+
+        var vertexInput = new VertexInput(1, 3).AddBindingWithAttributes<MeshVertex>(0, 0, VkVertexInputRate.Vertex);
+
+        var viewport = new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 };
         var scissor = new VkRect2D(_extent);
         var viewportState = new VkPipelineViewportStateCreateInfo
         {
@@ -262,28 +414,93 @@ public sealed class VulkanRenderer : IDisposable
             ScissorCount = 1,
             Scissors = &scissor,
         };
-        var format = _format;
-        var rendering = new VkPipelineRenderingCreateInfo { ColorAttachmentCount = 1, ColorAttachmentFormats = &format };
 
-        _pipelineLayout = _device.CreatePipelineLayout([], [], null);
-        _pipeline = _device.CreateGraphicsPipeline(
-            VkPipelineCache.NullHandle,
-            new VkGraphicsPipelineCreateInfo
-            {
-                Next = &rendering,
-                StageCount = _shaderStages.Count,
-                Stages = _shaderStages,
-                VertexInputState = vertexInput,
-                InputAssemblyState = Presets.InputAssembly.TriangleList,
-                ViewportState = &viewportState,
-                RasterizationState = Presets.Rasterization.Fill.CullNone,
-                MultisampleState = Presets.Multisample.None,
-                ColorBlendState = Presets.BlendState.BlendNone,
-                Layout = _pipelineLayout,
-            },
-            null
-        );
+        var colorFormat = _format;
+        var pbrRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &colorFormat,
+            DepthAttachmentFormat = VkFormat.D32SFloat,
+        };
+        var shadowViewport = new VkViewport { Width = ShadowMapSize, Height = ShadowMapSize, MaxDepth = 1 };
+        var shadowScissor = new VkRect2D(new VkExtent2D(ShadowMapSize, ShadowMapSize));
+        var shadowViewportState = new VkPipelineViewportStateCreateInfo
+        {
+            ViewportCount = 1,
+            Viewports = &shadowViewport,
+            ScissorCount = 1,
+            Scissors = &shadowScissor,
+        };
 
+        var shadowRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 0,
+            DepthAttachmentFormat = VkFormat.D32SFloat,
+        };
+
+        var depthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = true,
+            DepthWriteEnable = true,
+            DepthCompareOp = VkCompareOp.LessOrEqual,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+
+        var mainRaster = new VkPipelineRasterizationStateCreateInfo
+        {
+            PolygonMode = VkPolygonMode.Fill,
+            CullMode = VkCullModeFlags.BackBit,
+            FrontFace = VkFrontFace.CounterClockwise,
+            LineWidth = 1,
+        };
+
+        // Shadow pass: front-face culling plus a constant bias keeps the acne off the receiver.
+        var shadowRaster = new VkPipelineRasterizationStateCreateInfo
+        {
+            PolygonMode = VkPolygonMode.Fill,
+            CullMode = VkCullModeFlags.FrontBit,
+            FrontFace = VkFrontFace.CounterClockwise,
+            LineWidth = 1,
+            DepthBiasEnable = true,
+            DepthBiasConstantFactor = 1.25f,
+            DepthBiasSlopeFactor = 1.75f,
+        };
+
+        var pbrInfo = new VkGraphicsPipelineCreateInfo
+        {
+            Next = &pbrRendering,
+            StageCount = _pbrStages.Count,
+            Stages = _pbrStages,
+            VertexInputState = vertexInput,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &viewportState,
+            RasterizationState = &mainRaster,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &depthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = _pipelineLayout,
+        };
+        _pbrPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrInfo, null);
+
+        var shadowInfo = new VkGraphicsPipelineCreateInfo
+        {
+            Next = &shadowRendering,
+            StageCount = _shadowStages.Count,
+            Stages = _shadowStages,
+            VertexInputState = vertexInput,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &shadowViewportState,
+            RasterizationState = &shadowRaster,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &depthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = _pipelineLayout,
+        };
+        _shadowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, shadowInfo, null);
+
+        // Commands and synchronisation.
         _commandPool = _device.CreateCommandPool(
             new VkCommandPoolCreateInfo
             {
@@ -292,7 +509,6 @@ public sealed class VulkanRenderer : IDisposable
             },
             null
         );
-
         _commandBuffer = _device.AllocateCommandBuffer(
             new VkCommandBufferAllocateInfo { CommandPool = _commandPool, Level = VkCommandBufferLevel.Primary }
         );
@@ -304,67 +520,49 @@ public sealed class VulkanRenderer : IDisposable
 
         _frameFence = _device.CreateFence(VkFenceCreateFlags.SignaledBit, null);
 
-        Summary = $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, dynamic rendering";
+        Summary =
+            $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
+            + $"PBR + {ShadowMapSize}px shadow map, dynamic rendering";
     }
 
-    /// <summary>Presents one frame. Returns the swapchain image index that was drawn.</summary>
-    public unsafe int DrawFrame(in float4 clearColor)
+    private unsafe void* _frameUniformMapped;
+
+    /// <summary>Draws one frame of <paramref name="scene" /> and presents it.</summary>
+    public unsafe void DrawFrame(Scene scene)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        var aspect = (float)_extent.Width / _extent.Height;
+
+        // Directional light: an orthographic frustum around the scene centre, looking along the light.
+        var lightDirection = float3.Normalize(scene.LightDirection);
+        var radius = scene.ShadowRadius;
+        var eye = -(lightDirection * (radius * 2.0f));
+        var lightView = float4x4.CreateLookTo(eye, lightDirection, new float3(0, 1, 0));
+        var lightProjection = float4x4.CreateOrthographicOffCenter(-radius, radius, -radius, radius, 0.1f, radius * 4.0f);
+
+        var uniforms = new FrameUniforms
+        {
+            ViewProjection = scene.Camera.ViewProjection(aspect),
+            LightViewProjection = lightView * lightProjection,
+            CameraPosition = new float4(scene.Camera.Position, 1),
+            LightDirection = new float4(lightDirection, 0),
+            LightColor = new float4(scene.LightColor, scene.LightIntensity),
+            ShadowParams = new float4(1.0f / ShadowMapSize, scene.ShadowStrength, 0.0008f, 0),
+        };
+        *((FrameUniforms*)_frameUniformMapped) = uniforms;
+        _allocator.FlushAllocation(_frameUniformAllocation, ByteSize.Zero, ByteSize.Of<FrameUniforms>());
+
         _device.WaitForFence(_frameFence, -1);
         _device.ResetFences([_frameFence]);
-
-        // Fixed-size window: an out-of-date swapchain is a programming error here, not something to rebuild.
         _device.AcquireNextImageKHR(_swapchain, -1, _imageAvailable, VkFence.NullHandle, out var imageIndex);
-        var image = _images[imageIndex];
 
+        var swapchainImage = _images[imageIndex];
         _commandBuffer.Reset();
         _commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
 
-        TransitionImage(
-            image,
-            VkImageLayout.Undefined,
-            VkImageLayout.ColorAttachmentOptimal,
-            VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkAccessFlags.None,
-            VkAccessFlags.ColorAttachmentWriteBit
-        );
-
-        var colorAttachment = new VkRenderingAttachmentInfo
-        {
-            ImageView = _imageViews[imageIndex],
-            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
-            LoadOp = VkAttachmentLoadOp.Clear,
-            StoreOp = VkAttachmentStoreOp.Store,
-            ClearValue = new VkClearColorValue { Float32 = clearColor },
-        };
-
-        _commandBuffer.BeginRendering(
-            new VkRenderingInfo
-            {
-                RenderArea = new VkRect2D(_extent),
-                LayerCount = 1,
-                ColorAttachmentCount = 1,
-                ColorAttachments = &colorAttachment,
-            }
-        );
-
-        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pipeline);
-        _commandBuffer.BindVertexBuffers(0, [_vertexBuffer], [new ByteSize64(0)]);
-        _commandBuffer.Draw(3, 1, 0, 0);
-        _commandBuffer.EndRendering();
-
-        TransitionImage(
-            image,
-            VkImageLayout.ColorAttachmentOptimal,
-            VkImageLayout.PresentSrcKHR,
-            VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkPipelineStageFlags.BottomOfPipeBit,
-            VkAccessFlags.ColorAttachmentWriteBit,
-            VkAccessFlags.None
-        );
+        RecordShadowPass(scene);
+        RecordPbrPass(scene, swapchainImage, imageIndex);
 
         _commandBuffer.End();
 
@@ -388,8 +586,266 @@ public sealed class VulkanRenderer : IDisposable
                 ImageIndices = &imageIndex,
             }
         );
+    }
 
-        return imageIndex;
+    private unsafe void RecordShadowPass(Scene scene)
+    {
+        var shadowImage = _shadowImage.VkImage;
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.DepthAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = shadowImage,
+                    SubresourceRange = _shadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+
+        var depthAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _shadowView.VkImageView,
+            ImageLayout = VkImageLayout.DepthAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(new VkExtent2D(ShadowMapSize, ShadowMapSize)),
+                LayerCount = 1,
+                ColorAttachmentCount = 0,
+                DepthAttachment = &depthAttachment,
+            }
+        );
+
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _shadowPipeline);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+
+        foreach (var sceneObject in scene.Objects)
+        {
+            var push = new ObjectConstants
+            {
+                Model = sceneObject.Model,
+                BaseColor = sceneObject.Material.BaseColor,
+                Emissive = sceneObject.Material.Emissive,
+                Metallic = sceneObject.Material.Metallic,
+                Roughness = sceneObject.Material.Roughness,
+            };
+
+            _commandBuffer.PushConstants(
+                _pipelineLayout,
+                VkShaderStageFlags.VertexBit,
+                new ByteSize(0),
+                push
+            );
+
+            BindMesh(sceneObject.MeshIndex);
+            _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+        }
+
+        _commandBuffer.EndRendering();
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.DepthAttachmentOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = shadowImage,
+                    SubresourceRange = _shadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+    }
+
+    private unsafe void RecordPbrPass(Scene scene, VkImage swapchainImage, int imageIndex)
+    {
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = swapchainImage,
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+
+        var depthImage = _depthImage.VkImage;
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.DepthAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = depthImage,
+                    SubresourceRange = _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _imageViews[imageIndex],
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ClearValue = new VkClearColorValue { Float32 = new float4(0.04f, 0.06f, 0.10f, 1.0f) },
+        };
+
+        var depthAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _depthView.VkImageView,
+            ImageLayout = VkImageLayout.DepthAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.DontCare,
+            ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(_extent),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+                DepthAttachment = &depthAttachment,
+            }
+        );
+
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrPipeline);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+
+        foreach (var sceneObject in scene.Objects)
+        {
+            var push = new ObjectConstants
+            {
+                Model = sceneObject.Model,
+                BaseColor = sceneObject.Material.BaseColor,
+                Emissive = sceneObject.Material.Emissive,
+                Metallic = sceneObject.Material.Metallic,
+                Roughness = sceneObject.Material.Roughness,
+            };
+
+            _commandBuffer.PushConstants(
+                _pipelineLayout,
+                VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+                new ByteSize(0),
+                push
+            );
+
+            BindMesh(sceneObject.MeshIndex);
+            _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+        }
+
+        _commandBuffer.EndRendering();
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.BottomOfPipeBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.None,
+                    OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                    NewLayout = VkImageLayout.PresentSrcKHR,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = swapchainImage,
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+    }
+
+    private void BindMesh(int meshIndex)
+    {
+        var mesh = _meshes[meshIndex];
+        _commandBuffer.BindVertexBuffers(0, [mesh.VertexBuffer], [new ByteSize64(0)]);
+        _commandBuffer.BindIndexBuffer(mesh.IndexBuffer, new ByteSize64(0), VkIndexType.UInt32);
+    }
+
+    private unsafe GpuMesh CreateMesh(MeshData data)
+    {
+        var vertexBytes = ByteSize.Of(data.Vertices);
+        var indexBytes = ByteSize.Of(data.Indices);
+
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = vertexBytes, Usage = VkBufferUsageFlags.VertexBufferBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var vertexBuffer,
+            out var vertexAllocation,
+            out var vertexInfo
+        );
+
+        data.Vertices.AsSpan().CopyTo(new Span<MeshVertex>((void*)vertexInfo.PMappedData, data.Vertices.Length));
+        _allocator.FlushAllocation(vertexAllocation, ByteSize.Zero, vertexBytes);
+
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = indexBytes, Usage = VkBufferUsageFlags.IndexBufferBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var indexBuffer,
+            out var indexAllocation,
+            out var indexInfo
+        );
+
+        data.Indices.AsSpan().CopyTo(new Span<uint>((void*)indexInfo.PMappedData, data.Indices.Length));
+        _allocator.FlushAllocation(indexAllocation, ByteSize.Zero, indexBytes);
+
+        return new GpuMesh(vertexBuffer, vertexAllocation, indexBuffer, indexAllocation, data.Indices.Length);
     }
 
     public void Dispose()
@@ -398,58 +854,74 @@ public sealed class VulkanRenderer : IDisposable
             return;
 
         _disposed = true;
-
-        // Nothing above is IDisposable, so tear down once the GPU is idle, newest first.
         _device.WaitIdle();
 
-        _allocator.DestroyBuffer(_vertexBuffer, _vertexAllocation);
+        foreach (var mesh in _meshes)
+        {
+            _allocator.DestroyBuffer(mesh.VertexBuffer, mesh.VertexAllocation);
+            _allocator.DestroyBuffer(mesh.IndexBuffer, mesh.IndexAllocation);
+        }
+
+        _allocator.DestroyBuffer(_frameUniformBuffer, _frameUniformAllocation);
+        _device.DestroySampler(_shadowSampler, null);
+        _shadowView.Dispose();
+        _shadowImage.Dispose();
+        _depthView.Dispose();
+        _depthImage.Dispose();
+        _descriptorPool.Dispose();
+        _device.DestroyPipeline(_shadowPipeline, null);
+        _device.DestroyPipeline(_pbrPipeline, null);
+        _device.DestroyPipelineLayout(_pipelineLayout, null);
+        _shadowStages.Dispose();
+        _pbrStages.Dispose();
         _device.DestroyVmaAllocator(_allocator);
         _device.DestroyFence(_frameFence, null);
         _device.DestroySemaphore(_imageAvailable, null);
         foreach (var semaphore in _renderFinished)
             _device.DestroySemaphore(semaphore, null);
         _device.DestroyCommandPool(_commandPool, null);
-        _device.DestroyPipeline(_pipeline, null);
-        _device.DestroyPipelineLayout(_pipelineLayout, null);
         foreach (var imageView in _imageViews)
             _device.DestroyImageView(imageView, null);
         _device.DestroySwapchainKHR(_swapchain, null);
         _instance.DestroySurfaceKHR(_surface, null);
 
-        _shaderStages.Dispose();
         _device.Dispose();
         _instance.Dispose();
     }
 
-    private unsafe void TransitionImage(
-        VkImage image,
-        VkImageLayout from,
-        VkImageLayout to,
-        VkPipelineStageFlags srcStage,
-        VkPipelineStageFlags dstStage,
-        VkAccessFlags srcAccess,
-        VkAccessFlags dstAccess
+    /// <summary>Frame-wide constants; matches the <c>Frame</c> block in the shaders byte for byte.</summary>
+    private struct FrameUniforms
+    {
+        public float4x4 ViewProjection;
+        public float4x4 LightViewProjection;
+        public float4 CameraPosition;
+        public float4 LightDirection;
+        public float4 LightColor;
+        public float4 ShadowParams;
+    }
+
+    /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
+    private struct ObjectConstants
+    {
+        public float4x4 Model;
+        public float4 BaseColor;
+        public float3 Emissive;
+        public float Metallic;
+        public float Roughness;
+    }
+
+    private readonly struct GpuMesh(
+        VkBuffer vertexBuffer,
+        VmaAllocation vertexAllocation,
+        VkBuffer indexBuffer,
+        VmaAllocation indexAllocation,
+        int indexCount
     )
     {
-        _commandBuffer.PipelineBarrier(
-            srcStage,
-            dstStage,
-            VkDependencyFlags.None,
-            [],
-            [],
-            [
-                new VkImageMemoryBarrier
-                {
-                    SrcAccessMask = srcAccess,
-                    DstAccessMask = dstAccess,
-                    OldLayout = from,
-                    NewLayout = to,
-                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = image,
-                    SubresourceRange = _colorRange,
-                },
-            ]
-        );
+        public readonly VkBuffer VertexBuffer = vertexBuffer;
+        public readonly VmaAllocation VertexAllocation = vertexAllocation;
+        public readonly VkBuffer IndexBuffer = indexBuffer;
+        public readonly VmaAllocation IndexAllocation = indexAllocation;
+        public readonly int IndexCount = indexCount;
     }
 }

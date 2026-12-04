@@ -85,6 +85,75 @@ Check("camera-relative extraction translates before narrowing to float", () =>
     return null;
 });
 
+Check("cube primitive has outward normals and in-range indices", () =>
+{
+    var cube = MeshPrimitives.Cube(2.0f);
+    if (cube.Vertices.Length != 24 || cube.Indices.Length != 36)
+        return $"unexpected layout: {cube.Vertices.Length} vertices, {cube.Indices.Length} indices";
+
+    foreach (var v in cube.Vertices)
+    {
+        var length = Math.Sqrt((v.Normal.X * v.Normal.X) + (v.Normal.Y * v.Normal.Y) + (v.Normal.Z * v.Normal.Z));
+        if (Math.Abs(length - 1.0f) > 1e-4f)
+            return $"normal is not unit length ({length})";
+
+        // Every cube vertex sits on the surface, so its extent along the normal is half the size.
+        var extent = (v.Position.X * v.Normal.X) + (v.Position.Y * v.Normal.Y) + (v.Position.Z * v.Normal.Z);
+        if (Math.Abs(extent - 1.0f) > 1e-4f)
+            return $"vertex is {extent} along its normal, expected 1";
+    }
+
+    return InvalidIndices(cube, 24);
+});
+
+Check("sphere and plane primitives are well formed", () =>
+{
+    var sphere = MeshPrimitives.Sphere(0.5f, 32, 16);
+    if (sphere.Vertices.Length != 33 * 17 || sphere.Indices.Length != 32 * 16 * 6)
+        return $"sphere layout: {sphere.Vertices.Length} vertices, {sphere.Indices.Length} indices";
+
+    var sphereProblem = InvalidIndices(sphere, sphere.Vertices.Length);
+    if (sphereProblem is not null)
+        return sphereProblem;
+
+    foreach (var v in sphere.Vertices)
+    {
+        var radius = Math.Sqrt((v.Position.X * v.Position.X) + (v.Position.Y * v.Position.Y) + (v.Position.Z * v.Position.Z));
+        if (Math.Abs(radius - 0.5f) > 1e-4f)
+            return $"sphere vertex at radius {radius}, expected 0.5";
+    }
+
+    var plane = MeshPrimitives.Plane(10.0f, 4);
+    if (plane.Vertices.Length != 25 || plane.Indices.Length != 4 * 4 * 6)
+        return $"plane layout: {plane.Vertices.Length} vertices, {plane.Indices.Length} indices";
+
+    foreach (var v in plane.Vertices)
+    {
+        if (v.Normal.Y != 1.0f)
+            return "plane normal is not (0, 1, 0)";
+    }
+
+    return InvalidIndices(plane, plane.Vertices.Length);
+});
+
+Check("camera projects its target to the centre of the screen", () =>
+{
+    var camera = Camera.LookAt(new float3(0, 0, 5), new float3(0, 0, 0), 1.0f);
+    var viewProjection = camera.ViewProjection(16.0f / 9.0f);
+
+    // Row-vector convention: clip = world * viewProjection.
+    var clip = viewProjection * new float4(0, 0, 0, 1);
+    if (Math.Abs(clip.X) > 1e-4f || Math.Abs(clip.Y) > 1e-4f)
+        return $"centre of view projected to ({clip.X}, {clip.Y})";
+
+    // Vulkan clip space has Y down, so a point above the target must project to negative Y.
+    var above = viewProjection * new float4(0, 1, 0, 1);
+    if (above.Y >= 0)
+        return $"a point above the target projected to y = {above.Y}, expected negative";
+
+    return null;
+});
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 
@@ -107,4 +176,15 @@ void Check(string name, Func<string?> body)
         failures++;
         Console.WriteLine($"  FAIL  {name}: threw {ex.GetType().Name}: {ex.Message}");
     }
+}
+
+static string? InvalidIndices(MeshData mesh, int vertexCount)
+{
+    foreach (var index in mesh.Indices)
+    {
+        if (index >= vertexCount)
+            return $"index {index} is out of range for {vertexCount} vertices";
+    }
+
+    return null;
 }
