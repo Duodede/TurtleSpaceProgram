@@ -22,6 +22,8 @@
 - glTF 导入：`GltfImporter`（`Brutal.Gltf` 的 `GltfLoader`）读静态子集——索引三角网格（位置/法线/UV）、金属度-粗糙度材质、内嵌或 URI 图片；节点层级与 TRS/矩阵变换展开成 `SceneObject`
 - 资产生成：`tools/GltfFixture` 可重现地写出 `assets/models/test_cube.gltf`+`.bin`（改 fixture 就重跑它，不要手改产物）
 - IBL：`IblMaps` 启动时在 CPU 上生成程序化天空 → 辐照度图（32×16）、按粗糙度预过滤的镜面链（128×64，6 级）、split-sum BRDF LUT（64×64），着色器里用 equirect 映射采样
+- 天空盒：同一张 equirect 天空作为背景绘制（全屏三角形 + 相机基向量重建视线），既补上背景又验证映射方向
+- 渲染器拆成两个文件以避免工具截断：`VulkanRenderer.cs`（设备/交换链/管线/帧数据）与 `VulkanRenderer.Passes.cs`（两个 pass、资源上传、Dispose、内嵌结构）
 - 已知问题：金属球的观感仍偏暗（IBL 通路已验证在跑，见冒烟里的 LUT 采样点；待确认反射方向与天空亮度配比）
 - 尚无点光阴影、骨骼动画、玩法、UI
 
@@ -157,7 +159,8 @@ dotnet run --project src/ProjectTurtle -- --frames 240   # 开窗 240 帧后自�
 1. **沙箱内没有外网**：`dotnet restore` 会卡在 TLS 握手（NU1301）。需要拉新包时，让用户用完整权限跑一次 restore，或把包预置到 NuGet 缓存。
 2. **沙箱内没有命名管道**：Roslyn 编译器与 MSBuild 需要 `\\.\pipe\`，受限模式下报 `MSB3883 / Access to the path '\\.\pipe\LOCAL\dotnet_...' is denied`。编译要么在用户自己的终端跑，要么用完整权限跑。**不要**为此改项目文件（`UseSharedCompilation=false` 实测无效）。
 3. `dotnet` 首次运行会写 `%USERPROFILE%\.dotnet\*.sentinel`，沙箱内被拒时把 `DOTNET_CLI_HOME` 指到 `_scratch/dotnet-home` 可绕过。
-4. 框架的日志会把 `debug.log` 写到**进程当前工作目录**，所以从仓库根启动就会在根目录出现 `debug.log`。它已进 `.gitignore`，发布版需另行配置日志目录。
+4. **单文件读写工具在约 5 万字符处截断**：`VulkanRenderer.cs` 曾两次被写成半截（编译报"应输入 }"）。大文件一律拆分，或改完立刻确认文件尾部还在。
+5. 框架的日志会把 `debug.log` 写到**进程当前工作目录**，所以从仓库根启动就会在根目录出现 `debug.log`。它已进 `.gitignore`，发布版需另行配置日志目录。
 
 试跑框架自带样例（单文件、`#:package` 直引 NuGet，无需项目文件）：
 

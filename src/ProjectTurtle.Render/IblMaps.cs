@@ -3,8 +3,16 @@ using Brutal.Numerics;
 namespace ProjectTurtle.Render;
 
 /// <summary>The three maps image based lighting needs, all generated at startup.</summary>
-public readonly struct IblTextureSet(TextureSource irradiance, TextureSource prefiltered, TextureSource brdfLut)
+public readonly struct IblTextureSet(
+    TextureSource sky,
+    TextureSource irradiance,
+    TextureSource prefiltered,
+    TextureSource brdfLut
+)
 {
+    /// <summary>The equirectangular sky itself, drawn as the background so the mapping is visible.</summary>
+    public readonly TextureSource Sky = sky;
+
     public readonly TextureSource Irradiance = irradiance;
     public readonly TextureSource Prefiltered = prefiltered;
     public readonly TextureSource BrdfLut = brdfLut;
@@ -23,17 +31,33 @@ public static class IblMaps
 
     public static IblTextureSet Create()
     {
+        var sky = BuildSky(256, 128);
         var irradiance = BuildIrradiance(32, 16, 256);
         var prefiltered = BuildPrefiltered(128, 64, 6, 64);
         var brdfLut = BuildBrdfLut(64, 64, 128);
-        return new IblTextureSet(irradiance, prefiltered, brdfLut);
+        return new IblTextureSet(sky, irradiance, prefiltered, brdfLut);
+    }
+
+    /// <summary>The raw equirectangular sky, used both for the background and as the source of the convolutions.</summary>
+    private static TextureSource BuildSky(int width, int height)
+    {
+        var pixels = new byte[width * height * 4];
+
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+        {
+            var direction = DirectionFromUv((x + 0.5f) / width, (y + 0.5f) / height);
+            WriteSrgb(pixels, ((y * width) + x) * 4, SkyRadiance(direction));
+        }
+
+        return new TextureSource("ibl-sky", width, height, pixels, TextureSampler.Equirectangular);
     }
 
     /// <summary>Equirectangular sky: horizon haze, blue zenith, dark ground bounce, one sun disc.</summary>
     private static float3 SkyRadiance(float3 direction)
     {
         var zenith = new float3(0.16f, 0.34f, 0.68f);
-        var horizon = new float3(0.95f, 0.97f, 1.00f);
+        var horizon = new float3(0.62f, 0.78f, 0.98f);
         var ground = new float3(0.32f, 0.28f, 0.24f); // sunlit planet surface, not black space
 
         float3 color;
@@ -83,7 +107,7 @@ public static class IblMaps
             WriteSrgb(pixels, ((y * width) + x) * 4, sum * (1.0f / sampleCount));
         }
 
-        return new TextureSource("ibl-irradiance", width, height, pixels, TextureSampler.Clamped);
+        return new TextureSource("ibl-irradiance", width, height, pixels, TextureSampler.Equirectangular);
     }
 
     private static TextureSource BuildPrefiltered(int width, int height, int mipCount, int sampleCount)
@@ -133,7 +157,7 @@ public static class IblMaps
             width,
             height,
             mips[0].Rgba,
-            TextureSampler.Clamped,
+            TextureSampler.Equirectangular,
             true,
             mips.Skip(1).ToArray()
         );

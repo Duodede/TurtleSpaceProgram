@@ -47,6 +47,15 @@ public readonly struct TextureSampler(
         TextureFilter.Linear,
         TextureFilter.Linear
     );
+
+    /// <summary>Equirectangular maps: wrap around the seam in U, clamp at the poles in V.</summary>
+    public static TextureSampler Equirectangular { get; } = new(
+        TextureWrap.Repeat,
+        TextureWrap.ClampToEdge,
+        TextureFilter.Linear,
+        TextureFilter.Linear,
+        TextureFilter.Linear
+    );
 }
 
 /// <summary>One authored mip level. Supplying these replaces the auto-generated box chain.</summary>

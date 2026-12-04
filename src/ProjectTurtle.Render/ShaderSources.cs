@@ -29,6 +29,9 @@ internal static class ShaderSources
             vec4 shadowParams;   // x: 1/shadowMapSize, y: strength, z: bias
             vec4 ambient;        // rgb: constant ambient
             vec4 lightCount;     // x: active light count
+            vec4 cameraForward;  // xyz: forward, w: tan(fov/2)
+            vec4 cameraRight;    // xyz: right, w: aspect
+            vec4 cameraUp;       // xyz: up
             LightData lights[8];
         } frame;
         """;
@@ -85,6 +88,9 @@ internal static class ShaderSources
 
         // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
         layout(set = 0, binding = 2) uniform sampler2D materialTextures[16];
+
+        // Sky background, generated at startup (see IblMaps) and also the source of every convolution.
+        layout(set = 0, binding = 6) uniform sampler2D skyMap;
 
         // Image based lighting, generated at startup (see IblMaps).
         layout(set = 0, binding = 3) uniform sampler2D irradianceMap;
@@ -276,6 +282,70 @@ internal static class ShaderSources
 
     public static readonly string PbrFragment =
         string.Join(Environment.NewLine + Environment.NewLine, PbrFragmentHead, FrameBlock, PushBlock, PbrFragmentBody);
+
+    private const string SkyVertexBody = """
+        void main()
+        {
+            // Full-screen triangle generated from the vertex index; no vertex buffer involved.
+            vec2 corner = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
+            vNdc = (corner * 2.0) - 1.0;
+            gl_Position = vec4(vNdc, 1.0, 1.0);
+        }
+        """;
+
+    private const string SkyVertexHead = """
+        #version 450
+
+        layout(location = 0) out vec2 vNdc;
+        """;
+
+    private const string SkyFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vNdc;
+
+        layout(set = 0, binding = 6) uniform sampler2D skyMap;
+
+        layout(location = 0) out vec4 outColor;
+
+        const float PI = 3.14159265359;
+
+        vec2 DirectionToEquirect(vec3 dir)
+        {
+            return vec2(
+                atan(dir.z, dir.x) * (0.5 / PI) + 0.5,
+                1.0 - acos(clamp(dir.y, -1.0, 1.0)) / PI
+            );
+        }
+        """;
+
+    private const string SkyFragmentBody = """
+        void main()
+        {
+            // Rebuild the view ray from the camera basis; the projection flips Y, hence the -vNdc.y.
+            float tanHalfFov = frame.cameraForward.w;
+            float aspect = frame.cameraRight.w;
+
+            vec3 direction = normalize(
+                frame.cameraForward.xyz
+                + (frame.cameraRight.xyz * (vNdc.x * tanHalfFov * aspect))
+                + (frame.cameraUp.xyz * (-vNdc.y * tanHalfFov))
+            );
+
+            vec3 color = texture(skyMap, DirectionToEquirect(direction)).rgb;
+
+            // Reinhard tone map then sRGB, matching the PBR pass so the sky sits behind the geometry.
+            color = color / (color + vec3(1.0));
+            color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+            outColor = vec4(color, 1.0);
+        }
+        """;
+
+    public static readonly string SkyVertex =
+        string.Join(Environment.NewLine + Environment.NewLine, SkyVertexHead, FrameBlock, SkyVertexBody);
+
+    public static readonly string SkyFragment =
+        string.Join(Environment.NewLine + Environment.NewLine, SkyFragmentHead, FrameBlock, SkyFragmentBody);
 
     public static readonly string ShadowVertex =
         string.Join(Environment.NewLine + Environment.NewLine, ShadowVertexHead, FrameBlock, PushBlock, ShadowVertexBody);
