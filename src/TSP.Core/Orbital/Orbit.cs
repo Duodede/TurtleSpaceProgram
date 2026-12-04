@@ -158,7 +158,57 @@ public readonly struct Orbit
         return ryNode * rxInclination * ryPeriapsis * PqwToWorldUp;
     }
 
-    /// <summary>返回把历元平移到 time、其余根数不变的轨道。</summary>
+    /// <summary>
+    /// 从 time 起，到下一个远点的时间（s）。双曲线没有远点，返回正无穷。
+    /// 圆轨道视为"半个周期后到达某个远点"。
+    /// </summary>
+    public double TimeToApoapsis(double time)
+    {
+        if (!Elements.IsElliptic) return double.PositiveInfinity;
+        if (Elements.Eccentricity < 1e-8) return Period * 0.5;
+
+        double mean = Elements.MeanAnomalyAtEpoch + MeanMotion * (time - Epoch);
+        double normalized = mean % (2.0 * Math.PI);
+        if (normalized < 0.0) normalized += 2.0 * Math.PI;
+
+        double delta = Math.PI - normalized;
+        if (delta < 0.0) delta += 2.0 * Math.PI;
+
+        return delta / MeanMotion;
+    }
+
+    /// <summary>
+    /// 从 time 起，到下一个近点的时间（s）。
+    /// 椭圆：按平近点角绕回 0；双曲线：若尚未过近点则返回剩余时间，已过则返回 0。
+    /// </summary>
+    public double TimeToPeriapsis(double time)
+    {
+        double mean = Elements.MeanAnomalyAtEpoch + MeanMotion * (time - Epoch);
+
+        if (!Elements.IsElliptic)
+        {
+            // 双曲线的 M 单调递增，M = 0 就是近点；M > 0 表示已经过去了
+            return mean < 0.0 ? -mean / MeanMotion : 0.0;
+        }
+
+        double normalized = mean % (2.0 * Math.PI);
+        if (normalized < 0.0) normalized += 2.0 * Math.PI;
+
+        // 已经（几乎）在近点上就返回 0，否则绕回 M = 0
+        if (normalized < 1e-9) return 0.0;
+        return (2.0 * Math.PI - normalized) / MeanMotion;
+    }
+
+    /// <summary>某时刻的圆轨道速度 √(μ/r)。</summary>
+    public double CircularSpeedAt(double time)
+    {
+        double r = StateAt(time).Position.Length;
+        return Math.Sqrt(GravitationalParameter / r);
+    }
+
+    /// <summary>
+    /// 把历元平移到 time、其余根数不变的轨道。
+    /// </summary>
     public Orbit RebasedTo(double time)
     {
         double dt = time - Epoch;

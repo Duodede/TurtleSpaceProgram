@@ -1,22 +1,53 @@
 using System;
+using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
 using TSP.Core.World;
 
 namespace TSP.Core.Vessels;
 
+/// <summary>飞船的燃烧阶段。</summary>
+public enum BurnPhase
+{
+    /// <summary>没有计划，也没有在烧。</summary>
+    Idle,
+
+    /// <summary>正在点火。</summary>
+    Burning,
+
+    /// <summary>本次点火已结束（Δv 烧完或推进剂耗尽）。</summary>
+    Finished,
+}
+
 /// <summary>
 /// 一艘飞船。
 ///
-/// 现阶段的定位是**数据占位符**：只有轨道、干质量、推进剂、推力、比冲，
-/// 没有零件、没有装配、没有模型。它的职责是把"轨道 → 飞船 → 机动 → 跨 SOI"这条链路跑通，
-/// 等 VAB 和零件系统落地后，再把它换成由零件累加出质量/推力/惯量的真实飞船。
+/// 现阶段的定位仍是**数据占位符**：只有轨道、干质量、推进剂、推力、比冲，
+/// 没有零件、没有装配、没有模型。职责是把
+/// "轨道 → 节点 → 有限推力点火 → 跨 SOI → 抵达另一个天体" 这条链路跑通。
 ///
-/// 机动按"瞬时冲量"处理（KSP 的机动节点也是这么算的）：
-/// 推力作用时间相对轨道周期很短，忽略点火期间的引力损失。
+/// 两种推进方式并存：
+///   · <b>瞬时冲量</b>（<see cref="ApplyImpulse"/>）—— 节点面板用它算预测轨道，
+///     快、可解析、不受推力限制。KSP 的节点也是这么算的。
+///   · <b>有限推力</b>（<see cref="SetManeuverNode"/> + <see cref="SyncTo"/>）——
+///     真实飞行。沿节点方向持续点火，RK4 积分，质量随推进剂消耗下降。
+///
+/// 为什么必须做有限推力：瞬时冲量会让"变轨"变成一次瞬移，玩家看不到过程，
+/// 推进剂也不会真的减少（一次性扣掉了），既不像 KSP，也没法调推力/燃烧时间。
+/// 有限推力下，远点是一点点抬起来的，中途能随时中断——这才是变轨的手感。
+///
+/// 为什么不用 Jolt：轨道尺度的引力积分需要 double 精度和可控步长，
+/// 通用物理引擎的 float 与自适应步长在这里只会添乱。二体 + 推力是个
+/// 4 阶 RK4 就能做到米级精度的问题，自己写更短、更准、更好测。
 /// </summary>
 public sealed class Vessel
 {
+    /// <summary>物理积分步长（s）。50 Hz 对 200 km 轨道足够，RK4 误差在厘米级。</summary>
+    public const double PhysicsStep = 0.05;
+
+    /// <summary>一次 SyncTo 里最多走多少物理步，防止时间跳跃时卡死。</summary>
+    public const int MaxStepsPerSync = 400_000;
+
     public string Id { get; }
 
     public string DisplayName { get; }
@@ -27,7 +58,10 @@ public sealed class Vessel
     /// </summary>
     public CelestialBody Body { get; private set; }
 
-    /// <summary>当前轨道，相对 <see cref="Body"/>。</summary>
+    /// <summary>
+    /// 当前轨道（相对 <see cref="Body"/>）。
+    /// 滑行时这是精确的解析轨道；点火期间它是最近一次物理步拟合出的密切轨道。
+    /// </summary>
     public Orbit Orbit { get; private set; }
 
     /// <summary>干质量（kg）。</summary>
@@ -45,10 +79,41 @@ public sealed class Vessel
     /// <summary>发生过多少次 SOI 切换。用于测试与调试。</summary>
     public int SoiChangeCount { get; private set; }
 
+    // ── 燃烧状态 ────────────────────────────────────────────
+
+    /// <summary>当前的机动节点（计划中或执行中）。</summary>
+    public ManeuverNode? Node { get; private set; }
+
+    public BurnPhase BurnPhase { get; private set; } = BurnPhase.Idle;
+
+    /// <summary>本次点火的计划总 Δv（m/s）。</summary>
+    public double BurnTotalDeltaV { get; private set; }
+
+    /// <summary>本次点火剩余的 Δv（m/s）。</summary>
+    public double BurnRemainingDeltaV { get; private set; }
+
+    /// <summary>本次点火已经烧了多久（s）。</summary>
+    public double BurnElapsedTime { get; private set; }
+
+    /// <summary>点火完成度 0~1。</summary>
+    public double BurnProgress =>
+        BurnTotalDeltaV > 0.0 ? 1.0 - Math.Clamp(BurnRemainingDeltaV / BurnTotalDeltaV, 0.0, 1.0) : 0.0;
+
+    public bool IsBurning => BurnPhase == BurnPhase.Burning;
+
+    /// <summary>物理状态对应的时刻（点火期间才有效）。</summary>
+    private double _clock;
+    private Double3 _position;
+    private Double3 _velocity;
+    private ManeuverNode _activeBurn;
+
     public double TotalMass => DryMass + PropellantMass;
 
     /// <summary>质量流量（kg/s）。</summary>
     public double MassFlowRate => Thrust > 0.0 ? Thrust / ExhaustVelocity : 0.0;
+
+    /// <summary>当前推重比产生的加速度（m/s²）。</summary>
+    public double ThrustAcceleration => TotalMass > 0.0 ? Thrust / TotalMass : 0.0;
 
     /// <summary>剩余 Δv（m/s），齐奥尔科夫斯基公式。</summary>
     public double DeltaVRemaining =>
@@ -92,13 +157,29 @@ public sealed class Vessel
         PropellantMass = propellantMass;
         Thrust = thrust;
         ExhaustVelocity = exhaustVelocity;
+
+        _clock = orbit.Epoch;
+        _position = orbit.StateAt(_clock).Position;
+        _velocity = orbit.StateAt(_clock).Velocity;
     }
 
+    // ─────────────────────────────────────────────────────────
+    // 状态查询
+    // ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 某时刻相对当前天体的状态。
+    /// 点火期间只能取"当前"（物理积分没有解析解），所以返回最近一步的结果。
+    /// </summary>
+    public OrbitState StateAt(double time) => IsBurning
+        ? new OrbitState(_position, _velocity)
+        : Orbit.StateAt(time);
+
     /// <summary>相对当前天体的位置。</summary>
-    public Double3 PositionAt(double time) => Orbit.StateAt(time).Position;
+    public Double3 PositionAt(double time) => StateAt(time).Position;
 
     /// <summary>相对当前天体的速度。</summary>
-    public Double3 VelocityAt(double time) => Orbit.StateAt(time).Velocity;
+    public Double3 VelocityAt(double time) => StateAt(time).Velocity;
 
     /// <summary>相对根天体（恒星）的绝对位置。</summary>
     public Double3 WorldPositionAt(double time) => Body.AbsolutePositionAt(time) + PositionAt(time);
@@ -106,8 +187,232 @@ public sealed class Vessel
     /// <summary>相对根天体的绝对速度。</summary>
     public Double3 WorldVelocityAt(double time) => Body.AbsoluteVelocityAt(time) + VelocityAt(time);
 
+    /// <summary>点火期间物理状态的时刻。测试用。</summary>
+    public double PhysicsClock => _clock;
+
     // ─────────────────────────────────────────────────────────
-    // 机动
+    // 机动节点
+    // ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 设置一个机动节点。到时刻后 <see cref="SyncTo"/> 会自动开始点火。
+    /// 传入 null 或零 Δv 视为取消。
+    /// </summary>
+    public void SetManeuverNode(ManeuverNode? node)
+    {
+        if (IsBurning)
+            throw new InvalidOperationException("点火中不能改节点，先中止。");
+
+        Node = node is { IsEmpty: false } ? node : null;
+        BurnPhase = BurnPhase.Idle;
+        BurnTotalDeltaV = 0.0;
+        BurnRemainingDeltaV = 0.0;
+        BurnElapsedTime = 0.0;
+    }
+
+    public void ClearManeuverNode() => SetManeuverNode(null);
+
+    /// <summary>立即中止点火，保留当前状态（轨道会按当前状态重新拟合）。</summary>
+    public void AbortBurn()
+    {
+        if (!IsBurning) return;
+
+        BurnPhase = BurnPhase.Finished;
+        Node = null;
+        Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+    }
+
+    /// <summary>
+    /// 把飞船推进到 time 时刻。
+    /// 这是唯一的时间入口：滑行时按解析轨道求值，点火时按 RK4 数值积分，
+    /// 两者结束时都会检查 SOI。
+    /// </summary>
+    public void SyncTo(StarSystem system, double time)
+    {
+        ArgumentNullException.ThrowIfNull(system);
+
+        if (IsBurning)
+        {
+            AdvanceBurn(time);
+        }
+        else if (Node is { } pending)
+        {
+            // 点火要比节点时刻**提前半个燃烧时长**开始。
+            //
+            // 这不是手感问题，是几何问题：200 km 轨道上 182 秒的点火，
+            // 飞船会沿轨道走过 12° 的弧。如果从节点时刻才开始烧，
+            // 等效点火点被推后 6°，远点方向跟着偏 6°——
+            // 在 3.76e8 m 处就是 39,000 km 的误差，比 SOI 半径还大。
+            // 让燃烧的中点落在节点上，误差就退化成二阶的"转向损失"。
+            double lead = pending.BurnDuration(TotalMass, Thrust, ExhaustVelocity) * 0.5;
+            double startAt = Math.Max(0.0, pending.Time - lead);
+
+            if (time >= startAt - 1e-9)
+            {
+                BeginBurn(pending, startAt);
+                AdvanceBurn(time);
+            }
+        }
+
+        UpdateSoi(system, time);
+    }
+
+    private void BeginBurn(ManeuverNode node, double startTime)
+    {
+        OrbitState state = Orbit.StateAt(startTime);
+
+        _position = state.Position;
+        _velocity = state.Velocity;
+        _clock = startTime;
+
+        _activeBurn = node;
+        BurnTotalDeltaV = node.DeltaV;
+        BurnRemainingDeltaV = node.DeltaV;
+        BurnElapsedTime = 0.0;
+        BurnPhase = BurnPhase.Burning;
+        Node = node;
+
+        Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+    }
+
+    private void AdvanceBurn(double target)
+    {
+        if (target > _clock)
+        {
+            int guard = 0;
+            while (_clock < target - 1e-12 && BurnPhase == BurnPhase.Burning && guard++ < MaxStepsPerSync)
+            {
+                double step = Math.Min(PhysicsStep, target - _clock);
+                StepPhysics(step);
+            }
+        }
+
+        // 点火结束后不再需要每步拟合，但当前这一步必须拟合一次，
+        // 否则 Orbit 的历元还停在更早的时刻，画出的轨道会错位。
+        Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+    }
+
+    /// <summary>单个物理步：RK4 积分引力 + 推力。</summary>
+    private void StepPhysics(double dt)
+    {
+        double mass = TotalMass;
+        double massFlow = MassFlowRate;
+
+        if (mass <= DryMass + 1e-12 || massFlow <= 0.0 || Thrust <= 0.0)
+        {
+            FinishBurn();
+            return;
+        }
+
+        // 本步能烧掉的 Δv
+        double dvCapacity = ExhaustVelocity * Math.Log(mass / Math.Max(mass - massFlow * dt, 1e-12));
+
+        // 剩余 Δv 不足一步的容量 → 缩短步长，正好烧完。
+        // 不缩的话最后一步会超烧，远点会比计划高出一截，玩家会以为是"节点算错了"。
+        if (BurnRemainingDeltaV < dvCapacity)
+        {
+            double needed = RemainingBurnTime(BurnRemainingDeltaV);
+            if (needed <= 1e-9)
+            {
+                FinishBurn();
+                return;
+            }
+
+            dt = Math.Min(dt, needed);
+            dvCapacity = BurnRemainingDeltaV;
+        }
+
+        Double3 direction = ThrustDirection();
+        double mu = Body.GravitationalParameter;
+        double thrustAcceleration = Thrust / mass;
+
+        Double3 r = _position;
+        Double3 v = _velocity;
+        double half = dt * 0.5;
+
+        Double3 Accel(Double3 position, Double3 velocity) =>
+            Gravity(position, mu) + direction * thrustAcceleration;
+
+        Double3 a1 = Accel(r, v);
+        Double3 v1 = v;
+
+        Double3 a2 = Accel(r + v1 * half, v + a1 * half);
+        Double3 v2 = v + a1 * half;
+
+        Double3 a3 = Accel(r + v2 * half, v + a2 * half);
+        Double3 v3 = v + a2 * half;
+
+        Double3 a4 = Accel(r + v3 * dt, v + a3 * dt);
+        Double3 v4 = v + a3 * dt;
+
+        _position = r + (v1 + (v2 + v3) * 2.0 + v4) * (dt / 6.0);
+        _velocity = v + (a1 + (a2 + a3) * 2.0 + a4) * (dt / 6.0);
+
+        _clock += dt;
+
+        double burned = massFlow * dt;
+        PropellantMass = Math.Max(0.0, PropellantMass - burned);
+
+        BurnRemainingDeltaV -= dvCapacity;
+        BurnElapsedTime += dt;
+
+        if (BurnRemainingDeltaV <= 1e-9 || PropellantMass <= 0.0)
+            FinishBurn();
+    }
+
+    private void FinishBurn()
+    {
+        BurnRemainingDeltaV = Math.Max(0.0, BurnRemainingDeltaV);
+        BurnPhase = BurnPhase.Finished;
+        Node = null;
+        Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+    }
+
+    /// <summary>当前推力方向（单位向量，相对当前天体惯性系）。</summary>
+    private Double3 ThrustDirection()
+    {
+        double total = BurnTotalDeltaV;
+        if (total <= 0.0) return _velocity.Normalized;
+
+        OrbitBasis basis;
+        try
+        {
+            basis = OrbitBasis.FromState(_position, _velocity);
+        }
+        catch (ArgumentException)
+        {
+            return _velocity.Normalized;
+        }
+
+        // 用归一化的分量合成方向：这样方向只由节点比例决定，
+        // 不会因为剩余 Δv 变小而在中途改变指向。
+        Double3 direction = basis.Compose(
+            _activeBurn.Prograde / total,
+            _activeBurn.Normal / total,
+            _activeBurn.Radial / total);
+
+        double length = direction.Length;
+        return length > 1e-9 ? direction * (1.0 / length) : basis.Prograde;
+    }
+
+    /// <summary>烧掉 dv 需要多少时间（s）。</summary>
+    private double RemainingBurnTime(double dv)
+    {
+        double mass = TotalMass;
+        if (Thrust <= 0.0 || ExhaustVelocity <= 0.0) return double.PositiveInfinity;
+        return mass * ExhaustVelocity / Thrust * (1.0 - Math.Exp(-dv / ExhaustVelocity));
+    }
+
+    private static Double3 Gravity(Double3 position, double mu)
+    {
+        double r2 = position.LengthSquared;
+        double r = Math.Sqrt(r2);
+        if (r < 1e-6) return default;
+        return position * (-mu / (r2 * r));
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 瞬时冲量（节点预览 / 测试用）
     // ─────────────────────────────────────────────────────────
 
     /// <summary>返回一次瞬时机动后的新轨道，不改变本对象。用于"预览机动结果"。</summary>
@@ -123,11 +428,14 @@ public sealed class Vessel
 
     /// <summary>
     /// 执行一次瞬时机动：在 time 时刻把速度改变 deltaV（当前天体惯性系），
-    /// 按齐奥尔科夫斯基公式扣除推进剂。
+    /// 按齐奥尔科夫斯基公式扣除推进剂。点火期间禁止调用。
     /// </summary>
-    /// <exception cref="InvalidOperationException">推进剂不足以完成该机动。</exception>
+    /// <exception cref="InvalidOperationException">推进剂不足，或正在点火。</exception>
     public void ApplyImpulse(double time, Double3 deltaV)
     {
+        if (IsBurning)
+            throw new InvalidOperationException("点火期间不能叠加瞬时冲量。");
+
         double dv = deltaV.Length;
         if (dv <= 0.0) return;
 
@@ -172,6 +480,11 @@ public sealed class Vessel
         CelestialBody dominant = system.DominantBodyAt(worldPosition, time);
 
         if (ReferenceEquals(dominant, Body)) return false;
+
+        // 点火期间不切参考系：物理状态是相对当前天体积分出来的，
+        // 中途换帧需要同时搬位置和速度，容易在这里引入不连续。
+        // 200 秒的点火几乎不可能跨 SOI，等烧完再切。
+        if (IsBurning) return false;
 
         if (IsAncestorOf(dominant, Body))
         {
@@ -229,5 +542,5 @@ public sealed class Vessel
     }
 
     public override string ToString() =>
-        $"{Id} @{Body.Id} m={TotalMass:F0}kg Δv={DeltaVRemaining:F0}m/s";
+        $"{Id} @{Body.Id} m={TotalMass:F0}kg Δv={DeltaVRemaining:F0}m/s {BurnPhase}";
 }
