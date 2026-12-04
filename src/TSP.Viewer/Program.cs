@@ -179,7 +179,7 @@ static unsafe void Run()
         exhaustVelocity: 3_200.0);
 
     // ── 预计算 ──────────────────────────────────────────────
-    var orbitLines = new List<(CelestialBody Body, OrbitPolyline Line, float3 Color, double Apoapsis)>();
+    var orbitLines = new List<(CelestialBody Body, OrbitPolyline Line, float3 Color, double SoiRadius)>();
     var palette = new[]
     {
         new float3(0.35f, 0.85f, 1.00f),
@@ -196,7 +196,7 @@ static unsafe void Run()
             body,
             OrbitPolyline.FromOrbit(orbit, segments: 360),
             palette[paletteIndex % palette.Length],
-            orbit.Elements.ApoapsisRadius));
+            body.SphereOfInfluence));
         paletteIndex++;
     }
 
@@ -634,16 +634,22 @@ static unsafe void Run()
             }
         }
 
-        foreach (var (body, line, color, apoapsis) in orbitLines)
+        foreach (var (body, line, color, soiRadius) in orbitLines)
         {
             Double3 offset = body.Parent!.AbsolutePositionAt(simTime);
             Double3[] points = line.Points;
 
-            // 相机越靠近，这条轨道越淡，直到完全融进背景。
-            // 这是 KSP 的行为：聚焦某天体时，它绕父天体的那条大轨道没必要继续占屏。
-            // 用"相机距离 / 轨道远点半径"做判据，比值小说明你已经在轨道内部了。
-            double orbitRadius = Math.Max(apoapsis, 1.0);
-            double alpha = SmoothStep(0.45, 2.0, distance / orbitRadius);
+            // 淡出判据用"SOI 在画面里占多大"，而不是"相机距离 / 轨道半径"。
+            //
+            // 理由：玩家关心的不是轨道多大，而是"我是不是已经贴在这个天体上了"。
+            // 当 SOI 撑满视野时，绕父天体的公转轨道本来就画不出有意义的东西，该退场；
+            // 当 SOI 只占画面一小块时，公转轨道必须完整可见。
+            // 用轨道半径做判据会错得很明显：距离只有轨道半径 0.6 倍时就开始淡，
+            // 而那时 SOI 可能才占画面 2%。
+            double soiAngle = Math.Atan(soiRadius / Math.Max(distance, 1.0));
+            double soiCoverage = soiAngle / (fovY * 0.5);   // 1.0 = SOI 恰好撑满半个视野
+            double alpha = 1.0 - SmoothStep(1.0, 2.5, soiCoverage);
+
             if (alpha < 0.02) continue;
 
             float3 faded = FadeToBackground(color, alpha);
