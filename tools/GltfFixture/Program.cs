@@ -124,7 +124,8 @@ var gltf = new
         },
     },
     textures = new[] { new { sampler = 0, source = 0 } },
-    samplers = new[] { new { magFilter = 9729, minFilter = 9987, wrapS = 10497, wrapT = 10497 } },
+    // ClampToEdge on purpose: the smoke check asserts this survives import.
+    samplers = new[] { new { magFilter = 9729, minFilter = 9987, wrapS = 33071, wrapT = 33071 } },
     images = new[] { new { uri = "../textures/checker.png", mimeType = "image/png" } },
     bufferViews = views.ToArray(),
     accessors = new object[]

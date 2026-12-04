@@ -175,6 +175,10 @@ Check("glTF fixture imports its meshes, nodes and texture", () =>
     if (content.Textures.Length != 1 || content.Textures[0].Width != 256)
         return $"unexpected textures: {content.Textures.Length}";
 
+    // The fixture declares ClampToEdge; the importer must carry glTF sampler state across.
+    if (content.Textures[0].Sampler.WrapU != TextureWrap.ClampToEdge)
+        return $"sampler wrap was not imported (got {content.Textures[0].Sampler.WrapU})";
+
     // The second node carries a rotation and a 0.7 scale, so its model matrix must not be a pure translation.
     var second = content.Objects[1];
     if (Math.Abs(second.Model.X.X - 1.0f) < 1e-3f && Math.Abs(second.Model.Z.Z - 1.0f) < 1e-3f)

@@ -28,5 +28,6 @@
 
 - 遇到带蒙皮的资产，网格仍能导入，但会以静止姿态显示。
 - 多套 UV 的资产只能用第一套。
-- 贴图包裹模式统一为 Repeat、过滤统一为 Linear，等 mipmap 做进来再一起处理。
+- 贴图包裹模式与过滤（wrapS/wrapT/minFilter/magFilter）已按 glTF sampler 映射到每张贴图；各向异性是设备级开关，目前统一 8×。
+- mip 链在 CPU 上用 2×2 盒式滤波生成（在编码值上滤波，是常见近似）；纹理再大就该换成 GPU blit 或离线烘焙。
 - `assets/models/test_cube.gltf` 由 `tools/GltfFixture` 生成，是回归测试与画面演示共用的固定资产；改它要改生成器再重跑。

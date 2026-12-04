@@ -54,8 +54,8 @@ public sealed class VulkanRenderer : IDisposable
     private readonly VkPipeline _shadowPipeline;
     private readonly GpuTexture[] _textures;
     private readonly int _textureCount;
-    private readonly VkSampler _textureSampler;
     private readonly int _queueFamily;
+    private readonly bool _supportsAnisotropy;
     private readonly ShaderStages _pbrStages;
     private readonly ShaderStages _shadowStages;
     private readonly VkSurfaceKHR _surface;
@@ -117,6 +117,11 @@ public sealed class VulkanRenderer : IDisposable
         VulkanHelpers.AddSwapchainExtensions(deviceExtensions);
         VulkanHelpers.AddMandatoryIfSupportedDeviceExtensions(deviceExtensions, physicalDevice);
 
+        var supportedFeatures = physicalDevice.GetFeatures();
+        var enabledFeatures = supportedFeatures;
+        enabledFeatures.SamplerAnisotropy = supportedFeatures.SamplerAnisotropy;
+        _supportsAnisotropy = supportedFeatures.SamplerAnisotropy;
+
         var priority = 1.0f;
         var vulkan13Features = new VkPhysicalDeviceVulkan13Features { DynamicRendering = true };
 
@@ -124,6 +129,7 @@ public sealed class VulkanRenderer : IDisposable
             new DeviceEx.CreateInfo
             {
                 Extensions = deviceExtensions,
+                Features = &enabledFeatures,
                 QueueCreateInfos =
                 [
                     new VkDeviceQueueCreateInfo
@@ -281,20 +287,6 @@ public sealed class VulkanRenderer : IDisposable
             null
         );
 
-        _textureSampler = _device.CreateSampler(
-            new VkSamplerCreateInfo
-            {
-                MagFilter = VkFilter.Linear,
-                MinFilter = VkFilter.Linear,
-                MipmapMode = VkSamplerMipmapMode.Linear,
-                AddressModeU = VkSamplerAddressMode.Repeat,
-                AddressModeV = VkSamplerAddressMode.Repeat,
-                AddressModeW = VkSamplerAddressMode.Repeat,
-                MaxLod = 1,
-            },
-            null
-        );
-
         _textures = new GpuTexture[MaxTextures];
         if (textures.Length == 0)
         {
@@ -309,7 +301,8 @@ public sealed class VulkanRenderer : IDisposable
                     textures[i].Width,
                     textures[i].Height,
                     VkFormat.R8G8B8A8SRGB,
-                    textures[i].Name
+                    textures[i].Name,
+                    textures[i].Sampler
                 );
         }
 
@@ -400,7 +393,7 @@ public sealed class VulkanRenderer : IDisposable
         for (var i = 0; i < MaxTextures; i++)
             textureInfos[i] = new VkDescriptorImageInfo
             {
-                Sampler = _textureSampler,
+                Sampler = _textures[i].Sampler,
                 ImageView = _textures[i].View.VkImageView,
                 ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
             };
@@ -598,7 +591,9 @@ public sealed class VulkanRenderer : IDisposable
 
         Summary =
             $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
-            + $"PBR + {ShadowMapSize}px shadow map, dynamic rendering";
+            + $"PBR + {ShadowMapSize}px shadow map, "
+            + (_supportsAnisotropy ? "8x anisotropic sampling" : "no anisotropic sampling")
+            + ", dynamic rendering";
     }
 
     private unsafe void* _frameUniformMapped;
@@ -929,17 +924,31 @@ public sealed class VulkanRenderer : IDisposable
     }
 
     private GpuTexture CreateSolidTexture(byte[] rgba, bool srgb = true) =>
-        UploadPixels(rgba, 1, 1, srgb ? VkFormat.R8G8B8A8SRGB : VkFormat.R8G8B8A8UNorm, "solid");
+        UploadPixels(
+            rgba,
+            1,
+            1,
+            srgb ? VkFormat.R8G8B8A8SRGB : VkFormat.R8G8B8A8UNorm,
+            "solid",
+            TextureSampler.Default
+        );
 
-    /// <summary>Creates an image, uploads pixels through a staging buffer, and leaves it shader-readable.</summary>
+    /// <summary>
+    ///     Creates a mipmapped image, uploads every level through one staging buffer, and leaves it
+    ///     shader-readable. Mips are box-filtered on the CPU: simple, deterministic, and good enough until
+    ///     textures get large enough that the load cost matters.
+    /// </summary>
     private unsafe GpuTexture UploadPixels(
         ReadOnlySpan<byte> pixels,
         int width,
         int height,
         VkFormat format,
-        string name
+        string name,
+        in TextureSampler sampler
     )
     {
+        var levels = BuildMipChain(pixels, width, height);
+
         var gpuImage = _device.CreateImage(
             new ImageEx.CreateInfo
             {
@@ -947,7 +956,7 @@ public sealed class VulkanRenderer : IDisposable
                 ImageType = VkImageType._2D,
                 ImageFormat = format,
                 ImageExtent = new VkExtent3D(width, height, 1),
-                ImageMipLevels = 1,
+                ImageMipLevels = levels.Length,
                 ImageArrayLayers = 1,
                 ImageSamples = VkSampleCountFlags._1Bit,
                 ImageTiling = VkImageTiling.Optimal,
@@ -957,7 +966,11 @@ public sealed class VulkanRenderer : IDisposable
             }
         );
 
-        var byteSize = ByteSize.Of(pixels.Length);
+        var totalBytes = 0;
+        foreach (var level in levels)
+            totalBytes += level.Pixels.Length;
+
+        var byteSize = ByteSize.Of(totalBytes);
         _allocator.CreateBuffer(
             new VkBufferCreateInfo { Size = byteSize, Usage = VkBufferUsageFlags.TransferSrcBit },
             new VmaAllocationCreateInfo
@@ -970,7 +983,29 @@ public sealed class VulkanRenderer : IDisposable
             out var stagingInfo
         );
 
-        pixels.CopyTo(new Span<byte>((void*)stagingInfo.PMappedData, pixels.Length));
+        var staging = new Span<byte>((void*)stagingInfo.PMappedData, totalBytes);
+        var regions = new VkBufferImageCopy[levels.Length];
+        var offset = 0;
+        for (var i = 0; i < levels.Length; i++)
+        {
+            levels[i].Pixels.CopyTo(staging[offset..]);
+            regions[i] = new VkBufferImageCopy
+            {
+                BufferOffset = new ByteSize64((ulong)offset),
+                ImageSubresource = new VkImageSubresourceLayers
+                {
+                    AspectMask = VkImageAspectFlags.ColorBit,
+                    MipLevel = i,
+                    BaseArrayLayer = 0,
+                    LayerCount = 1,
+                },
+                ImageOffset = new VkOffset3D(0, 0, 0),
+                ImageExtent = new VkExtent3D(levels[i].Width, levels[i].Height, 1),
+            };
+
+            offset += levels[i].Pixels.Length;
+        }
+
         _allocator.FlushAllocation(stagingAllocation, ByteSize.Zero, byteSize);
 
         var pool = _device.CreateCommandPool(
@@ -983,7 +1018,7 @@ public sealed class VulkanRenderer : IDisposable
 
         commands.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
 
-        var range = gpuImage.GetFullRange(VkImageAspectFlags.ColorBit);
+        var fullRange = gpuImage.GetFullRange(VkImageAspectFlags.ColorBit);
         commands.PipelineBarrier(
             VkPipelineStageFlags.TopOfPipeBit,
             VkPipelineStageFlags.TransferBit,
@@ -1000,33 +1035,12 @@ public sealed class VulkanRenderer : IDisposable
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     Image = gpuImage.VkImage,
-                    SubresourceRange = range,
+                    SubresourceRange = fullRange,
                 },
             ]
         );
 
-        commands.CopyBufferToImage(
-            stagingBuffer,
-            gpuImage.VkImage,
-            VkImageLayout.TransferDstOptimal,
-            [
-                new VkBufferImageCopy
-                {
-                    BufferOffset = new ByteSize64(0),
-                    BufferRowLength = 0,
-                    BufferImageHeight = 0,
-                    ImageSubresource = new VkImageSubresourceLayers
-                    {
-                        AspectMask = VkImageAspectFlags.ColorBit,
-                        MipLevel = 0,
-                        BaseArrayLayer = 0,
-                        LayerCount = 1,
-                    },
-                    ImageOffset = new VkOffset3D(0, 0, 0),
-                    ImageExtent = new VkExtent3D(width, height, 1),
-                },
-            ]
-        );
+        commands.CopyBufferToImage(stagingBuffer, gpuImage.VkImage, VkImageLayout.TransferDstOptimal, regions);
 
         commands.PipelineBarrier(
             VkPipelineStageFlags.TransferBit,
@@ -1044,7 +1058,7 @@ public sealed class VulkanRenderer : IDisposable
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     Image = gpuImage.VkImage,
-                    SubresourceRange = range,
+                    SubresourceRange = fullRange,
                 },
             ]
         );
@@ -1057,8 +1071,76 @@ public sealed class VulkanRenderer : IDisposable
         _device.DestroyCommandPool(pool, null);
         _allocator.DestroyBuffer(stagingBuffer, stagingAllocation);
 
-        var view = gpuImage.CreateImageView(VkImageViewType._2D, range, null);
-        return new GpuTexture(gpuImage, view);
+        var view = gpuImage.CreateImageView(VkImageViewType._2D, fullRange, null);
+        return new GpuTexture(gpuImage, view, CreateSampler(sampler));
+    }
+
+    private VkSampler CreateSampler(in TextureSampler sampler) =>
+        _device.CreateSampler(
+            new VkSamplerCreateInfo
+            {
+                MagFilter = sampler.MagFilter == TextureFilter.Nearest ? VkFilter.Nearest : VkFilter.Linear,
+                MinFilter = sampler.MinFilter == TextureFilter.Nearest ? VkFilter.Nearest : VkFilter.Linear,
+                MipmapMode = sampler.MipFilter == TextureFilter.Nearest
+                    ? VkSamplerMipmapMode.Nearest
+                    : VkSamplerMipmapMode.Linear,
+                AddressModeU = ToAddressMode(sampler.WrapU),
+                AddressModeV = ToAddressMode(sampler.WrapV),
+                AddressModeW = ToAddressMode(sampler.WrapU),
+                AnisotropyEnable = _supportsAnisotropy,
+                MaxAnisotropy = _supportsAnisotropy ? 8.0f : 1.0f,
+                MaxLod = 32.0f,
+            },
+            null
+        );
+
+    private static VkSamplerAddressMode ToAddressMode(TextureWrap wrap) => wrap switch
+    {
+        TextureWrap.ClampToEdge => VkSamplerAddressMode.ClampToEdge,
+        TextureWrap.MirroredRepeat => VkSamplerAddressMode.MirroredRepeat,
+        _ => VkSamplerAddressMode.Repeat,
+    };
+
+    /// <summary>Box-filters a mip chain. Filtering happens on encoded values, which is the usual approximation.</summary>
+    private static MipLevel[] BuildMipChain(ReadOnlySpan<byte> pixels, int width, int height)
+    {
+        var levels = new List<MipLevel> { new(pixels.ToArray(), width, height) };
+        var source = levels[0].Pixels;
+        var sourceWidth = width;
+        var sourceHeight = height;
+
+        while (sourceWidth > 1 || sourceHeight > 1)
+        {
+            var nextWidth = Math.Max(1, sourceWidth / 2);
+            var nextHeight = Math.Max(1, sourceHeight / 2);
+            var next = new byte[nextWidth * nextHeight * 4];
+
+            for (var y = 0; y < nextHeight; y++)
+            for (var x = 0; x < nextWidth; x++)
+            {
+                var x0 = Math.Min(sourceWidth - 1, x * 2);
+                var x1 = Math.Min(sourceWidth - 1, (x * 2) + 1);
+                var y0 = Math.Min(sourceHeight - 1, y * 2);
+                var y1 = Math.Min(sourceHeight - 1, (y * 2) + 1);
+
+                for (var c = 0; c < 4; c++)
+                {
+                    var sum = source[(((y0 * sourceWidth) + x0) * 4) + c]
+                        + source[(((y0 * sourceWidth) + x1) * 4) + c]
+                        + source[(((y1 * sourceWidth) + x0) * 4) + c]
+                        + source[(((y1 * sourceWidth) + x1) * 4) + c];
+
+                    next[(((y * nextWidth) + x) * 4) + c] = (byte)(sum / 4);
+                }
+            }
+
+            levels.Add(new MipLevel(next, nextWidth, nextHeight));
+            source = next;
+            sourceWidth = nextWidth;
+            sourceHeight = nextHeight;
+        }
+
+        return levels.ToArray();
     }
 
     public void Dispose()
@@ -1082,7 +1164,9 @@ public sealed class VulkanRenderer : IDisposable
             _textures[i].Image.Dispose();
         }
 
-        _device.DestroySampler(_textureSampler, null);
+        for (var i = 0; i < _textureCount; i++)
+            _device.DestroySampler(_textures[i].Sampler, null);
+
         _device.DestroySampler(_shadowSampler, null);
         _shadowView.Dispose();
         _shadowImage.Dispose();
@@ -1132,10 +1216,18 @@ public sealed class VulkanRenderer : IDisposable
         public int MetallicRoughnessTexture;
     }
 
-    private readonly struct GpuTexture(ImageEx image, ImageViewEx view)
+    private readonly struct MipLevel(byte[] pixels, int width, int height)
+    {
+        public readonly byte[] Pixels = pixels;
+        public readonly int Width = width;
+        public readonly int Height = height;
+    }
+
+    private readonly struct GpuTexture(ImageEx image, ImageViewEx view, VkSampler sampler)
     {
         public readonly ImageEx Image = image;
         public readonly ImageViewEx View = view;
+        public readonly VkSampler Sampler = sampler;
     }
 
     private readonly struct GpuMesh(

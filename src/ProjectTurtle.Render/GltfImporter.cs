@@ -41,10 +41,11 @@ public static class GltfImporter
 
             var image = document.Images![source.Value];
             var name = string.IsNullOrEmpty(image.Name) ? $"texture{i}" : image.Name;
+            var sampler = MapSampler(document, document.Textures[i].Sampler);
 
             if (image.BufferView is { } view)
             {
-                textures[i] = TextureSource.FromEncoded(name, loader.GetBufferView(view));
+                textures[i] = TextureSource.FromEncoded(name, loader.GetBufferView(view), sampler);
                 continue;
             }
 
@@ -52,11 +53,56 @@ public static class GltfImporter
                 throw new InvalidOperationException($"Image {source.Value} in '{path}' has neither bufferView nor uri");
 
             textures[i] = image.Uri.StartsWith("data:", StringComparison.Ordinal)
-                ? TextureSource.FromEncoded(name, DecodeDataUri(image.Uri))
-                : TextureSource.FromFile(Path.Combine(baseDirectory, image.Uri));
+                ? TextureSource.FromEncoded(name, DecodeDataUri(image.Uri), sampler)
+                : TextureSource.FromFile(Path.Combine(baseDirectory, image.Uri), sampler);
         }
 
         return textures;
+    }
+
+    /// <summary>Maps glTF's numeric sampler constants onto our sampler state; defaults match the spec.</summary>
+    private static TextureSampler MapSampler(Gltf document, int? samplerIndex)
+    {
+        if (samplerIndex is null || document.Samplers is null || samplerIndex.Value >= document.Samplers.Length)
+            return TextureSampler.Default;
+
+        var sampler = document.Samplers[samplerIndex.Value];
+
+        return new TextureSampler(
+            MapWrapS(sampler.WrapS),
+            MapWrapT(sampler.WrapT),
+            MapMinFilter(sampler.MinFilter),
+            MapMagFilter(sampler.MagFilter),
+            MapMipFilter(sampler.MinFilter)
+        );
+
+        static TextureWrap MapWrapS(Sampler.WrapSEnum value) => value switch
+        {
+            Sampler.WrapSEnum.ClampToEdge => TextureWrap.ClampToEdge,
+            Sampler.WrapSEnum.MirroredRepeat => TextureWrap.MirroredRepeat,
+            _ => TextureWrap.Repeat,
+        };
+
+        static TextureWrap MapWrapT(Sampler.WrapTEnum value) => value switch
+        {
+            Sampler.WrapTEnum.ClampToEdge => TextureWrap.ClampToEdge,
+            Sampler.WrapTEnum.MirroredRepeat => TextureWrap.MirroredRepeat,
+            _ => TextureWrap.Repeat,
+        };
+
+        static TextureFilter MapMinFilter(Sampler.MinFilterEnum? value) =>
+            value is null or Sampler.MinFilterEnum.Nearest or Sampler.MinFilterEnum.NearestMipmapNearest
+                or Sampler.MinFilterEnum.NearestMipmapLinear
+                ? TextureFilter.Nearest
+                : TextureFilter.Linear;
+
+        static TextureFilter MapMagFilter(Sampler.MagFilterEnum? value) =>
+            value == Sampler.MagFilterEnum.Nearest ? TextureFilter.Nearest : TextureFilter.Linear;
+
+        static TextureFilter MapMipFilter(Sampler.MinFilterEnum? value) =>
+            value is Sampler.MinFilterEnum.NearestMipmapNearest or Sampler.MinFilterEnum.NearestMipmapLinear
+                ? TextureFilter.Nearest
+                : TextureFilter.Linear;
     }
 
     private static Material[] LoadMaterials(Gltf document)

@@ -2,18 +2,58 @@ using Brutal.StbApi;
 
 namespace ProjectTurtle.Render;
 
+/// <summary>How a texture behaves outside the 0..1 range.</summary>
+public enum TextureWrap
+{
+    Repeat,
+    MirroredRepeat,
+    ClampToEdge,
+}
+
+/// <summary>Minification/magnification/mip filtering for a texture.</summary>
+public enum TextureFilter
+{
+    Nearest,
+    Linear,
+}
+
+/// <summary>Sampler state that travels with the pixels, so glTF's per-texture settings survive import.</summary>
+public readonly struct TextureSampler(
+    TextureWrap wrapU,
+    TextureWrap wrapV,
+    TextureFilter minFilter,
+    TextureFilter magFilter,
+    TextureFilter mipFilter
+)
+{
+    public readonly TextureWrap WrapU = wrapU;
+    public readonly TextureWrap WrapV = wrapV;
+    public readonly TextureFilter MinFilter = minFilter;
+    public readonly TextureFilter MagFilter = magFilter;
+    public readonly TextureFilter MipFilter = mipFilter;
+
+    public static TextureSampler Default { get; } = new(
+        TextureWrap.Repeat,
+        TextureWrap.Repeat,
+        TextureFilter.Linear,
+        TextureFilter.Linear,
+        TextureFilter.Linear
+    );
+}
+
 /// <summary>
-///     Decoded 8-bit RGBA pixels, ready for the GPU. The importer produces these from files or from images
-///     embedded in a glTF buffer, so the renderer never needs to know where pixels came from.
+///     Decoded 8-bit RGBA pixels plus its sampler state, ready for the GPU. The importer produces these from
+///     files or from images embedded in a glTF buffer, so the renderer never needs to know where pixels came from.
 /// </summary>
-public readonly struct TextureSource(string name, int width, int height, byte[] rgba)
+public readonly struct TextureSource(string name, int width, int height, byte[] rgba, TextureSampler sampler)
 {
     public readonly string Name = name;
     public readonly int Width = width;
     public readonly int Height = height;
     public readonly byte[] Rgba = rgba;
+    public readonly TextureSampler Sampler = sampler;
 
-    public static unsafe TextureSource FromFile(string path)
+    public static unsafe TextureSource FromFile(string path, TextureSampler? sampler = null)
     {
         using var image = Stb.Load(path, 4);
         if (image.IsNull())
@@ -22,11 +62,15 @@ public readonly struct TextureSource(string name, int width, int height, byte[] 
         var bytes = new byte[image.Width * image.Height * 4];
         new ReadOnlySpan<byte>(image.Data, bytes.Length).CopyTo(bytes);
 
-        return new TextureSource(Path.GetFileName(path), image.Width, image.Height, bytes);
+        return new TextureSource(Path.GetFileName(path), image.Width, image.Height, bytes, sampler ?? TextureSampler.Default);
     }
 
     /// <summary>Decodes an encoded PNG/JPEG held in memory, which is how glTF stores images.</summary>
-    public static unsafe TextureSource FromEncoded(string name, ReadOnlySpan<byte> encoded)
+    public static unsafe TextureSource FromEncoded(
+        string name,
+        ReadOnlySpan<byte> encoded,
+        TextureSampler? sampler = null
+    )
     {
         using var image = Stb.LoadFromMemory(encoded, 4);
         if (image.IsNull())
@@ -35,6 +79,6 @@ public readonly struct TextureSource(string name, int width, int height, byte[] 
         var bytes = new byte[image.Width * image.Height * 4];
         new ReadOnlySpan<byte>(image.Data, bytes.Length).CopyTo(bytes);
 
-        return new TextureSource(name, image.Width, image.Height, bytes);
+        return new TextureSource(name, image.Width, image.Height, bytes, sampler ?? TextureSampler.Default);
     }
 }
