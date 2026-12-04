@@ -196,19 +196,47 @@ public sealed class Vessel
 
     /// <summary>
     /// 设置一个机动节点。到时刻后 <see cref="SyncTo"/> 会自动开始点火。
-    /// 传入 null 或零 Δv 视为取消。
+    ///
+    /// 允许 Δv = 0 的节点：那是玩家刚放下、还没调好的**草稿**。
+    /// 零 Δv 的节点不会触发点火（见 <see cref="SyncTo"/>），但会保留在
+    /// <see cref="Node"/> 上，供玩家用 ± 按钮慢慢加。这是 KSP 的行为：
+    /// 先放节点、再拖箭头，而不是"必须先想好数值才能放"。
+    /// 传入 null 才是真正的取消。
     /// </summary>
     public void SetManeuverNode(ManeuverNode? node)
     {
         if (IsBurning)
             throw new InvalidOperationException("点火中不能改节点，先中止。");
 
-        Node = node is { IsEmpty: false } ? node : null;
+        Node = node;
         BurnPhase = BurnPhase.Idle;
         BurnTotalDeltaV = 0.0;
         BurnRemainingDeltaV = 0.0;
         BurnElapsedTime = 0.0;
     }
+
+    /// <summary>
+    /// 在当前轨道上放一个零 Δv 的草稿节点。
+    /// <paramref name="atApoapsis"/> 为 true 时落在下一个远点，否则落在下一个近点。
+    /// 返回放好的节点，供界面显示。
+    /// </summary>
+    public ManeuverNode PlaceDraftNode(double time, bool atApoapsis)
+    {
+        double offset = atApoapsis ? Orbit.TimeToApoapsis(time) : Orbit.TimeToPeriapsis(time);
+        if (!double.IsFinite(offset)) offset = Orbit.Elements.IsElliptic ? Orbit.Period * 0.5 : 600.0;
+
+        // 圆轨道上"现在"就是近点，算出来 offset ≈ 0。直接放在当下的话，
+        // 玩家刚加一点 Δv 就会立刻点火，连看清楚的机会都没有。
+        // 给一分钟的最小提前量，保证有时间调。
+        if (offset < MinimumNodeLead) offset = MinimumNodeLead;
+
+        var draft = new ManeuverNode(time + offset, 0.0);
+        SetManeuverNode(draft);
+        return draft;
+    }
+
+    /// <summary>草稿节点距离当下的最小提前量（s）。</summary>
+    public const double MinimumNodeLead = 60.0;
 
     public void ClearManeuverNode() => SetManeuverNode(null);
 
@@ -235,7 +263,7 @@ public sealed class Vessel
         {
             AdvanceBurn(time);
         }
-        else if (Node is { } pending)
+        else if (Node is { DeltaV: > 0.0 } pending)
         {
             // 点火要比节点时刻**提前半个燃烧时长**开始。
             //
@@ -244,6 +272,9 @@ public sealed class Vessel
             // 等效点火点被推后 6°，远点方向跟着偏 6°——
             // 在 3.76e8 m 处就是 39,000 km 的误差，比 SOI 半径还大。
             // 让燃烧的中点落在节点上，误差就退化成二阶的"转向损失"。
+            //
+            // Δv = 0 的节点不点火：那是玩家刚放下、还没调好的草稿，
+            // 提前触发会让"新建节点"这个动作直接把飞船点着。
             double lead = pending.BurnDuration(TotalMass, Thrust, ExhaustVelocity) * 0.5;
             double startAt = Math.Max(0.0, pending.Time - lead);
 

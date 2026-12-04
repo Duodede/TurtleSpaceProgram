@@ -238,6 +238,63 @@ public class BurnTests
         Assert.True(SpecificEnergy(vessel) > initialEnergy);
     }
 
+    [Fact]
+    public void 零Δv的草稿节点不会触发点火()
+    {
+        (StarSystem system, Vessel vessel) = Create();
+        vessel.SetManeuverNode(new ManeuverNode(0.0, 0.0));
+
+        // 草稿必须能存在——否则"先放节点再调"这个操作根本做不到
+        Assert.NotNull(vessel.Node);
+
+        vessel.SyncTo(system, 500.0);
+
+        Assert.False(vessel.IsBurning);
+        Assert.Equal(BurnPhase.Idle, vessel.BurnPhase);
+        Assert.Equal(1_500.0, vessel.PropellantMass, 9);
+    }
+
+    [Fact]
+    public void 草稿节点加上Δv后正常点火()
+    {
+        (StarSystem system, Vessel vessel) = Create();
+
+        vessel.SetManeuverNode(new ManeuverNode(0.0, 0.0));
+        vessel.SyncTo(system, 0.0);
+        Assert.False(vessel.IsBurning);
+
+        ManeuverNode draft = vessel.Node!.Value;
+        vessel.SetManeuverNode(draft.Offset(100.0, 0.0, 0.0));
+        vessel.SyncTo(system, 0.0);
+
+        Assert.True(vessel.IsBurning);
+        Assert.Equal(100.0, vessel.BurnTotalDeltaV, 6);
+    }
+
+    [Fact]
+    public void 草稿节点落在下一个拱点且留出编辑时间()
+    {
+        (_, Vessel vessel) = Create();
+
+        ManeuverNode draft = vessel.PlaceDraftNode(0.0, atApoapsis: false);
+
+        Assert.NotNull(vessel.Node);
+        Assert.Equal(0.0, draft.DeltaV, 9);
+        Assert.True(draft.Time >= Vessel.MinimumNodeLead - 1e-6,
+            $"草稿节点时刻 {draft.Time:F1}s 太近，玩家没时间调 Δv");
+    }
+
+    [Fact]
+    public void 手动放在远点的节点在半个周期之后()
+    {
+        (_, Vessel vessel) = Create();
+
+        ManeuverNode draft = vessel.PlaceDraftNode(0.0, atApoapsis: true);
+        double expected = vessel.Orbit.TimeToApoapsis(0.0);
+
+        Assert.Equal(expected, draft.Time, 3);
+    }
+
     private static double SpecificEnergy(Vessel vessel)
     {
         OrbitState state = vessel.Orbit.StateAt(vessel.PhysicsClock);

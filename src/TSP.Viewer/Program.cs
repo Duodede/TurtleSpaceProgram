@@ -799,27 +799,32 @@ static unsafe void Run()
         {
             var nodeColor = new float3(0.95f, 0.55f, 1.00f);
 
-            try
+            // 零 Δv 的草稿节点不画预测轨道——它会和现有轨道完全重合，
+            // 只会让那条线看起来突然变粗，反而看不出"这里有个节点"。
+            if (node.DeltaV > 1e-9)
             {
-                Orbit predicted = node.PredictResult(vessel.Orbit);
-                var predictedLine = OrbitPolyline.FromOrbit(predicted, segments: 320);
+                try
+                {
+                    Orbit predicted = node.PredictResult(vessel.Orbit);
+                    var predictedLine = OrbitPolyline.FromOrbit(predicted, segments: 320);
 
-                for (int i = 0; i < predictedLine.Points.Length - 1; i++)
-                    EmitSegment(
-                        vesselParent + predictedLine.Points[i],
-                        vesselParent + predictedLine.Points[i + 1],
-                        nodeColor);
-            }
-            catch (ArgumentException)
-            {
-                // 极端节点（比如把速度减到接近零）会造出退化轨道，画不出来就跳过
+                    for (int i = 0; i < predictedLine.Points.Length - 1; i++)
+                        EmitSegment(
+                            vesselParent + predictedLine.Points[i],
+                            vesselParent + predictedLine.Points[i + 1],
+                            nodeColor);
+                }
+                catch (ArgumentException)
+                {
+                    // 极端节点（比如把速度减到接近零）会造出退化轨道，画不出来就跳过
+                }
             }
 
             Double3 nodeLocal = vessel.Orbit.StateAt(node.Time).Position;
             Double3 nodeWorld = vesselParent + nodeLocal;
 
             if (Project(nodeWorld, camera, aspect, out var nodeNdc))
-                EmitScreenMarker(nodeNdc, 7.0f, nodeColor, withCross: true);
+                EmitScreenMarker(nodeNdc, node.DeltaV > 1e-9 ? 7.0f : 5.0f, nodeColor, withCross: true);
 
             // Δv 箭头：方向真实，长度按轨道尺度缩放，否则 3000 m/s 会画到屏幕外
             Double3 deltaV = node.DeltaVVector(vessel.Orbit);
@@ -1057,6 +1062,25 @@ static void DrawPanel(
             if (edited is { } change)
                 vessel.SetManeuverNode(change);
 
+            // 节点时刻微调 + 吸附。
+            // 没有这几个按钮，"手动建节点"等于只能建在近点或远点上；
+            // 有了它就能把点火放在任意相位，这是 KSP 里最基本的一件事。
+            if (ImGui.SmallButton("t-1m"u8)) vessel.SetManeuverNode(ShiftNode(node, -60.0));
+            ImGui.SameLine();
+            if (ImGui.SmallButton("t+1m"u8)) vessel.SetManeuverNode(ShiftNode(node, 60.0));
+            ImGui.SameLine();
+            if (ImGui.SmallButton("t+10m"u8)) vessel.SetManeuverNode(ShiftNode(node, 600.0));
+            ImGui.SameLine();
+            if (ImGui.SmallButton("pe"u8))
+                vessel.SetManeuverNode(ShiftNode(node, vessel.Orbit.TimeToPeriapsis(simTime)));
+            ImGui.SameLine();
+            if (ImGui.SmallButton("ap"u8))
+                vessel.SetManeuverNode(ShiftNode(node, vessel.Orbit.TimeToApoapsis(simTime)));
+
+            // 零 Δv 的草稿节点不能执行——点了也只会跳过时间，什么都不会发生
+            bool hasDeltaV = node.DeltaV > 1e-9;
+            if (!hasDeltaV) ImGui.BeginDisabled();
+
             if (ImGui.Button("Execute"u8))
             {
                 // 直接跳到点火起点：点火会自动触发，warp 同时抬到 100x，
@@ -1067,13 +1091,31 @@ static void DrawPanel(
                 ui.Say("burn started", simTime);
             }
 
+            if (!hasDeltaV) ImGui.EndDisabled();
+
             ImGui.SameLine();
             if (ImGui.Button("Clear"u8))
                 vessel.ClearManeuverNode();
+
+            if (!hasDeltaV)
+                ImGui.TextColored(new float4(0.85f, 0.75f, 0.35f, 1.0f), "  draft: use +/- to add dv"u8);
         }
         else
         {
             ImGui.Text("  (no node)"u8);
+
+            if (ImGui.Button("Node @ periapsis"u8))
+            {
+                ManeuverNode draft = vessel.PlaceDraftNode(simTime, atApoapsis: false);
+                ui.Say($"draft node at {FormatDuration(draft.Time - simTime)}", simTime);
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("Node @ apoapsis"u8))
+            {
+                ManeuverNode draft = vessel.PlaceDraftNode(simTime, atApoapsis: true);
+                ui.Say($"draft node at {FormatDuration(draft.Time - simTime)}", simTime);
+            }
         }
 
         // ── 转移规划 ──
@@ -1188,6 +1230,10 @@ static string FormatDuration(double seconds)
 /// 直接按 N0 格式会显示成 "-0"，看着像出了错。
 /// </summary>
 static double ZeroIfTiny(double value) => Math.Abs(value) < 0.5 ? 0.0 : value;
+
+/// <summary>平移节点时刻，Δv 三分量保持不变。</summary>
+static ManeuverNode ShiftNode(in ManeuverNode node, double seconds) =>
+    node.ShiftedTo(node.Time + seconds);
 
 /// <summary>Δv 超过 10 km/s 时改用 km/s，否则面板会被六位数撑爆。</summary>
 static string FormatDeltaV(double metersPerSecond) => metersPerSecond >= 10_000.0
