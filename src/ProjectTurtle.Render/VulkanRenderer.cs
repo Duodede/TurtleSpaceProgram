@@ -68,6 +68,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly GpuTexture _irradianceMap;
     private readonly GpuTexture _prefilteredMap;
     private readonly GpuTexture _skyMap;
+    private readonly VkPipeline _pointShadowPipeline;
     private readonly VkPipeline _skyPipeline;
     private ImageEx _msaaColorImage;
     private ImageViewEx _msaaColorView;
@@ -623,6 +624,18 @@ public sealed partial class VulkanRenderer : IDisposable
             DepthBiasSlopeFactor = 1.75f,
         };
 
+        // The cube pass also feeds single-sided receivers (a ground plane), which FrontBit culling would skip.
+        var pointShadowRaster = new VkPipelineRasterizationStateCreateInfo
+        {
+            PolygonMode = VkPolygonMode.Fill,
+            CullMode = VkCullModeFlags.None,
+            FrontFace = VkFrontFace.CounterClockwise,
+            LineWidth = 1,
+            DepthBiasEnable = true,
+            DepthBiasConstantFactor = 0.1f,
+            DepthBiasSlopeFactor = 0.3f,
+        };
+
         var multisampleState = new VkPipelineMultisampleStateCreateInfo
         {
             RasterizationSamples = _sampleCount,
@@ -635,6 +648,7 @@ public sealed partial class VulkanRenderer : IDisposable
         VkPipelineDynamicStateCreateInfo dynamicState;
         var pbrPipeline = VkPipeline.NullHandle;
         var shadowPipeline = VkPipeline.NullHandle;
+        var pointShadowPipeline = VkPipeline.NullHandle;
         var skyPipeline = VkPipeline.NullHandle;
 
         fixed (VkDynamicState* dynamicStatesPtr = dynamicStateArray)
@@ -678,6 +692,10 @@ public sealed partial class VulkanRenderer : IDisposable
             Layout = _pipelineLayout,
         };
         shadowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, shadowInfo, null);
+
+        var cubeShadowInfo = shadowInfo;
+        cubeShadowInfo.RasterizationState = &pointShadowRaster;
+        pointShadowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, cubeShadowInfo, null);
 
         _skyStages = new ShaderStages(
             _device,
@@ -734,6 +752,7 @@ public sealed partial class VulkanRenderer : IDisposable
 
         _pbrPipeline = pbrPipeline;
         _shadowPipeline = shadowPipeline;
+        _pointShadowPipeline = pointShadowPipeline;
         _skyPipeline = skyPipeline;
 
         // Commands and synchronisation.

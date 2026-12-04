@@ -176,7 +176,7 @@ public sealed partial class VulkanRenderer
             );
             _commandBuffer.SetScissor(0, [new VkRect2D(new VkExtent2D(PointShadowSize, PointShadowSize))]);
 
-            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _shadowPipeline);
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pointShadowPipeline);
             _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
             foreach (var sceneObject in scene.Objects)

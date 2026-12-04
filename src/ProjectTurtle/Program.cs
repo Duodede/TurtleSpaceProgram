@@ -153,6 +153,9 @@ static void RunWindowed(LaunchOptions options)
             scene.Camera = flyCamera.Camera;
         }
 
+        if (options.StaticCamera)
+            scene.Camera = Camera.LookAt(new float3(0, 3.2f, 7), new float3(0, 0.2f, 0), 1.0f);
+
         renderer.DrawFrame(scene);
 
         // Frame pacing in the title bar: cheap and always visible while flying around.

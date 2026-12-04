@@ -9,6 +9,12 @@ internal sealed class LaunchOptions
     /// <summary>Render the orbital floating-origin demo instead of the asset showcase.</summary>
     public bool Orbit { get; private init; }
 
+    /// <summary>Freeze the demo camera so two runs produce comparable frames.</summary>
+    public bool StaticCamera { get; private init; }
+
+    /// <summary>Turn on the point light's shadow in the asset showcase.</summary>
+    public bool PointShadow { get; private init; }
+
     /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
     public int? MaxFrames { get; private init; }
 
@@ -19,6 +25,8 @@ internal sealed class LaunchOptions
     {
         var headless = false;
         var orbit = false;
+        var staticCamera = false;
+        var pointShadow = false;
         int? maxFrames = null;
         var fixedStep = 1.0 / 120.0;
 
@@ -32,6 +40,14 @@ internal sealed class LaunchOptions
 
                 case "--orbit":
                     orbit = true;
+                    break;
+
+                case "--static-camera":
+                    staticCamera = true;
+                    break;
+
+                case "--point-shadow":
+                    pointShadow = true;
                     break;
 
                 case "--frames":
@@ -57,6 +73,8 @@ internal sealed class LaunchOptions
         {
             Headless = headless,
             Orbit = orbit,
+            StaticCamera = staticCamera,
+            PointShadow = pointShadow,
             MaxFrames = maxFrames,
             FixedStepSeconds = fixedStep,
         };
