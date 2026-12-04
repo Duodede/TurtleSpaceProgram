@@ -81,10 +81,16 @@ public sealed class Scene
     public float Exposure { get; set; } = 0.7f;
 
     /// <summary>
-    ///     Enables the first point light's shadow. Off by default: the depth array fills correctly now, but the
-    ///     comparison still over-darkens, so switching it on dims every lit surface.
+    ///     Enables the first point light's shadow. Off by default because it costs a six-face depth pass;
+    ///     scenes that want it (the asset showcase) turn it on.
     /// </summary>
     public bool PointShadowEnabled { get; set; }
+
+    /// <summary>
+    ///     Replaces the shaded image with the first point light's shadow term: white is lit, black is occluded
+    ///     and grey is outside the light's range. Needs <see cref="PointShadowEnabled" />.
+    /// </summary>
+    public bool PointShadowDebug { get; set; }
 
     /// <summary>Half-extent of the orthographic shadow frustum, in metres.</summary>
     public float ShadowRadius { get; set; } = 12.0f;

@@ -4,7 +4,7 @@
 
 ## 状态
 
-脚手架阶段：Vulkan 前向渲染器已出画面——程序化几何（立方体/球/平面）、金属度-粗糙度 PBR（Cook-Torrance）、PNG 纹理（baseColor / metallicRoughness，16 槽描述符数组）、天空盒背景 + IBL（程序化天空 + 预过滤镜面链 + split-sum BRDF LUT）、切线空间法线贴图、4× MSAA、最多 8 盏光源（定向 + 点光，点光用窗口化反平方衰减）、定向光阴影（2048² 深度图 + 3×3 PCF）、glTF 2.0 静态导入（网格/材质/节点层级/贴图）、CPU mip 链 + 每贴图采样器（wrap/过滤，8× 各向异性）；固定步长模拟与相机相对坐标管线打通。尚无 IBL、点光阴影、骨骼动画、玩法。
+脚手架阶段：Vulkan 前向渲染器已出画面——程序化几何（立方体/球/平面）、金属度-粗糙度 PBR（Cook-Torrance）、PNG 纹理（baseColor / metallicRoughness，16 槽描述符数组）、天空盒背景 + IBL（程序化天空 + 预过滤镜面链 + split-sum BRDF LUT）、切线空间法线贴图、4× MSAA、最多 8 盏光源（定向 + 点光，点光用窗口化反平方衰减）、定向光阴影（2048² 深度图 + 3×3 PCF）、点光阴影（第一盏点光，6×512² 六面深度 array，线性距离 + 法线偏移/斜率偏置）、glTF 2.0 静态导入（网格/材质/节点层级/贴图）、CPU mip 链 + 每贴图采样器（wrap/过滤，8× 各向异性）；固定步长模拟与相机相对坐标管线打通。尚无骨骼动画、玩法。
 
 跑起来会打印实际创建的交换链：`vulkan: 1280x720, 2 swapchain images, B8G8R8A8UNorm, dynamic rendering`。
 
@@ -40,7 +40,8 @@ dotnet run --project src/ProjectTurtle                 # 开窗，Esc 退出
 dotnet run --project src/ProjectTurtle -- --frames 600 # 跑 600 帧后自动关，冒烟用
 dotnet run --project src/ProjectTurtle -- --orbit     # 轨道演示：行星 + 卫星，floating origin 实测
 # 窗口可自由缩放；WASD + 右键拖动飞行，R 复位，Esc 退出
-# 视觉对比：--static-camera 冻结相机，--point-shadow 打开点光阴影
+# 视觉对比：--static-camera 冻结相机（两张截图才可比），--point-shadow 给场景打开点光阴影
+# 查点光阴影：--point-shadow-debug 把阴影项画成灰阶（白=受光、黑=遮挡、灰=超出光源 range）
 dotnet run --project src/ProjectTurtle -- --headless   # 不开窗，纯模拟
 dotnet run --project tests/ProjectTurtle.Smoke         # 冒烟检查，退出码 0 = 全过
 ```

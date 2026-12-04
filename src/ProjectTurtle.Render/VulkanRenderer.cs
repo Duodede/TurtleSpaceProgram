@@ -21,8 +21,14 @@ public sealed partial class VulkanRenderer : IDisposable
 {
     private const int ShadowMapSize = 2048;
 
-    /// <summary>Cube shadow map face size for the point light.</summary>
-    private const int PointShadowSize = 256;
+    /// <summary>Point shadow map face size: six faces of this resolution, one per array layer.</summary>
+    private const int PointShadowSize = 512;
+
+    /// <summary>
+    ///     Near plane of the point shadow faces. Only clipping depends on it: the pass writes distance/range
+    ///     itself, so a small value keeps casters close to the light from being clipped away.
+    /// </summary>
+    private const float PointShadowNearPlane = 0.05f;
 
     /// <summary>Fixed size of the material texture descriptor array; -1 in a material means "no map".</summary>
     public const int MaxTextures = 16;
@@ -43,14 +49,15 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkBuffer _frameUniformBuffer;
     private VkFormat _format;
     private readonly VkSemaphore _imageAvailable;
-    private VkImage[] _images;
-    private VkImageView[] _imageViews;
+    // Assigned by CreateSwapchainResources; empty until the first call, which the constructor makes.
+    private VkImage[] _images = [];
+    private VkImageView[] _imageViews = [];
     private readonly Instance _instance;
     private readonly GpuMesh[] _meshes;
     private readonly VkPipeline _pbrPipeline;
     private readonly VkPipelineLayout _pipelineLayout;
     private readonly Queue _queue;
-    private VkSemaphore[] _renderFinished;
+    private VkSemaphore[] _renderFinished = [];
     private readonly VkDescriptorSetLayout _setLayout;
     private readonly ImageEx _shadowImage;
     private readonly VkSampler _shadowSampler;
@@ -61,7 +68,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly int _queueFamily;
     private readonly bool _supportsAnisotropy;
     private readonly ImageEx _pointShadowImage;
-    private readonly ImageViewEx _pointShadowCubeView;
+    private readonly ImageViewEx _pointShadowArrayView;
     private readonly ImageViewEx[] _pointShadowFaceViews;
     private readonly VkSampler _pointShadowSampler;
     private readonly GpuTexture _brdfLut;
@@ -76,6 +83,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly ShaderStages _skyStages;
     private readonly ShaderStages _pbrStages;
     private readonly ShaderStages _shadowStages;
+    private readonly ShaderStages _pointShadowStages;
     private readonly VkSurfaceKHR _surface;
     private VkSwapchainKHR _swapchain;
     private bool _disposed;
@@ -244,7 +252,7 @@ public sealed partial class VulkanRenderer : IDisposable
 
         // Sampled as a 2D array: writing depth into cube views produced nothing on this machine, while a
         // plain 2D target accepts the same draws.
-        _pointShadowCubeView = _pointShadowImage.CreateImageView(
+        _pointShadowArrayView = _pointShadowImage.CreateImageView(
             VkImageViewType._2DArray,
             _pointShadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
             null
@@ -424,7 +432,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var pointShadowInfo = new VkDescriptorImageInfo
         {
             Sampler = _pointShadowSampler,
-            ImageView = _pointShadowCubeView.VkImageView,
+            ImageView = _pointShadowArrayView.VkImageView,
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
@@ -543,11 +551,21 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        // The directional shadow pass is depth-only: no fragment shader, so the rasteriser keeps early depth
+        // tests and its polygon offset. The point pass needs one to write a linear distance.
         _shadowStages = new ShaderStages(
             _device,
             [
                 Presets.ShaderStage.Vertex(Compile(ShaderSources.ShadowVertex, ShaderKind.VertexShader)),
-                Presets.ShaderStage.Fragment(Compile(ShaderSources.ShadowFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
+        _pointShadowStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.ShadowVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.PointShadowFragment, ShaderKind.FragmentShader)),
             ],
             null
         );
@@ -627,16 +645,15 @@ public sealed partial class VulkanRenderer : IDisposable
             DepthBiasSlopeFactor = 1.75f,
         };
 
-        // The cube pass also feeds single-sided receivers (a ground plane), which FrontBit culling would skip.
+        // The point pass also feeds single-sided receivers (a ground plane), which FrontBit culling would skip.
+        // Its shader writes gl_FragDepth, so the rasteriser's polygon offset is ignored; the bias lives in
+        // ShaderSources.SamplePointShadow instead. Leaving DepthBiasEnable on would only imply otherwise.
         var pointShadowRaster = new VkPipelineRasterizationStateCreateInfo
         {
             PolygonMode = VkPolygonMode.Fill,
             CullMode = VkCullModeFlags.None,
             FrontFace = VkFrontFace.CounterClockwise,
             LineWidth = 1,
-            DepthBiasEnable = true,
-            DepthBiasConstantFactor = 0.1f,
-            DepthBiasSlopeFactor = 0.3f,
         };
 
         var multisampleState = new VkPipelineMultisampleStateCreateInfo
@@ -697,6 +714,10 @@ public sealed partial class VulkanRenderer : IDisposable
         shadowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, shadowInfo, null);
 
         var cubeShadowInfo = shadowInfo;
+        // StageCount is a separate field from Stages: copying the create info leaves it at the sun
+        // pipeline's single vertex stage, and the fragment shader that writes gl_FragDepth never runs.
+        cubeShadowInfo.StageCount = _pointShadowStages.Count;
+        cubeShadowInfo.Stages = _pointShadowStages;
         cubeShadowInfo.RasterizationState = &pointShadowRaster;
         pointShadowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, cubeShadowInfo, null);
 
@@ -779,7 +800,7 @@ public sealed partial class VulkanRenderer : IDisposable
 
         Summary =
             $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
-            + $"PBR + {ShadowMapSize}px shadow map, "
+            + $"PBR + {ShadowMapSize}px shadow map + 6x{PointShadowSize}px point shadow, "
             + (_supportsAnisotropy ? "8x anisotropic sampling" : "no anisotropic sampling")
             + ", "
             + sampleText
@@ -959,36 +980,8 @@ public sealed partial class VulkanRenderer : IDisposable
     /// <summary>Current swapchain height in pixels.</summary>
     public int Height => _extent.Height;
 
-    /// <summary>Cube face directions in layer order: +X, -X, +Y, -Y, +Z, -Z.</summary>
-    private static readonly (float3 Direction, float3 Up)[] CubeFaces =
-    [
-        (new float3(1, 0, 0), new float3(0, -1, 0)),
-        (new float3(-1, 0, 0), new float3(0, -1, 0)),
-        (new float3(0, 1, 0), new float3(0, 0, 1)),
-        (new float3(0, -1, 0), new float3(0, 0, -1)),
-        (new float3(0, 0, 1), new float3(0, -1, 0)),
-        (new float3(0, 0, -1), new float3(0, -1, 0)),
-    ];
-
-    /// <summary>Builds the six 90-degree view-projections used to render a point light's cube shadow.</summary>
-    private static void BuildPointShadowMatrices(float3 position, float range, float4x4[] matrices)
-    {
-        var far = MathF.Max(range, 1.0f);
-
-        for (var face = 0; face < 6; face++)
-        {
-            var (direction, up) = CubeFaces[face];
-            var view = float4x4.CreateLookTo(position, direction, up);
-
-            // 90 degrees: the near-plane extent equals two near distances.
-            var projection = float4x4.CreatePerspective(2.0f, 2.0f, 1.0f, far);
-            projection.Y.Y = -projection.Y.Y;
-            matrices[face] = view * projection;
-        }
-    }
-
     // Preallocated so the frame loop stays allocation free.
-    private readonly float4x4[] _pointShadowMatrices = new float4x4[6];
+    private readonly float4x4[] _pointShadowMatrices = new float4x4[PointShadow.FaceCount];
 
     private unsafe void* _frameUniformMapped;
 
@@ -1064,14 +1057,19 @@ public sealed partial class VulkanRenderer : IDisposable
         uniforms.PointShadowParams = new float4(
             pointLightIndex,
             pointLightIndex >= 0 ? scene.Lights[pointLightIndex].Range : 0,
-            0, // set to 1 to draw the sampled shadow depth
+            scene.PointShadowDebug && pointLightIndex >= 0 ? 1 : 0,
             0
         );
 
         if (pointLightIndex >= 0)
         {
             var pointLight = scene.Lights[pointLightIndex];
-            BuildPointShadowMatrices(pointLight.Position, pointLight.Range, _pointShadowMatrices);
+            PointShadow.BuildMatrices(
+                pointLight.Position,
+                PointShadowNearPlane,
+                MathF.Max(pointLight.Range, 1.0f),
+                _pointShadowMatrices
+            );
 
             // The uniforms live on the stack, so the fixed buffer is already pinned.
             var destination = uniforms.PointShadowMatrices;

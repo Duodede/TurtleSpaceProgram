@@ -116,21 +116,20 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
-    ///     Renders the six faces of the first point light's cube shadow map. Reuses the directional shadow
-    ///     pipeline: same vertex shader, same depth-only state, only the view-projection differs.
+    ///     Renders the six faces of the first point light's shadow array, one 2D layer at a time. The vertex
+    ///     shader is shared with the directional pass; the fragment shader writes distance/range as the
+    ///     fragment's depth, which is what the PBR pass compares against when it samples.
     /// </summary>
     private unsafe void RecordPointShadowPass(Scene scene, int lightIndex)
     {
         if (lightIndex < 0)
             return;
 
-        var light = scene.Lights[lightIndex];
-        var range = MathF.Max(light.Range, 1.0f);
-        var cubeImage = _pointShadowImage.VkImage;
+        var pointShadowImage = _pointShadowImage.VkImage;
 
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.EarlyFragmentTestsBit,
-            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.EarlyFragmentTestsBit | VkPipelineStageFlags.LateFragmentTestsBit,
             VkDependencyFlags.None,
             [],
             [],
@@ -143,7 +142,7 @@ public sealed partial class VulkanRenderer
                     NewLayout = VkImageLayout.DepthAttachmentOptimal,
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = cubeImage,
+                    Image = pointShadowImage,
                     SubresourceRange = _pointShadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
                 },
             ]
@@ -197,7 +196,7 @@ public sealed partial class VulkanRenderer
 
                 _commandBuffer.PushConstants(
                     _pipelineLayout,
-                    VkShaderStageFlags.VertexBit,
+                    VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
                     new ByteSize(0),
                     push
                 );
@@ -209,8 +208,10 @@ public sealed partial class VulkanRenderer
             _commandBuffer.EndRendering();
         }
 
+        // The pass writes depth from the fragment shader, so the write happens in the late tests stage;
+        // a barrier that only waits on early tests does not order these writes against the sampling below.
         _commandBuffer.PipelineBarrier(
-            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.LateFragmentTestsBit,
             VkPipelineStageFlags.FragmentShaderBit,
             VkDependencyFlags.None,
             [],
@@ -224,13 +225,11 @@ public sealed partial class VulkanRenderer
                     NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = cubeImage,
+                    Image = pointShadowImage,
                     SubresourceRange = _pointShadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
                 },
             ]
         );
-
-        _ = range;
     }
 
     private unsafe void RecordPbrPass(Scene scene, VkImage swapchainImage, int imageIndex)
@@ -713,6 +712,13 @@ public sealed partial class VulkanRenderer
         _device.DestroySampler(_shadowSampler, null);
         _shadowView.Dispose();
         _shadowImage.Dispose();
+
+        _device.DestroySampler(_pointShadowSampler, null);
+        foreach (var faceView in _pointShadowFaceViews)
+            faceView.Dispose();
+        _pointShadowArrayView.Dispose();
+        _pointShadowImage.Dispose();
+
         if (_sampleCount != VkSampleCountFlags._1Bit)
         {
             _msaaColorView.Dispose();
@@ -723,10 +729,12 @@ public sealed partial class VulkanRenderer
         _depthImage.Dispose();
         _descriptorPool.Dispose();
         _device.DestroyPipeline(_shadowPipeline, null);
+        _device.DestroyPipeline(_pointShadowPipeline, null);
         _device.DestroyPipeline(_skyPipeline, null);
         _device.DestroyPipeline(_pbrPipeline, null);
         _device.DestroyPipelineLayout(_pipelineLayout, null);
         _shadowStages.Dispose();
+        _pointShadowStages.Dispose();
         _skyStages.Dispose();
         _pbrStages.Dispose();
         _device.DestroyVmaAllocator(_allocator);

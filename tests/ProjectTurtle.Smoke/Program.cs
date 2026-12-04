@@ -147,12 +147,12 @@ Check("camera projects its target to the centre of the screen", () =>
     var viewProjection = camera.ViewProjection(16.0f / 9.0f);
 
     // Row-vector convention: clip = world * viewProjection.
-    var clip = viewProjection * new float4(0, 0, 0, 1);
+    var clip = new float4(0, 0, 0, 1) * viewProjection;
     if (Math.Abs(clip.X) > 1e-4f || Math.Abs(clip.Y) > 1e-4f)
         return $"centre of view projected to ({clip.X}, {clip.Y})";
 
     // Vulkan clip space has Y down, so a point above the target must project to negative Y.
-    var above = viewProjection * new float4(0, 1, 0, 1);
+    var above = new float4(0, 1, 0, 1) * viewProjection;
     if (above.Y >= 0)
         return $"a point above the target projected to y = {above.Y}, expected negative";
 
@@ -225,6 +225,63 @@ Check("scene picks the first directional light as the shadow caster", () =>
 
     var pointOnly = new Scene { Meshes = [], Objects = [], Lights = [Light.Point(default, default, 1, 1)] };
     return pointOnly.ShadowCaster is null ? null : "a point light was picked as the shadow caster";
+});
+
+Check("point shadow faces and sampling agree on the layer and uv", () =>
+{
+    // The depth pass rasterises with matrices from PointShadow.BuildMatrices, while the PBR shader picks a
+    // layer and uv with its own copy of the same table. If the projection flips Y (as the camera's does),
+    // every lookup lands on the mirror image inside the face and shadows break, so pin the agreement here.
+    var lightPosition = new float3(1.5f, 2.5f, -0.75f);
+    const float Near = 0.05f;
+    const float Range = 7.0f;
+
+    var matrices = new float4x4[PointShadow.FaceCount];
+    PointShadow.BuildMatrices(lightPosition, Near, Range, matrices);
+
+    // Directions that hit every face and stay away from the face edges, where the major axis is a tie.
+    ReadOnlySpan<float3> directions =
+    [
+        new(1, 0.3f, 0.2f), new(1, -0.4f, -0.3f), new(-1, 0.2f, 0.5f),
+        new(0.2f, 1, 0.3f), new(0.3f, -1, -0.4f),
+        new(0.3f, 0.2f, 1), new(-0.4f, 0.3f, -1),
+        new(0.9f, -0.2f, 0.25f),
+    ];
+
+    foreach (var direction in directions)
+    {
+        var point = lightPosition + (float3.Normalize(direction) * 3.0f);
+        PointShadow.FaceUv(point - lightPosition, out var layer, out var uv);
+
+        // Row-vector convention on the CPU side, matching the shader's M * v.
+        var clip = new float4(point, 1) * matrices[layer];
+        if (clip.W <= 0)
+            return $"a point in front of the light projected to w = {clip.W}";
+
+        var ndc = new float2(clip.X / clip.W, clip.Y / clip.W);
+        var rendered = (ndc * 0.5f) + new float2(0.5f, 0.5f);
+        var error = MathF.Max(MathF.Abs(rendered.X - uv.X), MathF.Abs(rendered.Y - uv.Y));
+
+        if (error > 1e-3f)
+            return $"layer {layer}: the pass renders uv ({rendered.X:F3}, {rendered.Y:F3}) but sampling asks for ({uv.X:F3}, {uv.Y:F3})";
+
+        // The six 90-degree pyramids tile the sphere, so the chosen layer must be the only one whose
+        // frustum contains the point; a mismatch would sample an empty layer.
+        for (var face = 0; face < PointShadow.FaceCount; face++)
+        {
+            var candidate = new float4(point, 1) * matrices[face];
+            var inside = candidate.W > 0
+                && MathF.Abs(candidate.X / candidate.W) <= 1.0f
+                && MathF.Abs(candidate.Y / candidate.W) <= 1.0f
+                && candidate.Z / candidate.W >= 0.0f
+                && candidate.Z / candidate.W <= 1.0f;
+
+            if (inside != (face == layer))
+                return $"layer {layer} was picked but point is {(inside ? "inside" : "outside")} face {face}";
+        }
+    }
+
+    return null;
 });
 
 Check("IBL maps carry energy and a plausible BRDF integral", () =>
@@ -345,26 +402,6 @@ static double BrdfRow(TextureSource lut, float roughness)
         total += lut.Rgba[(((y * lut.Width) + x) * 4)];
 
     return (double)total / lut.Width;
-}
-
-// Mean red/green split of the top and bottom quarter of a texture, to check which way round it is stored.
-static string RowMean(TextureSource texture, bool top)
-{
-    var start = top ? 0 : (texture.Height * 3) / 4;
-    var end = top ? texture.Height / 4 : texture.Height;
-    long r = 0, g = 0;
-    var count = 0;
-
-    for (var y = start; y < end; y++)
-    for (var x = 0; x < texture.Width; x++)
-    {
-        var offset = (((y * texture.Width) + x) * 4);
-        r += texture.Rgba[offset];
-        g += texture.Rgba[offset + 1];
-        count++;
-    }
-
-    return $"R{r / count} G{g / count}";
 }
 
 // Triangles must be counter-clockwise seen from outside, matching the pipeline's front-face setting.

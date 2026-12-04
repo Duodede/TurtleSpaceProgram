@@ -195,13 +195,9 @@ internal static class ShaderSources
             );
         }
 
-        // Converts the stored [0,1] depth back to a distance in metres.
-        float LinearizeDepth(float depth, float nearPlane, float farPlane)
-        {
-            return (nearPlane * farPlane) / (farPlane - (depth * (farPlane - nearPlane)));
-        }
-
-        // Picks the cube face layer a direction falls into, and its face-local uv.
+        // Picks the cube face layer a direction falls into, and its face-local uv. Mirrors
+        // ProjectTurtle.Render.PointShadow.FaceUv, and assumes the face is stored unflipped: the point
+        // shadow projection must not negate Y the way the camera projection does.
         void CubeFace(vec3 direction, out int layer, out vec2 uv)
         {
             vec3 a = abs(direction);
@@ -225,29 +221,51 @@ internal static class ShaderSources
             uv = (uv * 0.5) + 0.5;
         }
 
-        // 3x3 PCF inside the face, comparing distances rather than projected depth.
-        float SamplePointShadow(vec3 worldPosition, vec3 lightPosition, float range)
+        // 3x3 PCF inside the face, comparing distance/range instead of projected depth.
+        //
+        // Two corrections are needed because the stored value is a distance from the light and the kernel
+        // spreads over neighbouring surface points:
+        //   1. Pushing the lookup along the receiver's normal by about one texel makes the stored depth at
+        //      the resolved texel the depth of the surface the receiver sits on, so a flat receiver stops
+        //      shadowing itself.
+        //   2. The 3x3 taps still land on points whose distance differs by up to one texel of surface slope
+        //      (tan of the angle to the light), so the comparison gets a slope-scaled bias as well.
+        // Both are expressed through the world size of a texel at the receiver, so they hold for any range.
+        float SamplePointShadow(vec3 worldPosition, vec3 worldNormal, vec3 lightPosition, float range)
         {
-            vec3 toFragment = worldPosition - lightPosition;
-            float distance = length(toFragment);
+            vec3 toLight = lightPosition - worldPosition;
+            float distanceToLight = length(toLight);
+            vec3 toLightDirection = toLight / max(distanceToLight, 1e-4);
+            vec3 n = normalize(worldNormal);
+            float nDotL = dot(n, toLightDirection);
+            if (nDotL <= 0.0)
+                return 1.0;
+
+            float mapSize = float(textureSize(pointShadowMap, 0).x);
+
+            // A face spans 90 degrees, so its two-unit clip width covers two receiver distances: one texel
+            // is (2 * distance / mapSize) metres across at the receiver.
+            float texelWorld = distanceToLight * (2.0 / mapSize);
+
+            vec3 samplePosition = worldPosition + (n * texelWorld);
+            float sampleDistance = length(samplePosition - lightPosition);
 
             int layer;
             vec2 uv;
-            CubeFace(toFragment, layer, uv);
+            CubeFace(samplePosition - lightPosition, layer, uv);
 
-            float texel = 1.0 / (float(textureSize(pointShadowMap, 0).x) * 8.0);
+            // Depth error the kernel can pick up from the receiver's slope, in distance/range units.
+            float tanTheta = sqrt(max(1.0 - (nDotL * nDotL), 0.0)) / max(nDotL, 1e-3);
+            float bias = ((texelWorld * tanTheta) / range) + 1e-4;
+
+            float texel = 1.0 / mapSize;
             float lit = 0.0;
 
             for (int x = -1; x <= 1; x++)
             for (int y = -1; y <= 1; y++)
             {
-                vec2 tap = uv + (vec2(float(x), float(y)) * texel);
-                // The shadow map stores distance/range, so this is a direct comparison.
-                float stored = texture(pointShadowMap, vec3(tap, float(layer))).r;
-                // Slope-scaled: gl_FragDepth writes bypass the rasteriser's depth bias, so it has to be
-                // applied here. Grazing surfaces need much more than head-on ones.
-                float bias = 0.02 + (0.10 * (1.0 - max(dot(normalize(vNormal), normalize(lightPosition - worldPosition)), 0.0)));
-                lit += ((distance / range) - bias) <= stored ? 1.0 : 0.0;
+                float stored = texture(pointShadowMap, vec3(uv + (vec2(float(x), float(y)) * texel), float(layer))).r;
+                lit += ((sampleDistance / range) - bias) <= stored ? 1.0 : 0.0;
             }
 
             return lit / 9.0;
@@ -332,12 +350,20 @@ internal static class ShaderSources
                 vec3 specular = (distribution * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1e-4);
                 vec3 diffuse = ((vec3(1.0) - fresnel) * (1.0 - metallic) * baseColor) / PI;
 
-                // The first directional light owns the 2D shadow map; the first point light owns the cube.
+                // The first directional light owns the 2D shadow map; the first point light owns the array.
+                // Point shadows use the geometric normal, not the normal-mapped one: the offset that keeps a
+                // receiver off its own depth depends on the surface, so a bump-mapped normal makes it jitter
+                // at texel scale and eats holes into the shadow term.
                 float shadow = 1.0;
                 if (directional && i == 0)
                     shadow = SampleShadow(vWorldPosition, nDotL);
                 else if (!directional && float(i) == frame.pointShadowParams.x && nDotL > 0.0)
-                    shadow = SamplePointShadow(vWorldPosition, light.positionAndType.xyz, light.directionAndRange.w);
+                    shadow = SamplePointShadow(
+                        vWorldPosition,
+                        normalize(vNormal),
+                        light.positionAndType.xyz,
+                        light.directionAndRange.w
+                    );
 
                 color += (diffuse + specular) * radiance * nDotL * shadow;
             }
@@ -360,14 +386,27 @@ internal static class ShaderSources
             color = ToneMapAces(color * frame.shadowParams.w);
             color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
 
-                        if (frame.pointShadowParams.z > 0.5)
+            // Debug view: paint the point light's shadow term, so the projected shape and any acne are
+            // visible without having to isolate the light.
+            if (frame.pointShadowParams.z > 0.5 && frame.pointShadowParams.x >= 0.0)
             {
-                int debugLayer;
-                vec2 debugUv;
-                vec3 toLight = vWorldPosition - frame.lights[int(frame.pointShadowParams.x)].positionAndType.xyz;
-                CubeFace(toLight, debugLayer, debugUv);
-                float stored = texture(pointShadowMap, vec3(debugUv, float(debugLayer))).r;
-                outColor = vec4(vec3(stored), 1.0);
+                int debugIndex = int(frame.pointShadowParams.x);
+                float debugDistance = length(frame.lights[debugIndex].positionAndType.xyz - vWorldPosition);
+
+                // Beyond the light's range there is no shadow map to compare against; show that as grey.
+                if (debugDistance >= frame.lights[debugIndex].directionAndRange.w)
+                {
+                    outColor = vec4(vec3(0.35), 1.0);
+                    return;
+                }
+
+                float debugShadow = SamplePointShadow(
+                    vWorldPosition,
+                    normalize(vNormal),
+                    frame.lights[debugIndex].positionAndType.xyz,
+                    frame.lights[debugIndex].directionAndRange.w
+                );
+                outColor = vec4(vec3(debugShadow), 1.0);
                 return;
             }
 
@@ -474,15 +513,16 @@ internal static class ShaderSources
     public static readonly string SkyFragment =
         string.Join(Environment.NewLine + Environment.NewLine, SkyFragmentHead, FrameBlock, SkyFragmentBody);
 
-    private const string ShadowFragmentBody = """
+    /// <summary>
+    ///     Fragment stage of the point shadow pass only. The directional pass has no fragment shader at all:
+    ///     a shader that writes <c>gl_FragDepth</c> would turn off the rasteriser's early depth test and its
+    ///     polygon offset, which the sun's 2048px map relies on.
+    /// </summary>
+    private const string PointShadowFragmentBody = """
         layout(location = 0) in vec3 vShadowWorld;
 
         void main()
         {
-            // Directional shadows keep the rasteriser's projected depth.
-            if (pc.shadowMatrixIndex < 0)
-                return;
-
             // Point lights store distance/range as a linear depth, the way Unity and UE do it, so the
             // comparison is a plain "<" against length(lightToFragment)/range with no unprojection.
             int index = int(frame.pointShadowParams.x);
@@ -492,13 +532,11 @@ internal static class ShaderSources
         }
         """;
 
-    public static readonly string ShadowFragment =
-        string.Join(Environment.NewLine + Environment.NewLine, ShadowFragmentHead, FrameBlock, PushBlock, ShadowFragmentBody);
+    public static readonly string PointShadowFragment =
+        string.Join(Environment.NewLine + Environment.NewLine, PointShadowFragmentHead, FrameBlock, PointShadowFragmentBody);
 
-    private const string ShadowFragmentHead = """
+    private const string PointShadowFragmentHead = """
         #version 450
-
-        layout(set = 0, binding = 7) uniform sampler2DArray pointShadowMap;
         """;
 
     public static readonly string ShadowVertex =

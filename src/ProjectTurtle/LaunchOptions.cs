@@ -15,6 +15,9 @@ internal sealed class LaunchOptions
     /// <summary>Turn on the point light's shadow in the asset showcase.</summary>
     public bool PointShadow { get; private init; }
 
+    /// <summary>Paint the point light's shadow term instead of the shaded image; implies --point-shadow.</summary>
+    public bool PointShadowDebug { get; private init; }
+
     /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
     public int? MaxFrames { get; private init; }
 
@@ -27,6 +30,7 @@ internal sealed class LaunchOptions
         var orbit = false;
         var staticCamera = false;
         var pointShadow = false;
+        var pointShadowDebug = false;
         int? maxFrames = null;
         var fixedStep = 1.0 / 120.0;
 
@@ -48,6 +52,11 @@ internal sealed class LaunchOptions
 
                 case "--point-shadow":
                     pointShadow = true;
+                    break;
+
+                case "--point-shadow-debug":
+                    pointShadow = true;
+                    pointShadowDebug = true;
                     break;
 
                 case "--frames":
@@ -75,6 +84,7 @@ internal sealed class LaunchOptions
             Orbit = orbit,
             StaticCamera = staticCamera,
             PointShadow = pointShadow,
+            PointShadowDebug = pointShadowDebug,
             MaxFrames = maxFrames,
             FixedStepSeconds = fixedStep,
         };

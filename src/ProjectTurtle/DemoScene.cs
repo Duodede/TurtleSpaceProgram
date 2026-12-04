@@ -63,6 +63,8 @@ internal static class DemoScene
             ],
             ShadowRadius = 9.0f,
             Exposure = 0.62f,
+            // The first point light casts the six-face shadow; the demo turns it on so the feature shows.
+            PointShadowEnabled = true,
         };
 
         Update(scene, 0);

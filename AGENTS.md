@@ -13,9 +13,9 @@
 - `src/ProjectTurtle.Sim` — `SimWorld`（SoA + 空闲槽回收 + 代数句柄）、`FixedStepClock`、`EntityId`
 - `src/ProjectTurtle.Render` — `VulkanRenderer`（前向渲染：阴影 pass + PBR pass，动态渲染）、`Camera`、`MeshPrimitives`（立方体/球/平面）、`Material`（金属度-粗糙度）、`Scene`、`CameraRelative`、`ShaderSources`
 - `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`DemoScene`（临时演示内容，接入资产后删除）
-- `tests/ProjectTurtle.Smoke` — 10 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择），退出码即结果
-- 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，3×3 PCF）+ 3 盏点光（窗口化反平方衰减）
-- 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；第一盏定向光投射 2048² 阴影；第一盏点光的 6×256² 阴影改用 **6 层 2D array**（cube view 写不进深度，见文末已知不足），由 `Scene.PointShadowEnabled` 控制且默认关闭；6 个面矩阵进 UBO，push constant 里的 `shadowMatrixIndex` 选择用哪个
+- `tests/ProjectTurtle.Smoke` — 11 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择 + 点光阴影面映射），退出码即结果
+- 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，3×3 PCF）+ 3 盏点光（窗口化反平方衰减），第一盏点光的六面阴影（6×512²）
+- 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；第一盏定向光投射 2048² 阴影；第一盏点光投射 6×512² 六面阴影，由 `Scene.PointShadowEnabled` 控制（示例场景默认开启，`--point-shadow` 让别的场景也能开）；6 个面矩阵进 UBO，push constant 里的 `shadowMatrixIndex` 选择用哪个
 - 纹理管线：图片（PNG/BMP，`Stb.Load`）→ CPU 生成 mip 链 → VMA 暂存一次上传全部层级 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
 - 抗锯齿：4× MSAA（颜色与深度同采样数，pass 结束时 resolve 到交换链图像）；设备不支持时自动退回 1×，启动行会打印 `4x MSAA`
 - 采样器：每张贴图自带 wrap（Repeat/MirroredRepeat/ClampToEdge）与 min/mag/mip 过滤，来自 glTF `sampler`；设备支持时自动开 8× 各向异性（启动行会打印 `8x anisotropic sampling`）
@@ -33,20 +33,19 @@
 - 窗口可缩放：视口/剪刀是**动态状态**（管线不随尺寸重建），`VulkanRenderer.Resize` 重建交换链、image view、深度、MSAA 与每图信号量；`VK_ERROR_OUT_OF_DATE_KHR` 不再抛异常，而是置 `SwapchainOutOfDate`，下一帧重建
 - 色调映射：ACES 拟合曲线，`Scene.Exposure`（默认 0.7）在映射前乘到辐亮度上；天空与几何用同一条曲线
 - 分配约定：渲染循环本身零分配；标题栏 2 Hz 更新会分配几十字节字符串，属于显示层开销，不算破例
-- 点光阴影的已知不足（下次接着查的起点）：
-  1. **立方图是空的**——用调试视图把 cube map 当全景画出来，整屏白（采样恒为 1.0），说明六个面的绘制一个深度都没写进去；问题在 pass 产出，不在比较公式
-  2. 已排除（都做过实验）：pass 确实在跑（把 clear 深度改成 0.3，全景就显示 0.3）；draw 本身有效（把立方 pass 改用太阳的矩阵，全景立刻出现物体深度）；UBO 布局正确（着色器里 `frame.pointShadowMatrices[0][3][3]` 读回 1.9，与 CPU 端一致）
-  3. **根因方向已确定：往 cube image view 里写深度在这台机器上静默不生效。** 证据：把同一份面矩阵拿去驱动主 pass 的顶点着色（`gl_Position = pointShadowMatrices[0] * world`），画面立刻变成从光源看出去的视角，说明矩阵、UBO、push constant 全是对的；换成普通 2D 深度目标就写得出深度，用 cube view 就一个片元都不写
-  4. 修法已落地：目标从 cube image 改成 **6 层 2D array**（渲染仍用分层 2D 视图，取样用 `sampler2DArray` + 自己算 face/layer/uv）。实测深度**写得进去了**——调试视图（`pointShadowParams.z = 1` 时把采样到的深度当颜色输出）能看到物体的深度轮廓
-  5. 距离比较的实测：在地面四个采样点上 stored 恒为 1（地面是单面平面，被 `CullMode.FrontBit` 剔掉，本来就不该写深度），actual/range 在 0.30~0.61 之间，判定为"亮"——正确。物体的深度确实写进去了（调试视图里能看到物体剪影）
-  6. **注意**：早先那条"317k 像素差异 = 整片地面被压暗"的结论是**错的**——两次截图之间示例场景的相机会自动环绕，两张图本来就不同；比较阴影必须固定相机，或者直接读像素值
-  7. 已确认**不是**的：着色器分支、光源索引、背面剔除、push constant 索引、UBO 布局（都逐条实验过）
-  8. 下一轮：先用调试视图确认"某个已知点"的 stored 与 distance 关系，再定 bias；bias 调好之前不要打开开关
-  9. 另外：只有第一盏点光投影；PCF 是面内 3×3 判定；默认场景 IBL 太亮，调试时要用暗场景；地面这种单面几何需要 `CullMode.None` 才写深度
-  10. **查过 BRUTAL 自带文档与样例，没有阴影参考实现**：`docs/` 只有品牌图，`samples/` 里最接近的是 `DemoVulkan.cs`（一个三角形 + 动态渲染），它的 `BeginRendering` 用法与我们的完全一致；框架里与渲染相关的只有 `Brutal.Render.Mesh`（程序化网格）、`Brutal.Gltf`、`Brutal.RenderDoc`（帧抓取）。也就是说点光阴影这块**没有可抄的官方写法**，只能自己啃
-  11. **已改为 Unity/UE 的做法**：点光的阴影 pass 现在带片元着色器，用 `gl_FragDepth = length(fragment - light) / range` 写**线性距离**（两家引擎都是这个思路），采样端直接比较 `distance/range`，不再有 LinearizeDepth 那一步
-  12. 由此带来的新事实：**写 gl_FragDepth 会让光栅器自带的 depth bias 失效**，bias 必须在着色器里自己加，而且必须是斜率相关的（掠射面要加得多）。当前用 `0.02 + 0.10*(1 - n·l)`，仍会出现地面局部过暗/斑点
-  13. 下一步：在暗场景里把斜率偏置标定出来（先关掉太阳和 IBL，只留一盏高点光），确认投影形状对了再回到默认场景
+- 点光阴影（已跑通，坑都在这，别再踩）：
+  1. 目标是 **6 层 2D array 深度图**（每面 512²），采样用 `sampler2DArray` + 自己算 face/layer/uv；cube image view 在这台机器上写不进深度（早期一层层验证过），别换回 cube view
+  2. 存的是**线性距离 `length(fragment - light) / range`**（Unity/UE 的做法），由片元着色器的 `gl_FragDepth` 写入；采样端直接比较 `distance/range`，没有反投影那一步
+  3. **六个面的投影不能像相机那样翻 Y**（`Camera.Projection` 的 `Y.Y = -Y.Y` 不要照抄）。阴影面是离屏目标，采样端用的是 GL cubemap 约定；翻了 Y 会让每个面里的 v 上下镜像，查到的 texel 不是真正画出来的那个。`PointShadow.BuildMatrices` 与 `PointShadow.FaceUv`（GLSL `CubeFace` 的 C# 副本）必须成对维护，冒烟里用矩阵反投影校验 uv/层号，能复现这个错误
+  4. **`VkGraphicsPipelineCreateInfo` 的 `StageCount` 与 `Stages` 是两个字段**：拷一份太阳阴影的 create info 只换 `Stages`，管线还是按 `StageCount = 1` 只取顶点着色器——片元着色器整个不生效，`discard`、`gl_FragDepth` 全被忽略，存进深度图的是光栅器自带的投影深度（看起来"有物体轮廓"，于是很容易误判 pass 正常）。点光管线必须同时改 `StageCount`
+  5. push constant 要推到 `Vertex | Fragment`（片元着色器读 `frame.pointShadowParams`）；太阳阴影是纯顶点管线，只推 `Vertex` 就够
+  6. 太阳阴影用**纯顶点管线**：只要管线里有 shader 写 `gl_FragDepth`，早深度测试与光栅器 depth bias 都不可靠，2048² 太阳阴影会退化
+  7. 深度写在 late fragment tests 阶段，pass 之后的 barrier 的 src stage 要含 `LateFragmentTests`（只等 `EarlyFragmentTests` 不保证写完）
+  8. 偏置全在着色器里：先沿**几何法线**（不是法线贴图后的法线，否则逐纹理抖动会啃出麻点）偏移约一个 texel，再加斜率相关的深度偏置 `texelWorld * tanθ / range`；texel 世界尺寸按 `2 * distance / mapSize` 算，换分辨率不用重调
+  9. 点光 pass 要 `CullMode.None`：地面是单面平面，否则它自己不写深度；写 `gl_FragDepth` 时光栅器 depth bias 失效，管线里也别再开 `DepthBiasEnable` 装作有效
+  10. 调试：`--point-shadow-debug` 把阴影项画成灰阶（白=受光、黑=遮挡、灰=超出光源 range），比截 A/B 图快得多；示例场景点光只是补光，默认曝光下阴影本来就淡
+  11. 已知限制：只有第一盏点光投影；PCF 是面内 3×3（512² 边缘仍有阶梯）；法线偏移在掠射面上带一点 peter-pan
+- 查过 BRUTAL 自带文档与样例，没有阴影参考实现：`docs/` 只有品牌图，`samples/` 里最接近的是 `DemoVulkan.cs`（一个三角形 + 动态渲染），`BeginRendering` 用法与我们一致；框架里与渲染相关的只有 `Brutal.Render.Mesh`、`Brutal.Gltf`、`Brutal.RenderDoc`
 - 尚无骨骼动画、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
