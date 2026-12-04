@@ -121,6 +121,11 @@ Check("sphere and plane primitives are well formed", () =>
         var radius = Math.Sqrt((v.Position.X * v.Position.X) + (v.Position.Y * v.Position.Y) + (v.Position.Z * v.Position.Z));
         if (Math.Abs(radius - 0.5f) > 1e-4f)
             return $"sphere vertex at radius {radius}, expected 0.5";
+
+        // Normals must point outwards, or every reflection and lighting term comes out inverted.
+        var outward = (v.Position.X * v.Normal.X) + (v.Position.Y * v.Normal.Y) + (v.Position.Z * v.Normal.Z);
+        if (outward <= 0)
+            return $"sphere normal points inwards (dot = {outward})";
     }
 
     var plane = MeshPrimitives.Plane(10.0f, 4);
@@ -337,4 +342,24 @@ static double BrdfRow(TextureSource lut, float roughness)
         total += lut.Rgba[(((y * lut.Width) + x) * 4)];
 
     return (double)total / lut.Width;
+}
+
+// Mean red/green split of the top and bottom quarter of a texture, to check which way round it is stored.
+static string RowMean(TextureSource texture, bool top)
+{
+    var start = top ? 0 : (texture.Height * 3) / 4;
+    var end = top ? texture.Height / 4 : texture.Height;
+    long r = 0, g = 0;
+    var count = 0;
+
+    for (var y = start; y < end; y++)
+    for (var x = 0; x < texture.Width; x++)
+    {
+        var offset = (((y * texture.Width) + x) * 4);
+        r += texture.Rgba[offset];
+        g += texture.Rgba[offset + 1];
+        count++;
+    }
+
+    return $"R{r / count} G{g / count}";
 }
