@@ -11,6 +11,7 @@ using Brutal.Strings;
 using Brutal.VulkanApi;
 using Brutal.VulkanApi.Abstractions;
 using Brutal.VulkanApi.Vma;
+using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
 using TSP.Core.Vessels;
@@ -33,6 +34,16 @@ using TSP.Core.World;
 const int MaxVertices = 1 << 16;
 const double TwoPi = Math.PI * 2.0;
 const double SecondsPerDay = 86_400.0;
+const double StandardGravity = 9.80665;
+
+/// <summary>
+/// 临时测试用比冲 100000 s（ve ≈ 980 km/s）。
+/// 推进剂几乎烧不完，可以反复试机动；推力不变，所以加速度与点火时长仍然真实。
+/// </summary>
+const double TestExhaustVelocity = 100_000.0 * StandardGravity;
+
+/// <summary>Tunar 的轨道倾角，与 TolarSystem 中的定义一致。飞船发射进这个平面。</summary>
+const double TunarInclination = 0.0895;
 
 if (!Glfw.Init())
 {
@@ -64,7 +75,7 @@ static unsafe void Run()
     Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
 
     using var window = Glfw.CreateWindow(
-        new GlfwWindow.CreateInfo { Title = "TSP Viewer — Tolar System", Size = new int2(1200, 760) }
+        new GlfwWindow.CreateInfo { Title = "TSP Viewer — Tolar System", Size = new int2(1320, 900) }
     );
 
     Glfw.PInvoke.FocusWindow(window);
@@ -173,8 +184,11 @@ static unsafe void Run()
     };
 
     // ── 飞船（数据占位符）──────────────────────────────────
-    // 200 km 圆轨道，干重 2 t、推进剂 1.5 t、60 kN 推力、ve = 3200 m/s。
-    // Δv ≈ 1791 m/s，够从近地轨道爬到同步轨道再回来一次。
+    // 200 km 圆轨道，倾角与 Tunar 一致（0.0895 rad）—— 真实任务也是"发射进入目标轨道面"，
+    // 否则面内转移会在到达时偏出 33,000 km，正好把 SOI 吃掉一半。
+    //
+    // 比冲临时设为 100000 s（ve ≈ 980 km/s），推进剂几乎烧不完，方便反复试机动；
+    // 推力保持 60 kN，所以加速度、点火时长与正式版一致。
     CelestialBody homeBody = system.Require("tulth");
 
     var vessel = new Vessel(
@@ -182,12 +196,52 @@ static unsafe void Run()
         displayName: "Tulsat-1",
         body: homeBody,
         orbit: new Orbit(
-            new OrbitalElements(6_371_000.0 + 200_000.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            new OrbitalElements(6_371_000.0 + 200_000.0, 0.0, TunarInclination, 0.0, 0.0, 0.0),
             homeBody.GravitationalParameter),
         dryMass: 2_000.0,
         propellantMass: 1_500.0,
         thrust: 60_000.0,
-        exhaustVelocity: 3_200.0);
+        exhaustVelocity: TestExhaustVelocity);
+
+    var ui = new ViewerState();
+
+    // ── 命令行自检 ──────────────────────────────────────────
+    // --demo：启动即规划一次 Tulth → Tunar 转移并执行点火。
+    // 存在的理由不是"演示"，是"能无人值守地验证交互链路"——
+    // 面板按钮我点不了，但规划、点火、跨 SOI、捕获这一串必须有办法自动跑一遍。
+    bool demo = Environment.GetCommandLineArgs().Contains("--demo");
+    double nextDemoLog = 0.0;
+    int demoStage = 0;
+
+    if (demo)
+    {
+        CelestialBody demoTarget = system.Require("tunar");
+        TransferPlan? demoPlan = TransferPlanner.Plan(vessel.Orbit, homeBody, demoTarget, 0.0);
+
+        if (demoPlan is { } p)
+        {
+            vessel.SetManeuverNode(p.ToManeuverNode(vessel.Orbit));
+            simTime = Math.Max(0.0, p.DepartureTime - 120.0);
+            warpIndex = 5;
+            timeScale = warpRates[warpIndex];
+            ui.Plan = p;
+            ui.PlanTime = simTime;
+
+            Console.WriteLine(
+                $"[demo] plan dv1={p.DeltaV1:F1} dv2={p.DeltaV2:F1} " +
+                $"transit={p.TransferTime / SecondsPerDay:F2}d miss={p.MissDistance / 1000.0:F0}km " +
+                $"node={p.DepartureTime:F0}s");
+        }
+
+        // --hold：只规划不动手，停在节点上一次画面，用来目检节点标记与预测轨道
+        if (Environment.GetCommandLineArgs().Contains("--hold"))
+        {
+            paused = true;
+            warpIndex = 0;
+            timeScale = warpRates[0];
+            Console.WriteLine("[demo] holding at node");
+        }
+    }
 
     // ── 预计算 ──────────────────────────────────────────────
     var orbitLines = new List<(CelestialBody Body, OrbitPolyline Line, float3 Color, double SoiRadius)>();
@@ -569,7 +623,69 @@ static unsafe void Run()
         double now = Glfw.Time;
         double frameSeconds = Math.Max(0.0, now - lastTime);
         lastTime = now;
-        if (!paused) simTime += Math.Min(frameSeconds, 0.1) * timeScale;
+
+        // 点火期间把时间加速压到 60x。
+        // 理由：有限推力积分是步进的，warp 到 1e5 意味着一帧要积 1600 秒，
+        // 既算不动也没有意义（燃烧本身只有几分钟）。60x 下 182 秒的点火约 3 秒真实时间，
+        // 刚好能看清"远点一点点抬起来"的过程。
+        double effectiveScale = vessel.IsBurning ? Math.Min(timeScale, 60.0) : timeScale;
+        if (!paused) simTime += Math.Min(frameSeconds, 0.1) * effectiveScale;
+
+        // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
+        vessel.SyncTo(system, simTime);
+
+        if (demo && now >= nextDemoLog)
+        {
+            nextDemoLog = now + 1.0;
+            Console.WriteLine(
+                $"[demo] t={simTime:F0} body={vessel.Body.Id} " +
+                $"a={vessel.Orbit.Elements.SemiMajorAxis:E3} e={vessel.Orbit.Elements.Eccentricity:F4} " +
+                $"r={vessel.PositionAt(simTime).Length / 1000.0:F0}km " +
+                $"burn={vessel.BurnPhase} rem={vessel.BurnRemainingDeltaV:F0} " +
+                $"prop={vessel.PropellantMass:F1}");
+        }
+
+        // 自检状态机：转移点火 → 进 SOI → 设捕获节点 → 捕获完成
+        if (demo)
+        {
+            if (demoStage == 0 && vessel.BurnPhase == BurnPhase.Finished)
+            {
+                demoStage = 1;
+                Console.WriteLine("[demo] transfer burn finished");
+            }
+            else if (demoStage == 1 && vessel.Body.Id == "tunar")
+            {
+                Console.WriteLine("[demo] entered Tunar SOI");
+
+                if (ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, simTime) is { } capture)
+                {
+                    vessel.SetManeuverNode(capture);
+                    demoStage = 2;
+                    warpIndex = 5;
+                    timeScale = warpRates[warpIndex];
+                    Console.WriteLine($"[demo] capture node dv={capture.Prograde:F0} at t={capture.Time:F0}");
+                }
+            }
+            else if (demoStage == 2 && vessel.BurnPhase == BurnPhase.Finished)
+            {
+                demoStage = 3;
+                paused = true;
+
+                // 捕获完成后把镜头交给新天体，否则画面还停在 Tulth 那一帧，看不出发生了什么
+                focus = vessel.Body;
+                distance = Math.Max(
+                    SuggestedViewDistance(vessel.Body, system),
+                    vessel.Orbit.ApoapsisRadius * 3.0);
+
+                Console.WriteLine(
+                    $"[demo] CAPTURED body={vessel.Body.Id} " +
+                    $"a={vessel.Orbit.Elements.SemiMajorAxis / 1000.0:F1}km " +
+                    $"e={vessel.Orbit.Elements.Eccentricity:F4} " +
+                    $"pe={vessel.Orbit.PeriapsisRadius / 1000.0:F0}km " +
+                    $"ap={vessel.Orbit.ApoapsisRadius / 1000.0:F0}km " +
+                    $"prop={vessel.PropellantMass:F1}kg");
+            }
+        }
 
         // ── 顶点 ──
         Double3 focusPosition = focus.AbsolutePositionAt(simTime);
@@ -669,20 +785,62 @@ static unsafe void Run()
                 EmitSegment(offset + points[i], offset + points[i + 1], faded);
         }
 
-        // 飞船（数据占位符）：轨道每帧重算，因为玩家可能随时点按钮做机动；
-        // 同时每帧检查一次 SOI —— 跨过边界时参考系会在同一时刻重算，位置不跳。
-        vessel.UpdateSoi(system, simTime);
-
+        // 飞船与它的计划轨道。
+        // 轨道每帧重算：点火期间密切轨道一直在变，节点预览也会随编辑立刻更新。
         Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
-        var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 240);
+        var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
         var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
 
         for (int i = 0; i < vesselLine.Points.Length - 1; i++)
             EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
 
+        // 机动节点：预测轨道 + 节点标记 + Δv 箭头
+        if (vessel.Node is { } node && !vessel.IsBurning)
+        {
+            var nodeColor = new float3(0.95f, 0.55f, 1.00f);
+
+            try
+            {
+                Orbit predicted = node.PredictResult(vessel.Orbit);
+                var predictedLine = OrbitPolyline.FromOrbit(predicted, segments: 320);
+
+                for (int i = 0; i < predictedLine.Points.Length - 1; i++)
+                    EmitSegment(
+                        vesselParent + predictedLine.Points[i],
+                        vesselParent + predictedLine.Points[i + 1],
+                        nodeColor);
+            }
+            catch (ArgumentException)
+            {
+                // 极端节点（比如把速度减到接近零）会造出退化轨道，画不出来就跳过
+            }
+
+            Double3 nodeLocal = vessel.Orbit.StateAt(node.Time).Position;
+            Double3 nodeWorld = vesselParent + nodeLocal;
+
+            if (Project(nodeWorld, camera, aspect, out var nodeNdc))
+                EmitScreenMarker(nodeNdc, 7.0f, nodeColor, withCross: true);
+
+            // Δv 箭头：方向真实，长度按轨道尺度缩放，否则 3000 m/s 会画到屏幕外
+            Double3 deltaV = node.DeltaVVector(vessel.Orbit);
+            if (deltaV.Length > 1e-6)
+            {
+                double scale = nodeLocal.Length * 0.12 / Math.Max(deltaV.Length, 1.0);
+                EmitSegment(nodeWorld, nodeWorld + deltaV * scale, nodeColor);
+            }
+        }
+
         Double3 vesselWorld = vessel.WorldPositionAt(simTime);
         if (Project(vesselWorld, camera, aspect, out var vesselNdc))
-            EmitScreenMarker(vesselNdc, 6.0f, new float3(1.0f, 1.0f, 1.0f), withCross: true);
+        {
+            // 点火中把标记画大一点、换成橙色，一眼能看出"在烧"
+            bool burning = vessel.IsBurning;
+            EmitScreenMarker(
+                vesselNdc,
+                burning ? 9.0f : 6.0f,
+                burning ? new float3(1.0f, 0.65f, 0.25f) : new float3(1.0f, 1.0f, 1.0f),
+                withCross: true);
+        }
 
         if (count > 0)
         {
@@ -697,7 +855,7 @@ static unsafe void Run()
         ImGui.NewFrame();
         ImString.SharedStorage.Reset();
 
-        DrawPanel(system, ref focus, vessel, simTime, timeScale, paused, warpIndex, warpRates);
+        DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates);
 
         ImGui.Render();
         var drawData = ImGui.GetDrawData();
@@ -785,21 +943,22 @@ static unsafe void Run()
 }
 
 /// <summary>
-/// 左上角面板：时间控制 + 天体列表 + 焦点天体的轨道要素。
+/// 左上角面板：时间控制 + 天体列表 + 焦点天体 + 飞船 + 机动节点 + 转移规划。
 /// 文字用英文——ImGui 默认字体只有 ASCII 字形，中文会渲染成方块。
 /// </summary>
 static void DrawPanel(
     StarSystem system,
     ref CelestialBody focus,
     Vessel vessel,
-    double simTime,
-    double timeScale,
+    ViewerState ui,
+    ref double simTime,
+    ref int warpIndex,
+    ref double timeScale,
     bool paused,
-    int warpIndex,
     double[] warpRates)
 {
     ImGui.SetNextWindowPos(new float2(12, 12), ImGuiCond.FirstUseEver);
-    ImGui.SetNextWindowSize(new float2(350, 600), ImGuiCond.FirstUseEver);
+    ImGui.SetNextWindowSize(new float2(404, 870), ImGuiCond.FirstUseEver);
 
     if (ImGui.Begin("TSP"u8))
     {
@@ -838,25 +997,170 @@ static void DrawPanel(
 
         // ── 飞船 ──
         ImGui.Separator();
-        ImGui.Text("Vessel"u8);
-        ImGui.Text($"  {vessel.DisplayName}");
+        ImGui.Text($"Vessel  {vessel.DisplayName}");
         ImGui.Text($"  SOI       {vessel.Body.DisplayName}");
         ImGui.Text($"  mass      {vessel.TotalMass,12:N0} kg");
         ImGui.Text($"  prop      {vessel.PropellantMass,12:N0} kg");
-        ImGui.Text($"  dv        {vessel.DeltaVRemaining,12:N0} m/s");
+        ImGui.Text($"  dv        {FormatDeltaV(vessel.DeltaVRemaining),12}");
         ImGui.Text($"  a         {vessel.Orbit.Elements.SemiMajorAxis / 1000.0,12:N0} km");
         ImGui.Text($"  e         {vessel.Orbit.Elements.Eccentricity,12:F5}");
 
-        if (ImGui.Button("+100 m/s"u8))
+        if (vessel.Orbit.ApoapsisRadius is double apo && double.IsFinite(apo))
+            ImGui.Text($"  apoapsis  {apo / 1000.0,12:N0} km");
+
+        // ── 机动节点 / 点火 ──
+        ImGui.Separator();
+        ImGui.Text("Maneuver"u8);
+
+        if (vessel.IsBurning)
         {
-            try { vessel.DeltaVAlongPrograde(simTime, 100.0); }
-            catch (InvalidOperationException) { /* 推进剂不足 */ }
+            ImGui.Text($"  burning   {vessel.BurnRemainingDeltaV,10:N0} / {vessel.BurnTotalDeltaV:N0} m/s");
+            ImGui.ProgressBar((float)vessel.BurnProgress, new float2(-1.0f, 9.0f));
+            ImGui.Text($"  elapsed   {vessel.BurnElapsedTime,10:F1} s");
+            ImGui.Text($"  accel     {vessel.ThrustAcceleration,10:F2} m/s2");
+
+            if (ImGui.Button("Abort burn"u8))
+                vessel.AbortBurn();
         }
-        ImGui.SameLine();
-        if (ImGui.Button("-100 m/s"u8))
+        else if (vessel.Node is { } node)
         {
-            try { vessel.DeltaVAlongPrograde(simTime, -100.0); }
-            catch (InvalidOperationException) { /* 推进剂不足 */ }
+            double untilNode = node.Time - simTime;
+            double burnDuration = node.BurnDuration(vessel.TotalMass, vessel.Thrust, vessel.ExhaustVelocity);
+
+            ImGui.Text($"  node in   {FormatDuration(untilNode),12}");
+            ImGui.Text($"  dv        {node.DeltaV,10:N0} m/s");
+
+            // +0.0 把 -0.0 规范成 0.0：面内转移会算出负零，面板上显示 "-0" 很刺眼
+            ImGui.Text($"  prograde  {ZeroIfTiny(node.Prograde),10:N0}");
+            ImGui.Text($"  normal    {ZeroIfTiny(node.Normal),10:N0}");
+            ImGui.Text($"  radial    {ZeroIfTiny(node.Radial),10:N0}");
+            ImGui.Text($"  burn      {burnDuration,10:F1} s");
+
+            ManeuverNode? edited = null;
+
+            if (ImGui.SmallButton("-100"u8)) edited = node.Offset(-100.0, 0.0, 0.0);
+            ImGui.SameLine();
+            if (ImGui.SmallButton("-10"u8)) edited = node.Offset(-10.0, 0.0, 0.0);
+            ImGui.SameLine();
+            if (ImGui.SmallButton("+10"u8)) edited = node.Offset(10.0, 0.0, 0.0);
+            ImGui.SameLine();
+            if (ImGui.SmallButton("+100"u8)) edited = node.Offset(100.0, 0.0, 0.0);
+
+            if (ImGui.SmallButton("nrm-10"u8)) edited = node.Offset(0.0, -10.0, 0.0);
+            ImGui.SameLine();
+            if (ImGui.SmallButton("nrm+10"u8)) edited = node.Offset(0.0, 10.0, 0.0);
+            ImGui.SameLine();
+            if (ImGui.SmallButton("rad-10"u8)) edited = node.Offset(0.0, 0.0, -10.0);
+            ImGui.SameLine();
+            if (ImGui.SmallButton("rad+10"u8)) edited = node.Offset(0.0, 0.0, 10.0);
+
+            if (edited is { } change)
+                vessel.SetManeuverNode(change);
+
+            if (ImGui.Button("Execute"u8))
+            {
+                // 直接跳到点火起点：点火会自动触发，warp 同时抬到 100x，
+                // 否则 182 秒的燃烧在 1x 下要看三分钟。
+                simTime = Math.Max(simTime, node.Time - burnDuration * 0.5);
+                warpIndex = Math.Max(warpIndex, 2);
+                timeScale = warpRates[warpIndex];
+                ui.Say("burn started", simTime);
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("Clear"u8))
+                vessel.ClearManeuverNode();
+        }
+        else
+        {
+            ImGui.Text("  (no node)"u8);
+        }
+
+        // ── 转移规划 ──
+        CelestialBody? target = null;
+        foreach (CelestialBody child in system.ChildrenOf(vessel.Body))
+        {
+            target = child;
+            break;
+        }
+
+        if (target is not null)
+        {
+            ImGui.Separator();
+            ImGui.Text($"Transfer  {vessel.Body.DisplayName} -> {target.DisplayName}");
+
+            if (ImGui.Button($"Plan to {target.DisplayName}"))
+            {
+                TransferPlan? plan = TransferPlanner.Plan(vessel.Orbit, vessel.Body, target, simTime);
+
+                if (plan is { } p)
+                {
+                    ui.Plan = p;
+                    ui.PlanTime = simTime;
+                    vessel.SetManeuverNode(p.ToManeuverNode(vessel.Orbit));
+                    ui.Say($"node set, miss {p.MissDistance / 1000.0:F0} km", simTime);
+                }
+                else
+                {
+                    ui.Say("no transfer window", simTime);
+                }
+            }
+
+            if (ui.Plan is { } shown)
+            {
+                double age = simTime - ui.PlanTime;
+
+                ImGui.Text($"  depart    {FormatDuration(shown.DepartureTime - simTime),12}");
+                ImGui.Text($"  dv1       {shown.DeltaV1,10:N0} m/s");
+                ImGui.Text($"  dv2       {shown.DeltaV2,10:N0} m/s");
+                ImGui.Text($"  transit   {FormatDuration(shown.TransferTime),12}");
+                ImGui.Text($"  miss      {shown.MissDistance / 1000.0,10:N0} km");
+
+                if (shown.NeedsPlaneChange)
+                {
+                    ImGui.TextColored(
+                        new float4(1.00f, 0.65f, 0.25f, 1.0f),
+                        $"  plane off {shown.PlaneMismatch * 180.0 / Math.PI,9:F2} deg");
+                }
+                else
+                {
+                    ImGui.Text($"  plane off {shown.PlaneMismatch * 180.0 / Math.PI,9:F2} deg");
+                }
+
+                if (shown.IsIntercept)
+                    ImGui.TextColored(new float4(0.55f, 1.00f, 0.55f, 1.0f), "  intercept OK"u8);
+                else
+                    ImGui.TextColored(new float4(1.00f, 0.45f, 0.45f, 1.0f), "  miss exceeds SOI"u8);
+
+                if (age > 120.0)
+                    ImGui.TextColored(new float4(0.85f, 0.75f, 0.35f, 1.0f), "  (stale, re-plan)"u8);
+            }
+        }
+
+        // ── 近点圆化 ──
+        if (!vessel.Body.IsRoot && vessel.Orbit.Elements.Eccentricity > 0.01 && !vessel.IsBurning)
+        {
+            if (ImGui.Button("Circularize @ periapsis"u8))
+            {
+                ManeuverNode? capture = ManeuverPlanner.CircularizeAtPeriapsis(vessel.Orbit, simTime);
+
+                if (capture is { } c)
+                {
+                    vessel.SetManeuverNode(c);
+                    ui.Say($"capture dv {c.Prograde:F0} m/s", simTime);
+                }
+                else
+                {
+                    ui.Say("already circular", simTime);
+                }
+            }
+        }
+
+        // ── 状态行 ──
+        if (simTime - ui.StatusTime < 8.0 && ui.Status.Length > 0)
+        {
+            ImGui.Separator();
+            ImGui.TextColored(new float4(0.70f, 0.85f, 1.00f, 1.0f), ui.Status);
         }
 
         ImGui.Separator();
@@ -866,6 +1170,29 @@ static void DrawPanel(
 
     ImGui.End();
 }
+
+/// <summary>把秒数格式化成 "4.82 d" / "3h 12m" / "45s"。</summary>
+static string FormatDuration(double seconds)
+{
+    if (!double.IsFinite(seconds)) return "inf";
+    if (seconds < 0.0) return "-" + FormatDuration(-seconds);
+
+    if (seconds >= SecondsPerDay * 2.0) return $"{seconds / SecondsPerDay:F2} d";
+    if (seconds >= 3_600.0) return $"{(int)(seconds / 3_600.0)}h {(int)(seconds % 3_600.0 / 60.0)}m";
+    if (seconds >= 60.0) return $"{(int)(seconds / 60.0)}m {(int)(seconds % 60.0)}s";
+    return $"{seconds:F0}s";
+}
+
+/// <summary>
+/// 把 |v| &lt; 0.5 的分量归零。面内转移投影出来的法向分量是 1e-11 量级，
+/// 直接按 N0 格式会显示成 "-0"，看着像出了错。
+/// </summary>
+static double ZeroIfTiny(double value) => Math.Abs(value) < 0.5 ? 0.0 : value;
+
+/// <summary>Δv 超过 10 km/s 时改用 km/s，否则面板会被六位数撑爆。</summary>
+static string FormatDeltaV(double metersPerSecond) => metersPerSecond >= 10_000.0
+    ? $"{metersPerSecond / 1000.0:N1} km/s"
+    : $"{metersPerSecond:N0} m/s";
 
 /// <summary>背景色。轨道的淡出是把颜色往这个值上插值实现的，所以两边必须一致。</summary>
 static float3 BackgroundColor() => new(0.015f, 0.02f, 0.045f);
@@ -1084,4 +1411,19 @@ partial class Program
     /// <summary>禁用调用线程的输入法（idThread = 0 表示当前线程）。</summary>
     [DllImport("imm32.dll", SetLastError = true)]
     internal static extern bool ImmDisableIME(int idThread);
+}
+
+/// <summary>界面里要跨帧保存的东西：上一次的转移方案、提示文字。</summary>
+sealed class ViewerState
+{
+    public TransferPlan? Plan;
+    public double PlanTime;
+    public string Status = string.Empty;
+    public double StatusTime = double.NegativeInfinity;
+
+    public void Say(string message, double time)
+    {
+        Status = message;
+        StatusTime = time;
+    }
 }
