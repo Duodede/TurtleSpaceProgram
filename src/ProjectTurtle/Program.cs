@@ -94,9 +94,17 @@ static void RunWindowed(LaunchOptions options)
         textures = content.Textures;
     }
 
+    // The asset showcase is flown by hand; the orbital demo drives its own camera.
+    var flyCamera = orbit is null
+        ? new FlyCamera(new float3(0, 3.2f, 7), MathF.PI, -0.40f)
+        : null;
+
     var keyLight = scene.ShadowCaster ?? Light.Sun(new float3(0, -1, 0), new float3(1, 1, 1), 1);
     using var renderer = new VulkanRenderer(window, scene.Meshes, textures, keyLight.Direction);
     Console.WriteLine($"vulkan: {renderer.Summary}");
+
+    if (flyCamera is not null)
+        Console.WriteLine("controls: WASD move, Space/Ctrl up-down, right mouse look, Shift fast, R reset, Esc quit");
 
     var turtle = CreateWorld(out var world);
     var clock = new FixedStepClock(options.FixedStepSeconds);
@@ -105,9 +113,16 @@ static void RunWindowed(LaunchOptions options)
     var allocatedAtStart = GC.GetAllocatedBytesForCurrentThread();
 
     long frames = 0;
+    var lastFrameTime = 0.0;
+    var titleTimer = 0.0;
+
     while (!window.ShouldClose)
     {
         Glfw.PollEvents();
+
+        var now = timer.Elapsed.TotalSeconds;
+        var deltaSeconds = (float)Math.Min(now - lastFrameTime, 0.1);
+        lastFrameTime = now;
 
         var steps = clock.Advance(timer.Elapsed.TotalSeconds);
         for (var i = 0; i < steps; i++)
@@ -125,11 +140,25 @@ static void RunWindowed(LaunchOptions options)
         }
 
         if (orbit is not null)
-            orbit.Update((float)timer.Elapsed.TotalSeconds);
-        else
-            DemoScene.Update(scene, (float)timer.Elapsed.TotalSeconds);
+        {
+            orbit.Update((float)now);
+        }
+        else if (flyCamera is not null)
+        {
+            flyCamera.Update(window, deltaSeconds);
+            scene.Camera = flyCamera.Camera;
+        }
 
         renderer.DrawFrame(scene);
+
+        // Frame pacing in the title bar: cheap and always visible while flying around.
+        titleTimer += deltaSeconds;
+        if (titleTimer >= 0.5)
+        {
+            var frameRate = frames == 0 ? 0 : 1.0 / Math.Max(deltaSeconds, 1e-6);
+            Glfw.PInvoke.SetWindowTitle(window, $"ProjectTurtle - {frameRate:F0} fps");
+            titleTimer = 0;
+        }
 
         frames++;
         if (options.MaxFrames is { } max && frames >= max)

@@ -29,6 +29,8 @@
 - 朝向约定：网格三角面按「从外侧看逆时针」编写，管线 `FrontFace = CounterClockwise`；冒烟里逐三角形校验朝向，法线贴图的绿通道为 +Y（OpenGL 风格）
 - 天空与主光同向：`IblMaps.Create(lightDirection)` 用场景主光方向决定日面位置
 - 轨道演示：`OrbitScene`（`--orbit`）用 `SimWorld` 跑 400 km 圆轨道，星球半径 6 371 km 放在 6.7e6 m 外，相机与物体全部在「焦点相对坐标」里提交——这条路径就是 AGENTS 里 floating origin 约束的活样例，相机近/远平面要显式放到 1 m / 2e7 m
+- 交互：`FlyCamera`（WASD/空格/左 Ctrl 移动，右键拖动视角，Shift 加速，R 复位），窗口标题显示实时 fps
+- 分配约定：渲染循环本身零分配；标题栏 2 Hz 更新会分配几十字节字符串，属于显示层开销，不算破例
 - 尚无点光阴影、骨骼动画、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
