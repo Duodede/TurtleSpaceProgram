@@ -820,7 +820,7 @@ public sealed partial class VulkanRenderer : IDisposable
             ViewProjection = camera.ViewProjection(aspect),
             LightViewProjection = lightViewProjection,
             CameraPosition = new float4(scene.Camera.Position, 1),
-            ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, 0.0008f, 0),
+            ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, 0.0008f, scene.Exposure),
             Ambient = new float4(scene.Ambient, 0),
             LightCount = new float4(Math.Min(scene.Lights.Length, Scene.MaxLights), 0, 0, 0),
             CameraForward = new float4(forward, MathF.Tan(camera.FieldOfView * 0.5f)),

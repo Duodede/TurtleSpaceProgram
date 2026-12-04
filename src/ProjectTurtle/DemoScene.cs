@@ -62,6 +62,7 @@ internal static class DemoScene
                 Light.Point(new float3(0.2f, 1.0f, -2.2f), new float3(0.9f, 0.25f, 0.9f), 7.0f, 5.5f),
             ],
             ShadowRadius = 9.0f,
+            Exposure = 0.62f,
         };
 
         Update(scene, 0);

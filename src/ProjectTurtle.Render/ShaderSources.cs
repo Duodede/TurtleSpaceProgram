@@ -165,6 +165,17 @@ internal static class ShaderSources
             return mix(1.0, lit, frame.shadowParams.y);
         }
 
+        // ACES fit: keeps highlights from clipping to flat white the way Reinhard does.
+        vec3 ToneMapAces(vec3 color)
+        {
+            const float a = 2.51;
+            const float b = 0.03;
+            const float c = 2.43;
+            const float d = 0.59;
+            const float e = 0.14;
+            return clamp((color * ((a * color) + b)) / ((color * ((c * color) + d)) + e), 0.0, 1.0);
+        }
+
         // Equirectangular lookup; v = 0 is the bottom of the map, matching IblMaps.DirectionFromUv.
         vec2 DirectionToEquirect(vec3 dir)
         {
@@ -275,8 +286,8 @@ internal static class ShaderSources
 
             color += pc.emissive;
 
-            // Reinhard tone map then sRGB, because the swapchain format is UNORM rather than sRGB.
-            color = color / (color + vec3(1.0));
+            // Exposure comes from the scene, then ACES and sRGB (the swapchain format is UNORM, not sRGB).
+            color = ToneMapAces(color * frame.shadowParams.w);
             color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
 
                         outColor = vec4(color, pc.baseColor.a);
@@ -355,8 +366,14 @@ internal static class ShaderSources
             // pick a mip from those derivatives draws a seam down the sky.
             vec3 color = textureLod(skyMap, DirectionToEquirect(direction), 0.0).rgb;
 
-            // Reinhard tone map then sRGB, matching the PBR pass so the sky sits behind the geometry.
-            color = color / (color + vec3(1.0));
+            // Same exposure and tone curve as the PBR pass so the background sits behind the geometry.
+            const float a = 2.51;
+            const float b = 0.03;
+            const float c = 2.43;
+            const float d = 0.59;
+            const float e = 0.14;
+            color *= frame.shadowParams.w;
+            color = clamp((color * ((a * color) + b)) / ((color * ((c * color) + d)) + e), 0.0, 1.0);
             color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
             outColor = vec4(color, 1.0);
         }

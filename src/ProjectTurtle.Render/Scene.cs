@@ -77,6 +77,9 @@ public sealed class Scene
 
     public float3 Ambient { get; set; } = new(0.05f, 0.06f, 0.08f);
 
+    /// <summary>Scene exposure applied before tone mapping; 1 is neutral.</summary>
+    public float Exposure { get; set; } = 0.7f;
+
     /// <summary>Half-extent of the orthographic shadow frustum, in metres.</summary>
     public float ShadowRadius { get; set; } = 12.0f;
 
