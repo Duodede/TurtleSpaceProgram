@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Brutal;
 using Brutal.GlfwApi;
 using Brutal.ImGuiApi;
@@ -53,6 +54,12 @@ finally
 
 static unsafe void Run()
 {
+    // 禁用本线程的输入法。
+    // 中文 IME 处于激活状态时会先把字母/数字键吃掉用于组字，不产生 WM_KEYDOWN，
+    // 于是 GLFW 的 key callback 完全收不到这些键——表现就是"开着中文输入法时按键全无反应"。
+    // 必须在创建窗口之前调用。
+    Program.ImmDisableIME(0);
+
     Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_NO_API);
     Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
 
@@ -73,8 +80,9 @@ static unsafe void Run()
     double simTime = 0.0;
 
     // 时间加速档位，键位对齐 KSP：, 降档 / . 升档 / / 暂停。
+    // 默认 1x（正常速度），玩家自己按 . 提升。
     double[] warpRates = [1.0, 10.0, 100.0, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7];
-    int warpIndex = 5;
+    int warpIndex = 0;
     double timeScale = warpRates[warpIndex];
 
     bool paused = false;
@@ -1062,4 +1070,11 @@ struct Vertex(float2 position, float3 color)
     public float3 Color = color;
 
     public const int SizeInBytes = sizeof(float) * 5;
+}
+
+partial class Program
+{
+    /// <summary>禁用调用线程的输入法（idThread = 0 表示当前线程）。</summary>
+    [DllImport("imm32.dll", SetLastError = true)]
+    internal static extern bool ImmDisableIME(int idThread);
 }
