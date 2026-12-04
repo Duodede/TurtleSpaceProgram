@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Brutal;
 using Brutal.GlfwApi;
@@ -57,6 +58,11 @@ const double TunarInclination = 0.0895;
 // 这里之后的任何一步（包括 GLFW 初始化）出问题都要有落盘记录。
 Log.Open(args);
 
+// --trace-panel：面板每次数字格式化前先落盘。崩溃发生在格式化内部，
+// 所以"日志最后一行"就是凶手。
+Program.TracePanel = Environment.GetCommandLineArgs().Contains("--trace-panel");
+
+
 if (!Glfw.Init())
 {
     var errorCode = Glfw.GetError(out var errorMessage);
@@ -102,6 +108,21 @@ static unsafe void Run()
     // 必须在创建窗口之前调用。
     Program.ImmDisableIME(0);
 
+    // 自毁开关：用来验证崩溃取证链路真的能工作。
+    // 不先证明它有效，就不能指望它在真实崩溃时给出证据。
+    if (Environment.GetCommandLineArgs().Contains("--crash-test"))
+    {
+        Log.Warn("crash test: native memset on null pointer");
+        Program.CrashByNullWrite();
+        Log.Warn("crash test: survived?! the filter did not terminate the process");
+    }
+
+    if (Environment.GetCommandLineArgs().Contains("--crash-test-overflow"))
+    {
+        Log.Warn("crash test: managed stack overflow");
+        Program.OverflowStack(0);
+    }
+
     Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_NO_API);
     Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
 
@@ -129,6 +150,10 @@ static unsafe void Run()
     //   追尾（Chase）—— 视点跟着速度方向走，飞船始终在画面里朝前
     // C 键切换。KSP 的相机有 Auto/Free/Orbital/Chase/Locked 五种，我们先做最常用的两种。
     bool chaseCamera = false;
+
+    // --coast：只做转移点火，然后一路滑行（不捕获），用来复刻用户报告的崩溃场景：
+    // 飞行视图里执行完 Tunar 转移变轨后，warp 拉到 1e4 继续滑行。
+    bool coast = Environment.GetCommandLineArgs().Contains("--coast");
 
     // --stress：相机与视图压力测试，用于逼出崩溃
     bool stress = Environment.GetCommandLineArgs().Contains("--stress");
@@ -1006,10 +1031,39 @@ static unsafe void Run()
     string lastStateSignature = string.Empty;
     double nextSnapshot = 0.0;
 
+    // ── 每帧复用的栈缓冲，必须声明在循环外 ──
+    //
+    // 这是本项目最贵的一个坑：stackalloc 写在循环体里时，**每次迭代都会在当前栈帧上
+    // 再占一块，直到方法返回才释放**。主循环每帧跑一次，于是每帧泄漏 160 字节栈
+    // （VkClearValue[2] 32 字节 + float[32] 128 字节）。
+    //
+    // 后果是跑满约 9000 帧后 1.5 MB 的线程栈被吃光，然后**任何**需要栈的调用都会
+    // 栈溢出——不可捕获，进程当场消失。实测崩溃点是 `0.0167.ToString("F5")`
+    // （.NET 的 Dragon4 → BigInteger.Pow10 要栈上缓冲区），但那只是最后一根稻草，
+    // 与数值无关：换成别的数字照样崩。
+    //
+    // 所以：凡是要每帧用的栈缓冲，一律提到循环外；需要更大缓冲时用堆数组。
+    VkClearValue* clearValues = stackalloc VkClearValue[2];
+    Span<float> pushConstants = stackalloc float[32];
+    Span<byte> pushBytes = MemoryMarshal.AsBytes(pushConstants);
+
     while (!window.ShouldClose)
     {
         try
         {
+            Log.Frame++;
+
+            // 栈水位看门狗：每 600 帧量一次剩余栈。
+            // 栈泄漏不会立刻暴露（要跑几千帧才崩），但它有明确的特征——剩余栈单调下降。
+            // 提前告警比"跑了十分钟后在一个无关的数字格式化里崩掉"好得多。
+            if (Log.Frame % 600 == 0)
+            {
+                long remaining = Program.RemainingStackBytes();
+
+                if (remaining < 512 * 1024)
+                    Log.Warn($"stack low: {remaining} bytes left at frame {Log.Frame}");
+            }
+
             Log.Stage("poll events");
             Glfw.PollEvents();
 
@@ -1108,10 +1162,16 @@ static unsafe void Run()
 
                     // 上一步的通用逻辑已经把 warp 拉回 1x 了；自检要跑完整任务，
                     // 这里自己再提速（真实玩家此时会按 . 手动加速）。
-                    warpIndex = 5;
+                    warpIndex = coast ? 4 : 5;
                     timeScale = warpRates[warpIndex];
 
-                    Log.Info("[demo] transfer burn finished");
+                    Log.Info(coast
+                        ? "[demo] transfer burn finished -> coasting at 1e4"
+                        : "[demo] transfer burn finished");
+                }
+                else if (demoStage == 1 && coast)
+                {
+                    // 只滑行，不做捕获：保持在崩溃发生的那个状态区间里
                 }
                 else if (demoStage == 1 && vessel.Body.Id == "tunar")
                 {
@@ -1463,6 +1523,7 @@ static unsafe void Run()
                         ? vessel.ActiveThrustDirection
                         : null;
 
+                Log.Stage("navball");
                 DrawNavBall(shipAxis, radialNow, velocityNow, nodeDirection, extent);
             }
 
@@ -1471,10 +1532,11 @@ static unsafe void Run()
             var drawData = ImGui.GetDrawData();
 
             // ── 提交 GPU ──
-            Log.Stage("gpu submit");
+            Log.Stage("gpu wait fence");
             device.WaitForFence(frameFence, -1);
             device.ResetFences([frameFence]);
 
+            Log.Stage("gpu acquire");
             device.AcquireNextImageKHR(swapchain, -1, imageAvailable, VkFence.NullHandle, out var imageIndex);
 
             commandBuffer.Reset();
@@ -1490,7 +1552,7 @@ static unsafe void Run()
             };
 
             // 深度清成 1.0（Vulkan 的"最远"）。两个清空值必须一起传，顺序与附件顺序一致。
-            var clearValues = stackalloc VkClearValue[2];
+            // 缓冲本身在循环外分配（见上面关于 stackalloc 泄漏的说明）。
             clearValues[0] = clearValue;
             clearValues[1] = new VkClearValue { DepthStencil = new VkClearDepthStencilValue { Depth = 1.0f, Stencil = 0 } };
 
@@ -1506,6 +1568,8 @@ static unsafe void Run()
                 VkSubpassContents.Inline
             );
 
+            Log.Stage("gpu lines");
+
             // 先画线（星空）。线框管线关掉了深度，所以它不会挡住后面的实体，
             // 但会被后画的星球与飞船盖住——这正是"星空在最后面"的效果。
             if (count > 0)
@@ -1514,6 +1578,8 @@ static unsafe void Run()
                 commandBuffer.BindVertexBuffers(0, [vertexBuffer], [new ByteSize64(0)]);
                 commandBuffer.Draw(count, 1, 0, 0);
             }
+
+            Log.Stage("gpu meshes");
 
             // 再画实体：星球用无深度 + 背面剔除的管线先铺底，飞船再叠在上面。
             if (drawCount > 0)
@@ -1525,9 +1591,7 @@ static unsafe void Run()
                 Double3 toSun = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Normalized;
                 var lightDir = new float3((float)toSun.X, (float)toSun.Y, (float)toSun.Z);
 
-                Span<float> pushConstants = stackalloc float[32];
-                Span<byte> pushBytes = MemoryMarshal.AsBytes(pushConstants);
-
+                // pushConstants / pushBytes 在循环外分配（见上面关于 stackalloc 泄漏的说明）。
                 int boundPipeline = -1;
 
                 for (int i = 0; i < drawCount; i++)
@@ -1674,12 +1738,15 @@ static void DrawPanel(
         }
     }
 
+    if (Program.TracePanel)
+        Log.Info($"[panel] enter stack={Program.RemainingStackBytes()}");
+
     ImGui.SetNextWindowPos(new float2(12, 12), ImGuiCond.FirstUseEver);
     ImGui.SetNextWindowSize(new float2(404, 870), ImGuiCond.FirstUseEver);
 
     if (ImGui.Begin("TSP"u8))
     {
-        ImGui.Text($"T+ {simTime / SecondsPerDay,10:F3} d");
+        ImGui.Text($"T+ {Num(simTime / SecondsPerDay, "F3"),10} d");
         ImGui.Text($"warp  {FormatWarp(timeScale)}x  [{warpIndex + 1}/{warpRates.Length}]{(paused ? "  PAUSED" : "")}");
         ImGui.Text($"view  {(flightView ? "Flight" : "Map")}    (M to toggle)");
 
@@ -1698,36 +1765,36 @@ static void DrawPanel(
 
         ImGui.Separator();
 
-        ImGui.Text($"Radius    {focus.Radius / 1000.0,12:N0} km");
-        ImGui.Text($"mu        {focus.GravitationalParameter,12:G5}");
+        ImGui.Text($"Radius    {Num(focus.Radius / 1000.0, "N0"),12} km");
+        ImGui.Text($"mu        {Num(focus.GravitationalParameter, "G5"),12}");
 
         if (!focus.IsRoot)
-            ImGui.Text($"SOI       {focus.SphereOfInfluence / 1000.0,12:N0} km");
+            ImGui.Text($"SOI       {Num(focus.SphereOfInfluence / 1000.0, "N0"),12} km");
 
         if (focus.OrbitAroundParent is { } orbit)
         {
             OrbitalElements elements = orbit.Elements;
             ImGui.Separator();
-            ImGui.Text($"a         {elements.SemiMajorAxis / 1000.0,12:N0} km");
-            ImGui.Text($"e         {elements.Eccentricity,12:F5}");
-            ImGui.Text($"i         {elements.Inclination * 180.0 / Math.PI,12:F2} deg");
-            ImGui.Text($"period    {orbit.Period / SecondsPerDay,12:F3} d");
-            ImGui.Text($"periapsis {elements.PeriapsisRadius / 1000.0,12:N0} km");
-            ImGui.Text($"apoapsis  {elements.ApoapsisRadius / 1000.0,12:N0} km");
+            ImGui.Text($"a         {Num(elements.SemiMajorAxis / 1000.0, "N0"),12} km");
+            ImGui.Text($"e         {Num(elements.Eccentricity, "F5"),12}");
+            ImGui.Text($"i         {Num(elements.Inclination * 180.0 / Math.PI, "F2"),12} deg");
+            ImGui.Text($"period    {Num(orbit.Period / SecondsPerDay, "F3"),12} d");
+            ImGui.Text($"periapsis {Num(elements.PeriapsisRadius / 1000.0, "N0"),12} km");
+            ImGui.Text($"apoapsis  {Num(elements.ApoapsisRadius / 1000.0, "N0"),12} km");
         }
 
         // ── 飞船 ──
         ImGui.Separator();
         ImGui.Text($"Vessel  {vessel.DisplayName}");
         ImGui.Text($"  SOI       {vessel.Body.DisplayName}");
-        ImGui.Text($"  mass      {vessel.TotalMass,12:N0} kg");
-        ImGui.Text($"  prop      {vessel.PropellantMass,12:N0} kg");
+        ImGui.Text($"  mass      {Num(vessel.TotalMass, "N0"),12} kg");
+        ImGui.Text($"  prop      {Num(vessel.PropellantMass, "N0"),12} kg");
         ImGui.Text($"  dv        {FormatDeltaV(vessel.DeltaVRemaining),12}");
-        ImGui.Text($"  a         {vessel.Orbit.Elements.SemiMajorAxis / 1000.0,12:N0} km");
-        ImGui.Text($"  e         {vessel.Orbit.Elements.Eccentricity,12:F5}");
+        ImGui.Text($"  a         {Num(vessel.Orbit.Elements.SemiMajorAxis / 1000.0, "N0"),12} km");
+        ImGui.Text($"  e         {Num(vessel.Orbit.Elements.Eccentricity, "F5"),12}");
 
         if (vessel.Orbit.ApoapsisRadius is double apo && double.IsFinite(apo))
-            ImGui.Text($"  apoapsis  {apo / 1000.0,12:N0} km");
+            ImGui.Text($"  apoapsis  {Num(apo / 1000.0, "N0"),12} km");
 
         // 零件清单。这一批之后，飞船的重量与推力从这个列表里算出来，
         // 所以它不只是"好看"，是这艘船的物理来源。
@@ -1737,11 +1804,11 @@ static void DrawPanel(
             {
                 PartDefinition part = instance.Definition;
                 ImGui.Text($"  {part.DisplayName}");
-                ImGui.Text($"    {part.DryMass,8:N0} kg   {part.Diameter:F1} x {part.Length:F1} m");
+                ImGui.Text($"    {Num(part.DryMass, "N0"),8} kg   {Num(part.Diameter, "F1")} x {Num(part.Length, "F1")} m");
             }
 
-            ImGui.Text($"  thrust    {parts.Thrust / 1000.0,10:F1} kN");
-            ImGui.Text($"  torque    {parts.Torque,10:N0} Nm");
+            ImGui.Text($"  thrust    {Num(parts.Thrust / 1000.0, "F1"),10} kN");
+            ImGui.Text($"  torque    {Num(parts.Torque, "N0"),10} Nm");
         }
 
         // ── 机动节点 / 点火 ──
@@ -1750,10 +1817,10 @@ static void DrawPanel(
 
         if (vessel.IsBurning)
         {
-            ImGui.Text($"  burning   {vessel.BurnRemainingDeltaV,10:N0} / {vessel.BurnTotalDeltaV:N0} m/s");
+            ImGui.Text($"  burning   {Num(vessel.BurnRemainingDeltaV, "N0"),10} / {Num(vessel.BurnTotalDeltaV, "N0")} m/s");
             ImGui.ProgressBar((float)vessel.BurnProgress, new float2(-1.0f, 9.0f));
-            ImGui.Text($"  elapsed   {vessel.BurnElapsedTime,10:F1} s");
-            ImGui.Text($"  accel     {vessel.ThrustAcceleration,10:F2} m/s2");
+            ImGui.Text($"  elapsed   {Num(vessel.BurnElapsedTime, "F1"),10} s");
+            ImGui.Text($"  accel     {Num(vessel.ThrustAcceleration, "F2"),10} m/s2");
 
             if (ImGui.Button("Abort burn"u8))
                 vessel.AbortBurn();
@@ -1764,13 +1831,13 @@ static void DrawPanel(
             double burnDuration = node.BurnDuration(vessel.TotalMass, vessel.Thrust, vessel.ExhaustVelocity);
 
             ImGui.Text($"  node in   {FormatDuration(untilNode),12}");
-            ImGui.Text($"  dv        {node.DeltaV,10:N0} m/s");
+            ImGui.Text($"  dv        {Num(node.DeltaV, "N0"),10} m/s");
 
             // +0.0 把 -0.0 规范成 0.0：面内转移会算出负零，面板上显示 "-0" 很刺眼
-            ImGui.Text($"  prograde  {ZeroIfTiny(node.Prograde),10:N0}");
-            ImGui.Text($"  normal    {ZeroIfTiny(node.Normal),10:N0}");
-            ImGui.Text($"  radial    {ZeroIfTiny(node.Radial),10:N0}");
-            ImGui.Text($"  burn      {burnDuration,10:F1} s");
+            ImGui.Text($"  prograde  {Num(ZeroIfTiny(node.Prograde), "N0"),10}");
+            ImGui.Text($"  normal    {Num(ZeroIfTiny(node.Normal), "N0"),10}");
+            ImGui.Text($"  radial    {Num(ZeroIfTiny(node.Radial), "N0"),10}");
+            ImGui.Text($"  burn      {Num(burnDuration, "F1"),10} s");
 
             if (ImGui.SmallButton("-100"u8)) Guarded("node", () => vessel.SetManeuverNode(node.Offset(-100.0, 0.0, 0.0)));
             ImGui.SameLine();
@@ -1887,10 +1954,10 @@ static void DrawPanel(
                 double age = simTime - ui.PlanTime;
 
                 ImGui.Text($"  depart    {FormatDuration(shown.DepartureTime - simTime),12}");
-                ImGui.Text($"  dv1       {shown.DeltaV1,10:N0} m/s");
-                ImGui.Text($"  dv2       {shown.DeltaV2,10:N0} m/s");
+                ImGui.Text($"  dv1       {Num(shown.DeltaV1, "N0"),10} m/s");
+                ImGui.Text($"  dv2       {Num(shown.DeltaV2, "N0"),10} m/s");
                 ImGui.Text($"  transit   {FormatDuration(shown.TransferTime),12}");
-                ImGui.Text($"  miss      {shown.MissDistance / 1000.0,10:N0} km");
+                ImGui.Text($"  miss      {Num(shown.MissDistance / 1000.0, "N0"),10} km");
 
                 if (shown.NeedsPlaneChange)
                 {
@@ -1900,7 +1967,7 @@ static void DrawPanel(
                 }
                 else
                 {
-                    ImGui.Text($"  plane off {shown.PlaneMismatch * 180.0 / Math.PI,9:F2} deg");
+                    ImGui.Text($"  plane off {Num(shown.PlaneMismatch * 180.0 / Math.PI, "F2"),9} deg");
                 }
 
                 if (shown.IsIntercept)
@@ -1953,6 +2020,8 @@ static void DrawPanel(
 /// <summary>把秒数格式化成 "4.82 d" / "3h 12m" / "45s"。</summary>
 static string FormatDuration(double seconds)
 {
+    if (Program.TracePanel) Log.Info($"[dur] {seconds:R}");
+
     if (!double.IsFinite(seconds)) return "inf";
     if (seconds < 0.0) return "-" + FormatDuration(-seconds);
 
@@ -1968,14 +2037,50 @@ static string FormatDuration(double seconds)
 /// </summary>
 static double ZeroIfTiny(double value) => Math.Abs(value) < 0.5 ? 0.0 : value;
 
+/// <summary>
+/// 把 double 格式化成字符串，再交给 ImGui。
+///
+/// 两条理由，都不是"性能"：
+///
+/// 1. **非有限值可控**。轨道退化时 a / e / 拱点会出现 NaN 或 Infinity，
+///    直接插值进 ImGui 会显示成 "NaN"，而这里统一成 nan / +inf / -inf。
+/// 2. **不依赖 BRUTAL 的插值格式化路径**。`ImString.AppendFormatted&lt;double&gt;`
+///    会把格式串转成 String16 并分配在共享 arena 里，与被格式化的内容共用一块缓冲。
+///    这条路径本身没错，但它让"格式化"这件事跨了两个子系统的状态。
+///    自己先转成字符串，ImGui 那边就只剩一次纯字节追加。
+///
+/// ⚠️ 排查记录：最初的崩溃曾被误判成"格式串在 arena 里被复用成垃圾"。
+/// 真正的根因是**主循环里的 stackalloc 每帧泄漏 160 字节栈**（见 Run 里
+/// "每帧复用的栈缓冲"那段注释）——栈耗尽后任何需要栈的调用都会爆，
+/// 数字格式化只是恰好排在最后。这个函数保留，但别把它的注释当成根因。
+/// </summary>
+static string Num(double value, string format)
+{
+    // 跟踪：崩溃发生在格式化内部，所以必须先落盘再格式化。
+    // 顺带记下剩余栈空间——如果它在崩溃前一路走低，说明有别的东西在吃栈。
+    if (Program.TracePanel)
+        Log.Info($"[num] {value:R} '{format}' stack={Program.RemainingStackBytes()}");
+
+    if (double.IsNaN(value)) return "nan";
+    if (double.IsPositiveInfinity(value)) return "+inf";
+    if (double.IsNegativeInfinity(value)) return "-inf";
+
+    return value.ToString(format, CultureInfo.InvariantCulture);
+}
+
 /// <summary>平移节点时刻，Δv 三分量保持不变。</summary>
 static ManeuverNode ShiftNode(in ManeuverNode node, double seconds) =>
     node.ShiftedTo(node.Time + seconds);
 
 /// <summary>Δv 超过 10 km/s 时改用 km/s，否则面板会被六位数撑爆。</summary>
-static string FormatDeltaV(double metersPerSecond) => metersPerSecond >= 10_000.0
-    ? $"{metersPerSecond / 1000.0:N1} km/s"
-    : $"{metersPerSecond:N0} m/s";
+static string FormatDeltaV(double metersPerSecond)
+{
+    if (Program.TracePanel) Log.Info($"[dv] {metersPerSecond:R}");
+
+    return metersPerSecond >= 10_000.0
+        ? $"{metersPerSecond / 1000.0:N1} km/s"
+        : $"{metersPerSecond:N0} m/s";
+}
 
 /// <summary>
 /// 把一个方向投影到导航球的圆盘上。返回 false 表示这个方向在船头后方
@@ -2235,12 +2340,17 @@ static float3 FadeToBackground(float3 color, double alpha)
 }
 
 /// <summary>把时间倍率格式化成 1x / 100x / 1M 这样的短标签。</summary>
-static string FormatWarp(double rate) => rate switch
+static string FormatWarp(double rate)
 {
-    >= 1.0e6 => $"{rate / 1.0e6:0.#}M",
-    >= 1.0e3 => $"{rate / 1.0e3:0.#}k",
-    _ => $"{rate:0}",
-};
+    if (Program.TracePanel) Log.Info($"[warp] {rate:R}");
+
+    return rate switch
+    {
+        >= 1.0e6 => $"{rate / 1.0e6:0.#}M",
+        >= 1.0e3 => $"{rate / 1.0e3:0.#}k",
+        _ => $"{rate:0}",
+    };
+}
 
 /// <summary>
 /// 该天体的建议观察距离：能同时看见它的球体和它的子天体轨道。
@@ -2509,9 +2619,47 @@ readonly struct MeshDraw(GpuMesh mesh, Double3 origin, Float3 up, Float3 forward
 
 partial class Program
 {
+    /// <summary>面板数字格式化跟踪开关（--trace-panel）。</summary>
+    internal static bool TracePanel;
+
+    [DllImport("kernel32.dll")]
+    private static extern void GetCurrentThreadStackLimits(out IntPtr lowLimit, out IntPtr highLimit);
+
+    /// <summary>
+    /// 当前线程还剩多少栈（字节）。
+    ///
+    /// 存在的理由：.NET 的数字格式化（Dragon4 / BigInteger.Pow10 / ValueListBuilder）
+    /// 会在栈上分配缓冲区。栈宽裕时这毫无问题，但如果我们的帧本身就把栈吃得差不多了，
+    /// 一次普通的 `0.0167.ToString("F5")` 就能把进程干掉——而且栈溢出不可捕获。
+    /// 所以必须能量出"还剩多少"，否则只能靠猜。
+    /// </summary>
+    internal static unsafe long RemainingStackBytes()
+    {
+        byte marker;
+        GetCurrentThreadStackLimits(out IntPtr low, out _);
+        return (long)(&marker - (byte*)low);
+    }
+
     /// <summary>禁用调用线程的输入法（idThread = 0 表示当前线程）。</summary>
     [DllImport("imm32.dll", SetLastError = true)]
     internal static extern bool ImmDisableIME(int idThread);
+
+    [DllImport("msvcrt.dll", EntryPoint = "memset")]
+    private static extern IntPtr NativeMemset(IntPtr destination, int value, IntPtr count);
+
+    /// <summary>
+    /// 在原生代码里对空指针写入，制造一次真正的访问违例。
+    /// 托管的 <c>NullReferenceException</c> 走 try/catch，验证不了原生崩溃过滤器。
+    /// </summary>
+    internal static void CrashByNullWrite() => NativeMemset(IntPtr.Zero, 0x41, (IntPtr)64);
+
+    /// <summary>无限递归制造栈溢出（不可捕获，用来验证过滤器能不能记录它）。</summary>
+    internal static int OverflowStack(int depth)
+    {
+        Span<byte> padding = stackalloc byte[1024];
+        padding[0] = (byte)depth;
+        return OverflowStack(depth + 1) + padding[0];
+    }
 }
 
 /// <summary>界面里要跨帧保存的东西：上一次的转移方案、提示文字。</summary>
