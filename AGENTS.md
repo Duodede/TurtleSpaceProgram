@@ -15,7 +15,7 @@
 - `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`DemoScene`（临时演示内容，接入资产后删除）
 - `tests/ProjectTurtle.Smoke` — 10 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择），退出码即结果
 - 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，3×3 PCF）+ 3 盏点光（窗口化反平方衰减）
-- 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；第一盏定向光投射 2048² 阴影，**第一盏点光**投射 6×256² cube 阴影（每面一个 pass，6 个面矩阵进 UBO，push constant 里的 `shadowMatrixIndex` 选择用哪个）
+- 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；第一盏定向光投射 2048² 阴影；第一盏点光的 6×256² 阴影改用 **6 层 2D array**（cube view 写不进深度，见文末已知不足），由 `Scene.PointShadowEnabled` 控制且默认关闭；6 个面矩阵进 UBO，push constant 里的 `shadowMatrixIndex` 选择用哪个
 - 纹理管线：图片（PNG/BMP，`Stb.Load`）→ CPU 生成 mip 链 → VMA 暂存一次上传全部层级 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
 - 抗锯齿：4× MSAA（颜色与深度同采样数，pass 结束时 resolve 到交换链图像）；设备不支持时自动退回 1×，启动行会打印 `4x MSAA`
 - 采样器：每张贴图自带 wrap（Repeat/MirroredRepeat/ClampToEdge）与 min/mag/mip 过滤，来自 glTF `sampler`；设备支持时自动开 8× 各向异性（启动行会打印 `8x anisotropic sampling`）
@@ -41,7 +41,7 @@
   5. 还没解决的：打开 `Scene.PointShadowEnabled` 后整片地面被压暗（和"无阴影"版本逐像素对比，317k 像素有差异，不是一小块阴影），说明距离比较/bias 还不成立；因此默认关闭，等调好再开
   6. 已确认**不是**的：着色器分支、光源索引、背面剔除、push constant 索引、UBO 布局（都逐条实验过）
   7. 下一轮：先用调试视图确认"某个已知点"的 stored 与 distance 关系，再定 bias；bias 调好之前不要打开开关
-  6. 调 bias 之前先修这一条；另外只有第一盏点光投影，PCF 是方向空间近似，默认场景 IBL 太亮，需要暗场景才看得清
+  8. 另外：只有第一盏点光投影；PCF 是面内 3×3 判定；默认场景 IBL 太亮，调试时要用暗场景
 - 尚无骨骼动画、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
