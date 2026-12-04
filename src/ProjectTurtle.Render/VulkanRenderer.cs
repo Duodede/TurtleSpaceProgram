@@ -545,7 +545,10 @@ public sealed partial class VulkanRenderer : IDisposable
 
         _shadowStages = new ShaderStages(
             _device,
-            [Presets.ShaderStage.Vertex(Compile(ShaderSources.ShadowVertex, ShaderKind.VertexShader))],
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.ShadowVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.ShadowFragment, ShaderKind.FragmentShader)),
+            ],
             null
         );
 

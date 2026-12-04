@@ -242,8 +242,12 @@ internal static class ShaderSources
             for (int y = -1; y <= 1; y++)
             {
                 vec2 tap = uv + (vec2(float(x), float(y)) * texel);
-                float stored = LinearizeDepth(texture(pointShadowMap, vec3(tap, float(layer))).r, 1.0, range);
-                lit += (distance - 0.05) <= stored ? 1.0 : 0.0;
+                // The shadow map stores distance/range, so this is a direct comparison.
+                float stored = texture(pointShadowMap, vec3(tap, float(layer))).r;
+                // Slope-scaled: gl_FragDepth writes bypass the rasteriser's depth bias, so it has to be
+                // applied here. Grazing surfaces need much more than head-on ones.
+                float bias = 0.02 + (0.10 * (1.0 - max(dot(normalize(vNormal), normalize(lightPosition - worldPosition)), 0.0)));
+                lit += ((distance / range) - bias) <= stored ? 1.0 : 0.0;
             }
 
             return lit / 9.0;
@@ -378,11 +382,15 @@ internal static class ShaderSources
         """;
 
     private const string ShadowVertexBody = """
+        layout(location = 0) out vec3 vShadowWorld;
+
         void main()
         {
             mat4 shadowViewProj = pc.shadowMatrixIndex >= 0
                 ? frame.pointShadowMatrices[pc.shadowMatrixIndex]
                 : frame.lightViewProj;
+
+            vShadowWorld = (pc.model * vec4(position, 1.0)).xyz;
 
             gl_Position = shadowViewProj * pc.model * vec4(position, 1.0);
         }
@@ -465,6 +473,33 @@ internal static class ShaderSources
 
     public static readonly string SkyFragment =
         string.Join(Environment.NewLine + Environment.NewLine, SkyFragmentHead, FrameBlock, SkyFragmentBody);
+
+    private const string ShadowFragmentBody = """
+        layout(location = 0) in vec3 vShadowWorld;
+
+        void main()
+        {
+            // Directional shadows keep the rasteriser's projected depth.
+            if (pc.shadowMatrixIndex < 0)
+                return;
+
+            // Point lights store distance/range as a linear depth, the way Unity and UE do it, so the
+            // comparison is a plain "<" against length(lightToFragment)/range with no unprojection.
+            int index = int(frame.pointShadowParams.x);
+            float range = max(frame.lights[index].directionAndRange.w, 1.0);
+            float distance = length(vShadowWorld - frame.lights[index].positionAndType.xyz);
+            gl_FragDepth = clamp(distance / range, 0.0, 1.0);
+        }
+        """;
+
+    public static readonly string ShadowFragment =
+        string.Join(Environment.NewLine + Environment.NewLine, ShadowFragmentHead, FrameBlock, PushBlock, ShadowFragmentBody);
+
+    private const string ShadowFragmentHead = """
+        #version 450
+
+        layout(set = 0, binding = 7) uniform sampler2DArray pointShadowMap;
+        """;
 
     public static readonly string ShadowVertex =
         string.Join(Environment.NewLine + Environment.NewLine, ShadowVertexHead, FrameBlock, PushBlock, ShadowVertexBody);
