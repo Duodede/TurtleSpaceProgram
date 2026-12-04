@@ -27,6 +27,9 @@ Desktop.ini
 # Viewer 的落盘日志与崩溃现场（last-stage.txt / stderr-*.txt / crash.txt）
 /logs/
 
+# ---- 本机 NuGet 配置：代理端口因机器而异，不入库（模板见 NuGet.Config.example）----
+/NuGet.Config
+
 # ---- WorkBuddy：agent 的会话产物与记忆，一律不入库 ----
 # 记忆里有内部讨论与排查过程，属于"我们自己的东西"，不该进共享仓库。
 # 需要的项目结论请写进 docs/，那是给所有人看的。
