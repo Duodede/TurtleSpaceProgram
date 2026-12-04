@@ -30,6 +30,17 @@ public class PartTests
     }
 
     [Fact]
+    public void 发动机是底面朝外的倒锥()
+    {
+        PartDefinition engine = PartCatalog.Engine;
+
+        // 喷管是喇叭口：大端（喷管出口）朝外，小端接贮箱。
+        // 写成上大下小就变成了头锥——那是整流罩的形状。
+        Assert.True(engine.Diameter > engine.TopDiameter,
+            $"发动机应是倒锥：底面 {engine.Diameter} 应大于顶面 {engine.TopDiameter}");
+    }
+
+    [Fact]
     public void 零件从下往上依次相接()
     {
         VesselAssembly assembly = VesselAssembly.Default();

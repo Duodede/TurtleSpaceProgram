@@ -466,7 +466,18 @@ public sealed class Vessel
         return true;
     }
 
-    /// <summary>当前推力方向（单位向量，相对当前天体惯性系）。</summary>
+    /// <summary>
+    /// 当前推力方向（单位向量，相对当前天体的惯性系）。
+    ///
+    /// 渲染层靠它把飞船"摆正"——点火时飞船的 +Y 必须对齐推力方向，
+    /// 否则画面上会出现"船竖着、却在朝前加速"这种不可能的姿态。
+    /// 没点火时返回空向量，由调用方自己决定朝向（通常用速度方向）。
+    /// </summary>
+    public Double3 ActiveThrustDirection => BurnPhase == BurnPhase.Burning
+        ? ThrustDirection()
+        : default;
+
+    /// <summary>当前推力方向（单位向量，相对当前天体的惯性系）。</summary>
     private Double3 ThrustDirection()
     {
         double total = BurnTotalDeltaV;

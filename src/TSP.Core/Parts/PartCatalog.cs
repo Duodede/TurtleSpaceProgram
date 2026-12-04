@@ -18,15 +18,21 @@ public static class PartCatalog
     /// <summary>统一环直径（m）。1.25 / 2.5 / 3.75 是 KSP 的常用档，我们用 3 m。</summary>
     public const double StandardDiameter = 3.0;
 
-    /// <summary>3 m 液体发动机：60 kN 真空推力，测试用 100000 s 比冲。</summary>
+    /// <summary>
+    /// 3 m 液体发动机：60 kN 真空推力，测试用 100000 s 比冲。
+    ///
+    /// 形状是**倒锥**：底面（喷管出口）3 m 朝下，向上收窄到 1.2 m 接到贮箱。
+    /// 喷管本来就是喇叭口 —— 大端朝外、小端朝内。写成上大下小会变成头锥，
+    /// 那是整流罩的形状，装反了等于把发动机当成了整流罩。
+    /// </summary>
     public static PartDefinition Engine => new PartDefinition(
         id: "tsp-engine-3m",
         displayName: "Tulsat Engine 3m",
         shape: PartShape.Cone,
         dryMass: 300.0,
-        diameter: 1.2,       // 喷管出口
+        diameter: 3.0,       // 底面（喷管出口，朝外）
         length: 2.4,
-        topDiameter: 3.0)    // 与贮箱对接
+        topDiameter: 1.2)    // 顶面（接贮箱）
         .With(new EngineModule(thrust: 60_000.0, isp: 100_000.0));
 
     /// <summary>3 m 贮箱：6 m 长，装 1500 kg 推进剂。</summary>

@@ -318,6 +318,27 @@ public class BurnTests
         Assert.False(vessel.ConsumeBurnCompletion(), "标志应当只返回一次 true");
     }
 
+    [Fact]
+    public void 点火时给出推力方向滑行时给零()
+    {
+        (StarSystem system, Vessel vessel) = Create();
+
+        // 渲染层靠这个把飞船摆正：没点火时返回零向量，由调用方自己决定朝向
+        Assert.Equal(0.0, vessel.ActiveThrustDirection.Length, 12);
+
+        vessel.SetManeuverNode(new ManeuverNode(0.0, 100.0));
+        vessel.SyncTo(system, 0.0);
+        Assert.True(vessel.IsBurning);
+
+        // 纯顺行节点：推力方向应当就是速度方向
+        Double3 direction = vessel.ActiveThrustDirection;
+        Assert.Equal(1.0, direction.Length, 9);
+
+        Double3 velocity = vessel.Orbit.StateAt(0.0).Velocity.Normalized;
+        Assert.True(Double3.Dot(direction, velocity) > 0.99,
+            $"推力方向 {direction} 与速度方向 {velocity} 偏差过大");
+    }
+
     private static double SpecificEnergy(Vessel vessel)
     {
         OrbitState state = vessel.Orbit.StateAt(vessel.PhysicsClock);

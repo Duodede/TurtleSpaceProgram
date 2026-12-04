@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Brutal;
 using Brutal.GlfwApi;
+using Brutal.Memory;
 using Brutal.ImGuiApi;
 using Brutal.ImGuiApi.Backends;
 using Brutal.Numerics;
@@ -98,6 +99,12 @@ static unsafe void Run()
     // 两套相机状态分开存，切换视图时各自的取景不会被对方覆盖。
     // --flight 让程序直接从真实视图启动，用于无人值守截图检查。
     bool flightView = Environment.GetCommandLineArgs().Contains("--flight");
+
+    // 飞行视图的两种相机：
+    //   自由环绕（默认）—— 视点固定在空间里，绕着飞船转
+    //   追尾（Chase）—— 视点跟着速度方向走，飞船始终在画面里朝前
+    // C 键切换。KSP 的相机有 Auto/Free/Orbital/Chase/Locked 五种，我们先做最常用的两种。
+    bool chaseCamera = false;
     double flightYaw = 0.65;
     double flightPitch = 0.18;
     double flightDistance = 24.0;
@@ -158,6 +165,11 @@ static unsafe void Run()
             case GlfwKey.M:
                 // KSP 同款：M 在地图视图与飞行视图之间切换
                 flightView = !flightView;
+                break;
+
+            case GlfwKey.C:
+                // 飞行相机：自由环绕 <-> 追尾
+                chaseCamera = !chaseCamera;
                 break;
 
             case GlfwKey.Tab:
@@ -777,10 +789,21 @@ static unsafe void Run()
 
                     layout(location = 0) out vec3 vNormal;
                     layout(location = 1) out vec3 vColor;
+                    layout(location = 2) out vec3 vLight;
 
                     void main()
                     {
-                        gl_Position = push.viewProj * (push.model * vec4(position, 1.0));
+                        // model 矩阵前三行的第 4 个分量在仿射变换里恒为 0，
+                        // 这里借来放"指向太阳的单位向量"。push constant 的 128 字节
+                        // 已经被两个 mat4 占满，腾不出地方；用完后必须清零，
+                        // 否则它会参与 dot(model[i], vec4(p, 1)) 把位置算错。
+                        mat4 model = push.model;
+                        vLight = vec3(model[0].w, model[1].w, model[2].w);
+                        model[0].w = 0.0;
+                        model[1].w = 0.0;
+                        model[2].w = 0.0;
+
+                        gl_Position = push.viewProj * (model * vec4(position, 1.0));
                         vNormal = normal;
                         vColor = inColor;
                     }
@@ -794,18 +817,17 @@ static unsafe void Run()
                     #version 450
                     layout(location = 0) in vec3 vNormal;
                     layout(location = 1) in vec3 vColor;
+                    layout(location = 2) in vec3 vLight;
                     layout(location = 0) out vec4 outColor;
 
                     void main()
                     {
-                        // 光方向写死在这里。太阳的方向随飞船位置变化，但这是
-                        // "半兰伯特 + 环境光"的简易着色，方向不准看不出来；
-                        // 真要做日照与昼夜线时，再把它换成正经的 uniform。
-                        vec3 lightDir = normalize(vec3(0.45, 0.72, -0.52));
-
-                        float n = dot(normalize(vNormal), lightDir);
+                        // 半兰伯特 + 环境光。光方向是真实的"指向太阳"，
+                        // 所以星球会有正确的昼夜分界，背光面只是变暗而不是消失。
+                        // 环境光留 0.22：完全背光时仍然看得出球体形状。
+                        float n = dot(normalize(vNormal), normalize(vLight));
                         float diffuse = clamp(n * 0.5 + 0.5, 0.0, 1.0);
-                        float shade = 0.16 + 0.84 * diffuse * diffuse;
+                        float shade = 0.22 + 0.78 * diffuse * diffuse;
 
                         outColor = vec4(vColor * shade, 1.0);
                     }
@@ -853,6 +875,56 @@ static unsafe void Run()
             RasterizationState = Presets.Rasterization.Fill.CullNone,
             MultisampleState = Presets.Multisample.None,
             DepthStencilState = &meshDepthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = meshPipelineLayout,
+            RenderPass = renderPass,
+            Subpass = 0,
+        },
+        null
+    );
+
+    // 星球专用的"无深度 + 背面剔除"变体。
+    //
+    // 两件事必须一起做：
+    //
+    // ① 关深度。星球半径 6.4e6 m，飞船 10 m，差六个数量级。同一个投影下深度缓冲
+    //    在星球那一侧几乎无法分辨相邻三角形（32 位浮点在 z_ndc≈1 附近精度是 6e-8，
+    //    换算到 10⁷ m 的距离就是"要差一千万米才分得开"），于是星球表面闪烁、破面，
+    //    飞船离得越远越明显。先画星球（不写深度）再画飞船（写深度），飞船自然盖在上面。
+    //
+    // ② 背面剔除。关了深度之后，背面三角形会毫无阻拦地盖住正面。
+    //    星球是凸体，剔掉背面就完全正确，不需要深度。
+    //
+    // ProceduralMesh.Sphere 的绕序是"从外看逆时针"，而 Vulkan 默认正面是顺时针，
+    // 所以这里要显式把 FrontFace 设成 CounterClockwise，否则会把正面剔掉。
+    var planetRasterState = new PtrOwner<VkPipelineRasterizationStateCreateInfo>(
+        new VkPipelineRasterizationStateCreateInfo
+        {
+            CullMode = VkCullModeFlags.BackBit,
+            FrontFace = VkFrontFace.CounterClockwise,
+            LineWidth = 1.0f,
+        }
+    );
+
+    var planetDepthState = new VkPipelineDepthStencilStateCreateInfo
+    {
+        DepthTestEnable = false,
+        DepthWriteEnable = false,
+        DepthCompareOp = VkCompareOp.Always,
+    };
+
+    var planetPipeline = device.CreateGraphicsPipeline(
+        VkPipelineCache.NullHandle,
+        new VkGraphicsPipelineCreateInfo
+        {
+            StageCount = meshStages.Count,
+            Stages = meshStages,
+            VertexInputState = meshVertexInput,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &viewportState,
+            RasterizationState = planetRasterState,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &planetDepthState,
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = meshPipelineLayout,
             RenderPass = renderPass,
@@ -981,8 +1053,16 @@ static unsafe void Run()
                 demoStage = 3;
                 paused = true;
 
-                // 捕获完成后把镜头交给新天体，否则画面还停在 Tulth 那一帧，看不出发生了什么
+                // 捕获完成后把镜头交给新天体，否则画面还停在 Tulth 那一帧，看不出发生了什么。
+                // 同时切到飞行视图：这时飞船已经远离 Tulth、Tunar 就在面前，
+                // 正好用来检查"离得远时星球渲染对不对"。
+                flightView = true;
                 focus = vessel.Body;
+
+                // 7900 km 高度上 Tunar 在正下方 77° 之外，水平视角根本看不到它。
+                // 这里把俯仰拉大，顺便验证"离星球远时渲染是否正确"。
+                flightPitch = 1.15;
+                flightYaw = 0.0;
                 distance = Math.Max(
                     SuggestedViewDistance(vessel.Body, system),
                     vessel.Orbit.ApoapsisRadius * 3.0);
@@ -998,13 +1078,32 @@ static unsafe void Run()
         }
 
         // ── 相机与顶点 ──
-        // 地图视图绕焦点天体转；真实视图绕飞船转，而且距离是米级而不是十万公里级。
+        // 地图视图绕焦点天体转，up 用世界 +Y。
+        // 真实视图绕飞船转，up 用地表径向——这样"下"就是地面，地平线才是水平的。
         Double3 focusPosition = focus.AbsolutePositionAt(simTime);
         Double3 vesselWorld = vessel.WorldPositionAt(simTime);
 
-        var camera = flightView
-            ? Camera.FromOrbit(vesselWorld, flightYaw, flightPitch, flightDistance, fovY)
-            : Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
+        Double3 planetCenterNow = vessel.Body.AbsolutePositionAt(simTime);
+        Double3 radialNow = (vesselWorld - planetCenterNow).Normalized;
+        Double3 velocityNow = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
+
+        Camera camera;
+
+        if (flightView)
+        {
+            // 自由环绕：yaw 的零点固定在"北"（世界 +Z 投影到水平面），视点稳定。
+            // 追尾：yaw 的零点跟着速度反方向走，飞船始终在画面里朝前飞。
+            Double3 reference = chaseCamera
+                ? -velocityNow
+                : Double3.UnitZ - radialNow * Double3.Dot(Double3.UnitZ, radialNow);
+
+            camera = Camera.FromOrbitAround(
+                vesselWorld, radialNow, reference, flightYaw, flightPitch, flightDistance, fovY);
+        }
+        else
+        {
+            camera = Camera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
+        }
 
         double viewDistance = flightView ? flightDistance : distance;
         int count = 0;
@@ -1169,15 +1268,23 @@ static unsafe void Run()
 
         // ── 真实视图的实体网格 ──
         int drawCount = 0;
-        var draws = new MeshDraw[1 + partSpans.Length];
+        int planetDrawCount = 0;
+        var draws = new MeshDraw[system.All.Count + partSpans.Length];
+        var bodyOrder = new CelestialBody[system.All.Count];
+        var bodyDistances = new double[system.All.Count];
         float4x4 viewProjection = default;
+
+        // 飞船当前的轴：点火时是推力方向，滑行时是速度方向。
+        // 让"船头"始终朝着它在去的地方——这是太空里唯一说得通的朝向。
+        Double3 shipAxis = vessel.ActiveThrustDirection;
+        if (shipAxis.LengthSquared < 0.5)
+            shipAxis = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
 
         if (flightView)
         {
             // 投影：near 随相机距离缩放，否则拉远之后飞船会被 z-fighting 撕碎；
             // far 必须覆盖到星球远侧，因为星球用的是同一个投影矩阵。
-            Double3 planetCenter = vessel.Body.AbsolutePositionAt(simTime);
-            double planetFar = (planetCenter - camera.Eye).Length + vessel.Body.Radius;
+            double planetFar = (planetCenterNow - camera.Eye).Length + vessel.Body.Radius;
             float near = (float)Math.Max(0.05, camera.Eye.DistanceTo(vesselWorld) * 0.01);
             float far = (float)Math.Max(camera.Eye.DistanceTo(vesselWorld) * 100.0, planetFar * 1.5);
 
@@ -1187,28 +1294,58 @@ static unsafe void Run()
                     (float)(vesselWorld.X - camera.Eye.X),
                     (float)(vesselWorld.Y - camera.Eye.Y),
                     (float)(vesselWorld.Z - camera.Eye.Z)),
-                new float3(0f, 1f, 0f));
+                new float3(
+                    (float)camera.Up.X,
+                    (float)camera.Up.Y,
+                    (float)camera.Up.Z));
 
             viewProjection = view * PerspectiveVulkan((float)fovY, aspect, near, far);
 
-            // 飞船的"上"取径向向外：低轨时看起来就是竖直向上的火箭
-            Double3 radial = (vesselWorld - planetCenter).Normalized;
-            var up = new Float3((float)radial.X, (float)radial.Y, (float)radial.Z);
+            var shipUp = new Float3((float)shipAxis.X, (float)shipAxis.Y, (float)shipAxis.Z);
+            var shipRoll = new Float3((float)radialNow.X, (float)radialNow.Y, (float)radialNow.Z);
 
-            Double3 velocity = vessel.WorldVelocityAt(simTime);
-            var forward = new Float3((float)velocity.X, (float)velocity.Y, (float)velocity.Z).Normalized;
+            // 全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到 Tunar 升起，
+            // 那是飞行视图最有说服力的画面。
+            // 无深度管线靠绘制顺序遮挡，所以必须按"从远到近"排好。
+            int bodyCount = 0;
+            foreach (CelestialBody body in system.All)
+            {
+                bodyOrder[bodyCount] = body;
+                bodyDistances[bodyCount] = (body.AbsolutePositionAt(simTime) - camera.Eye).LengthSquared;
+                bodyCount++;
+            }
 
-            // 星球：凸体，正面三角形互不遮挡，所以绘制时关掉深度写入，
-            // 只让飞船参与深度测试。这避开了"飞船 10 m / 星球 10⁷ m"的深度精度冲突。
-            if (bodySpans.TryGetValue(vessel.Body.Id, out var planetSpan))
-                draws[drawCount++] = new MeshDraw(planetSpan, planetCenter, Float3.UnitY, Float3.UnitZ);
+            for (int i = 0; i < bodyCount - 1; i++)
+            {
+                for (int j = i + 1; j < bodyCount; j++)
+                {
+                    if (bodyDistances[j] <= bodyDistances[i]) continue;
 
-            // 飞船零件：装配体的原点是船体最底部，所以整体下移半个质心高度，
-            // 让飞船的质心与轨道位置重合——否则旋转时飞船会绕着屁股转。
-            Double3 baseWorld = vesselWorld - radial * (assembly.CenterOfMassHeight - assembly.Length * 0.5);
+                    (bodyOrder[i], bodyOrder[j]) = (bodyOrder[j], bodyOrder[i]);
+                    (bodyDistances[i], bodyDistances[j]) = (bodyDistances[j], bodyDistances[i]);
+                }
+            }
+
+            for (int i = 0; i < bodyCount; i++)
+            {
+                CelestialBody body = bodyOrder[i];
+                if (!bodySpans.TryGetValue(body.Id, out var span)) continue;
+
+                draws[drawCount++] = new MeshDraw(
+                    span,
+                    body.AbsolutePositionAt(simTime),
+                    Float3.UnitY,
+                    Float3.UnitZ);
+            }
+
+            planetDrawCount = drawCount;
+
+            // 飞船零件：装配体原点是船体最底部，把质心对齐到轨道位置——
+            // 否则飞船会绕着屁股转，点火时看起来像在翻跟头。
+            Double3 baseWorld = vesselWorld - shipAxis * assembly.CenterOfMassHeight;
 
             foreach (GpuMesh span in partSpans)
-                draws[drawCount++] = new MeshDraw(span, baseWorld, up, forward);
+                draws[drawCount++] = new MeshDraw(span, baseWorld, shipUp, shipRoll);
         }
 
         if (count > 0)
@@ -1224,7 +1361,11 @@ static unsafe void Run()
         ImGui.NewFrame();
         ImString.SharedStorage.Reset();
 
-        DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates, flightView);
+        DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates, flightView, chaseCamera);
+
+        // 导航球只在飞行视图里出现——地图视图已经有轨道线提供方位信息了
+        if (flightView)
+            DrawNavBall(camera, radialNow, velocityNow, shipAxis, extent);
 
         ImGui.Render();
         var drawData = ImGui.GetDrawData();
@@ -1273,17 +1414,34 @@ static unsafe void Run()
             commandBuffer.Draw(count, 1, 0, 0);
         }
 
-        // 再画实体：星球在前、飞船在后，靠深度测试保证遮挡关系。
+        // 再画实体：星球用无深度 + 背面剔除的管线先铺底，飞船再叠在上面。
         if (drawCount > 0)
         {
-            commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, meshPipeline);
             commandBuffer.BindVertexBuffers(0, [meshBuffer], [new ByteSize64(0)]);
+
+            // 指向太阳的单位向量。光方向用飞船所在的位置算一次即可——
+            // 飞船与它周围的天体距离远小于到恒星的距离，误差可以忽略。
+            Double3 toSun = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Normalized;
+            var lightDir = new float3((float)toSun.X, (float)toSun.Y, (float)toSun.Z);
 
             Span<float> pushConstants = stackalloc float[32];
             Span<byte> pushBytes = MemoryMarshal.AsBytes(pushConstants);
 
+            int boundPipeline = -1;
+
             for (int i = 0; i < drawCount; i++)
             {
+                // 前 planetDrawCount 个是星球（无深度 + 剔除），其余是飞船（有深度）
+                int wanted = i < planetDrawCount ? 0 : 1;
+                if (wanted != boundPipeline)
+                {
+                    commandBuffer.BindPipeline(
+                        VkPipelineBindPoint.Graphics,
+                        wanted == 0 ? planetPipeline : meshPipeline);
+
+                    boundPipeline = wanted;
+                }
+
                 MeshDraw draw = draws[i];
 
                 var translation = new float3(
@@ -1291,14 +1449,15 @@ static unsafe void Run()
                     (float)(draw.Origin.Y - camera.Eye.Y),
                     (float)(draw.Origin.Z - camera.Eye.Z));
 
-                float4x4 model = ModelMatrix(translation, draw.Mesh.Scale, draw.Up, draw.Forward);
+                float4x4 model = ModelMatrix(
+                    translation, draw.Mesh.Scale, draw.Up, draw.Forward, lightDir);
 
                 MemoryMarshal.Write(pushBytes, in viewProjection);
                 MemoryMarshal.Write(pushBytes[64..], in model);
 
                 commandBuffer.PushConstants(
                     meshPipelineLayout,
-                    VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+                    VkShaderStageFlags.VertexBit,
                     0,
                     pushBytes);
 
@@ -1370,7 +1529,8 @@ static void DrawPanel(
     ref double timeScale,
     bool paused,
     double[] warpRates,
-    bool flightView)
+    bool flightView,
+    bool chaseCamera)
 {
     ImGui.SetNextWindowPos(new float2(12, 12), ImGuiCond.FirstUseEver);
     ImGui.SetNextWindowSize(new float2(404, 870), ImGuiCond.FirstUseEver);
@@ -1380,6 +1540,9 @@ static void DrawPanel(
         ImGui.Text($"T+ {simTime / SecondsPerDay,10:F3} d");
         ImGui.Text($"warp  {FormatWarp(timeScale)}x  [{warpIndex + 1}/{warpRates.Length}]{(paused ? "  PAUSED" : "")}");
         ImGui.Text($"view  {(flightView ? "Flight" : "Map")}    (M to toggle)");
+
+        if (flightView)
+            ImGui.Text($"cam   {(chaseCamera ? "Chase" : "Free orbit")}  (C to toggle)");
 
         ImGui.Separator();
 
@@ -1667,9 +1830,141 @@ static string FormatDeltaV(double metersPerSecond) => metersPerSecond >= 10_000.
     : $"{metersPerSecond:N0} m/s";
 
 /// <summary>
+/// 把一个方向投影到导航球的圆盘上。返回 false 表示这个方向在相机背后
+/// （此时它被钉在圆周上，告诉你"它在那边，但看不到"）。
+/// </summary>
+static bool ProjectDirection(Double3 direction, in Camera camera, float radius, out float2 offset)
+{
+    double x = Double3.Dot(direction, camera.Right);
+    double y = Double3.Dot(direction, camera.Up);
+    double z = Double3.Dot(direction, camera.Forward);
+
+    double planar = Math.Sqrt(x * x + y * y);
+
+    if (planar < 1e-6)
+    {
+        // 正对或正背着相机，屏幕上没有唯一投影。钉到底部，至少方向大致可读。
+        offset = new float2(0f, radius);
+        return false;
+    }
+
+    if (z >= 0.0)
+    {
+        offset = new float2((float)(x * radius), (float)(-y * radius));
+        return true;
+    }
+
+    double scale = radius / planar;
+    offset = new float2((float)(x * scale), (float)(-y * scale));
+    return false;
+}
+
+/// <summary>
+/// 导航球（KSP 的核心 HUD）。这里给的是最小可用版本：
+/// 圆盘代表当前视角下的天球，告诉你"地面在哪、前进方向在哪、船头指向哪"。
+///
+/// 为什么不用真正的球面网格：导航球只需要读方位，不需要球面精度；
+/// 三个方向标记 + 一条地平线已经足够回答玩家实际会问的问题。
+/// </summary>
+static void DrawNavBall(in Camera camera, Double3 radial, Double3 prograde, Double3 shipAxis, VkExtent2D extent)
+{
+    const float radius = 84f;
+    var center = new float2(extent.Width - radius - 40f, extent.Height - radius - 40f);
+
+    ImDrawListPtr list = ImGui.GetForegroundDrawList();
+
+    var ring = new ImColor8(150, 165, 190, 255);
+    var sky = new ImColor8(22, 34, 64, 230);
+    var horizon = new ImColor8(235, 240, 250, 255);
+    var groundMark = new ImColor8(196, 150, 96, 255);
+    var progradeColor = new ImColor8(90, 235, 120, 255);
+    var shipColor = new ImColor8(250, 205, 70, 255);
+
+    list.AddCircleFilled(center, radius, sky, 48);
+    list.AddCircle(center, radius, ring, 48, 1.5f);
+
+    // ── 地平线：把"地面方向"投影出来，地平线就是垂直于它的那条线 ──
+    bool downVisible = ProjectDirection(-radial, camera, radius, out var downOffset);
+    double downPlanar = Math.Sqrt(downOffset.X * downOffset.X + downOffset.Y * downOffset.Y) / radius;
+
+    if (downPlanar > 0.06)
+    {
+        float perpX = -downOffset.Y;
+        float perpY = downOffset.X;
+        float perpLength = MathF.Sqrt(perpX * perpX + perpY * perpY);
+
+        if (perpLength > 1e-6f)
+        {
+            float ux = perpX / perpLength * radius;
+            float uy = perpY / perpLength * radius;
+
+            list.AddLine(
+                new float2(center.X - ux, center.Y - uy),
+                new float2(center.X + ux, center.Y + uy),
+                horizon,
+                1.5f);
+        }
+    }
+    else
+    {
+        // 相机正对地心或背对地心：整个圆盘都是地面（或都是天空），画个提示
+        list.AddText(new float2(center.X - 22f, center.Y - 6f), groundMark, downVisible ? "DOWN"u8 : "UP"u8);
+    }
+
+    if (downVisible)
+    {
+        var downPoint = new float2(center.X + downOffset.X * 0.86f, center.Y + downOffset.Y * 0.86f);
+        list.AddCircleFilled(downPoint, 4.5f, groundMark, 12);
+    }
+
+    // ── 前进方向（prograde）；在背后时画成叉 ──
+    bool progradeVisible = ProjectDirection(prograde, camera, radius, out var progradeOffset);
+    var progradePoint = new float2(center.X + progradeOffset.X, center.Y + progradeOffset.Y);
+
+    if (progradeVisible)
+    {
+        list.AddCircle(progradePoint, 7.5f, progradeColor, 20, 1.8f);
+        list.AddCircleFilled(progradePoint, 1.8f, progradeColor, 8);
+    }
+    else
+    {
+        list.AddCircle(progradePoint, 6f, progradeColor, 20, 1.5f);
+        list.AddLine(
+            new float2(progradePoint.X - 4f, progradePoint.Y - 4f),
+            new float2(progradePoint.X + 4f, progradePoint.Y + 4f),
+            progradeColor,
+            1.5f);
+        list.AddLine(
+            new float2(progradePoint.X - 4f, progradePoint.Y + 4f),
+            new float2(progradePoint.X + 4f, progradePoint.Y - 4f),
+            progradeColor,
+            1.5f);
+    }
+
+    // ── 船头朝向 ──
+    bool shipVisible = ProjectDirection(shipAxis, camera, radius, out var shipOffset);
+    if (shipVisible)
+    {
+        var shipPoint = new float2(center.X + shipOffset.X, center.Y + shipOffset.Y);
+        list.AddTriangleFilled(
+            new float2(shipPoint.X, shipPoint.Y - 8f),
+            new float2(shipPoint.X - 6f, shipPoint.Y + 5f),
+            new float2(shipPoint.X + 6f, shipPoint.Y + 5f),
+            shipColor);
+    }
+
+    list.AddText(new float2(center.X - 26f, center.Y + radius + 6f), ring, "NAVBALL"u8);
+}
+
+/// <summary>
 /// Vulkan 风格的透视投影（右手系，-Z 为前方，深度映射到 [0, 1]）。
-/// System.Numerics 的 CreatePerspectiveFieldOfView 给的是 OpenGL 的 [-1, 1]，
-/// 直接用会让深度测试和远平面裁剪都不对，所以自己写一个。
+///
+/// 两处不能照抄 OpenGL：
+///   1. 深度范围是 [0, 1] 而不是 [-1, 1]——直接用 System.Numerics 的
+///      CreatePerspectiveFieldOfView 会让深度测试和远平面裁剪都不对。
+///   2. NDC 的 +Y 指向**屏幕下方**。所以 y 那一行要取负，
+///      否则整个画面上下颠倒（地平线会跑到屏幕上面）。线框管线在 CPU 投影时
+///      已经显式翻过 y，矩阵这条路径也得翻，否则两种渲染对不上。
 /// </summary>
 static float4x4 PerspectiveVulkan(float fovY, float aspect, float near, float far)
 {
@@ -1677,7 +1972,7 @@ static float4x4 PerspectiveVulkan(float fovY, float aspect, float near, float fa
 
     return new float4x4(
         f / aspect, 0f, 0f, 0f,
-        0f, f, 0f, 0f,
+        0f, -f, 0f, 0f,
         0f, 0f, far / (near - far), -1f,
         0f, 0f, near * far / (near - far), 0f);
 }
@@ -1685,8 +1980,12 @@ static float4x4 PerspectiveVulkan(float fovY, float aspect, float near, float fa
 /// <summary>
 /// 构造"局部 → 相机相对"的模型矩阵：先缩放，再旋转（局部 +Y 对齐 up，+Z 对齐 forward），
 /// 最后平移。行向量约定，与 viewProj 一致。
+///
+/// <paramref name="lightDir"/> 不参与变换，它被写进前三行的第 4 个分量——
+/// 那三个位置在仿射矩阵里恒为 0，是 push constant 里唯一还能利用的空位。
+/// 着色器读走之后会把它清零再参与乘法。
 /// </summary>
-static float4x4 ModelMatrix(float3 translation, float scale, Float3 up, Float3 forward)
+static float4x4 ModelMatrix(float3 translation, float scale, Float3 up, Float3 forward, float3 lightDir)
 {
     Float3 y = up.Normalized;
     if (y.LengthSquared < 1e-12f) y = Float3.UnitY;
@@ -1703,9 +2002,9 @@ static float4x4 ModelMatrix(float3 translation, float scale, Float3 up, Float3 f
     Float3 x = Float3.Cross(y, z);
 
     return new float4x4(
-        x.X * scale, x.Y * scale, x.Z * scale, 0f,
-        y.X * scale, y.Y * scale, y.Z * scale, 0f,
-        z.X * scale, z.Y * scale, z.Z * scale, 0f,
+        x.X * scale, x.Y * scale, x.Z * scale, lightDir.X,
+        y.X * scale, y.Y * scale, y.Z * scale, lightDir.Y,
+        z.X * scale, z.Y * scale, z.Z * scale, lightDir.Z,
         translation.X, translation.Y, translation.Z, 1f);
 }
 
@@ -1910,6 +2209,63 @@ readonly struct Camera
         Double3 up = Double3.Cross(right, forward);
 
         return new Camera(eye, right, up, forward, 1.0 / Math.Tan(fovY * 0.5), distance * 1e-4);
+    }
+
+    /// <summary>
+    /// 以给定的"上"（真实视图里是地表径向）建立环绕相机。
+    ///
+    /// 地图视图可以直接用世界 +Y 当上，但飞行视图不行：飞船在轨道上，
+    /// 真正的"下"是地心方向。用世界 +Y 的话，地平线在画面里是斜的甚至竖的，
+    /// 拖动时方向感也会错乱——这正是"飞行视图视角难受"的根因。
+    ///
+    /// <paramref name="referenceDir"/> 只决定 yaw = 0 时相机在哪一侧：
+    /// 自由环绕用固定的水平方向（视点稳定），追尾视角用速度反方向。
+    /// </summary>
+    public static Camera FromOrbitAround(
+        Double3 target,
+        Double3 upAxis,
+        Double3 referenceDir,
+        double yaw,
+        double pitch,
+        double distance,
+        double fovY)
+    {
+        Double3 up = upAxis.Normalized;
+
+        Double3 reference = referenceDir - up * Double3.Dot(referenceDir, up);
+        if (reference.LengthSquared < 1e-12)
+        {
+            Double3 fallback = Math.Abs(up.Y) > 0.9 ? Double3.UnitX : Double3.UnitY;
+            reference -= up * Double3.Dot(reference, up);
+            if (reference.LengthSquared < 1e-12) reference = fallback - up * Double3.Dot(fallback, up);
+        }
+
+        reference = reference.Normalized;
+
+        // 手性：以 up 为轴，reference 顺时针转 90° 得到"右"
+        Double3 side = Double3.Cross(up, reference).Normalized;
+
+        double cp = Math.Cos(pitch);
+        double sp = Math.Sin(pitch);
+        double cy = Math.Cos(yaw);
+        double sy = Math.Sin(yaw);
+
+        Double3 offset = (reference * (cp * cy) + side * (cp * sy) + up * sp) * distance;
+        Double3 eye = target + offset;
+        Double3 forward = (-offset).Normalized;
+
+        // 把 up 正交化到 forward 上。俯仰接近 ±90° 时会退化，此时退回"世界 +Y"。
+        Double3 cameraUp = up - forward * Double3.Dot(up, forward);
+        if (cameraUp.LengthSquared < 1e-9)
+        {
+            Double3 fallback = Math.Abs(forward.Y) > 0.9 ? Double3.UnitZ : Double3.UnitY;
+            cameraUp = fallback - forward * Double3.Dot(fallback, forward);
+        }
+
+        cameraUp = cameraUp.Normalized;
+        Double3 cameraRight = Double3.Cross(forward, cameraUp).Normalized;
+
+        return new Camera(eye, cameraRight, cameraUp, forward, 1.0 / Math.Tan(fovY * 0.5), distance * 1e-3);
     }
 }
 
