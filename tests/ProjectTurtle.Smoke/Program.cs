@@ -103,7 +103,7 @@ Check("cube primitive has outward normals and in-range indices", () =>
             return $"vertex is {extent} along its normal, expected 1";
     }
 
-    return InvalidIndices(cube, 24);
+    return InvalidIndices(cube, 24) ?? WindingProblem(cube);
 });
 
 Check("sphere and plane primitives are well formed", () =>
@@ -112,7 +112,7 @@ Check("sphere and plane primitives are well formed", () =>
     if (sphere.Vertices.Length != 33 * 17 || sphere.Indices.Length != 32 * 16 * 6)
         return $"sphere layout: {sphere.Vertices.Length} vertices, {sphere.Indices.Length} indices";
 
-    var sphereProblem = InvalidIndices(sphere, sphere.Vertices.Length);
+    var sphereProblem = InvalidIndices(sphere, sphere.Vertices.Length) ?? WindingProblem(sphere);
     if (sphereProblem is not null)
         return sphereProblem;
 
@@ -138,7 +138,7 @@ Check("sphere and plane primitives are well formed", () =>
             return "plane normal is not (0, 1, 0)";
     }
 
-    return InvalidIndices(plane, plane.Vertices.Length);
+    return InvalidIndices(plane, plane.Vertices.Length) ?? WindingProblem(plane);
 });
 
 Check("camera projects its target to the centre of the screen", () =>
@@ -362,4 +362,33 @@ static string RowMean(TextureSource texture, bool top)
     }
 
     return $"R{r / count} G{g / count}";
+}
+
+// Triangles must be counter-clockwise seen from outside, matching the pipeline's front-face setting.
+// An inverted primitive still renders, but through its back faces, so lighting and reflections flip.
+static string? WindingProblem(MeshData mesh)
+{
+    for (var i = 0; i + 2 < mesh.Indices.Length; i += 3)
+    {
+        var a = mesh.Vertices[mesh.Indices[i]];
+        var b = mesh.Vertices[mesh.Indices[i + 1]];
+        var c = mesh.Vertices[mesh.Indices[i + 2]];
+
+        var edge1 = b.Position - a.Position;
+        var edge2 = c.Position - a.Position;
+        var face = Brutal.Numerics.float3.Cross(edge1, edge2);
+
+        // Sphere poles produce zero-area triangles; they carry no orientation.
+        var area = Math.Sqrt((face.X * face.X) + (face.Y * face.Y) + (face.Z * face.Z));
+        if (area < 1e-8f)
+            continue;
+
+        var reference = a.Normal + b.Normal + c.Normal;
+        var agreement = (face.X * reference.X) + (face.Y * reference.Y) + (face.Z * reference.Z);
+
+        if (agreement <= 0)
+            return $"triangle {i / 3} faces the wrong way for '{mesh.Name}'";
+    }
+
+    return null;
 }

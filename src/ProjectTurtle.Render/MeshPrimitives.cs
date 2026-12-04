@@ -80,13 +80,14 @@ public static class MeshPrimitives
                 var current = (uint)((ring * (segments + 1)) + segment);
                 var next = (uint)(((ring + 1) * (segments + 1)) + segment);
 
+                // Counter-clockwise seen from outside, so back-face culling keeps the near surface.
                 indices[i++] = current;
-                indices[i++] = next;
                 indices[i++] = current + 1;
+                indices[i++] = next;
 
                 indices[i++] = current + 1;
-                indices[i++] = next;
                 indices[i++] = next + 1;
+                indices[i++] = next;
             }
         }
 
