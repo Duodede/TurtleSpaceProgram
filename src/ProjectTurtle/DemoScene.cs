@@ -9,7 +9,7 @@ namespace ProjectTurtle.App;
 /// </summary>
 internal static class DemoScene
 {
-    public static Scene Create()
+    public static Scene Create(string[] texturePaths)
     {
         var meshes = new[]
         {
@@ -25,14 +25,14 @@ internal static class DemoScene
             {
                 MeshIndex = 2,
                 Model = float4x4.CreateTranslation(0, -0.5f, 0),
-                Material = Material.Dielectric(new float3(0.55f, 0.56f, 0.58f), 0.9f),
+                Material = Material.Dielectric(new float3(1.0f, 1.0f, 1.0f), 0.85f, texturePaths.Length > 0 ? 0 : -1),
             },
             // Rough dielectric box.
             new SceneObject
             {
                 MeshIndex = 0,
                 Model = float4x4.CreateTranslation(-2.0f, 0.0f, 0) * float4x4.CreateScale(1.2f),
-                Material = Material.Dielectric(new float3(0.8f, 0.3f, 0.25f), 0.75f),
+                Material = Material.Dielectric(new float3(0.9f, 0.55f, 0.45f), 0.6f, texturePaths.Length > 0 ? 0 : -1),
             },
             // Polished metal sphere.
             new SceneObject

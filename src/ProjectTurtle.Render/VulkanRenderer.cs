@@ -2,6 +2,7 @@ using Brutal;
 using Brutal.GlfwApi;
 using Brutal.Numerics;
 using Brutal.ShaderCApi;
+using Brutal.StbApi;
 using Brutal.Strings;
 using Brutal.VulkanApi;
 using Brutal.VulkanApi.Abstractions;
@@ -20,6 +21,9 @@ namespace ProjectTurtle.Render;
 public sealed class VulkanRenderer : IDisposable
 {
     private const int ShadowMapSize = 2048;
+
+    /// <summary>Fixed size of the material texture descriptor array; -1 in a material means "no map".</summary>
+    public const int MaxTextures = 16;
 
     private readonly VmaAllocator _allocator;
     private readonly CommandBuffer _commandBuffer;
@@ -49,6 +53,10 @@ public sealed class VulkanRenderer : IDisposable
     private readonly VkSampler _shadowSampler;
     private readonly ImageViewEx _shadowView;
     private readonly VkPipeline _shadowPipeline;
+    private readonly GpuTexture[] _textures;
+    private readonly int _textureCount;
+    private readonly VkSampler _textureSampler;
+    private readonly int _queueFamily;
     private readonly ShaderStages _pbrStages;
     private readonly ShaderStages _shadowStages;
     private readonly VkSurfaceKHR _surface;
@@ -58,7 +66,7 @@ public sealed class VulkanRenderer : IDisposable
     /// <summary>What was actually created, printed at startup. Cheaper than a debugger when something looks off.</summary>
     public string Summary { get; }
 
-    public unsafe VulkanRenderer(GlfwWindow window, MeshData[] meshes)
+    public unsafe VulkanRenderer(GlfwWindow window, MeshData[] meshes, string[] texturePaths)
     {
         // GLFW looks for a system Vulkan loader; Brutal ships its own (libVulkanEx), so touch it first.
         _ = Vulkan.GetInstanceProcAddr;
@@ -130,6 +138,7 @@ public sealed class VulkanRenderer : IDisposable
             }
         );
 
+        _queueFamily = queueFamily;
         _queue = _device.GetQueue(queueFamily, 0);
 
         _allocator = _device.CreateVmaAllocator(
@@ -273,6 +282,39 @@ public sealed class VulkanRenderer : IDisposable
             null
         );
 
+        _textureSampler = _device.CreateSampler(
+            new VkSamplerCreateInfo
+            {
+                MagFilter = VkFilter.Linear,
+                MinFilter = VkFilter.Linear,
+                MipmapMode = VkSamplerMipmapMode.Linear,
+                AddressModeU = VkSamplerAddressMode.Repeat,
+                AddressModeV = VkSamplerAddressMode.Repeat,
+                AddressModeW = VkSamplerAddressMode.Repeat,
+                MaxLod = 1,
+            },
+            null
+        );
+
+        _textures = new GpuTexture[MaxTextures];
+        if (texturePaths.Length == 0)
+        {
+            // The descriptor array must be fully populated, so seed an empty table with white.
+            _textures[0] = CreateSolidTexture(new byte[] { 255, 255, 255, 255 });
+        }
+        else
+        {
+            for (var i = 0; i < MaxTextures; i++)
+                _textures[i] = i < texturePaths.Length
+                    ? UploadTexture(texturePaths[i])
+                    : _textures[0];
+        }
+
+        // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
+        _textureCount = Math.Min(Math.Max(texturePaths.Length, 1), MaxTextures);
+        for (var i = _textureCount; i < MaxTextures; i++)
+            _textures[i] = _textures[0];
+
         // Frame uniforms: a small host-visible buffer that is rewritten every frame.
         _allocator.CreateBuffer(
             new VkBufferCreateInfo
@@ -297,7 +339,7 @@ public sealed class VulkanRenderer : IDisposable
             _meshes[i] = CreateMesh(meshes[i]);
 
         // Descriptors: frame uniforms + shadow map.
-        var bindings = new VkDescriptorSetLayoutBinding[2];
+        var bindings = new VkDescriptorSetLayoutBinding[3];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -313,6 +355,14 @@ public sealed class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
+        bindings[2] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 2,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = MaxTextures,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -322,7 +372,7 @@ public sealed class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 1 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 1 },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 1 + MaxTextures },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
             new DescriptorPoolEx.CreateInfo { MaxSets = 1, PoolSizes = poolSizes },
@@ -343,6 +393,15 @@ public sealed class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var textureInfos = new VkDescriptorImageInfo[MaxTextures];
+        for (var i = 0; i < MaxTextures; i++)
+            textureInfos[i] = new VkDescriptorImageInfo
+            {
+                Sampler = _textureSampler,
+                ImageView = _textures[i].View.VkImageView,
+                ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+            };
+
         Span<VkWriteDescriptorSet> writes =
         [
             new()
@@ -361,8 +420,22 @@ public sealed class VulkanRenderer : IDisposable
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&imageInfo,
             },
+            default, // filled below, once the texture array is pinned
         ];
-        _device.UpdateDescriptorSets(writes, []);
+
+        fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
+        {
+            writes[2] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 2,
+                DescriptorCount = MaxTextures,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = textureInfoPtr,
+            };
+
+            _device.UpdateDescriptorSets(writes, []);
+        }
 
         // Shaders.
         using var compiler = ShaderC.CreateCompiler();
@@ -643,6 +716,8 @@ public sealed class VulkanRenderer : IDisposable
                 Emissive = sceneObject.Material.Emissive,
                 Metallic = sceneObject.Material.Metallic,
                 Roughness = sceneObject.Material.Roughness,
+                BaseColorTexture = sceneObject.Material.BaseColorTexture,
+                MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
             };
 
             _commandBuffer.PushConstants(
@@ -766,6 +841,8 @@ public sealed class VulkanRenderer : IDisposable
                 Emissive = sceneObject.Material.Emissive,
                 Metallic = sceneObject.Material.Metallic,
                 Roughness = sceneObject.Material.Roughness,
+                BaseColorTexture = sceneObject.Material.BaseColorTexture,
+                MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
             };
 
             _commandBuffer.PushConstants(
@@ -848,6 +925,156 @@ public sealed class VulkanRenderer : IDisposable
         return new GpuMesh(vertexBuffer, vertexAllocation, indexBuffer, indexAllocation, data.Indices.Length);
     }
 
+    private unsafe GpuTexture UploadTexture(string path, bool srgb = true)
+    {
+        using var image = Stb.Load(path, 4);
+        if (image.IsNull())
+            throw new InvalidOperationException($"Failed to load texture '{path}'");
+
+        var width = image.Width;
+        var height = image.Height;
+        return UploadPixels(
+            new ReadOnlySpan<byte>(image.Data, width * height * 4),
+            width,
+            height,
+            srgb ? VkFormat.R8G8B8A8SRGB : VkFormat.R8G8B8A8UNorm,
+            path
+        );
+    }
+
+    private GpuTexture CreateSolidTexture(byte[] rgba, bool srgb = true) =>
+        UploadPixels(rgba, 1, 1, srgb ? VkFormat.R8G8B8A8SRGB : VkFormat.R8G8B8A8UNorm, "solid");
+
+    /// <summary>Creates an image, uploads pixels through a staging buffer, and leaves it shader-readable.</summary>
+    private unsafe GpuTexture UploadPixels(
+        ReadOnlySpan<byte> pixels,
+        int width,
+        int height,
+        VkFormat format,
+        string name
+    )
+    {
+        var gpuImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = name,
+                ImageType = VkImageType._2D,
+                ImageFormat = format,
+                ImageExtent = new VkExtent3D(width, height, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.SampledBit | VkImageUsageFlags.TransferDstBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+
+        var byteSize = ByteSize.Of(pixels.Length);
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = byteSize, Usage = VkBufferUsageFlags.TransferSrcBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var stagingBuffer,
+            out var stagingAllocation,
+            out var stagingInfo
+        );
+
+        pixels.CopyTo(new Span<byte>((void*)stagingInfo.PMappedData, pixels.Length));
+        _allocator.FlushAllocation(stagingAllocation, ByteSize.Zero, byteSize);
+
+        var pool = _device.CreateCommandPool(
+            new VkCommandPoolCreateInfo { QueueFamilyIndex = _queueFamily, Flags = VkCommandPoolCreateFlags.TransientBit },
+            null
+        );
+        var commands = _device.AllocateCommandBuffer(
+            new VkCommandBufferAllocateInfo { CommandPool = pool, Level = VkCommandBufferLevel.Primary }
+        );
+
+        commands.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+        var range = gpuImage.GetFullRange(VkImageAspectFlags.ColorBit);
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TopOfPipeBit,
+            VkPipelineStageFlags.TransferBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.TransferWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.TransferDstOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = gpuImage.VkImage,
+                    SubresourceRange = range,
+                },
+            ]
+        );
+
+        commands.CopyBufferToImage(
+            stagingBuffer,
+            gpuImage.VkImage,
+            VkImageLayout.TransferDstOptimal,
+            [
+                new VkBufferImageCopy
+                {
+                    BufferOffset = new ByteSize64(0),
+                    BufferRowLength = 0,
+                    BufferImageHeight = 0,
+                    ImageSubresource = new VkImageSubresourceLayers
+                    {
+                        AspectMask = VkImageAspectFlags.ColorBit,
+                        MipLevel = 0,
+                        BaseArrayLayer = 0,
+                        LayerCount = 1,
+                    },
+                    ImageOffset = new VkOffset3D(0, 0, 0),
+                    ImageExtent = new VkExtent3D(width, height, 1),
+                },
+            ]
+        );
+
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TransferBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.TransferWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.TransferDstOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = gpuImage.VkImage,
+                    SubresourceRange = range,
+                },
+            ]
+        );
+
+        commands.End();
+
+        _queue.Submit([], [], [commands], [], VkFence.NullHandle);
+        _device.WaitIdle();
+
+        _device.DestroyCommandPool(pool, null);
+        _allocator.DestroyBuffer(stagingBuffer, stagingAllocation);
+
+        var view = gpuImage.CreateImageView(VkImageViewType._2D, range, null);
+        return new GpuTexture(gpuImage, view);
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -863,6 +1090,13 @@ public sealed class VulkanRenderer : IDisposable
         }
 
         _allocator.DestroyBuffer(_frameUniformBuffer, _frameUniformAllocation);
+        for (var i = 0; i < _textureCount; i++)
+        {
+            _textures[i].View.Dispose();
+            _textures[i].Image.Dispose();
+        }
+
+        _device.DestroySampler(_textureSampler, null);
         _device.DestroySampler(_shadowSampler, null);
         _shadowView.Dispose();
         _shadowImage.Dispose();
@@ -908,6 +1142,14 @@ public sealed class VulkanRenderer : IDisposable
         public float3 Emissive;
         public float Metallic;
         public float Roughness;
+        public int BaseColorTexture;
+        public int MetallicRoughnessTexture;
+    }
+
+    private readonly struct GpuTexture(ImageEx image, ImageViewEx view)
+    {
+        public readonly ImageEx Image = image;
+        public readonly ImageViewEx View = view;
     }
 
     private readonly struct GpuMesh(

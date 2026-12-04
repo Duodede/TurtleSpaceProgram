@@ -4,7 +4,7 @@
 
 ## 状态
 
-脚手架阶段：Vulkan 前向渲染器已出画面——程序化几何（立方体/球/平面）、金属度-粗糙度 PBR（Cook-Torrance）、定向光阴影（2048² 深度图 + 3×3 PCF）；固定步长模拟与相机相对坐标管线打通。尚无纹理、IBL、多光源、资产加载、玩法。
+脚手架阶段：Vulkan 前向渲染器已出画面——程序化几何（立方体/球/平面）、金属度-粗糙度 PBR（Cook-Torrance）、PNG 纹理（baseColor / metallicRoughness，16 槽描述符数组）、定向光阴影（2048² 深度图 + 3×3 PCF）；固定步长模拟与相机相对坐标管线打通。尚无 IBL、多光源、mipmap、glTF 导入、玩法。
 
 跑起来会打印实际创建的交换链：`vulkan: 1280x720, 2 swapchain images, B8G8R8A8UNorm, dynamic rendering`。
 

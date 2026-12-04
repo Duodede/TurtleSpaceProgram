@@ -14,7 +14,10 @@
 - `src/ProjectTurtle.Render` — `VulkanRenderer`（前向渲染：阴影 pass + PBR pass，动态渲染）、`Camera`、`MeshPrimitives`（立方体/球/平面）、`Material`（金属度-粗糙度）、`Scene`、`CameraRelative`、`ShaderSources`
 - `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`DemoScene`（临时演示内容，接入资产后删除）
 - `tests/ProjectTurtle.Smoke` — 8 项 headless 检查（模拟 + 几何 + 相机矩阵），退出码即结果
-- 已能出画面：地面 + 立方体 + 金属球 + 自发光，定向光阴影（2048² 深度图，3×3 PCF）；尚无纹理/PBR 贴图、IBL、多光源、资产加载、玩法、UI
+- 已能出画面：棋盘贴图地面 + 贴图/纯色立方体 + 金属球 + 自发光，定向光阴影（2048² 深度图，3×3 PCF）
+- 纹理管线：PNG → `Stb.Load` → VMA 暂存上传 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
+- 资源定位：`AssetPaths` 从可执行文件所在目录向上找 `assets/`，找不到就抛异常，不猜路径
+- 尚无 IBL、多光源、mipmap、glTF 导入、玩法、UI
 
 `Engine/BRUTAL/`（上游快照，已 gitignore）与 `_scratch/`（临时物、权限备份）不参与版本管理。发现约定与现实冲突时，先改约定再写代码，不要默默破例。
 

@@ -33,6 +33,8 @@ internal static class ShaderSources
             vec3 emissive;
             float metallic;
             float roughness;
+            int baseColorTexture;
+            int metallicRoughnessTexture;
         } pc;
         """;
 
@@ -72,6 +74,9 @@ internal static class ShaderSources
 
     private const string PbrFragmentBody = """
         layout(set = 0, binding = 1) uniform sampler2D shadowMap;
+
+        // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[16];
 
         layout(location = 0) out vec4 outColor;
 
@@ -148,8 +153,21 @@ internal static class ShaderSources
             vec3 h = normalize(v + l);
 
             vec3 baseColor = pc.baseColor.rgb;
-            float metallic = clamp(pc.metallic, 0.0, 1.0);
-            float roughness = clamp(pc.roughness, 0.045, 1.0);
+            if (pc.baseColorTexture >= 0)
+                baseColor *= texture(materialTextures[pc.baseColorTexture], vUv).rgb;
+
+            float metallic = pc.metallic;
+            float roughness = pc.roughness;
+            if (pc.metallicRoughnessTexture >= 0)
+            {
+                // glTF packs occlusion/roughness/metallic into one texture.
+                vec4 packed = texture(materialTextures[pc.metallicRoughnessTexture], vUv);
+                roughness *= packed.g;
+                metallic *= packed.b;
+            }
+
+            metallic = clamp(metallic, 0.0, 1.0);
+            roughness = clamp(roughness, 0.045, 1.0);
 
             float nDotL = max(dot(n, l), 0.0);
             float nDotV = max(dot(n, v), 0.0);

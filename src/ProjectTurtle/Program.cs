@@ -76,8 +76,9 @@ static void RunWindowed(LaunchOptions options)
             handle.ShouldClose = true;
     };
 
-    var scene = DemoScene.Create();
-    using var renderer = new VulkanRenderer(window, scene.Meshes);
+    var textures = new[] { AssetPaths.Resolve(Path.Combine("textures", "checker.png")) };
+    var scene = DemoScene.Create(textures);
+    using var renderer = new VulkanRenderer(window, scene.Meshes, textures);
     Console.WriteLine($"vulkan: {renderer.Summary}");
 
     var turtle = CreateWorld(out var world);

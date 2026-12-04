@@ -3,8 +3,8 @@ using Brutal.Numerics;
 namespace ProjectTurtle.Render;
 
 /// <summary>
-///     Metallic-roughness material, the glTF 2.0 parameterisation: base colour, metallic, roughness, emissive.
-///     No textures yet; the fields map one-to-one onto the push constants the PBR shader reads.
+///     Metallic-roughness material, the glTF 2.0 parameterisation: base colour, metallic, roughness, emissive,
+///     with optional texture indices into the renderer's texture table (-1 means "no map").
 /// </summary>
 public struct Material
 {
@@ -16,20 +16,30 @@ public struct Material
 
     public float Roughness;
 
-    public static Material Dielectric(float3 color, float roughness = 0.8f) => new()
+    /// <summary>Index into the renderer texture table, or -1. Multiplies <see cref="BaseColor" />.</summary>
+    public int BaseColorTexture;
+
+    /// <summary>Index into the renderer texture table, or -1. Green is roughness, blue is metallic.</summary>
+    public int MetallicRoughnessTexture;
+
+    public static Material Dielectric(float3 color, float roughness = 0.8f, int baseColorTexture = -1) => new()
     {
         BaseColor = new float4(color, 1),
         Emissive = default,
         Metallic = 0,
         Roughness = roughness,
+        BaseColorTexture = baseColorTexture,
+        MetallicRoughnessTexture = -1,
     };
 
-    public static Material Metal(float3 color, float roughness = 0.25f) => new()
+    public static Material Metal(float3 color, float roughness = 0.25f, int baseColorTexture = -1) => new()
     {
         BaseColor = new float4(color, 1),
         Emissive = default,
         Metallic = 1,
         Roughness = roughness,
+        BaseColorTexture = baseColorTexture,
+        MetallicRoughnessTexture = -1,
     };
 
     public static Material Glow(float3 color, float strength) => new()
@@ -38,5 +48,7 @@ public struct Material
         Emissive = color * strength,
         Metallic = 0,
         Roughness = 1,
+        BaseColorTexture = -1,
+        MetallicRoughnessTexture = -1,
     };
 }
