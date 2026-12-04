@@ -69,24 +69,24 @@ public class SoiTransitionTests
     [Fact]
     public void 切换参考系后世界坐标连续()
     {
-        StarSystem system = AsterSystem.Create();
-        CelestialBody chelonia = system.Require("chelonia");
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
 
-        // 构造一条相对 Chelonia、远点超出其 SOI 的轨道
+        // 构造一条相对 Tulth、远点超出其 SOI 的轨道
         var orbit = new Orbit(
             new OrbitalElements(2.0e8, 0.85, 0.3, 0.0, 0.0, 0.0),
-            chelonia.GravitationalParameter);
+            tulth.GravitationalParameter);
 
         const double switchTime = 100_000.0;
 
         OrbitState local = orbit.StateAt(switchTime);
-        Double3 worldBefore = chelonia.AbsolutePositionAt(switchTime) + local.Position;
-        Double3 velocityBefore = chelonia.AbsoluteVelocityAt(switchTime) + local.Velocity;
+        Double3 worldBefore = tulth.AbsolutePositionAt(switchTime) + local.Position;
+        Double3 velocityBefore = tulth.AbsoluteVelocityAt(switchTime) + local.Velocity;
 
-        Orbit inParentFrame = SoiTransition.ToParentFrame(orbit, chelonia, switchTime);
+        Orbit inParentFrame = SoiTransition.ToParentFrame(orbit, tulth, switchTime);
         OrbitState relativeToParent = inParentFrame.StateAt(switchTime);
-        Double3 worldAfter = chelonia.Parent!.AbsolutePositionAt(switchTime) + relativeToParent.Position;
-        Double3 velocityAfter = chelonia.Parent!.AbsoluteVelocityAt(switchTime) + relativeToParent.Velocity;
+        Double3 worldAfter = tulth.Parent!.AbsolutePositionAt(switchTime) + relativeToParent.Position;
+        Double3 velocityAfter = tulth.Parent!.AbsoluteVelocityAt(switchTime) + relativeToParent.Velocity;
 
         Assert.True(worldBefore.NearlyEquals(worldAfter, 1.0),
             $"位置不连续：{worldBefore} vs {worldAfter}");
@@ -97,20 +97,20 @@ public class SoiTransitionTests
     [Fact]
     public void 进出子天体参考系可往返()
     {
-        StarSystem system = AsterSystem.Create();
-        CelestialBody testudo = system.Require("testudo");
-        CelestialBody chelonia = testudo.Parent!;
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tunar = system.Require("tunar");
+        CelestialBody tulth = tunar.Parent!;
 
         const double switchTime = 50_000.0;
 
-        // 一条绕 Chelonia 的轨道。参数必须与 Testudo 自身轨道不同，
+        // 一条绕 Tulth 的轨道。参数必须与 Tunar 自身轨道不同，
         // 否则两者会重合，切换到子天体参考系时相对位置恰好为零。
         var aroundParent = new Orbit(
             new OrbitalElements(4.0e8, 0.06, 0.1, 0.3, 0.2, 1.0),
-            chelonia.GravitationalParameter);
+            tulth.GravitationalParameter);
 
-        Orbit aroundChild = SoiTransition.ToChildFrame(aroundParent, testudo, switchTime);
-        Orbit backToParent = SoiTransition.ToParentFrame(aroundChild, testudo, switchTime);
+        Orbit aroundChild = SoiTransition.ToChildFrame(aroundParent, tunar, switchTime);
+        Orbit backToParent = SoiTransition.ToParentFrame(aroundChild, tunar, switchTime);
 
         OrbitState before = aroundParent.StateAt(switchTime);
         OrbitState after = backToParent.StateAt(switchTime);
@@ -126,7 +126,7 @@ public class SoiTransitionTests
         Assert.Throws<ArgumentOutOfRangeException>(() => SoiTransition.IsContained(LowOrbit(), 0.0));
         Assert.Throws<ArgumentOutOfRangeException>(() => SoiTransition.TimeToExit(LowOrbit(), -1.0, 0.0));
 
-        StarSystem system = AsterSystem.Create();
+        StarSystem system = TolarSystem.Create();
         CelestialBody root = system.Root;
 
         Assert.Throws<ArgumentException>(() =>

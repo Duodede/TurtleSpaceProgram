@@ -26,14 +26,14 @@ public class WorldTests
     [Fact]
     public void 绝对位置等于父链累加()
     {
-        StarSystem system = AsterSystem.Create();
+        StarSystem system = TolarSystem.Create();
         const double t = 12_345.0;
 
-        CelestialBody chelonia = system.Require("chelonia");
-        CelestialBody testudo = system.Require("testudo");
+        CelestialBody tulth = system.Require("tulth");
+        CelestialBody tunar = system.Require("tunar");
 
-        Double3 expected = chelonia.RelativePositionAt(t) + testudo.RelativePositionAt(t);
-        Double3 actual = testudo.AbsolutePositionAt(t);
+        Double3 expected = tulth.RelativePositionAt(t) + tunar.RelativePositionAt(t);
+        Double3 actual = tunar.AbsolutePositionAt(t);
 
         Assert.True(expected.NearlyEquals(actual, 1e-6),
             $"期望 {expected}，实际 {actual}");
@@ -42,32 +42,32 @@ public class WorldTests
     [Fact]
     public void 卫星在母星影响球内时由母星主导()
     {
-        StarSystem system = AsterSystem.Create();
+        StarSystem system = TolarSystem.Create();
         const double t = 0.0;
-        CelestialBody chelonia = system.Require("chelonia");
+        CelestialBody tulth = system.Require("tulth");
 
         // 取母星表面上方 1000 km 的一点
-        Double3 point = chelonia.AbsolutePositionAt(t) + new Double3(chelonia.Radius + 1e6, 0, 0);
+        Double3 point = tulth.AbsolutePositionAt(t) + new Double3(tulth.Radius + 1e6, 0, 0);
 
-        Assert.Same(chelonia, system.DominantBodyAt(point, t));
+        Assert.Same(tulth, system.DominantBodyAt(point, t));
     }
 
     [Fact]
     public void 卫星附近由卫星主导()
     {
-        StarSystem system = AsterSystem.Create();
+        StarSystem system = TolarSystem.Create();
         const double t = 500_000.0;
-        CelestialBody testudo = system.Require("testudo");
+        CelestialBody tunar = system.Require("tunar");
 
-        Double3 point = testudo.AbsolutePositionAt(t) + new Double3(testudo.Radius * 2.0, 0, 0);
+        Double3 point = tunar.AbsolutePositionAt(t) + new Double3(tunar.Radius * 2.0, 0, 0);
 
-        Assert.Same(testudo, system.DominantBodyAt(point, t));
+        Assert.Same(tunar, system.DominantBodyAt(point, t));
     }
 
     [Fact]
     public void 远离所有天体时回到恒星()
     {
-        StarSystem system = AsterSystem.Create();
+        StarSystem system = TolarSystem.Create();
         const double t = 0.0;
 
         // 垂直于行星轨道面，跑到远处
@@ -79,20 +79,20 @@ public class WorldTests
     [Fact]
     public void 重复Id与缺失父天体被拒绝()
     {
-        StarSystem system = AsterSystem.Create();
-        CelestialBody chelonia = system.Require("chelonia");
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
 
         var duplicate = new CelestialBody(
-            "chelonia", "Duplicate", 1e6, 1e10, 1e8,
+            "tulth", "Duplicate", 1e6, 1e10, 1e8,
             parent: system.Root,
-            orbitAroundParent: new Orbit(new OrbitalElements(1e9, 0.0, 0.0, 0.0, 0.0, 0.0), AsterSystem.AsterMu));
+            orbitAroundParent: new Orbit(new OrbitalElements(1e9, 0.0, 0.0, 0.0, 0.0, 0.0), TolarSystem.TolarMu));
 
         Assert.Throws<ArgumentException>(() => system.Add(duplicate));
 
         var orphanParent = new CelestialBody(
             "ghost", "Ghost", 1e6, 1e10, 1e8,
             parent: system.Root,
-            orbitAroundParent: new Orbit(new OrbitalElements(1e9, 0.0, 0.0, 0.0, 0.0, 0.0), AsterSystem.AsterMu));
+            orbitAroundParent: new Orbit(new OrbitalElements(1e9, 0.0, 0.0, 0.0, 0.0, 0.0), TolarSystem.TolarMu));
 
         var orphan = new CelestialBody(
             "orphan", "Orphan", 1e6, 1e10, 1e8,
@@ -105,7 +105,7 @@ public class WorldTests
     [Fact]
     public void 根天体不能带轨道()
     {
-        var orbit = new Orbit(new OrbitalElements(1e11, 0.0, 0.0, 0.0, 0.0, 0.0), AsterSystem.AsterMu);
+        var orbit = new Orbit(new OrbitalElements(1e11, 0.0, 0.0, 0.0, 0.0, 0.0), TolarSystem.TolarMu);
         Assert.Throws<ArgumentException>(() =>
             new CelestialBody("x", "X", 1e6, 1e14, 1e8, parent: null, orbitAroundParent: orbit));
     }
@@ -121,10 +121,10 @@ public class WorldTests
     [Fact]
     public void 演示星系的层级结构正确()
     {
-        StarSystem system = AsterSystem.Create();
+        StarSystem system = TolarSystem.Create();
         Assert.Equal(3, system.All.Count);
         Assert.Null(system.Root.Parent);
-        Assert.Same(system.Root, system.Require("chelonia").Parent);
-        Assert.Same(system.Require("chelonia"), system.Require("testudo").Parent);
+        Assert.Same(system.Root, system.Require("tulth").Parent);
+        Assert.Same(system.Require("tulth"), system.Require("tunar").Parent);
     }
 }

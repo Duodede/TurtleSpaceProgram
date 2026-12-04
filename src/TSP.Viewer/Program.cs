@@ -24,7 +24,7 @@ using TSP.Core.World;
 //   ,  .     时间加速降档 / 升档
 //   /        暂停
 //   Tab      循环切换焦点天体
-//   1 2 3    直接选中 Aster / Chelonia / Testudo
+//   1 2 3    直接选中 Tolar / Tulth / Tunar
 //   左键拖动  旋转
 //   滚轮      缩放
 //   ESC       退出
@@ -64,14 +64,14 @@ static unsafe void Run()
     Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
 
     using var window = Glfw.CreateWindow(
-        new GlfwWindow.CreateInfo { Title = "TSP Viewer — Aster System", Size = new int2(1200, 760) }
+        new GlfwWindow.CreateInfo { Title = "TSP Viewer — Tolar System", Size = new int2(1200, 760) }
     );
 
     Glfw.PInvoke.FocusWindow(window);
 
     // ── 星系与视角状态 ────────────────────────────────────────
-    StarSystem system = AsterSystem.Create();
-    CelestialBody focus = system.Require("chelonia");
+    StarSystem system = TolarSystem.Create();
+    CelestialBody focus = system.Require("tulth");
 
     double yaw = 0.6;
     double pitch = 0.45;
@@ -139,11 +139,11 @@ static unsafe void Run()
                 break;
 
             case GlfwKey.Number2:
-                FocusOn(system.Require("chelonia"));
+                FocusOn(system.Require("tulth"));
                 break;
 
             case GlfwKey.Number3:
-                FocusOn(system.Require("testudo"));
+                FocusOn(system.Require("tunar"));
                 break;
         }
     };
@@ -175,12 +175,15 @@ static unsafe void Run()
     // ── 飞船（数据占位符）──────────────────────────────────
     // 200 km 圆轨道，干重 2 t、推进剂 1.5 t、60 kN 推力、ve = 3200 m/s。
     // Δv ≈ 1791 m/s，够从近地轨道爬到同步轨道再回来一次。
+    CelestialBody homeBody = system.Require("tulth");
+
     var vessel = new Vessel(
-        id: "turtle-1",
-        displayName: "Turtle-1",
+        id: "tulsat-1",
+        displayName: "Tulsat-1",
+        body: homeBody,
         orbit: new Orbit(
             new OrbitalElements(6_371_000.0 + 200_000.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-            AsterSystem.CheloniaMu),
+            homeBody.GravitationalParameter),
         dryMass: 2_000.0,
         propellantMass: 1_500.0,
         thrust: 60_000.0,
@@ -666,15 +669,18 @@ static unsafe void Run()
                 EmitSegment(offset + points[i], offset + points[i + 1], faded);
         }
 
-        // 飞船（数据占位符）：轨道每帧重算，因为玩家可能随时点按钮做机动
-        Double3 vesselParent = system.Require("chelonia").AbsolutePositionAt(simTime);
+        // 飞船（数据占位符）：轨道每帧重算，因为玩家可能随时点按钮做机动；
+        // 同时每帧检查一次 SOI —— 跨过边界时参考系会在同一时刻重算，位置不跳。
+        vessel.UpdateSoi(system, simTime);
+
+        Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
         var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 240);
         var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
 
         for (int i = 0; i < vesselLine.Points.Length - 1; i++)
             EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
 
-        Double3 vesselWorld = vesselParent + vessel.PositionAt(simTime);
+        Double3 vesselWorld = vessel.WorldPositionAt(simTime);
         if (Project(vesselWorld, camera, aspect, out var vesselNdc))
             EmitScreenMarker(vesselNdc, 6.0f, new float3(1.0f, 1.0f, 1.0f), withCross: true);
 
@@ -834,6 +840,7 @@ static void DrawPanel(
         ImGui.Separator();
         ImGui.Text("Vessel"u8);
         ImGui.Text($"  {vessel.DisplayName}");
+        ImGui.Text($"  SOI       {vessel.Body.DisplayName}");
         ImGui.Text($"  mass      {vessel.TotalMass,12:N0} kg");
         ImGui.Text($"  prop      {vessel.PropellantMass,12:N0} kg");
         ImGui.Text($"  dv        {vessel.DeltaVRemaining,12:N0} m/s");
