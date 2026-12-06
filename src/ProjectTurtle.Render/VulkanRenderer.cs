@@ -10,8 +10,8 @@ using Brutal.VulkanApi.Vma;
 namespace ProjectTurtle.Render;
 
 /// <summary>
-///     Forward renderer: a shadow pass into a depth map, then a metallic-roughness PBR pass with depth
-///     testing, both through dynamic rendering. Fixed-size window, one frame in flight, no swapchain rebuilds.
+///     Forward renderer: shadow passes into depth maps, a metallic-roughness PBR pass plus additive particles
+///     into a linear HDR target, and a tone mapping composite to the swapchain.
 ///     <para>
 ///         The Vulkan call order mirrors <c>Engine/BRUTAL/samples/Demo/DemoVulkan.cs</c>; that order is
 ///         load-bearing, so extend this file by copying its patterns rather than inventing new ones.
@@ -32,6 +32,15 @@ public sealed partial class VulkanRenderer : IDisposable
 
     /// <summary>Fixed size of the material texture descriptor array; -1 in a material means "no map".</summary>
     public const int MaxTextures = 16;
+
+    /// <summary>
+    ///     Fixed particle capacity of the per-frame storage buffer. Scenes with more live particles than this
+    ///     are truncated; the demo emitters stay far below it.
+    /// </summary>
+    public const int MaxParticles = 4096;
+
+    /// <summary>Bytes per <see cref="ParticleInstance" />: two vec4s, matching the shader's Particle block.</summary>
+    private const int ParticleStride = 32;
 
     private readonly VmaAllocator _allocator;
     private readonly CommandBuffer _commandBuffer;
@@ -77,14 +86,25 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly GpuTexture _skyMap;
     private readonly VkPipeline _pointShadowPipeline;
     private readonly VkPipeline _skyPipeline;
-    private ImageEx _msaaColorImage;
-    private ImageViewEx _msaaColorView;
+    private readonly VkPipeline _particlePipeline;
+    private readonly VkPipeline _compositePipeline;
     private readonly VkSampleCountFlags _sampleCount;
     private readonly ShaderStages _skyStages;
     private readonly ShaderStages _pbrStages;
     private readonly ShaderStages _shadowStages;
     private readonly ShaderStages _pointShadowStages;
+    private readonly ShaderStages _particleStages;
+    private readonly ShaderStages _compositeStages;
     private readonly VkSurfaceKHR _surface;
+    private readonly VkFormat _hdrFormat;
+    private readonly VkSampler _hdrSampler;
+    private readonly VmaAllocation _particleAllocation;
+    private readonly VkBuffer _particleBuffer;
+    private ImageEx _hdrColorImage;
+    private ImageViewEx _hdrColorView;
+    private ImageEx _hdrResolveImage;
+    private ImageViewEx _hdrResolveView;
+    private bool _descriptorsReady;
     private VkSwapchainKHR _swapchain;
     private bool _disposed;
 
@@ -170,8 +190,40 @@ public sealed partial class VulkanRenderer : IDisposable
             }
         );
 
+        // HDR target format. Both candidates are filtered linearly so the composite and the IBL maps behave
+        // like ordinary colour textures; without that the scene would have to fall back to 8 bits, which
+        // defeats the point of the pipeline.
+        ReadOnlySpan<VkFormat> hdrCandidates = [VkFormat.R16G16B16A16SFloat, VkFormat.R32G32B32A32SFloat];
+        _hdrFormat = physicalDevice.FindSupportedFormat(
+            hdrCandidates,
+            VkImageTiling.Optimal,
+            VkFormatFeatureFlags.ColorAttachmentBit
+            | VkFormatFeatureFlags.SampledImageBit
+            | VkFormatFeatureFlags.SampledImageFilterLinearBit
+        );
+
+        if (_hdrFormat == VkFormat.Undefined)
+            throw new InvalidOperationException(
+                "This device has no floating point colour format usable as a sampled, linearly filtered "
+                + "render target; the HDR pipeline needs one (R16G16B16A16_SFLOAT is the baseline)"
+            );
+
         var limits = physicalDevice.GetProperties().Limits;
         var supportedSamples = limits.FramebufferColorSampleCounts & limits.FramebufferDepthSampleCounts;
+
+        // MSAA has to be legal for the HDR format itself, not just for the device: ask for the sample counts
+        // the format accepts and intersect.
+        var hdrFormatInfo = new VkImageFormatProperties();
+        physicalDevice.GetImageFormatProperties(
+            _hdrFormat,
+            VkImageType._2D,
+            VkImageTiling.Optimal,
+            VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+            VkImageCreateFlags.None,
+            ref hdrFormatInfo
+        );
+        supportedSamples &= hdrFormatInfo.SampleCounts;
+
         _sampleCount = (supportedSamples & VkSampleCountFlags._4Bit) != 0
             ? VkSampleCountFlags._4Bit
             : VkSampleCountFlags._1Bit;
@@ -286,6 +338,22 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        // 1:1 tap from the composite pass, so linear or nearest are equivalent; linear avoids surprises when
+        // the render area and the swapchain extent disagree by a pixel during a resize.
+        _hdrSampler = _device.CreateSampler(
+            new VkSamplerCreateInfo
+            {
+                MagFilter = VkFilter.Linear,
+                MinFilter = VkFilter.Linear,
+                MipmapMode = VkSamplerMipmapMode.Nearest,
+                AddressModeU = VkSamplerAddressMode.ClampToEdge,
+                AddressModeV = VkSamplerAddressMode.ClampToEdge,
+                AddressModeW = VkSamplerAddressMode.ClampToEdge,
+                MaxLod = 1,
+            },
+            null
+        );
+
         _textures = new GpuTexture[MaxTextures];
         if (textures.Length == 0)
         {
@@ -295,17 +363,14 @@ public sealed partial class VulkanRenderer : IDisposable
         else
         {
             for (var i = 0; i < MaxTextures && i < textures.Length; i++)
-                _textures[i] = UploadPixels(
-                    textures[i],
-                    textures[i].Srgb ? VkFormat.R8G8B8A8SRGB : VkFormat.R8G8B8A8UNorm
-                );
+                _textures[i] = UploadPixels(textures[i]);
         }
 
         var ibl = IblMaps.Create(keyLightDirection);
-        _irradianceMap = UploadPixels(ibl.Irradiance, VkFormat.R8G8B8A8SRGB);
-        _prefilteredMap = UploadPixels(ibl.Prefiltered, VkFormat.R8G8B8A8SRGB);
-        _brdfLut = UploadPixels(ibl.BrdfLut, VkFormat.R8G8B8A8UNorm);
-        _skyMap = UploadPixels(ibl.Sky, VkFormat.R8G8B8A8SRGB);
+        _irradianceMap = UploadPixels(ibl.Irradiance);
+        _prefilteredMap = UploadPixels(ibl.Prefiltered);
+        _brdfLut = UploadPixels(ibl.BrdfLut);
+        _skyMap = UploadPixels(ibl.Sky);
 
         // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
         _textureCount = Math.Min(Math.Max(textures.Length, 1), MaxTextures);
@@ -330,13 +395,33 @@ public sealed partial class VulkanRenderer : IDisposable
         );
         _frameUniformMapped = frameAllocationInfo.PMappedData;
 
+        // Particle instances: a host-visible storage buffer rewritten every frame and read by the vertex
+        // shader, so no per-particle vertex data is uploaded.
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo
+            {
+                Size = ByteSize.Of(MaxParticles * ParticleStride),
+                Usage = VkBufferUsageFlags.StorageBufferBit,
+            },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out _particleBuffer,
+            out _particleAllocation,
+            out var particleAllocationInfo
+        );
+        _particleMapped = particleAllocationInfo.PMappedData;
+
         // Meshes.
         _meshes = new GpuMesh[meshes.Length];
         for (var i = 0; i < meshes.Length; i++)
             _meshes[i] = CreateMesh(meshes[i]);
 
-        // Descriptors: frame uniforms + shadow map.
-        var bindings = new VkDescriptorSetLayoutBinding[8];
+        // Descriptors: frame uniforms, shadows, material textures, IBL, the resolved HDR colour and the
+        // per-frame particle buffer.
+        var bindings = new VkDescriptorSetLayoutBinding[10];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -360,7 +445,7 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
-        for (var i = 3; i < 8; i++)
+        for (var i = 3; i < 9; i++)
         {
             bindings[i] = new VkDescriptorSetLayoutBinding
             {
@@ -371,6 +456,14 @@ public sealed partial class VulkanRenderer : IDisposable
             };
         }
 
+        bindings[9] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 9,
+            DescriptorType = VkDescriptorType.StorageBuffer,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.VertexBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -380,7 +473,8 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 1 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 6 + MaxTextures },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 7 + MaxTextures },
+            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 1 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
             new DescriptorPoolEx.CreateInfo { MaxSets = 1, PoolSizes = poolSizes },
@@ -443,6 +537,20 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var hdrSceneInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = _hdrResolveView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
+        var particleBufferInfo = new VkDescriptorBufferInfo
+        {
+            Buffer = _particleBuffer,
+            Offset = new ByteSize64(0),
+            Range = ByteSize.Of(MaxParticles * ParticleStride),
+        };
+
         Span<VkWriteDescriptorSet> writes =
         [
             new()
@@ -462,6 +570,8 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&imageInfo,
             },
             default, // filled below, once the texture array is pinned
+            default,
+            default,
             default,
             default,
             default,
@@ -507,15 +617,6 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&brdfInfo,
             };
 
-            writes[7] = new VkWriteDescriptorSet
-            {
-                DstSet = _descriptorSet,
-                DstBinding = 7,
-                DescriptorCount = 1,
-                DescriptorType = VkDescriptorType.CombinedImageSampler,
-                ImageInfo = (VkDescriptorImageInfo*)&pointShadowInfo,
-            };
-
             writes[6] = new VkWriteDescriptorSet
             {
                 DstSet = _descriptorSet,
@@ -525,8 +626,37 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&skyInfo,
             };
 
+            writes[7] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 7,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&pointShadowInfo,
+            };
+
+            writes[8] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 8,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&hdrSceneInfo,
+            };
+
+            writes[9] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 9,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.StorageBuffer,
+                BufferInfo = (VkDescriptorBufferInfo*)&particleBufferInfo,
+            };
+
             _device.UpdateDescriptorSets(writes, []);
         }
+
+        _descriptorsReady = true;
 
         // Shaders.
         using var compiler = ShaderC.CreateCompiler();
@@ -570,7 +700,7 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
-        // One pipeline layout for both passes: same descriptors, same push constants.
+        // One pipeline layout for every pass: same descriptors, same push constants.
         var pushRange = new VkPushConstantRange
         {
             StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
@@ -592,7 +722,8 @@ public sealed partial class VulkanRenderer : IDisposable
             Scissors = &scissor,
         };
 
-        var colorFormat = _format;
+        // The scene pass targets the HDR image, not the swapchain: the composite pass does the conversion.
+        var colorFormat = _hdrFormat;
         var pbrRendering = new VkPipelineRenderingCreateInfo
         {
             ColorAttachmentCount = 1,
@@ -670,6 +801,8 @@ public sealed partial class VulkanRenderer : IDisposable
         var shadowPipeline = VkPipeline.NullHandle;
         var pointShadowPipeline = VkPipeline.NullHandle;
         var skyPipeline = VkPipeline.NullHandle;
+        var particlePipeline = VkPipeline.NullHandle;
+        var compositePipeline = VkPipeline.NullHandle;
 
         fixed (VkDynamicState* dynamicStatesPtr = dynamicStateArray)
         {
@@ -730,6 +863,24 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        _particleStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.ParticleVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.ParticleFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
+        _compositeStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.CompositeFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
         var skyDepthState = new VkPipelineDepthStencilStateCreateInfo
         {
             DepthTestEnable = false,
@@ -772,12 +923,105 @@ public sealed partial class VulkanRenderer : IDisposable
             Layout = _pipelineLayout,
         };
         skyPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, skyPipelineInfo, null);
+
+        // Particles: additive, depth tested but not written, so embers are occluded by geometry without
+        // carving holes into the depth buffer. Additive blending needs no sorting.
+        var particleDepthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = true,
+            DepthWriteEnable = false,
+            DepthCompareOp = VkCompareOp.LessOrEqual,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+
+        var particleBlendAttachment = new VkPipelineColorBlendAttachmentState
+        {
+            BlendEnable = true,
+            SrcColorBlendFactor = VkBlendFactor.One,
+            DstColorBlendFactor = VkBlendFactor.One,
+            ColorBlendOp = VkBlendOp.Add,
+            SrcAlphaBlendFactor = VkBlendFactor.One,
+            DstAlphaBlendFactor = VkBlendFactor.Zero,
+            AlphaBlendOp = VkBlendOp.Add,
+            ColorWriteMask =
+                VkColorComponentFlags.RBit | VkColorComponentFlags.GBit | VkColorComponentFlags.BBit,
+        };
+        var particleBlend = new VkPipelineColorBlendStateCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &particleBlendAttachment,
+        };
+
+        var particleRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &colorFormat,
+            DepthAttachmentFormat = VkFormat.D32SFloat,
+        };
+
+        var particlePipelineInfo = new VkGraphicsPipelineCreateInfo
+        {
+            DynamicState = &dynamicState,
+            Next = &particleRendering,
+            StageCount = _particleStages.Count,
+            Stages = _particleStages,
+            VertexInputState = default,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &viewportState,
+            RasterizationState = &skyRaster,
+            MultisampleState = &multisampleState,
+            DepthStencilState = &particleDepthState,
+            ColorBlendState = &particleBlend,
+            Layout = _pipelineLayout,
+        };
+        particlePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, particlePipelineInfo, null);
+
+        // Composite: samples the resolved HDR image, applies exposure, ACES and the sRGB transfer, and writes
+        // the swapchain image. Single sample, no depth attachment.
+        var compositeFormat = _format;
+        var compositeRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &compositeFormat,
+            DepthAttachmentFormat = VkFormat.Undefined,
+        };
+
+        var compositeDepthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = false,
+            DepthWriteEnable = false,
+            DepthCompareOp = VkCompareOp.Always,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+
+        var compositePipelineInfo = new VkGraphicsPipelineCreateInfo
+        {
+            DynamicState = &dynamicState,
+            Next = &compositeRendering,
+            StageCount = _compositeStages.Count,
+            Stages = _compositeStages,
+            VertexInputState = default,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &viewportState,
+            RasterizationState = &skyRaster,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &compositeDepthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = _pipelineLayout,
+        };
+        compositePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, compositePipelineInfo, null);
         }
 
         _pbrPipeline = pbrPipeline;
         _shadowPipeline = shadowPipeline;
         _pointShadowPipeline = pointShadowPipeline;
         _skyPipeline = skyPipeline;
+        _particlePipeline = particlePipeline;
+        _compositePipeline = compositePipeline;
 
         // Commands and synchronisation.
         _commandPool = _device.CreateCommandPool(
@@ -800,148 +1044,21 @@ public sealed partial class VulkanRenderer : IDisposable
 
         Summary =
             $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
-            + $"PBR + {ShadowMapSize}px shadow map + 6x{PointShadowSize}px point shadow, "
+            + $"HDR {FormatName(_hdrFormat)} scene target + ACES tonemap, "
+            + $"PBR + {ShadowMapSize}px shadow map + 6x{PointShadowSize}px point shadow + particles, "
             + (_supportsAnisotropy ? "8x anisotropic sampling" : "no anisotropic sampling")
             + ", "
             + sampleText
             + ", dynamic rendering";
     }
 
-    /// <summary>
-    ///     Creates everything sized to the swapchain: the swapchain itself, per-image views, the depth and MSAA
-    ///     targets, and the per-image render-finished semaphores. Called once by the constructor and again on
-    ///     every resize, which is why these fields are not readonly.
-    /// </summary>
-    private void CreateSwapchainResources(int requestedWidth, int requestedHeight)
+    /// <summary>Short label for the HDR target format, so the startup line says which one was picked.</summary>
+    private static string FormatName(VkFormat format) => format switch
     {
-        var capabilities = _physicalDevice.GetSurfaceCapabilitiesKHR(_surface);
-        var extent = capabilities.CurrentExtent;
-
-        if (extent.Width == -1 && extent.Height == -1)
-        {
-            extent = new VkExtent2D(
-                Math.Clamp(requestedWidth, capabilities.MinImageExtent.Width, capabilities.MaxImageExtent.Width),
-                Math.Clamp(requestedHeight, capabilities.MinImageExtent.Height, capabilities.MaxImageExtent.Height)
-            );
-        }
-
-        _extent = extent;
-
-        var imageCount = Math.Max(capabilities.MinImageCount, 2);
-        if (capabilities.MaxImageCount > 0)
-            imageCount = Math.Min(imageCount, capabilities.MaxImageCount);
-
-        VkCompositeAlphaFlagsKHR[] alphaModes =
-        [
-            VkCompositeAlphaFlagsKHR.OpaqueBitKHR,
-            VkCompositeAlphaFlagsKHR.PreMultipliedBitKHR,
-            VkCompositeAlphaFlagsKHR.PostMultipliedBitKHR,
-            VkCompositeAlphaFlagsKHR.InheritBitKHR,
-        ];
-        var compositeAlpha = alphaModes.First(mode => (capabilities.SupportedCompositeAlpha & mode) != 0);
-
-        Span<VkSurfaceFormatKHR> surfaceFormats =
-            stackalloc VkSurfaceFormatKHR[_physicalDevice.GetSurfaceFormatsKHR_Count(_surface)];
-        _physicalDevice.GetSurfaceFormatsKHR_Write(_surface, surfaceFormats);
-
-        _format = surfaceFormats[0].Format;
-
-        _swapchain = _device.CreateSwapchainKHR(
-            new VkSwapchainCreateInfoKHR
-            {
-                Surface = _surface,
-                MinImageCount = imageCount,
-                ImageFormat = _format,
-                ImageColorSpace = surfaceFormats[0].ColorSpace,
-                ImageExtent = _extent,
-                ImageArrayLayers = 1,
-                ImageUsage = VkImageUsageFlags.ColorAttachmentBit,
-                ImageSharingMode = VkSharingMode.Exclusive,
-                PreTransform = capabilities.CurrentTransform,
-                CompositeAlpha = compositeAlpha,
-                PresentMode = VkPresentModeKHR.FifoKHR,
-                Clipped = true,
-            },
-            null
-        );
-
-        _images = new VkImage[_device.GetSwapchainImagesKHR_Count(_swapchain)];
-        _device.GetSwapchainImagesKHR_Write(_swapchain, _images);
-
-        _colorRange = new VkImageSubresourceRange
-        {
-            AspectMask = VkImageAspectFlags.ColorBit,
-            LevelCount = 1,
-            LayerCount = 1,
-        };
-
-        _imageViews = new VkImageView[_images.Length];
-        for (var i = 0; i < _images.Length; i++)
-            _imageViews[i] = _device.CreateImageView(
-                new VkImageViewCreateInfo
-                {
-                    Image = _images[i],
-                    ViewType = VkImageViewType._2D,
-                    Format = _format,
-                    SubresourceRange = _colorRange,
-                },
-                null
-            );
-
-        _depthImage = _device.CreateImage(
-            new ImageEx.CreateInfo
-            {
-                Name = "main-depth",
-                ImageType = VkImageType._2D,
-                ImageFormat = VkFormat.D32SFloat,
-                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
-                ImageMipLevels = 1,
-                ImageArrayLayers = 1,
-                ImageSamples = _sampleCount,
-                ImageTiling = VkImageTiling.Optimal,
-                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
-                ImageSharingMode = VkSharingMode.Exclusive,
-                ImageInitialLayout = VkImageLayout.Undefined,
-            }
-        );
-        _depthView = _depthImage.CreateImageView(
-            VkImageViewType._2D,
-            _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
-            null
-        );
-
-        if (_sampleCount != VkSampleCountFlags._1Bit)
-        {
-            _msaaColorImage = _device.CreateImage(
-                new ImageEx.CreateInfo
-                {
-                    Name = "msaa-colour",
-                    ImageType = VkImageType._2D,
-                    ImageFormat = _format,
-                    ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
-                    ImageMipLevels = 1,
-                    ImageArrayLayers = 1,
-                    ImageSamples = _sampleCount,
-                    ImageTiling = VkImageTiling.Optimal,
-                    ImageUsage = VkImageUsageFlags.ColorAttachmentBit,
-                    ImageSharingMode = VkSharingMode.Exclusive,
-                    ImageInitialLayout = VkImageLayout.Undefined,
-                }
-            );
-            _msaaColorView = _msaaColorImage.CreateImageView(
-                VkImageViewType._2D,
-                _msaaColorImage.GetFullRange(VkImageAspectFlags.ColorBit),
-                null
-            );
-        }
-
-        // One semaphore per swapchain image, so presenting image N never waits on image N-1.
-        _renderFinished = new VkSemaphore[_images.Length];
-        for (var i = 0; i < _renderFinished.Length; i++)
-        {
-            _renderFinished[i] = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
-        }
-    }
+        VkFormat.R16G16B16A16SFloat => "RGBA16F",
+        VkFormat.R32G32B32A32SFloat => "RGBA32F",
+        _ => format.ToString(),
+    };
 
     /// <summary>Rebuilds the swapchain and everything sized to it. No-op when the size did not change.</summary>
     public void Resize(int width, int height)
@@ -959,9 +1076,12 @@ public sealed partial class VulkanRenderer : IDisposable
 
         if (_sampleCount != VkSampleCountFlags._1Bit)
         {
-            _msaaColorView.Dispose();
-            _msaaColorImage.Dispose();
+            _hdrColorView.Dispose();
+            _hdrColorImage.Dispose();
         }
+
+        _hdrResolveView.Dispose();
+        _hdrResolveImage.Dispose();
 
         _depthView.Dispose();
         _depthImage.Dispose();
@@ -972,6 +1092,35 @@ public sealed partial class VulkanRenderer : IDisposable
         _device.DestroySwapchainKHR(_swapchain, null);
 
         CreateSwapchainResources(width, height);
+        UpdateHdrSceneDescriptor();
+    }
+
+    /// <summary>Points the composite pass at the new resolve image. Called after every swapchain rebuild.</summary>
+    private unsafe void UpdateHdrSceneDescriptor()
+    {
+        if (!_descriptorsReady)
+            return;
+
+        var hdrSceneInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = _hdrResolveView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
+        Span<VkWriteDescriptorSet> writes =
+        [
+            new()
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 8,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&hdrSceneInfo,
+            },
+        ];
+
+        _device.UpdateDescriptorSets(writes, []);
     }
 
     /// <summary>Current swapchain width in pixels, so the app can decide when to resize.</summary>
@@ -984,6 +1133,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly float4x4[] _pointShadowMatrices = new float4x4[PointShadow.FaceCount];
 
     private unsafe void* _frameUniformMapped;
+    private unsafe void* _particleMapped;
 
     /// <summary>Set when the surface rejected a frame because the window changed; the app rebuilds on the next tick.</summary>
     public bool SwapchainOutOfDate { get; private set; }
@@ -1032,12 +1182,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ViewProjection = camera.ViewProjection(aspect),
             LightViewProjection = lightViewProjection,
             CameraPosition = new float4(scene.Camera.Position, 1),
-            ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, 0.0008f, scene.Exposure),
+            ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, 0.0008f, 0),
             Ambient = new float4(scene.Ambient, 0),
             LightCount = new float4(Math.Min(scene.Lights.Length, Scene.MaxLights), 0, 0, 0),
             CameraForward = new float4(forward, MathF.Tan(camera.FieldOfView * 0.5f)),
             CameraRight = new float4(right, aspect),
             CameraUp = new float4(up, 0),
+            PostParams = new float4(scene.Exposure, 1.0f / _extent.Width, 1.0f / _extent.Height, 0),
         };
 
         // First point light owns the cube shadow map; the pass below renders it before the main pass.
@@ -1094,11 +1245,28 @@ public sealed partial class VulkanRenderer : IDisposable
             uniforms.Lights[(i * 12) + 10] = light.Color.Z;
             uniforms.Lights[(i * 12) + 11] = light.Intensity;
         }
-        *((FrameUniforms*)_frameUniformMapped) = uniforms;
-        _allocator.FlushAllocation(_frameUniformAllocation, ByteSize.Zero, ByteSize.Of<FrameUniforms>());
+
+        var particleCount = Math.Min(scene.ParticleCount, Math.Min(scene.Particles.Length, MaxParticles));
 
         _device.WaitForFence(_frameFence, -1);
         _device.ResetFences([_frameFence]);
+
+        // Upload only after the previous frame's fence has been waited on: the buffers are still in use before
+        // that point, and both are persistently mapped host-visible memory.
+        *((FrameUniforms*)_frameUniformMapped) = uniforms;
+        _allocator.FlushAllocation(_frameUniformAllocation, ByteSize.Zero, ByteSize.Of<FrameUniforms>());
+
+        if (particleCount > 0)
+        {
+            scene.Particles.AsSpan(0, particleCount)
+                .CopyTo(new Span<ParticleInstance>((void*)_particleMapped, MaxParticles));
+            _allocator.FlushAllocation(
+                _particleAllocation,
+                ByteSize.Zero,
+                ByteSize.Of(particleCount * ParticleStride)
+            );
+        }
+
         _device.AcquireNextImageKHR(_swapchain, -1, _imageAvailable, VkFence.NullHandle, out var imageIndex);
 
         var swapchainImage = _images[imageIndex];
@@ -1107,7 +1275,8 @@ public sealed partial class VulkanRenderer : IDisposable
 
         RecordShadowPass(scene);
         RecordPointShadowPass(scene, pointLightIndex);
-        RecordPbrPass(scene, swapchainImage, imageIndex);
+        RecordScenePass(scene, imageIndex, particleCount);
+        RecordCompositePass(swapchainImage, imageIndex);
 
         _commandBuffer.End();
 

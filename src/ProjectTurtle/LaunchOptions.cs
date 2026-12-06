@@ -18,6 +18,9 @@ internal sealed class LaunchOptions
     /// <summary>Paint the point light's shadow term instead of the shaded image; implies --point-shadow.</summary>
     public bool PointShadowDebug { get; private init; }
 
+    /// <summary>Skip the demo's ember particles, for an A/B of what the particle pass costs.</summary>
+    public bool NoParticles { get; private init; }
+
     /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
     public int? MaxFrames { get; private init; }
 
@@ -31,6 +34,7 @@ internal sealed class LaunchOptions
         var staticCamera = false;
         var pointShadow = false;
         var pointShadowDebug = false;
+        var noParticles = false;
         int? maxFrames = null;
         var fixedStep = 1.0 / 120.0;
 
@@ -59,6 +63,10 @@ internal sealed class LaunchOptions
                     pointShadowDebug = true;
                     break;
 
+                case "--no-particles":
+                    noParticles = true;
+                    break;
+
                 case "--frames":
                     if (i + 1 >= args.Length || !int.TryParse(args[++i], out var frames) || frames <= 0)
                         throw new ArgumentException("--frames expects a positive integer", nameof(args));
@@ -85,6 +93,7 @@ internal sealed class LaunchOptions
             StaticCamera = staticCamera,
             PointShadow = pointShadow,
             PointShadowDebug = pointShadowDebug,
+            NoParticles = noParticles,
             MaxFrames = maxFrames,
             FixedStepSeconds = fixedStep,
         };

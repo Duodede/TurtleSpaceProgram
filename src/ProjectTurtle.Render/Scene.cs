@@ -23,6 +23,23 @@ public enum LightType
     Point = 1,
 }
 
+/// <summary>
+///     One additive billboard particle, already in camera-relative render space. The field layout matches the
+///     <c>Particle</c> block in the particle shader byte for byte (two vec4s, 32 bytes).
+/// </summary>
+public struct ParticleInstance
+{
+    public float3 Position;
+
+    /// <summary>Diameter in metres.</summary>
+    public float Size;
+
+    /// <summary>Linear colour; values above 1 are what makes embers glow once tone mapped.</summary>
+    public float3 Color;
+
+    public float Alpha;
+}
+
 /// <summary>A single light. Field packing matches the shader's <c>LightData</c> block.</summary>
 public struct Light
 {
@@ -94,6 +111,15 @@ public sealed class Scene
 
     /// <summary>Half-extent of the orthographic shadow frustum, in metres.</summary>
     public float ShadowRadius { get; set; } = 12.0f;
+
+    /// <summary>
+    ///     Additive billboard particles for this frame. <see cref="ParticleCount" /> says how many of the array
+    ///     entries are live, so the app can reuse one preallocated array instead of rebuilding it every frame.
+    /// </summary>
+    public ParticleInstance[] Particles { get; set; } = [];
+
+    /// <summary>Number of valid entries in <see cref="Particles" />; the renderer clamps it to its own capacity.</summary>
+    public int ParticleCount { get; set; }
 
     /// <summary>How much of the shadow term to apply; 0 disables occlusion visually.</summary>
     public float ShadowStrength { get; set; } = 1.0f;

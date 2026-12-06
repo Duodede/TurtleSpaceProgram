@@ -1,0 +1,711 @@
+using Brutal;
+using Brutal.Numerics;
+using Brutal.VulkanApi;
+using Brutal.VulkanApi.Abstractions;
+using Brutal.VulkanApi.Vma;
+
+namespace ProjectTurtle.Render;
+
+/// <summary>
+///     Everything that owns GPU memory or is sized to the swapchain: swapchain images and their views, the
+///     depth/MSAA/HDR targets, mesh and texture uploads, teardown, and the structs shared with the shaders.
+///     Split from the frame code and the pass recording so each file stays small enough to edit reliably.
+/// </summary>
+public sealed partial class VulkanRenderer
+{
+    /// <summary>
+    ///     Creates everything sized to the swapchain: the swapchain itself, per-image views, the depth, MSAA and
+    ///     HDR targets, the composite source image, and the per-image render-finished semaphores. Called once by
+    ///     the constructor and again on every resize, which is why these fields are not readonly.
+    /// </summary>
+    private void CreateSwapchainResources(int requestedWidth, int requestedHeight)
+    {
+        var capabilities = _physicalDevice.GetSurfaceCapabilitiesKHR(_surface);
+        var extent = capabilities.CurrentExtent;
+
+        if (extent.Width == -1 && extent.Height == -1)
+        {
+            extent = new VkExtent2D(
+                Math.Clamp(requestedWidth, capabilities.MinImageExtent.Width, capabilities.MaxImageExtent.Width),
+                Math.Clamp(requestedHeight, capabilities.MinImageExtent.Height, capabilities.MaxImageExtent.Height)
+            );
+        }
+
+        _extent = extent;
+
+        var imageCount = Math.Max(capabilities.MinImageCount, 2);
+        if (capabilities.MaxImageCount > 0)
+            imageCount = Math.Min(imageCount, capabilities.MaxImageCount);
+
+        VkCompositeAlphaFlagsKHR[] alphaModes =
+        [
+            VkCompositeAlphaFlagsKHR.OpaqueBitKHR,
+            VkCompositeAlphaFlagsKHR.PreMultipliedBitKHR,
+            VkCompositeAlphaFlagsKHR.PostMultipliedBitKHR,
+            VkCompositeAlphaFlagsKHR.InheritBitKHR,
+        ];
+        var compositeAlpha = alphaModes.First(mode => (capabilities.SupportedCompositeAlpha & mode) != 0);
+
+        Span<VkSurfaceFormatKHR> surfaceFormats =
+            stackalloc VkSurfaceFormatKHR[_physicalDevice.GetSurfaceFormatsKHR_Count(_surface)];
+        _physicalDevice.GetSurfaceFormatsKHR_Write(_surface, surfaceFormats);
+
+        _format = surfaceFormats[0].Format;
+
+        _swapchain = _device.CreateSwapchainKHR(
+            new VkSwapchainCreateInfoKHR
+            {
+                Surface = _surface,
+                MinImageCount = imageCount,
+                ImageFormat = _format,
+                ImageColorSpace = surfaceFormats[0].ColorSpace,
+                ImageExtent = _extent,
+                ImageArrayLayers = 1,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                PreTransform = capabilities.CurrentTransform,
+                CompositeAlpha = compositeAlpha,
+                PresentMode = VkPresentModeKHR.FifoKHR,
+                Clipped = true,
+            },
+            null
+        );
+
+        _images = new VkImage[_device.GetSwapchainImagesKHR_Count(_swapchain)];
+        _device.GetSwapchainImagesKHR_Write(_swapchain, _images);
+
+        _colorRange = new VkImageSubresourceRange
+        {
+            AspectMask = VkImageAspectFlags.ColorBit,
+            LevelCount = 1,
+            LayerCount = 1,
+        };
+
+        _imageViews = new VkImageView[_images.Length];
+        for (var i = 0; i < _images.Length; i++)
+            _imageViews[i] = _device.CreateImageView(
+                new VkImageViewCreateInfo
+                {
+                    Image = _images[i],
+                    ViewType = VkImageViewType._2D,
+                    Format = _format,
+                    SubresourceRange = _colorRange,
+                },
+                null
+            );
+
+        _depthImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "main-depth",
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.D32SFloat,
+                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = _sampleCount,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _depthView = _depthImage.CreateImageView(
+            VkImageViewType._2D,
+            _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+
+        // The scene is drawn into a floating point target so values above 1 survive to the tone mapper:
+        // direct sun highlights, emissive material and additive particles all rely on it.
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            _hdrColorImage = CreateHdrImage("hdr-msaa", _sampleCount);
+            _hdrColorView = _hdrColorImage.CreateImageView(
+                VkImageViewType._2D,
+                _hdrColorImage.GetFullRange(VkImageAspectFlags.ColorBit),
+                null
+            );
+        }
+
+        // One sample, and always present: with MSAA it is the resolve destination, without MSAA it is the
+        // render target itself. The composite pass samples this.
+        _hdrResolveImage = CreateHdrImage("hdr-resolve", VkSampleCountFlags._1Bit);
+        _hdrResolveView = _hdrResolveImage.CreateImageView(
+            VkImageViewType._2D,
+            _hdrResolveImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
+        // One semaphore per swapchain image, so presenting image N never waits on image N-1.
+        _renderFinished = new VkSemaphore[_images.Length];
+        for (var i = 0; i < _renderFinished.Length; i++)
+        {
+            _renderFinished[i] = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
+        }
+    }
+
+    private ImageEx CreateHdrImage(string name, VkSampleCountFlags samples) =>
+        _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = name,
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = samples,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+
+    private void BindMesh(int meshIndex)
+    {
+        var mesh = _meshes[meshIndex];
+        _commandBuffer.BindVertexBuffers(0, [mesh.VertexBuffer], [new ByteSize64(0)]);
+        _commandBuffer.BindIndexBuffer(mesh.IndexBuffer, new ByteSize64(0), VkIndexType.UInt32);
+    }
+
+    private unsafe GpuMesh CreateMesh(MeshData data)
+    {
+        var vertexBytes = ByteSize.Of(data.Vertices);
+        var indexBytes = ByteSize.Of(data.Indices);
+
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = vertexBytes, Usage = VkBufferUsageFlags.VertexBufferBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var vertexBuffer,
+            out var vertexAllocation,
+            out var vertexInfo
+        );
+
+        data.Vertices.AsSpan().CopyTo(new Span<MeshVertex>((void*)vertexInfo.PMappedData, data.Vertices.Length));
+        _allocator.FlushAllocation(vertexAllocation, ByteSize.Zero, vertexBytes);
+
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = indexBytes, Usage = VkBufferUsageFlags.IndexBufferBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var indexBuffer,
+            out var indexAllocation,
+            out var indexInfo
+        );
+
+        data.Indices.AsSpan().CopyTo(new Span<uint>((void*)indexInfo.PMappedData, data.Indices.Length));
+        _allocator.FlushAllocation(indexAllocation, ByteSize.Zero, indexBytes);
+
+        return new GpuMesh(vertexBuffer, vertexAllocation, indexBuffer, indexAllocation, data.Indices.Length);
+    }
+
+    private GpuTexture CreateSolidTexture(byte[] rgba, bool srgb = true) =>
+        UploadPixels(
+            rgba,
+            1,
+            1,
+            srgb ? VkFormat.R8G8B8A8SRGB : VkFormat.R8G8B8A8UNorm,
+            "solid",
+            TextureSampler.Default
+        );
+
+    /// <summary>
+    ///     Creates a mipmapped image, uploads every level through one staging buffer, and leaves it
+    ///     shader-readable. Mips are box-filtered on the CPU: simple, deterministic, and good enough until
+    ///     textures get large enough that the load cost matters.
+    /// </summary>
+    private unsafe GpuTexture UploadPixels(TextureSource source) =>
+        UploadLevels(
+            BuildLevels(source),
+            source.IsFloat
+                ? VkFormat.R16G16B16A16SFloat
+                : source.Srgb
+                    ? VkFormat.R8G8B8A8SRGB
+                    : VkFormat.R8G8B8A8UNorm,
+            source.Name,
+            source.Sampler
+        );
+
+    private static MipLevel[] BuildLevels(TextureSource source)
+    {
+        if (source.IsFloat)
+        {
+            var pixels = source.RgbaFloat!;
+            if (source.MipsFloat is not { Length: > 0 } floatMips)
+                return BuildMipChain(pixels, source.Width, source.Height);
+
+            var floatLevels = new MipLevel[floatMips.Length + 1];
+            floatLevels[0] = new MipLevel(pixels, source.Width, source.Height);
+            for (var i = 0; i < floatMips.Length; i++)
+                floatLevels[i + 1] = new MipLevel(floatMips[i].Rgba, floatMips[i].Width, floatMips[i].Height);
+
+            return floatLevels;
+        }
+
+        var bytes = source.Rgba!;
+        if (source.Mips is not { Length: > 0 } mips)
+            return BuildMipChain(bytes, source.Width, source.Height);
+
+        var levels = new MipLevel[mips.Length + 1];
+        levels[0] = new MipLevel(bytes, source.Width, source.Height);
+        for (var i = 0; i < mips.Length; i++)
+            levels[i + 1] = new MipLevel(mips[i].Rgba, mips[i].Width, mips[i].Height);
+
+        return levels;
+    }
+
+    private unsafe GpuTexture UploadPixels(
+        ReadOnlySpan<byte> pixels,
+        int width,
+        int height,
+        VkFormat format,
+        string name,
+        in TextureSampler sampler
+    ) => UploadLevels(BuildMipChain(pixels, width, height), format, name, sampler);
+
+    private unsafe GpuTexture UploadLevels(MipLevel[] levels, VkFormat format, string name, in TextureSampler sampler)
+    {
+        var gpuImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = name,
+                ImageType = VkImageType._2D,
+                ImageFormat = format,
+                ImageExtent = new VkExtent3D(levels[0].Width, levels[0].Height, 1),
+                ImageMipLevels = levels.Length,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.SampledBit | VkImageUsageFlags.TransferDstBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+
+        var totalBytes = 0;
+        foreach (var level in levels)
+            totalBytes += level.ByteLength;
+
+        var byteSize = ByteSize.Of(totalBytes);
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = byteSize, Usage = VkBufferUsageFlags.TransferSrcBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var stagingBuffer,
+            out var stagingAllocation,
+            out var stagingInfo
+        );
+
+        var staging = new Span<byte>((void*)stagingInfo.PMappedData, totalBytes);
+        var regions = new VkBufferImageCopy[levels.Length];
+        var offset = 0;
+        for (var i = 0; i < levels.Length; i++)
+        {
+            levels[i].CopyTo(staging[offset..]);
+            regions[i] = new VkBufferImageCopy
+            {
+                BufferOffset = new ByteSize64((ulong)offset),
+                ImageSubresource = new VkImageSubresourceLayers
+                {
+                    AspectMask = VkImageAspectFlags.ColorBit,
+                    MipLevel = i,
+                    BaseArrayLayer = 0,
+                    LayerCount = 1,
+                },
+                ImageOffset = new VkOffset3D(0, 0, 0),
+                ImageExtent = new VkExtent3D(levels[i].Width, levels[i].Height, 1),
+            };
+
+            offset += levels[i].ByteLength;
+        }
+
+        _allocator.FlushAllocation(stagingAllocation, ByteSize.Zero, byteSize);
+
+        var pool = _device.CreateCommandPool(
+            new VkCommandPoolCreateInfo { QueueFamilyIndex = _queueFamily, Flags = VkCommandPoolCreateFlags.TransientBit },
+            null
+        );
+        var commands = _device.AllocateCommandBuffer(
+            new VkCommandBufferAllocateInfo { CommandPool = pool, Level = VkCommandBufferLevel.Primary }
+        );
+
+        commands.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+        var fullRange = gpuImage.GetFullRange(VkImageAspectFlags.ColorBit);
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TopOfPipeBit,
+            VkPipelineStageFlags.TransferBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.TransferWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.TransferDstOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = gpuImage.VkImage,
+                    SubresourceRange = fullRange,
+                },
+            ]
+        );
+
+        commands.CopyBufferToImage(stagingBuffer, gpuImage.VkImage, VkImageLayout.TransferDstOptimal, regions);
+
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TransferBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.TransferWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.TransferDstOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = gpuImage.VkImage,
+                    SubresourceRange = fullRange,
+                },
+            ]
+        );
+
+        commands.End();
+
+        _queue.Submit([], [], [commands], [], VkFence.NullHandle);
+        _device.WaitIdle();
+
+        _device.DestroyCommandPool(pool, null);
+        _allocator.DestroyBuffer(stagingBuffer, stagingAllocation);
+
+        var view = gpuImage.CreateImageView(VkImageViewType._2D, fullRange, null);
+        return new GpuTexture(gpuImage, view, CreateSampler(sampler));
+    }
+
+    private VkSampler CreateSampler(in TextureSampler sampler) =>
+        _device.CreateSampler(
+            new VkSamplerCreateInfo
+            {
+                MagFilter = sampler.MagFilter == TextureFilter.Nearest ? VkFilter.Nearest : VkFilter.Linear,
+                MinFilter = sampler.MinFilter == TextureFilter.Nearest ? VkFilter.Nearest : VkFilter.Linear,
+                MipmapMode = sampler.MipFilter == TextureFilter.Nearest
+                    ? VkSamplerMipmapMode.Nearest
+                    : VkSamplerMipmapMode.Linear,
+                AddressModeU = ToAddressMode(sampler.WrapU),
+                AddressModeV = ToAddressMode(sampler.WrapV),
+                AddressModeW = ToAddressMode(sampler.WrapU),
+                AnisotropyEnable = _supportsAnisotropy,
+                MaxAnisotropy = _supportsAnisotropy ? 8.0f : 1.0f,
+                MaxLod = 32.0f,
+            },
+            null
+        );
+
+    private static VkSamplerAddressMode ToAddressMode(TextureWrap wrap) => wrap switch
+    {
+        TextureWrap.ClampToEdge => VkSamplerAddressMode.ClampToEdge,
+        TextureWrap.MirroredRepeat => VkSamplerAddressMode.MirroredRepeat,
+        _ => VkSamplerAddressMode.Repeat,
+    };
+
+    /// <summary>Box-filters an 8-bit mip chain. Filtering happens on encoded values, which is the usual approximation.</summary>
+    private static MipLevel[] BuildMipChain(ReadOnlySpan<byte> pixels, int width, int height)
+    {
+        var levels = new List<MipLevel> { new(pixels.ToArray(), width, height) };
+        var source = levels[0].Bytes!;
+        var sourceWidth = width;
+        var sourceHeight = height;
+
+        while (sourceWidth > 1 || sourceHeight > 1)
+        {
+            var nextWidth = Math.Max(1, sourceWidth / 2);
+            var nextHeight = Math.Max(1, sourceHeight / 2);
+            var next = new byte[nextWidth * nextHeight * 4];
+
+            for (var y = 0; y < nextHeight; y++)
+            for (var x = 0; x < nextWidth; x++)
+            {
+                var x0 = Math.Min(sourceWidth - 1, x * 2);
+                var x1 = Math.Min(sourceWidth - 1, (x * 2) + 1);
+                var y0 = Math.Min(sourceHeight - 1, y * 2);
+                var y1 = Math.Min(sourceHeight - 1, (y * 2) + 1);
+
+                for (var c = 0; c < 4; c++)
+                {
+                    var sum = source[(((y0 * sourceWidth) + x0) * 4) + c]
+                        + source[(((y0 * sourceWidth) + x1) * 4) + c]
+                        + source[(((y1 * sourceWidth) + x0) * 4) + c]
+                        + source[(((y1 * sourceWidth) + x1) * 4) + c];
+
+                    next[(((y * nextWidth) + x) * 4) + c] = (byte)(sum / 4);
+                }
+            }
+
+            levels.Add(new MipLevel(next, nextWidth, nextHeight));
+            source = next;
+            sourceWidth = nextWidth;
+            sourceHeight = nextHeight;
+        }
+
+        return levels.ToArray();
+    }
+
+    /// <summary>Box-filters a floating point mip chain; averaging linear radiance is exactly what HDR wants.</summary>
+    private static MipLevel[] BuildMipChain(ReadOnlySpan<float> pixels, int width, int height)
+    {
+        var levels = new List<MipLevel> { new(pixels.ToArray(), width, height) };
+        var source = levels[0].Floats!;
+        var sourceWidth = width;
+        var sourceHeight = height;
+
+        while (sourceWidth > 1 || sourceHeight > 1)
+        {
+            var nextWidth = Math.Max(1, sourceWidth / 2);
+            var nextHeight = Math.Max(1, sourceHeight / 2);
+            var next = new float[nextWidth * nextHeight * 4];
+
+            for (var y = 0; y < nextHeight; y++)
+            for (var x = 0; x < nextWidth; x++)
+            {
+                var x0 = Math.Min(sourceWidth - 1, x * 2);
+                var x1 = Math.Min(sourceWidth - 1, (x * 2) + 1);
+                var y0 = Math.Min(sourceHeight - 1, y * 2);
+                var y1 = Math.Min(sourceHeight - 1, (y * 2) + 1);
+
+                for (var c = 0; c < 4; c++)
+                {
+                    next[(((y * nextWidth) + x) * 4) + c] = 0.25f
+                        * (source[(((y0 * sourceWidth) + x0) * 4) + c]
+                           + source[(((y0 * sourceWidth) + x1) * 4) + c]
+                           + source[(((y1 * sourceWidth) + x0) * 4) + c]
+                           + source[(((y1 * sourceWidth) + x1) * 4) + c]);
+                }
+            }
+
+            levels.Add(new MipLevel(next, nextWidth, nextHeight));
+            source = next;
+            sourceWidth = nextWidth;
+            sourceHeight = nextHeight;
+        }
+
+        return levels.ToArray();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        _device.WaitIdle();
+
+        foreach (var mesh in _meshes)
+        {
+            _allocator.DestroyBuffer(mesh.VertexBuffer, mesh.VertexAllocation);
+            _allocator.DestroyBuffer(mesh.IndexBuffer, mesh.IndexAllocation);
+        }
+
+        _allocator.DestroyBuffer(_frameUniformBuffer, _frameUniformAllocation);
+        _allocator.DestroyBuffer(_particleBuffer, _particleAllocation);
+        for (var i = 0; i < _textureCount; i++)
+        {
+            _textures[i].View.Dispose();
+            _textures[i].Image.Dispose();
+        }
+
+        for (var i = 0; i < _textureCount; i++)
+            _device.DestroySampler(_textures[i].Sampler, null);
+
+        foreach (var ibl in new[] { _irradianceMap, _prefilteredMap, _brdfLut, _skyMap })
+        {
+            _device.DestroySampler(ibl.Sampler, null);
+            ibl.View.Dispose();
+            ibl.Image.Dispose();
+        }
+
+        _device.DestroySampler(_shadowSampler, null);
+        _shadowView.Dispose();
+        _shadowImage.Dispose();
+
+        _device.DestroySampler(_pointShadowSampler, null);
+        foreach (var faceView in _pointShadowFaceViews)
+            faceView.Dispose();
+        _pointShadowArrayView.Dispose();
+        _pointShadowImage.Dispose();
+
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            _hdrColorView.Dispose();
+            _hdrColorImage.Dispose();
+        }
+
+        _hdrResolveView.Dispose();
+        _hdrResolveImage.Dispose();
+        _device.DestroySampler(_hdrSampler, null);
+
+        _depthView.Dispose();
+        _depthImage.Dispose();
+        _descriptorPool.Dispose();
+        _device.DestroyPipeline(_shadowPipeline, null);
+        _device.DestroyPipeline(_pointShadowPipeline, null);
+        _device.DestroyPipeline(_skyPipeline, null);
+        _device.DestroyPipeline(_pbrPipeline, null);
+        _device.DestroyPipeline(_particlePipeline, null);
+        _device.DestroyPipeline(_compositePipeline, null);
+        _device.DestroyPipelineLayout(_pipelineLayout, null);
+        _shadowStages.Dispose();
+        _pointShadowStages.Dispose();
+        _skyStages.Dispose();
+        _pbrStages.Dispose();
+        _particleStages.Dispose();
+        _compositeStages.Dispose();
+        _device.DestroyVmaAllocator(_allocator);
+        _device.DestroyFence(_frameFence, null);
+        _device.DestroySemaphore(_imageAvailable, null);
+        foreach (var semaphore in _renderFinished)
+            _device.DestroySemaphore(semaphore, null);
+        _device.DestroyCommandPool(_commandPool, null);
+        foreach (var imageView in _imageViews)
+            _device.DestroyImageView(imageView, null);
+        _device.DestroySwapchainKHR(_swapchain, null);
+        _instance.DestroySurfaceKHR(_surface, null);
+
+        _device.Dispose();
+        _instance.Dispose();
+    }
+
+    /// <summary>Frame-wide constants; matches the <c>Frame</c> block in the shaders byte for byte.</summary>
+    private unsafe struct FrameUniforms
+    {
+        public float4x4 ViewProjection;
+        public float4x4 LightViewProjection;
+        public float4 CameraPosition;
+        public float4 ShadowParams;
+        public float4 Ambient;
+        public float4 LightCount;
+        public float4 CameraForward;
+        public float4 CameraRight;
+        public float4 CameraUp;
+
+        // Eight lights, twelve floats each: positionAndType, directionAndRange, colorAndIntensity.
+        public fixed float Lights[Scene.MaxLights * 12];
+
+        // Six cube-face view-projections for the point-light shadow pass.
+        public fixed float PointShadowMatrices[96];
+
+        // x: shadow-casting point light index (-1 when none), y: its range, z: debug selector.
+        public float4 PointShadowParams;
+
+        // x: exposure applied by the tone mapping pass, y: 1/width, z: 1/height, w: unused.
+        public float4 PostParams;
+    }
+
+    /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
+    private struct ObjectConstants
+    {
+        public float4x4 Model;
+        public float4 BaseColor;
+        public float3 Emissive;
+        public float Metallic;
+        public float Roughness;
+        public int BaseColorTexture;
+        public int MetallicRoughnessTexture;
+        public int NormalTexture;
+        public float NormalScale;
+        public int ShadowMatrixIndex;
+    }
+
+    /// <summary>
+    ///     One upload source level. Exactly one array is set; HDR sources carry linear floats, everything loaded
+    ///     from an image file carries 8-bit encoded bytes.
+    ///     <para>
+    ///         Float levels are packed to half precision on the way out: every floating point texture this
+    ///         renderer uploads is <c>R16G16B16A16_SFLOAT</c> (8 bytes per texel), which is the format every
+    ///         Vulkan 1.3 desktop device is guaranteed to filter. Uploading the 32-bit array as-is made the
+    ///         driver read two texels' worth of bits as one texel, which showed up as garbage colours.
+    ///     </para>
+    /// </summary>
+    private readonly struct MipLevel
+    {
+        public readonly byte[]? Bytes;
+        public readonly float[]? Floats;
+        public readonly int Width;
+        public readonly int Height;
+
+        public MipLevel(byte[] pixels, int width, int height)
+        {
+            Bytes = pixels;
+            Floats = null;
+            Width = width;
+            Height = height;
+        }
+
+        public MipLevel(float[] pixels, int width, int height)
+        {
+            Bytes = null;
+            Floats = pixels;
+            Width = width;
+            Height = height;
+        }
+
+        public int ByteLength => Bytes?.Length ?? Floats!.Length * sizeof(ushort);
+
+        public void CopyTo(Span<byte> destination)
+        {
+            if (Bytes is not null)
+            {
+                Bytes.CopyTo(destination);
+                return;
+            }
+
+            var floats = Floats!;
+            for (var i = 0; i < floats.Length; i++)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(
+                    destination[(i * sizeof(ushort))..],
+                    BitConverter.HalfToUInt16Bits((Half)floats[i])
+                );
+            }
+        }
+    }
+
+    private readonly struct GpuTexture(ImageEx image, ImageViewEx view, VkSampler sampler)
+    {
+        public readonly ImageEx Image = image;
+        public readonly ImageViewEx View = view;
+        public readonly VkSampler Sampler = sampler;
+    }
+
+    private readonly struct GpuMesh(
+        VkBuffer vertexBuffer,
+        VmaAllocation vertexAllocation,
+        VkBuffer indexBuffer,
+        VmaAllocation indexAllocation,
+        int indexCount
+    )
+    {
+        public readonly VkBuffer VertexBuffer = vertexBuffer;
+        public readonly VmaAllocation VertexAllocation = vertexAllocation;
+        public readonly VkBuffer IndexBuffer = indexBuffer;
+        public readonly VmaAllocation IndexAllocation = indexAllocation;
+        public readonly int IndexCount = indexCount;
+    }
+}

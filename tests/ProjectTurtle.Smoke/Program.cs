@@ -284,39 +284,227 @@ Check("point shadow faces and sampling agree on the layer and uv", () =>
     return null;
 });
 
-Check("IBL maps carry energy and a plausible BRDF integral", () =>
+Check("particles expire and their slots are reused", () =>
+{
+    var particles = new ParticleSystem(128, 7);
+    var emitter = new ParticleEmitter
+    {
+        Position = new double3(0, 10, 0),
+        Direction = new double3(0, 1, 0),
+        Spread = 0.35,
+        SpeedMin = 2,
+        SpeedMax = 6,
+        LifetimeMin = 0.4,
+        LifetimeMax = 0.8,
+        SizeMin = 0.05f,
+        SizeMax = 0.1f,
+        Color = new float3(1.0f, 0.6f, 0.2f),
+        Rate = 200,
+    };
+
+    particles.Emit(emitter, 0.5);
+    if (particles.AliveCount == 0)
+        return "no particles were emitted";
+
+    // Two seconds is well past the 0.8 s maximum lifetime, so every slot must have been retired.
+    const double Dt = 1.0 / 120.0;
+    for (var i = 0; i < 240; i++)
+        particles.Step(Dt);
+
+    if (particles.AliveCount != 0)
+        return $"{particles.AliveCount} particles outlived their lifetime";
+
+    particles.Emit(emitter, 0.5);
+    return particles.AliveCount > 0 ? null : "freed slots were not recycled by the next emit";
+});
+
+Check("identical seeds produce identical particle samples", () =>
+{
+    var first = new ParticleSystem(64, 0xC0FFEEu);
+    var second = new ParticleSystem(64, 0xC0FFEEu);
+    var emitter = new ParticleEmitter
+    {
+        Position = new double3(12.5, -3.25, 8.0),
+        Direction = new double3(-0.2, 1, 0.4),
+        Spread = 1.1,
+        SpeedMin = 3,
+        SpeedMax = 17,
+        LifetimeMin = 0.5,
+        LifetimeMax = 1.4,
+        SizeMin = 0.02f,
+        SizeMax = 0.3f,
+        Color = new float3(3.0f, 1.2f, 0.4f),
+        Rate = 120,
+    };
+
+    var samplesA = new ParticleSample[64];
+    var samplesB = new ParticleSample[64];
+
+    for (var i = 0; i < 120; i++)
+    {
+        first.Emit(emitter, 1.0 / 60.0);
+        second.Emit(emitter, 1.0 / 60.0);
+        first.Step(1.0 / 60.0);
+        second.Step(1.0 / 60.0);
+    }
+
+    var countA = first.CopySamples(samplesA);
+    var countB = second.CopySamples(samplesB);
+
+    if (countA != countB)
+        return $"{countA} samples from the first system but {countB} from the second";
+
+    if (countA == 0)
+        return "no live particles to compare";
+
+    for (var i = 0; i < countA; i++)
+    {
+        var a = samplesA[i];
+        var b = samplesB[i];
+
+        if (a.Position.X != b.Position.X || a.Position.Y != b.Position.Y || a.Position.Z != b.Position.Z)
+            return $"sample {i} position drifted between identical seeds";
+
+        if (a.Color.X != b.Color.X || a.Color.Y != b.Color.Y || a.Color.Z != b.Color.Z)
+            return $"sample {i} colour drifted between identical seeds";
+
+        if (a.Size != b.Size || a.Alpha != b.Alpha)
+            return $"sample {i} size/alpha drifted between identical seeds";
+    }
+
+    return null;
+});
+
+Check("capacity caps the live count and samples stay finite", () =>
+{
+    const int Capacity = 64;
+    var particles = new ParticleSystem(Capacity, 42);
+    var emitter = new ParticleEmitter
+    {
+        // Far from the origin: the samples must keep double precision and stay finite.
+        Position = new double3(1e6, 2e6, 3e6),
+        Direction = new double3(0.2, 1, -0.3),
+        Spread = Math.PI,
+        SpeedMin = 1,
+        SpeedMax = 100,
+        LifetimeMin = 2,
+        LifetimeMax = 4,
+        SizeMin = 0.01f,
+        SizeMax = 0.2f,
+        Color = new float3(2.0f, 1.0f, 0.5f),
+        Rate = 100_000,
+    };
+
+    var buffer = new ParticleSample[Capacity];
+
+    for (var i = 0; i < 200; i++)
+    {
+        particles.Emit(emitter, 0.01);
+        particles.Step(0.01);
+
+        if (particles.AliveCount > Capacity)
+            return $"alive count {particles.AliveCount} exceeded capacity after {i + 1} emits";
+    }
+
+    var count = particles.CopySamples(buffer);
+    if (count != particles.AliveCount)
+        return $"copied {count} samples for {particles.AliveCount} live particles";
+
+    for (var i = 0; i < count; i++)
+    {
+        var sample = buffer[i];
+
+        if (!double.IsFinite(sample.Position.X) || !double.IsFinite(sample.Position.Y) || !double.IsFinite(sample.Position.Z))
+            return $"sample {i} has a non-finite position";
+
+        if (!float.IsFinite(sample.Size) || sample.Size <= 0)
+            return $"sample {i} has size {sample.Size}";
+
+        if (!(sample.Alpha >= 0.0f) || sample.Alpha > 1.0f)
+            return $"sample {i} has alpha {sample.Alpha} outside [0, 1]";
+    }
+
+    return null;
+});
+
+Check("steady-state particle updates allocate no memory", () =>
+{
+    var particles = new ParticleSystem(256, 99);
+    var emitter = new ParticleEmitter
+    {
+        Position = new double3(0, 5, 0),
+        Direction = new double3(0, -1, 0),
+        Spread = 0.6,
+        SpeedMin = 2,
+        SpeedMax = 9,
+        LifetimeMin = 0.3,
+        LifetimeMax = 0.9,
+        SizeMin = 0.02f,
+        SizeMax = 0.15f,
+        Color = new float3(1.0f, 0.45f, 0.1f),
+        Rate = 500,
+    };
+
+    var buffer = new ParticleSample[256];
+
+    // Warm up the JIT and reach a steady state before taking the measurement.
+    for (var i = 0; i < 400; i++)
+    {
+        particles.Emit(emitter, 1.0 / 60.0);
+        particles.Step(1.0 / 60.0);
+        particles.CopySamples(buffer);
+    }
+
+    var before = GC.GetAllocatedBytesForCurrentThread();
+    for (var i = 0; i < 1000; i++)
+    {
+        particles.Emit(emitter, 1.0 / 60.0);
+        particles.Step(1.0 / 60.0);
+        particles.CopySamples(buffer);
+    }
+
+    var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+    Console.WriteLine($"        particles: {allocated} bytes allocated over 1000 emit/step/copy iterations");
+
+    return allocated > 0 ? $"steady state allocated {allocated} bytes" : null;
+});
+
+Check("IBL maps carry energy, HDR range and a grazing BRDF response", () =>
 {
     var maps = IblMaps.Create(float3.Normalize(new float3(-0.35f, -0.75f, -0.55f)));
 
     var irradiance = AverageRgb(maps.Irradiance);
     var prefiltered = AverageRgb(maps.Prefiltered);
-    var brdf = AverageRed(maps.BrdfLut);
+    var prefilteredPeak = MaxLinearRgb(maps.Prefiltered);
+    var brdfMean = AverageByteRed(maps.BrdfLut);
+
+    // Texel x=0 is nDotV ~ 0.008 and row y=11 is roughness ~ 0.18: the grazing corner of the LUT.
+    var grazing = BrdfTexel(maps.BrdfLut, 0, 11);
 
     Console.WriteLine(
-        $"        ibl: irradiance={irradiance:F1}, prefiltered={prefiltered:F1}, brdfRed={brdf:F1}"
+        $"        ibl: irradiance={irradiance:F3}, prefiltered={prefiltered:F3}, peak={prefilteredPeak:F2}, brdfRed={brdfMean:F1}"
     );
+    Console.WriteLine($"        ibl: grazing texel nDotV~0.008 r~0.18: scale={grazing.X:F3} bias={grazing.Y:F3}");
 
-    var lowRow = BrdfRow(maps.BrdfLut, 0.12f);
-    Console.WriteLine($"        ibl: brdf red row at roughness 0.12 = {lowRow:F1}");
+    if (irradiance < 0.1)
+        return $"irradiance map is too dark (mean {irradiance:F3})";
 
-    foreach (var probe in new[] { (0.5f, 0.12f), (0.5f, 0.5f), (0.9f, 0.5f), (0.9f, 0.05f) })
-    {
-        var px = (int)(probe.Item1 * (maps.BrdfLut.Width - 1));
-        var py = (int)(probe.Item2 * (maps.BrdfLut.Height - 1));
-        var offset = (((py * maps.BrdfLut.Width) + px) * 4);
-        Console.WriteLine(
-            $"        ibl lut(nDotV={probe.Item1}, r={probe.Item2}) = scale {maps.BrdfLut.Rgba[offset] / 255.0:F3}, bias {maps.BrdfLut.Rgba[offset + 1] / 255.0:F3}"
-        );
-    }
+    if (prefiltered < 0.1)
+        return $"prefiltered map is too dark (mean {prefiltered:F3})";
 
-    if (irradiance < 20)
-        return $"irradiance map is too dark (mean {irradiance:F1})";
+    // The prefiltered chain is linear HDR; the sun disc has to survive above 1 or metal reflections lose their
+    // punch. An 8-bit map clamps it away, so this also pins the float upload path.
+    if (prefilteredPeak <= 1.0)
+        return $"prefiltered map lost its HDR range (peak {prefilteredPeak:F2})";
 
-    if (prefiltered < 20)
-        return $"prefiltered map is too dark (mean {prefiltered:F1})";
+    if (brdfMean < 20)
+        return $"BRDF LUT looks empty (mean red {brdfMean:F1})";
 
-    if (brdf < 20)
-        return $"BRDF LUT looks empty (mean red {brdf:F1})";
+    // Regression guard for the black rim on metals: the LUT is integrated with the image based Smith
+    // visibility (k = roughness^2 / 2). With the analytic-light k the bias here was ~0.02, so grazing metal
+    // edges reflected almost nothing of the environment and read as a dark outline.
+    if (grazing.Y < 0.2)
+        return $"BRDF LUT collapses at grazing (bias {grazing.Y:F3})";
 
     return null;
 });
@@ -365,43 +553,77 @@ static string FindRepositoryRoot()
     return directory?.FullName ?? throw new DirectoryNotFoundException("assets directory not found");
 }
 
+/// <summary>Mean linear RGB of a texture. HDR sources are read from their float array, 8-bit ones are widened.</summary>
 static double AverageRgb(TextureSource texture)
 {
-    long total = 0;
-    var count = 0;
-
-    for (var i = 0; i + 3 < texture.Rgba.Length; i += 4)
+    if (texture.RgbaFloat is { } floats)
     {
-        total += texture.Rgba[i] + texture.Rgba[i + 1] + texture.Rgba[i + 2];
-        count += 3;
+        double sum = 0;
+        var count = 0;
+
+        for (var i = 0; i + 3 < floats.Length; i += 4)
+        {
+            sum += floats[i] + floats[i + 1] + floats[i + 2];
+            count += 3;
+        }
+
+        return count == 0 ? 0 : sum / count;
     }
 
-    return count == 0 ? 0 : (double)total / count;
+    if (texture.Rgba is not { } bytes)
+        return 0;
+
+    long total = 0;
+    var byteCount = 0;
+
+    for (var i = 0; i + 3 < bytes.Length; i += 4)
+    {
+        total += bytes[i] + bytes[i + 1] + bytes[i + 2];
+        byteCount += 3;
+    }
+
+    return byteCount == 0 ? 0 : (double)total / byteCount / 255.0;
 }
 
-static double AverageRed(TextureSource texture)
+/// <summary>Largest linear channel in a floating point texture, used to prove the HDR range survived upload.</summary>
+static double MaxLinearRgb(TextureSource texture)
 {
+    if (texture.RgbaFloat is not { } floats)
+        return 0;
+
+    var max = 0.0;
+    for (var i = 0; i + 3 < floats.Length; i += 4)
+        max = Math.Max(max, Math.Max(floats[i], Math.Max(floats[i + 1], floats[i + 2])));
+
+    return max;
+}
+
+static double AverageByteRed(TextureSource texture)
+{
+    if (texture.Rgba is not { } bytes)
+        return 0;
+
     long total = 0;
     var count = 0;
 
-    for (var i = 0; i + 3 < texture.Rgba.Length; i += 4)
+    for (var i = 0; i + 3 < bytes.Length; i += 4)
     {
-        total += texture.Rgba[i];
+        total += bytes[i];
         count++;
     }
 
     return count == 0 ? 0 : (double)total / count;
 }
 
-static double BrdfRow(TextureSource lut, float roughness)
+/// <summary>Reads one (scale, bias) texel of the 8-bit BRDF LUT.</summary>
+static float2 BrdfTexel(TextureSource lut, int x, int y)
 {
-    var y = (int)Math.Clamp(roughness * lut.Height, 0, lut.Height - 1);
-    long total = 0;
+    var bytes = lut.Rgba ?? throw new InvalidOperationException("BRDF LUT must be an 8-bit data texture");
+    var px = Math.Clamp(x, 0, lut.Width - 1);
+    var py = Math.Clamp(y, 0, lut.Height - 1);
+    var offset = (((py * lut.Width) + px) * 4);
 
-    for (var x = 0; x < lut.Width; x++)
-        total += lut.Rgba[(((y * lut.Width) + x) * 4)];
-
-    return (double)total / lut.Width;
+    return new float2(bytes[offset] / 255.0f, bytes[offset + 1] / 255.0f);
 }
 
 // Triangles must be counter-clockwise seen from outside, matching the pipeline's front-face setting.

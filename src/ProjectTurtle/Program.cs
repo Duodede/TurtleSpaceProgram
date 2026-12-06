@@ -79,6 +79,7 @@ static void RunWindowed(LaunchOptions options)
     Scene scene;
     TextureSource[] textures;
     OrbitScene? orbit = null;
+    DemoScene? demo = null;
 
     if (options.Orbit)
     {
@@ -89,7 +90,8 @@ static void RunWindowed(LaunchOptions options)
     else
     {
         var content = GltfImporter.Load(AssetPaths.Resolve(Path.Combine("models", "test_cube.gltf")));
-        scene = DemoScene.Create(content);
+        demo = DemoScene.Create(content);
+        scene = demo.Scene;
         textures = content.Textures;
     }
 
@@ -115,6 +117,12 @@ static void RunWindowed(LaunchOptions options)
     var turtle = CreateWorld(out var world);
     var clock = new FixedStepClock(options.FixedStepSeconds);
     var renderPositions = new float3[world.Capacity];
+
+    // Preallocated particle scratch: the fixed-step loop sends samples here, the extract below converts them.
+    var particlesEnabled = demo is not null && !options.NoParticles;
+    var particleSamples = new ParticleSample[particlesEnabled ? demo!.Particles.Capacity : 1];
+    var renderParticles = new ParticleInstance[particlesEnabled ? demo!.Particles.Capacity : 1];
+
     var timer = Stopwatch.StartNew();
     var allocatedAtStart = GC.GetAllocatedBytesForCurrentThread();
 
@@ -137,7 +145,13 @@ static void RunWindowed(LaunchOptions options)
 
         var steps = clock.Advance(timer.Elapsed.TotalSeconds);
         for (var i = 0; i < steps; i++)
+        {
             world.Step(clock.StepSeconds);
+
+            // Emitters run on the fixed clock as well, so the ember pattern is reproducible.
+            if (particlesEnabled)
+                demo!.StepParticles(clock.StepSeconds);
+        }
 
         // The only world-space to render-space conversion in the program.
         var positions = world.Positions;
@@ -148,6 +162,29 @@ static void RunWindowed(LaunchOptions options)
                 continue;
 
             renderPositions[slot] = CameraRelative.ToLocal(positions[slot], focus);
+        }
+
+        // Particle extraction: same focus as the rigid bodies, so both live in one coordinate frame.
+        // The showcase scene is authored directly in render space (it is temporary content and has no world
+        // anchor), so its particles are extracted against the origin instead of the orbital focus.
+        if (particlesEnabled)
+        {
+            var particleFocus = orbit is null ? default(double3) : focus;
+            var sampleCount = demo!.Particles.CopySamples(particleSamples);
+            for (var i = 0; i < sampleCount; i++)
+            {
+                var sample = particleSamples[i];
+                renderParticles[i] = new ParticleInstance
+                {
+                    Position = CameraRelative.ToLocal(sample.Position, particleFocus),
+                    Size = sample.Size,
+                    Color = sample.Color,
+                    Alpha = sample.Alpha,
+                };
+            }
+
+            scene.Particles = renderParticles;
+            scene.ParticleCount = sampleCount;
         }
 
         if (orbit is not null)

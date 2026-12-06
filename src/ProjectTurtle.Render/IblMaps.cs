@@ -22,6 +22,11 @@ public readonly struct IblTextureSet(
 ///     Generates a procedural sky and derives the diffuse irradiance map, the roughness-prefiltered specular
 ///     chain and the split-sum BRDF LUT from it. Everything here is CPU work at startup: a real pipeline would
 ///     bake these offline or on the GPU, but for a project this size the determinism and simplicity win.
+///     <para>
+///         The sky, irradiance and prefiltered maps are linear floating point, not 8-bit sRGB: the sun disc and
+///         the bright horizon are far above 1, and a metal surface must be able to reflect that. Only the BRDF
+///         LUT is 8-bit, and it is a data texture, not a colour one.
+///     </para>
 /// </summary>
 public static class IblMaps
 {
@@ -37,9 +42,9 @@ public static class IblMaps
         // lightDirection points the way the light travels, so the sun sits on the opposite side.
         _sunDirection = float3.Normalize(-lightDirection);
 
-        var sky = BuildSky(256, 128);
+        var sky = BuildSky(512, 256);
         var irradiance = BuildIrradiance(32, 16, 256);
-        var prefiltered = BuildPrefiltered(128, 64, 6, 64);
+        var prefiltered = BuildPrefiltered(256, 128, 7, 64);
         var brdfLut = BuildBrdfLut(64, 64, 128);
         return new IblTextureSet(sky, irradiance, prefiltered, brdfLut);
     }
@@ -47,13 +52,13 @@ public static class IblMaps
     /// <summary>The raw equirectangular sky, used both for the background and as the source of the convolutions.</summary>
     private static TextureSource BuildSky(int width, int height)
     {
-        var pixels = new byte[width * height * 4];
+        var pixels = new float[width * height * 4];
 
         for (var y = 0; y < height; y++)
         for (var x = 0; x < width; x++)
         {
             var direction = DirectionFromUv((x + 0.5f) / width, (y + 0.5f) / height);
-            WriteSrgb(pixels, ((y * width) + x) * 4, SkyRadiance(direction));
+            WriteLinear(pixels, ((y * width) + x) * 4, SkyRadiance(direction));
         }
 
         return new TextureSource("ibl-sky", width, height, pixels, TextureSampler.Equirectangular);
@@ -94,7 +99,7 @@ public static class IblMaps
 
     private static TextureSource BuildIrradiance(int width, int height, int sampleCount)
     {
-        var pixels = new byte[width * height * 4];
+        var pixels = new float[width * height * 4];
 
         for (var y = 0; y < height; y++)
         for (var x = 0; x < width; x++)
@@ -110,7 +115,7 @@ public static class IblMaps
                 sum += SkyRadiance(direction);
             }
 
-            WriteSrgb(pixels, ((y * width) + x) * 4, sum * (1.0f / sampleCount));
+            WriteLinear(pixels, ((y * width) + x) * 4, sum * (1.0f / sampleCount));
         }
 
         return new TextureSource("ibl-irradiance", width, height, pixels, TextureSampler.Equirectangular);
@@ -118,14 +123,14 @@ public static class IblMaps
 
     private static TextureSource BuildPrefiltered(int width, int height, int mipCount, int sampleCount)
     {
-        var mips = new List<TextureMip>(mipCount);
+        var mips = new TextureMipFloat[mipCount];
 
         for (var level = 0; level < mipCount; level++)
         {
             var levelWidth = Math.Max(1, width >> level);
             var levelHeight = Math.Max(1, height >> level);
             var roughness = mipCount == 1 ? 0.0f : (float)level / (mipCount - 1);
-            var pixels = new byte[levelWidth * levelHeight * 4];
+            var pixels = new float[levelWidth * levelHeight * 4];
 
             for (var y = 0; y < levelHeight; y++)
             for (var x = 0; x < levelWidth; x++)
@@ -152,10 +157,10 @@ public static class IblMaps
                 if (weight > 0)
                     sum *= 1.0f / weight;
 
-                WriteSrgb(pixels, ((y * levelWidth) + x) * 4, sum);
+                WriteLinear(pixels, ((y * levelWidth) + x) * 4, sum);
             }
 
-            mips.Add(new TextureMip(levelWidth, levelHeight, pixels));
+            mips[level] = new TextureMipFloat(levelWidth, levelHeight, pixels);
         }
 
         return new TextureSource(
@@ -164,8 +169,7 @@ public static class IblMaps
             height,
             mips[0].Rgba,
             TextureSampler.Equirectangular,
-            true,
-            mips.Skip(1).ToArray()
+            mips[1..]
         );
     }
 
@@ -223,10 +227,15 @@ public static class IblMaps
         return new float2(scale / sampleCount, bias / sampleCount);
     }
 
+    /// <summary>
+    ///     Smith visibility for the split-sum environment BRDF. This is the <b>image based</b> parameterisation
+    ///     (k = roughness^2 / 2), not the analytic-light one (k = (roughness + 1)^2 / 8): the LUT is only ever
+    ///     sampled for indirect specular. Using the analytic k made the LUT fall to almost zero at grazing
+    ///     angles, which shaded the silhouette of every metal object as a black rim.
+    /// </summary>
     private static float GeometrySchlickGgx(float nDotV, float roughness)
     {
-        var r = roughness + 1.0f;
-        var k = (r * r) / 8.0f;
+        var k = roughness * roughness * 0.5f;
         return nDotV / ((nDotV * (1.0f - k)) + k);
     }
 
@@ -283,16 +292,13 @@ public static class IblMaps
         return bits * 2.3283064365386963e-10f;
     }
 
-    private static void WriteSrgb(byte[] pixels, int offset, float3 color)
+    private static void WriteLinear(float[] pixels, int offset, float3 color)
     {
-        pixels[offset + 0] = EncodeSrgb(color.X);
-        pixels[offset + 1] = EncodeSrgb(color.Y);
-        pixels[offset + 2] = EncodeSrgb(color.Z);
-        pixels[offset + 3] = 255;
+        pixels[offset + 0] = color.X;
+        pixels[offset + 1] = color.Y;
+        pixels[offset + 2] = color.Z;
+        pixels[offset + 3] = 1.0f;
     }
-
-    private static byte EncodeSrgb(float value) =>
-        (byte)Math.Clamp((int)(MathF.Pow(Math.Clamp(value, 0, 1), 1.0f / 2.2f) * 255.0f + 0.5f), 0, 255);
 
     private static byte EncodeLinear(float value) =>
         (byte)Math.Clamp((int)(Math.Clamp(value, 0, 1) * 255.0f + 0.5f), 0, 255);

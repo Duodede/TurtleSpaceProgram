@@ -58,7 +58,7 @@ public readonly struct TextureSampler(
     );
 }
 
-/// <summary>One authored mip level. Supplying these replaces the auto-generated box chain.</summary>
+/// <summary>One authored 8-bit mip level. Supplying these replaces the auto-generated box chain.</summary>
 public readonly struct TextureMip(int width, int height, byte[] rgba)
 {
     public readonly int Width = width;
@@ -66,31 +66,89 @@ public readonly struct TextureMip(int width, int height, byte[] rgba)
     public readonly byte[] Rgba = rgba;
 }
 
-/// <summary>
-///     Decoded 8-bit RGBA pixels plus sampler state, ready for the GPU. The importer produces these from
-///     files or embedded glTF images; the IBL generator produces its own prefiltered chains.
-/// </summary>
-public readonly struct TextureSource(
-    string name,
-    int width,
-    int height,
-    byte[] rgba,
-    TextureSampler sampler,
-    bool srgb = true,
-    TextureMip[]? mips = null
-)
+/// <summary>One authored floating point mip level, used by the HDR image based lighting chain.</summary>
+public readonly struct TextureMipFloat(int width, int height, float[] rgba)
 {
-    public readonly string Name = name;
     public readonly int Width = width;
     public readonly int Height = height;
-    public readonly byte[] Rgba = rgba;
-    public readonly TextureSampler Sampler = sampler;
+    public readonly float[] Rgba = rgba;
+}
+
+/// <summary>
+///     Decoded pixels plus sampler state, ready for the GPU. The importer produces these from files, and the
+///     IBL generator produces its own prefiltered chains.
+///     <para>
+///         Exactly one of <see cref="Rgba" /> and <see cref="RgbaFloat" /> is set. HDR sources (the procedural
+///         sky, irradiance and prefiltered environment) are stored as <see cref="float" /> so values above 1
+///         survive; authored images and the BRDF LUT stay 8-bit.
+///     </para>
+/// </summary>
+public readonly struct TextureSource
+{
+    public readonly string Name;
+    public readonly int Width;
+    public readonly int Height;
+
+    /// <summary>8-bit RGBA pixels, or null for a floating point source.</summary>
+    public readonly byte[]? Rgba;
+
+    /// <summary>Linear floating point RGBA pixels, or null for an 8-bit source.</summary>
+    public readonly float[]? RgbaFloat;
+
+    public readonly TextureSampler Sampler;
 
     /// <summary>True for colour maps (hardware converts on sample), false for data like the BRDF LUT.</summary>
-    public readonly bool Srgb = srgb;
+    public readonly bool Srgb;
 
-    /// <summary>Authored mip levels beyond level 0, or null to box-filter at upload.</summary>
-    public readonly TextureMip[]? Mips = mips;
+    /// <summary>Authored 8-bit mip levels beyond level 0, or null to box-filter at upload.</summary>
+    public readonly TextureMip[]? Mips;
+
+    /// <summary>Authored floating point mip levels beyond level 0.</summary>
+    public readonly TextureMipFloat[]? MipsFloat;
+
+    public TextureSource(
+        string name,
+        int width,
+        int height,
+        byte[] rgba,
+        TextureSampler sampler,
+        bool srgb = true,
+        TextureMip[]? mips = null
+    )
+    {
+        Name = name;
+        Width = width;
+        Height = height;
+        Rgba = rgba;
+        RgbaFloat = null;
+        Sampler = sampler;
+        Srgb = srgb;
+        Mips = mips;
+        MipsFloat = null;
+    }
+
+    /// <summary>Creates a linear HDR source. The pixels are already linear; no transfer function is applied.</summary>
+    public TextureSource(
+        string name,
+        int width,
+        int height,
+        float[] rgbaFloat,
+        TextureSampler sampler,
+        TextureMipFloat[]? mips = null
+    )
+    {
+        Name = name;
+        Width = width;
+        Height = height;
+        Rgba = null;
+        RgbaFloat = rgbaFloat;
+        Sampler = sampler;
+        Srgb = false;
+        Mips = null;
+        MipsFloat = mips;
+    }
+
+    public bool IsFloat => RgbaFloat is not null;
 
     public static unsafe TextureSource FromFile(string path, TextureSampler? sampler = null)
     {

@@ -1,14 +1,20 @@
 namespace ProjectTurtle.Render;
 
 /// <summary>
-///     GLSL for the forward PBR pass and the shadow pass, compiled at startup by shaderc.
+///     GLSL for the forward PBR pass, the shadow passes, the particle pass and the tone mapping composite,
+///     compiled at startup by shaderc.
 ///     <para>
 ///         Matrices are uploaded row-major from <c>float4x4</c>; GLSL reads that memory as column-major, so
 ///         <c>M * v</c> in the shader is exactly <c>v * M</c> on the CPU side. Do not transpose.
 ///     </para>
 ///     <para>
 ///         The shared blocks are concatenated rather than copy-pasted: the uniform layout must stay identical
-///         across the two passes, and the CPU-side structs must match it byte for byte.
+///         across every pass, and the CPU-side structs must match it byte for byte.
+///     </para>
+///     <para>
+///         The scene is rendered into an RGBA16F target. Every pass writes linear radiance without tone mapping;
+///         <see cref="CompositeFragment" /> applies exposure, ACES and the sRGB transfer to the swapchain. That
+///         split is what lets sun highlights, emissive materials and additive particles exceed 1 and survive.
 ///     </para>
 /// </summary>
 internal static class ShaderSources
@@ -39,6 +45,9 @@ internal static class ShaderSources
 
             // x: light index, y: range, z: debug selector.
             vec4 pointShadowParams;
+
+            // x: exposure applied by the composite pass, y: 1/width, z: 1/height, w: unused.
+            vec4 postParams;
         } frame;
         """;
 
@@ -110,7 +119,7 @@ internal static class ShaderSources
         // Sky background, generated at startup (see IblMaps) and also the source of every convolution.
         layout(set = 0, binding = 6) uniform sampler2D skyMap;
 
-        // Image based lighting, generated at startup (see IblMaps).
+        // Image based lighting, generated at startup (see IblMaps). All three are linear HDR.
         layout(set = 0, binding = 3) uniform sampler2D irradianceMap;
         layout(set = 0, binding = 4) uniform sampler2D prefilteredMap;
         layout(set = 0, binding = 5) uniform sampler2D brdfLut;
@@ -173,17 +182,6 @@ internal static class ShaderSources
 
             float lit = occluded / 9.0;
             return mix(1.0, lit, frame.shadowParams.y);
-        }
-
-        // ACES fit: keeps highlights from clipping to flat white the way Reinhard does.
-        vec3 ToneMapAces(vec3 color)
-        {
-            const float a = 2.51;
-            const float b = 0.03;
-            const float c = 2.43;
-            const float d = 0.59;
-            const float e = 0.14;
-            return clamp((color * ((a * color) + b)) / ((color * ((c * color) + d)) + e), 0.0, 1.0);
         }
 
         // Equirectangular lookup; v = 0 is the bottom of the map, matching IblMaps.DirectionFromUv.
@@ -369,22 +367,30 @@ internal static class ShaderSources
             }
 
             // Image based lighting: diffuse irradiance plus the split-sum specular term.
+            //
+            // The split-sum LUT is integrated with the image-based Smith visibility (k = roughness^2 / 2,
+            // see IblMaps.IntegrateBrdf). Sampling it at nDotV = 0 lands on the LUT's zero column, which
+            // shades a grazing metal edge almost black; the clamp keeps that edge on the first texel.
             vec3 reflection = reflect(-v, n);
             vec3 irradiance = texture(irradianceMap, DirectionToEquirect(n)).rgb;
             vec3 diffuseIbl = irradiance * baseColor * (1.0 - metallic);
 
             float maxLod = float(max(textureQueryLevels(prefilteredMap) - 1, 0));
             vec3 prefiltered = textureLod(prefilteredMap, DirectionToEquirect(reflection), roughness * maxLod).rgb;
-            vec2 environmentBrdf = texture(brdfLut, vec2(nDotV, roughness)).rg;
-            vec3 specularIbl = prefiltered * ((f0 * environmentBrdf.x) + environmentBrdf.y);
+
+            // A polished metal is a mirror, and its reflections are only as sharp as the texture it reads. The
+            // prefiltered chain's base level is deliberately small, so at low roughness the raw sky carries
+            // more detail; fade it in there and keep the GGX chain for everything rougher.
+            float mirrorMix = 1.0 - smoothstep(0.08, 0.35, roughness);
+            vec3 mirror = textureLod(skyMap, DirectionToEquirect(reflection), 0.0).rgb;
+            vec3 environment = mix(prefiltered, mirror, mirrorMix);
+
+            vec2 environmentBrdf = texture(brdfLut, vec2(max(nDotV, 0.001), roughness)).rg;
+            vec3 specularIbl = environment * ((f0 * environmentBrdf.x) + environmentBrdf.y);
 
             color += diffuseIbl + specularIbl + (frame.ambient.rgb * baseColor * (1.0 - metallic));
 
             color += pc.emissive;
-
-            // Exposure comes from the scene, then ACES and sRGB (the swapchain format is UNORM, not sRGB).
-            color = ToneMapAces(color * frame.shadowParams.w);
-            color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
 
             // Debug view: paint the point light's shadow term, so the projected shape and any acne are
             // visible without having to isolate the light.
@@ -410,6 +416,7 @@ internal static class ShaderSources
                 return;
             }
 
+            // Linear radiance: exposure, ACES and the sRGB transfer happen in the composite pass.
             outColor = vec4(color, pc.baseColor.a);
         }
         """;
@@ -441,21 +448,24 @@ internal static class ShaderSources
     public static readonly string PbrFragment =
         string.Join(Environment.NewLine + Environment.NewLine, PbrFragmentHead, FrameBlock, PushBlock, PbrFragmentBody);
 
-    private const string SkyVertexBody = """
+    // A full-screen triangle generated from the vertex index; used by the sky and the composite pass.
+    private const string FullscreenVertexHead = """
+        #version 450
+
+        layout(location = 0) out vec2 vNdc;
+        """;
+
+    private const string FullscreenVertexBody = """
         void main()
         {
-            // Full-screen triangle generated from the vertex index; no vertex buffer involved.
             vec2 corner = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
             vNdc = (corner * 2.0) - 1.0;
             gl_Position = vec4(vNdc, 1.0, 1.0);
         }
         """;
 
-    private const string SkyVertexHead = """
-        #version 450
-
-        layout(location = 0) out vec2 vNdc;
-        """;
+    public static readonly string FullscreenVertex =
+        string.Join(Environment.NewLine + Environment.NewLine, FullscreenVertexHead, FullscreenVertexBody);
 
     private const string SkyFragmentHead = """
         #version 450
@@ -492,26 +502,151 @@ internal static class ShaderSources
 
             // Explicit LOD 0: the equirect u wraps from +PI to -PI behind the camera, and letting the hardware
             // pick a mip from those derivatives draws a seam down the sky.
-            vec3 color = textureLod(skyMap, DirectionToEquirect(direction), 0.0).rgb;
+            // Linear HDR: the sun disc and the bright horizon are far above 1 and are compressed by the
+            // composite pass rather than clipped here.
+            outColor = vec4(textureLod(skyMap, DirectionToEquirect(direction), 0.0).rgb, 1.0);
+        }
+        """;
 
-            // Same exposure and tone curve as the PBR pass so the background sits behind the geometry.
+    public static readonly string SkyVertex =
+        string.Join(Environment.NewLine + Environment.NewLine, FullscreenVertexHead, FrameBlock, FullscreenVertexBody);
+
+    public static readonly string SkyFragment =
+        string.Join(Environment.NewLine + Environment.NewLine, SkyFragmentHead, FrameBlock, SkyFragmentBody);
+
+    private const string CompositeFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vNdc;
+
+        // Resolved linear HDR scene colour.
+        layout(set = 0, binding = 8) uniform sampler2D sceneColor;
+
+        layout(location = 0) out vec4 outColor;
+
+        const float PI = 3.14159265359;
+        """;
+
+    private const string CompositeFragmentBody = """
+        // ACES fit, same curve the forward pass used before the HDR target existed.
+        vec3 ToneMapAces(vec3 color)
+        {
             const float a = 2.51;
             const float b = 0.03;
             const float c = 2.43;
             const float d = 0.59;
             const float e = 0.14;
-            color *= frame.shadowParams.w;
-            color = clamp((color * ((a * color) + b)) / ((color * ((c * color) + d)) + e), 0.0, 1.0);
-            color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
-            outColor = vec4(color, 1.0);
+            return clamp((color * ((a * color) + b)) / ((color * ((c * color) + d)) + e), 0.0, 1.0);
+        }
+
+        void main()
+        {
+            // NDC y = -1 is the top of the target, which is texture row 0, so no flip is needed.
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            vec3 hdr = textureLod(sceneColor, uv, 0.0).rgb;
+
+            vec3 mapped = ToneMapAces(hdr * frame.postParams.x);
+
+            // The swapchain format is UNORM, so the sRGB transfer lives here rather than in hardware.
+            mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+
+            // One code unit of interleaved gradient noise: cheap, and it breaks up banding in the sky and
+            // in the broad falloffs the tone curve produces.
+            float dither = (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5)
+                / 255.0;
+
+            outColor = vec4(mapped + dither, 1.0);
         }
         """;
 
-    public static readonly string SkyVertex =
-        string.Join(Environment.NewLine + Environment.NewLine, SkyVertexHead, FrameBlock, SkyVertexBody);
+    public static readonly string CompositeFragment = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        CompositeFragmentHead,
+        FrameBlock,
+        CompositeFragmentBody
+    );
 
-    public static readonly string SkyFragment =
-        string.Join(Environment.NewLine + Environment.NewLine, SkyFragmentHead, FrameBlock, SkyFragmentBody);
+    /// <summary>Two vec4s per particle, matching <c>ProjectTurtle.Render.ParticleInstance</c> byte for byte.</summary>
+    private const string ParticleBlock = """
+        struct Particle
+        {
+            vec4 positionAndSize;  // xyz: world position, w: diameter in metres
+            vec4 colorAndAlpha;    // rgb: linear colour (may exceed 1), a: opacity
+        };
+        """;
+
+    private const string ParticleVertexHead = """
+        #version 450
+
+        layout(location = 0) out vec2 vCorner;
+        layout(location = 1) out vec4 vColor;
+        """;
+
+    private const string ParticleVertexBody = """
+        layout(set = 0, binding = 9) readonly buffer Particles
+        {
+            Particle particles[];
+        } particleBuffer;
+
+        void main()
+        {
+            // Two triangles per particle, generated from the vertex index; nothing is bound as a vertex buffer.
+            vec2 corners[6] = vec2[6](
+                vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0),
+                vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0)
+            );
+
+            Particle particle = particleBuffer.particles[gl_InstanceIndex];
+            vec2 corner = corners[gl_VertexIndex];
+
+            // Billboard in the camera's right/up basis; that basis is orthonormal, so no view matrix is needed.
+            vec3 world = particle.positionAndSize.xyz
+                + (((frame.cameraRight.xyz * corner.x) + (frame.cameraUp.xyz * corner.y))
+                   * (particle.positionAndSize.w * 0.5));
+
+            vCorner = corner;
+            vColor = particle.colorAndAlpha;
+
+            gl_Position = frame.viewProj * vec4(world, 1.0);
+        }
+        """;
+
+    private const string ParticleFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vCorner;
+        layout(location = 1) in vec4 vColor;
+
+        layout(location = 0) out vec4 outColor;
+        """;
+
+    private const string ParticleFragmentBody = """
+        void main()
+        {
+            // Round soft sprite: hard quad corners would read as squares, especially once additive.
+            float radius = length(vCorner);
+            float falloff = smoothstep(1.0, 0.0, radius);
+            float core = falloff * falloff;
+
+            // Premultiplied additive output: the colour is scaled by opacity, then accumulated one-to-one.
+            float alpha = vColor.a * core;
+            outColor = vec4(vColor.rgb * alpha, alpha);
+        }
+        """;
+
+    public static readonly string ParticleVertex = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        ParticleVertexHead,
+        FrameBlock,
+        ParticleBlock,
+        ParticleVertexBody
+    );
+
+    public static readonly string ParticleFragment = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        ParticleFragmentHead,
+        ParticleFragmentBody
+    );
 
     /// <summary>
     ///     Fragment stage of the point shadow pass only. The directional pass has no fragment shader at all:
