@@ -13,28 +13,32 @@
 - `src/ProjectTurtle.Sim` — `SimWorld`（SoA + 空闲槽回收 + 代数句柄）、`FixedStepClock`、`EntityId`
 - `src/ProjectTurtle.Render` — `VulkanRenderer`（前向渲染：阴影 pass + HDR 场景 pass + 色调映射合成 pass，动态渲染）、`Camera`、`MeshPrimitives`（立方体/球/平面）、`Material`（金属度-粗糙度）、`Scene`（含粒子实例）、`CameraRelative`、`ShaderSources`、`ParticleInstance`
 - `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`DemoScene`（临时演示内容，接入资产后删除）
-- `tests/ProjectTurtle.Smoke` — 16 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择 + 点光阴影面映射 + 粒子系统的过期/确定性/容量/零分配 + IBL 能量与掠射 BRDF），退出码即结果
-- 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，3×3 PCF）+ 3 盏点光（窗口化反平方衰减），第一盏点光的六面阴影（6×512²）
+- `tests/ProjectTurtle.Smoke` — 17 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择 + 点光阴影面映射 + 粒子系统的过期/确定性/容量/零分配 + 透明排序 + BRDF LUT），退出码即结果
+- 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，5×5 PCF）+ 3 盏点光（窗口化反平方衰减），第一盏点光的六面阴影（6×512²）
 - 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；第一盏定向光投射 2048² 阴影；第一盏点光投射 6×512² 六面阴影，由 `Scene.PointShadowEnabled` 控制（示例场景默认开启，`--point-shadow` 让别的场景也能开）；6 个面矩阵进 UBO，push constant 里的 `shadowMatrixIndex` 选择用哪个
 - 纹理管线：图片（PNG/BMP，`Stb.Load`）→ CPU 生成 mip 链 → VMA 暂存一次上传全部层级 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
-- 抗锯齿：4× MSAA（颜色与深度同采样数，HDR 场景 pass 结束时 resolve 到单采样浮点图，再由合成 pass 写交换链）；HDR 格式支持不了的采样数会自动退回 1×，启动行会打印 `4x MSAA`
+- 抗锯齿：4× MSAA（颜色与深度同采样数，HDR 场景 pass 只写不 resolve，由软粒子 pass 结束时 resolve 到单采样浮点图，再由合成 pass 写交换链）；HDR 格式支持不了的采样数会自动退回 1×，启动行会打印 `4x MSAA`
 - 采样器：每张贴图自带 wrap（Repeat/MirroredRepeat/ClampToEdge）与 min/mag/mip 过滤，来自 glTF `sampler`；设备支持时自动开 8× 各向异性（启动行会打印 `8x anisotropic sampling`）
 - 资源定位：`AssetPaths` 从可执行文件所在目录向上找 `assets/`，找不到就抛异常，不猜路径
 - glTF 导入：`GltfImporter`（`Brutal.Gltf` 的 `GltfLoader`）读静态子集——索引三角网格（位置/法线/UV）、金属度-粗糙度材质、内嵌或 URI 图片；节点层级与 TRS/矩阵变换展开成 `SceneObject`
 - 资产生成：`tools/GltfFixture` 可重现地写出 `assets/models/test_cube.gltf`+`.bin`（改 fixture 就重跑它，不要手改产物）
-- IBL：`IblMaps` 启动时在 CPU 上生成程序化天空（512×256 线性浮点）→ 辐照度图（32×16）、按粗糙度预过滤的镜面链（256×128，7 级）、split-sum BRDF LUT（64×64），着色器里用 equirect 映射采样
+- IBL：`IblMaps.CreateBrdfLut()` 在 CPU 上算 split-sum BRDF LUT（64×64，8 位数据贴图）；程序化天空（1024×512）、辐照度（32×16）与预过滤镜面链（512×256，8 级）由 `VulkanRenderer.Ibl.cs` 在启动时**在 GPU 上烘焙**（三个全屏 pass，参数走 push constant，不需要描述符集），着色器里用 equirect 映射采样
 - 天空盒：同一张 equirect 天空作为背景绘制（全屏三角形 + 相机基向量重建视线），既补上背景又验证映射方向
-- 渲染器拆成三个文件以避免工具截断：`VulkanRenderer.cs`（设备/交换链/管线创建/帧循环）、`VulkanRenderer.Passes.cs`（阴影、场景、粒子、色调映射 pass）、`VulkanRenderer.Resources.cs`（交换链尺寸资源、纹理/网格上传、Dispose、与着色器对齐的结构体）
+- 渲染器拆成四个文件以避免工具截断：`VulkanRenderer.cs`（设备/交换链/管线创建/帧循环）、`VulkanRenderer.Passes.cs`（阴影、反射、场景、粒子、色调映射 pass）、`VulkanRenderer.Resources.cs`（交换链尺寸资源、纹理/网格上传、Dispose、与着色器对齐的结构体）、`VulkanRenderer.Ibl.cs`（GPU 端 IBL 烘焙）
 - HDR 管线：场景渲染到 `R16G16B16A16_SFLOAT` + 4× MSAA，resolve 到单采样浮点图，再由独立的合成 pass 做 `Exposure → ACES → sRGB → 抖动` 写交换链。所有几何/天空/粒子 pass 一律输出**线性辐亮度**，不再在着色器里色调映射；`frame.postParams.x` 是曝光。HDR 格式用 `FindSupportedFormat` 选（16F 优先，32F 兜底），还要求格式支持线性和 MSAA，否则直接抛异常而不是悄悄退回 8 位
 - 重要坑：`float[]` 的 HDR 贴图上传进 `R16G16B16A16_SFLOAT` 必须先打包成 half（8 B/texel）。直接拷 32 位 float 会让驱动把两个 texel 的字节读成一个，画面变成纯色条纹/彩虹带（排查时先怀疑这条）
-- HDR IBL：程序化天空 512×256、辐照度 32×16、预过滤链 256×128（7 级）全部是线性浮点，太阳圆盘（峰值 ~60）不再被 8 位截断；只有 BRDF LUT 仍是 8 位数据贴图。CPU 生成约 1 秒，暂时没做离线烘焙
+- HDR IBL：天空 1024×512、辐照度 32×16、预过滤链 512×256（8 级）全部是 RGBA16F，太阳圆盘（峰值 ~60）不被截断；启动时 GPU 烘焙（此前 CPU 版本约 1 秒）。天空函数同时存在于烘焙着色器（`ShaderSources.IblBakeHead`）与像素着色器，改天空色要两处一起改
+- 平面反射：`Scene.PlanarReflectionEnabled/Height/Strength` + `Material.PlanarReflection`，每帧用**镜像相机**把不透明几何与天空多画一遍到半分辨率反射图（自带深度，`CullMode.None`）。镜像相机的 up **不要取反**（取反后反射图是正立的，采到地面上就成了错的镜像）；镜像 pass 用第二份 frame UBO + 主描述符集的拷贝，着色器按 `frame.mirrorParams.y` 在镜像里裁掉平面以下几何
+- 透明材质：`Material.AlphaMode`（Opaque/Mask/Blend）+ `AlphaCutoff`，glTF 导入映射 alphaMode/alphaCutoff。Mask 在 PBR 着色器里 `discard`，仍写深度；Blend 用独立的 PBR 管线（`SrcAlpha/OneMinusSrcAlpha`、不写深度）在不透明之后按距离由远到近绘制（`TransparentOrder`，预分配数组 + 插入排序）。混合物体不进阴影 pass 与反射 pass
+- 软粒子：粒子单独一个 pass（scene pass 不再 resolve），颜色附件 `Load` 后由粒子 pass resolve；深度图 `DepthReadOnlyOptimal` 同时作为只读深度附件被采样（`sampler2DMS`，1× 时用 `sampler2D`，靠 `#define MSAA_DEPTH` 切换）。片元用 `invViewProj` 反投影深度得到场景距离，按 `Scene.ParticleSoftDistance` 淡出
+- 阴影：太阳与点光都是 5×5 PCF（25 taps）；太阳 pass 仍是纯顶点管线，点光 pass 仍是距离写入 + 片元管线
 - Bloom：场景 pass 之后从 HDR resolve 做半分辨率 5 级链（软阈值 13-tap 下采样 → 9-tap tent **加性**上采样回填），合成 pass 在 ACES 前加回 `Scene.BloomIntensity`。**阈值与强度是显示参考单位**：预过滤阶段先乘曝光再算亮度，否则整块被太阳照到的地面都会超过阈值，画面糊成一片。每级源纹理各占一个 `set 1` 描述符（单 sampler），resize 时统一重写；上采样用 `Load` + `One/One` 保留下级已有的下采样内容
 - 金属黑边（已修，别再改回去）：split-sum 环境 BRDF 的 Smith 可见性必须用 **IBL 参数化 k = roughness²/2**，不是解析光的 `(r+1)²/8`。用错时 LUT 在掠射角只剩 ~0.02，金属轮廓反射几乎为零，于是每颗金属球都有一圈黑边（冒烟用 LUT 第一列 texel 的 bias ≥ 0.2 兜底）。采样端另外把 `nDotV` 夹到 0.001，避开 LUT 的零列
-- 金属观感补充：低粗糙度（<0.35）时把原始天空贴图与预过滤链按 `smoothstep` 混合，避免抛光金属只剩预过滤基级（256×128）的糊状反射
+- 金属观感补充：低粗糙度（<0.35）时把原始天空贴图与预过滤链按 `smoothstep` 混合，避免抛光金属只剩预过滤基级（512×256）的糊状反射
 - 粒子系统：`ProjectTurtle.Sim.ParticleSystem`（SoA + freelist + 自带 xorshift32，固定步长、确定性、`Step/Emit/CopySamples` 零分配）产出世界坐标 `ParticleSample`；渲染层用一张 4096 粒子的 host-visible SSBO + 实例化 billboard（每粒子 6 顶点，无顶点缓冲），加性混合（One/One）、深度测试开/写入关，因此不需要排序。`Scene.Particles` + `Scene.ParticleCount` 由帧循环做唯一的相机相对提取；示例场景的余烬发射器在 `DemoScene`，`--no-particles` 可关掉做 A/B
 - 法线贴图：材质带 `NormalTexture`/`NormalScale`，顶点新增切线（`float4`，w 是副切线手性）；着色器做 Gram-Schmidt 正交化后组 TBN
 - 朝向约定：网格三角面按「从外侧看逆时针」编写，管线 `FrontFace = CounterClockwise`；冒烟里逐三角形校验朝向，法线贴图的绿通道为 +Y（OpenGL 风格）
-- 天空与主光同向：`IblMaps.Create(lightDirection)` 用场景主光方向决定日面位置
+- 天空与主光同向：`VulkanRenderer.BakeIbl(lightDirection)` 用场景主光方向决定天空里日面的位置（烘焙着色器与天空像素着色器共用同一函数）
 - 轨道演示：`OrbitScene`（`--orbit`）用 `SimWorld` 跑 400 km 圆轨道，星球半径 6 371 km 放在 6.7e6 m 外，相机与物体全部在「焦点相对坐标」里提交——这条路径就是 AGENTS 里 floating origin 约束的活样例，相机近/远平面要显式放到 1 m / 2e7 m
 - 交互：`FlyCamera`（WASD/空格/左 Ctrl 移动，右键拖动视角，Shift 加速，R 复位），窗口标题显示实时 fps
 - 窗口可缩放：视口/剪刀是**动态状态**（管线不随尺寸重建），`VulkanRenderer.Resize` 重建交换链、image view、深度、HDR 颜色/resolve 图与每图信号量，并重写合成 pass 的 HDR 描述符；`VK_ERROR_OUT_OF_DATE_KHR` 不再抛异常，而是置 `SwapchainOutOfDate`，下一帧重建
@@ -51,8 +55,8 @@
   8. 偏置全在着色器里：先沿**几何法线**（不是法线贴图后的法线，否则逐纹理抖动会啃出麻点）偏移约一个 texel，再加斜率相关的深度偏置 `texelWorld * tanθ / range`；texel 世界尺寸按 `2 * distance / mapSize` 算，换分辨率不用重调
   9. 点光 pass 要 `CullMode.None`：地面是单面平面，否则它自己不写深度；写 `gl_FragDepth` 时光栅器 depth bias 失效，管线里也别再开 `DepthBiasEnable` 装作有效
   10. 调试：`--point-shadow-debug` 把阴影项画成灰阶（白=受光、黑=遮挡、灰=超出光源 range），比截 A/B 图快得多；示例场景点光只是补光，默认曝光下阴影本来就淡
-  11. 已知限制：只有第一盏点光投影；PCF 是面内 3×3（512² 边缘仍有阶梯）；法线偏移在掠射面上带一点 peter-pan
-- 渲染侧已知限制：没有屏幕空间反射，金属只反射程序化天空与地面近似（无本地反射）；粒子只支持加性混合（因此不排序），不支持软粒子/深度淡出；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；IBL 在启动时同步生成约 1 秒，分辨率再往上需要改离线烘焙或 GPU 预过滤
+  11. 已知限制：只有第一盏点光投影；PCF 是面内 5×5（512² 边缘仍有阶梯）；法线偏移在掠射面上带一点 peter-pan
+- 渲染侧已知限制：没有屏幕空间反射（平面反射只支持水平镜面，且只在不透明几何上生效）；金属自身仍是环境 + 平面反射，没有真正的本地反射；粒子只支持加性混合（因此不排序），软粒子按像素采样深度、不做逐样本抖动；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；masked 材质的阴影在太阳 pass 里是实心的（纯顶点管线没有 discard）；反射图是半分辨率、无粗糙度模糊，只在低粗糙度表面上权重高
 - 查过 BRUTAL 自带文档与样例，没有阴影参考实现：`docs/` 只有品牌图，`samples/` 里最接近的是 `DemoVulkan.cs`（一个三角形 + 动态渲染），`BeginRendering` 用法与我们一致；框架里与渲染相关的只有 `Brutal.Render.Mesh`、`Brutal.Gltf`、`Brutal.RenderDoc`
 - 尚无骨骼动画、玩法、UI
 

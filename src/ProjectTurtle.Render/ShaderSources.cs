@@ -631,6 +631,181 @@ internal static class ShaderSources
         CompositeFragmentBody
     );
 
+    /// <summary>
+    ///     Shared prologue of the three IBL bake stages. Everything is procedural: the sky function, the
+    ///     direction mapping and the sampling helpers are ports of the CPU versions that used to bake these
+    ///     maps, so the result is equivalent but orders of magnitude faster. Push constants carry the sun
+    ///     direction and the per-stage parameters, so the bake needs no descriptor sets at all.
+    /// </summary>
+    private const string IblBakeHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vNdc;
+
+        layout(push_constant) uniform Bake
+        {
+            vec4 sunDirection;  // xyz: unit vector towards the sun
+            vec4 params;        // x: roughness, y: sample count, z/w: reserved
+        } bake;
+
+        layout(location = 0) out vec4 outColor;
+
+        const float PI = 3.14159265359;
+
+        // Equirectangular sky: horizon haze, blue zenith, dark ground bounce, one sun disc. Must stay in sync
+        // with what the sky pass draws, since the irradiance and prefilter stages integrate the same function.
+        vec3 SkyRadiance(vec3 direction)
+        {
+            vec3 zenith = vec3(0.16, 0.34, 0.68);
+            vec3 horizon = vec3(0.62, 0.78, 0.98);
+            vec3 ground = vec3(0.32, 0.28, 0.24);
+
+            vec3 color;
+            if (direction.y >= 0.0)
+            {
+                float t = pow(direction.y, 0.65);
+                color = mix(horizon, zenith, t);
+            }
+            else
+            {
+                float t = pow(-direction.y, 0.5);
+                color = mix(horizon, ground, t);
+            }
+
+            float alignment = max(0.0, dot(direction, bake.sunDirection.xyz));
+            float disc = pow(alignment, 300.0) * 60.0;
+            float glow = pow(alignment, 12.0) * 1.2;
+            return color + (vec3(1.0, 0.93, 0.82) * (disc + glow));
+        }
+
+        // Matches IblMaps.DirectionFromUv: v = 0 is the bottom of the map (nadir), v = 1 the zenith.
+        vec3 DirectionFromUv(vec2 uv)
+        {
+            float phi = (uv.x - 0.5) * 2.0 * PI;
+            float theta = (1.0 - uv.y) * PI;
+            float sinTheta = sin(theta);
+            return vec3(sinTheta * cos(phi), cos(theta), sinTheta * sin(phi));
+        }
+
+        float RadicalInverseVdC(uint bits)
+        {
+            bits = (bits << 16u) | (bits >> 16u);
+            bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+            bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+            bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+            bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+            return float(bits) * 2.3283064365386963e-10;
+        }
+
+        vec2 Hammersley(int index, int count)
+        {
+            return vec2(float(index) / float(count), RadicalInverseVdC(uint(index)));
+        }
+
+        vec3 TangentToWorld(vec3 normal, vec3 local)
+        {
+            vec3 up = abs(normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            vec3 tangent = normalize(cross(up, normal));
+            vec3 bitangent = cross(normal, tangent);
+            return normalize((tangent * local.x) + (bitangent * local.y) + (normal * local.z));
+        }
+
+        vec3 ImportanceSampleGgx(vec2 xi, vec3 normal, float roughness)
+        {
+            float a = roughness * roughness;
+            float phi = 2.0 * PI * xi.x;
+            float cosTheta = sqrt((1.0 - xi.y) / (1.0 + (((a * a) - 1.0) * xi.y)));
+            float sinTheta = sqrt(max(0.0, 1.0 - (cosTheta * cosTheta)));
+
+            vec3 local = vec3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+            return TangentToWorld(normal, local);
+        }
+
+        vec3 CosineSampleHemisphere(vec2 xi)
+        {
+            float phi = 2.0 * PI * xi.x;
+            float radius = sqrt(xi.y);
+            return vec3(radius * cos(phi), radius * sin(phi), sqrt(max(0.0, 1.0 - xi.y)));
+        }
+        """;
+
+    private const string IblBakeSkyBody = """
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            outColor = vec4(SkyRadiance(DirectionFromUv(uv)), 1.0);
+        }
+        """;
+
+    private const string IblBakeIrradianceBody = """
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            vec3 normal = DirectionFromUv(uv);
+            int sampleCount = int(bake.params.y);
+
+            vec3 sum = vec3(0.0);
+            for (int i = 0; i < sampleCount; i++)
+            {
+                vec2 xi = Hammersley(i, sampleCount);
+                vec3 direction = TangentToWorld(normal, CosineSampleHemisphere(xi));
+                sum += SkyRadiance(direction);
+            }
+
+            outColor = vec4(sum / float(sampleCount), 1.0);
+        }
+        """;
+
+    private const string IblBakePrefilterBody = """
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            vec3 normal = DirectionFromUv(uv);
+            float roughness = bake.params.x;
+            int sampleCount = int(bake.params.y);
+
+            vec3 sum = vec3(0.0);
+            float weight = 0.0;
+
+            for (int i = 0; i < sampleCount; i++)
+            {
+                vec2 xi = Hammersley(i, sampleCount);
+                vec3 halfVector = ImportanceSampleGgx(xi, normal, roughness);
+                vec3 direction = normalize((halfVector * (2.0 * dot(normal, halfVector))) - normal);
+
+                float nDotL = dot(normal, direction);
+                if (nDotL <= 0.0)
+                    continue;
+
+                sum += SkyRadiance(direction) * nDotL;
+                weight += nDotL;
+            }
+
+            if (weight > 0.0)
+                sum /= weight;
+
+            outColor = vec4(sum, 1.0);
+        }
+        """;
+
+    public static readonly string IblBakeSky = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        IblBakeHead,
+        IblBakeSkyBody
+    );
+
+    public static readonly string IblBakeIrradiance = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        IblBakeHead,
+        IblBakeIrradianceBody
+    );
+
+    public static readonly string IblBakePrefilter = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        IblBakeHead,
+        IblBakePrefilterBody
+    );
+
     /// <summary>Shared head of the three bloom stages: each one reads the previous chain level from set 1.</summary>
     private const string BloomFragmentHead = """
         #version 450

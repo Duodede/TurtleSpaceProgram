@@ -93,9 +93,9 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly ImageViewEx[] _pointShadowFaceViews;
     private readonly VkSampler _pointShadowSampler;
     private readonly GpuTexture _brdfLut;
-    private readonly GpuTexture _irradianceMap;
-    private readonly GpuTexture _prefilteredMap;
-    private readonly GpuTexture _skyMap;
+    private GpuTexture _irradianceMap;
+    private GpuTexture _prefilteredMap;
+    private GpuTexture _skyMap;
     private readonly VkPipeline _pointShadowPipeline;
     private readonly VkPipeline _skyPipeline;
     private readonly VkPipeline _particlePipeline;
@@ -417,11 +417,10 @@ public sealed partial class VulkanRenderer : IDisposable
                 _textures[i] = UploadPixels(textures[i]);
         }
 
-        var ibl = IblMaps.Create(keyLightDirection);
-        _irradianceMap = UploadPixels(ibl.Irradiance);
-        _prefilteredMap = UploadPixels(ibl.Prefiltered);
-        _brdfLut = UploadPixels(ibl.BrdfLut);
-        _skyMap = UploadPixels(ibl.Sky);
+        // IBL: the BRDF LUT is a small CPU table, while the sky, irradiance chain and prefiltered chain are
+        // baked on the GPU once the pipelines exist (see VulkanRenderer.Ibl.cs).
+        _brdfLut = UploadPixels(IblMaps.CreateBrdfLut());
+        CreateIblTextures();
 
         // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
         _textureCount = Math.Min(Math.Max(textures.Length, 1), MaxTextures);
@@ -1423,6 +1422,11 @@ public sealed partial class VulkanRenderer : IDisposable
         _imageAvailable = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
 
         _frameFence = _device.CreateFence(VkFenceCreateFlags.SignaledBit, null);
+
+        // IBL bake last: it needs the compiled bake pipelines, and everything it writes is already bound by the
+        // descriptor set written above.
+        CreateIblPipelines();
+        BakeIbl(keyLightDirection);
 
         var sampleText = _sampleCount == VkSampleCountFlags._4Bit ? "4x MSAA" : "no MSAA";
 

@@ -648,12 +648,11 @@ public sealed partial class VulkanRenderer
         for (var i = 0; i < _textureCount; i++)
             _device.DestroySampler(_textures[i].Sampler, null);
 
-        foreach (var ibl in new[] { _irradianceMap, _prefilteredMap, _brdfLut, _skyMap })
-        {
-            _device.DestroySampler(ibl.Sampler, null);
-            ibl.View.Dispose();
-            ibl.Image.Dispose();
-        }
+        _device.DestroySampler(_brdfLut.Sampler, null);
+        _brdfLut.View.Dispose();
+        _brdfLut.Image.Dispose();
+
+        DisposeIbl();
 
         _device.DestroySampler(_shadowSampler, null);
         _shadowView.Dispose();

@@ -501,36 +501,20 @@ Check("transparent draws sort back to front and keep indices in step", () =>
     }
 });
 
-Check("IBL maps carry energy, HDR range and a grazing BRDF response", () =>
+Check("BRDF LUT carries energy and a grazing response", () =>
 {
-    var maps = IblMaps.Create(float3.Normalize(new float3(-0.35f, -0.75f, -0.55f)));
+    // Only the LUT is CPU generated now: the sky, irradiance and prefiltered chain are GPU bakes.
+    var lut = IblMaps.CreateBrdfLut();
 
-    var irradiance = AverageRgb(maps.Irradiance);
-    var prefiltered = AverageRgb(maps.Prefiltered);
-    var prefilteredPeak = MaxLinearRgb(maps.Prefiltered);
-    var brdfMean = AverageByteRed(maps.BrdfLut);
+    var meanRed = AverageByteRed(lut);
 
     // Texel x=0 is nDotV ~ 0.008 and row y=11 is roughness ~ 0.18: the grazing corner of the LUT.
-    var grazing = BrdfTexel(maps.BrdfLut, 0, 11);
+    var grazing = BrdfTexel(lut, 0, 11);
 
-    Console.WriteLine(
-        $"        ibl: irradiance={irradiance:F3}, prefiltered={prefiltered:F3}, peak={prefilteredPeak:F2}, brdfRed={brdfMean:F1}"
-    );
-    Console.WriteLine($"        ibl: grazing texel nDotV~0.008 r~0.18: scale={grazing.X:F3} bias={grazing.Y:F3}");
+    Console.WriteLine($"        ibl lut: mean red={meanRed:F1}, grazing scale={grazing.X:F3} bias={grazing.Y:F3}");
 
-    if (irradiance < 0.1)
-        return $"irradiance map is too dark (mean {irradiance:F3})";
-
-    if (prefiltered < 0.1)
-        return $"prefiltered map is too dark (mean {prefiltered:F3})";
-
-    // The prefiltered chain is linear HDR; the sun disc has to survive above 1 or metal reflections lose their
-    // punch. An 8-bit map clamps it away, so this also pins the float upload path.
-    if (prefilteredPeak <= 1.0)
-        return $"prefiltered map lost its HDR range (peak {prefilteredPeak:F2})";
-
-    if (brdfMean < 20)
-        return $"BRDF LUT looks empty (mean red {brdfMean:F1})";
+    if (meanRed < 20)
+        return $"BRDF LUT looks empty (mean red {meanRed:F1})";
 
     // Regression guard for the black rim on metals: the LUT is integrated with the image based Smith
     // visibility (k = roughness^2 / 2). With the analytic-light k the bias here was ~0.02, so grazing metal
@@ -583,51 +567,6 @@ static string FindRepositoryRoot()
         directory = directory.Parent;
 
     return directory?.FullName ?? throw new DirectoryNotFoundException("assets directory not found");
-}
-
-/// <summary>Mean linear RGB of a texture. HDR sources are read from their float array, 8-bit ones are widened.</summary>
-static double AverageRgb(TextureSource texture)
-{
-    if (texture.RgbaFloat is { } floats)
-    {
-        double sum = 0;
-        var count = 0;
-
-        for (var i = 0; i + 3 < floats.Length; i += 4)
-        {
-            sum += floats[i] + floats[i + 1] + floats[i + 2];
-            count += 3;
-        }
-
-        return count == 0 ? 0 : sum / count;
-    }
-
-    if (texture.Rgba is not { } bytes)
-        return 0;
-
-    long total = 0;
-    var byteCount = 0;
-
-    for (var i = 0; i + 3 < bytes.Length; i += 4)
-    {
-        total += bytes[i] + bytes[i + 1] + bytes[i + 2];
-        byteCount += 3;
-    }
-
-    return byteCount == 0 ? 0 : (double)total / byteCount / 255.0;
-}
-
-/// <summary>Largest linear channel in a floating point texture, used to prove the HDR range survived upload.</summary>
-static double MaxLinearRgb(TextureSource texture)
-{
-    if (texture.RgbaFloat is not { } floats)
-        return 0;
-
-    var max = 0.0;
-    for (var i = 0; i + 3 < floats.Length; i += 4)
-        max = Math.Max(max, Math.Max(floats[i], Math.Max(floats[i + 1], floats[i + 2])));
-
-    return max;
 }
 
 static double AverageByteRed(TextureSource texture)
