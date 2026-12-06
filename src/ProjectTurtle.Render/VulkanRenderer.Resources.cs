@@ -239,7 +239,7 @@ public sealed partial class VulkanRenderer
                 ImageType = VkImageType._2D,
                 ImageFormat = _hdrFormat,
                 ImageExtent = new VkExtent3D(ProbeSize, ProbeSize, 1),
-                ImageMipLevels = 1,
+                ImageMipLevels = ProbeLevels,
                 ImageArrayLayers = 6,
                 ImageSamples = VkSampleCountFlags._1Bit,
                 ImageTiling = VkImageTiling.Optimal,
@@ -292,6 +292,9 @@ public sealed partial class VulkanRenderer
             _probeDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
             null
         );
+
+        // Linear filtering with mip interpolation, so the probe can be sampled by roughness.
+        _probeSampler = CreateSampler(TextureSampler.Clamped);
     }
 
     /// <summary>Allocates one bloom source set and points it at <paramref name="view" />.</summary>
@@ -895,11 +898,14 @@ public sealed partial class VulkanRenderer
         _probeImage.Dispose();
         _probeDepthView.Dispose();
         _probeDepthImage.Dispose();
+        _device.DestroySampler(_probeSampler, null);
 
         _depthView.Dispose();
         _depthImage.Dispose();
         _descriptorPool.Dispose();
         _device.DestroyPipeline(_shadowPipeline, null);
+        _device.DestroyPipeline(_shadowMaskedPipeline, null);
+        _shadowMaskedStages.Dispose();
         _device.DestroyPipeline(_pointShadowPipeline, null);
         _device.DestroyPipeline(_skyPipeline, null);
         _device.DestroyPipeline(_pbrPipeline, null);

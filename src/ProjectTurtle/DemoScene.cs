@@ -22,7 +22,8 @@ internal sealed class DemoScene
         ParticleSystem particles,
         ParticleSystem dust,
         in ParticleEmitter emitter,
-        in ParticleEmitter dustEmitter
+        in ParticleEmitter dustEmitter,
+        TextureSource[] extraTextures
     )
     {
         _scene = scene;
@@ -30,9 +31,13 @@ internal sealed class DemoScene
         _dust = dust;
         _emitter = emitter;
         _dustEmitter = dustEmitter;
+        ExtraTextures = extraTextures;
     }
 
     public Scene Scene => _scene;
+
+    /// <summary>Procedurally generated textures the demo adds on top of the imported ones.</summary>
+    public TextureSource[] ExtraTextures { get; }
 
     /// <summary>Live embers, stepped on the fixed simulation clock and extracted by the frame loop.</summary>
     public ParticleSystem Particles => _particles;
@@ -42,14 +47,21 @@ internal sealed class DemoScene
 
     public static DemoScene Create(GltfContent content)
     {
-        // Mesh order below is: glTF meshes, then the sphere, then the plane.
+        // Mesh order below is: glTF meshes, then the sphere, then the large ground plane, then the cutout panel.
         var sphereIndex = content.Meshes.Length;
         var groundIndex = content.Meshes.Length + 1;
+        var cutoutIndex = content.Meshes.Length + 2;
         var meshes = new List<MeshData>(content.Meshes)
         {
             MeshPrimitives.Sphere(0.5f, 48, 24),
             MeshPrimitives.Plane(14.0f, 1),
+            MeshPrimitives.Plane(2.4f, 1),
         };
+
+        // A procedural cut-out texture, so the masked pass and the masked shadow caster have something real
+        // to discard: a grid of opaque discs on a transparent sheet.
+        var cutoutTexture = CreateCutoutTexture();
+        var cutoutTextureIndex = content.Textures.Length;
 
         var objects = new List<SceneObject>(content.Objects);
         objects.AddRange(new[]
@@ -83,6 +95,15 @@ internal sealed class DemoScene
                 MeshIndex = 0,
                 Model = float4x4.CreateTranslation(0.0f, 0.1f, 1.1f) * float4x4.CreateScale(0.75f),
                 Material = Material.Glass(new float3(0.55f, 0.82f, 1.0f), 0.4f, 0.05f),
+            },
+            // Alpha-masked panel: the disc pattern is cut out in the colour pass and (thanks to the masked
+            // shadow pipeline) in the sun's shadow map too.
+            new SceneObject
+            {
+                MeshIndex = cutoutIndex,
+                Model = float4x4.CreateRotationX(MathF.PI * 0.5f)
+                    * float4x4.CreateTranslation(-2.5f, 0.7f, 0.2f),
+                Material = MaskedPanel(cutoutTextureIndex),
             },
         });
 
@@ -128,7 +149,7 @@ internal sealed class DemoScene
             SpeedMax = 1.5,
             LifetimeMin = 0.9,
             LifetimeMax = 1.6,
-            SizeMin = 0.22f,
+            SizeMin = 0.05f,
             SizeMax = 0.13f,
             Color = new float3(3.2f, 1.05f, 0.22f),
             Rate = 260.0,
@@ -162,9 +183,42 @@ internal sealed class DemoScene
             Drag = 0.4,
         };
 
-        var demo = new DemoScene(scene, particles, dust, emitter, dustEmitter);
+        var demo = new DemoScene(scene, particles, dust, emitter, dustEmitter, [cutoutTexture]);
         demo.Update(0);
         return demo;
+    }
+
+    private static Material MaskedPanel(int textureIndex)
+    {
+        var material = Material.Dielectric(new float3(0.9f, 0.92f, 0.96f), 0.65f, textureIndex);
+        material.AlphaMode = AlphaMode.Mask;
+        material.AlphaCutoff = 0.5f;
+        return material;
+    }
+
+    /// <summary>64x64 alpha cut-out: a grid of opaque discs on a transparent sheet.</summary>
+    private static TextureSource CreateCutoutTexture()
+    {
+        const int size = 64;
+        const int cell = 16;
+        const int radiusSquared = 36;
+
+        var pixels = new byte[size * size * 4];
+        for (var y = 0; y < size; y++)
+        for (var x = 0; x < size; x++)
+        {
+            var dx = (x % cell) - (cell / 2);
+            var dy = (y % cell) - (cell / 2);
+            var inside = ((dx * dx) + (dy * dy)) <= radiusSquared;
+
+            var offset = ((y * size) + x) * 4;
+            pixels[offset + 0] = 210;
+            pixels[offset + 1] = 214;
+            pixels[offset + 2] = 222;
+            pixels[offset + 3] = inside ? (byte)255 : (byte)0;
+        }
+
+        return new TextureSource("cutout", size, size, pixels, TextureSampler.Clamped);
     }
 
     private static Material ProbeMetal(float3 color, float roughness)

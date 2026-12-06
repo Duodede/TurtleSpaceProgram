@@ -100,11 +100,12 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _shadowPipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
-        foreach (var sceneObject in scene.Objects)
+        // Solid casters use the vertex-only pipeline, which keeps the rasteriser's early depth and polygon
+        // offset. Transparent surfaces cast no opaque shadow.
+        for (var i = 0; i < scene.Objects.Length; i++)
         {
-            // Transparent surfaces do not cast opaque shadows; masked ones still do (their depth pass has no
-            // fragment stage to apply the cutoff, so a masked caster is solid in the sun map).
-            if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+            var sceneObject = scene.Objects[i];
+            if (sceneObject.Material.AlphaMode != AlphaMode.Opaque)
                 continue;
 
             var push = new ObjectConstants
@@ -124,6 +125,47 @@ public sealed partial class VulkanRenderer
             _commandBuffer.PushConstants(
                 _pipelineLayout,
                 VkShaderStageFlags.VertexBit,
+                new ByteSize(0),
+                push
+            );
+
+            BindMesh(sceneObject.MeshIndex);
+            _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+        }
+
+        // Masked casters: the alpha-test fragment stage needs the material texture and cutoff.
+        var maskedPipelineBound = false;
+        for (var i = 0; i < scene.Objects.Length; i++)
+        {
+            var sceneObject = scene.Objects[i];
+            if (sceneObject.Material.AlphaMode != AlphaMode.Mask)
+                continue;
+
+            if (!maskedPipelineBound)
+            {
+                _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _shadowMaskedPipeline);
+                maskedPipelineBound = true;
+            }
+
+            var push = new ObjectConstants
+            {
+                Model = sceneObject.Model,
+                BaseColor = sceneObject.Material.BaseColor,
+                Emissive = sceneObject.Material.Emissive,
+                Metallic = sceneObject.Material.Metallic,
+                Roughness = sceneObject.Material.Roughness,
+                BaseColorTexture = sceneObject.Material.BaseColorTexture,
+                MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
+                NormalTexture = sceneObject.Material.NormalTexture,
+                NormalScale = sceneObject.Material.NormalScale,
+                ShadowMatrixIndex = -1,
+                MaterialFlags = (int)AlphaMode.Mask,
+                AlphaCutoff = sceneObject.Material.AlphaCutoff,
+            };
+
+            _commandBuffer.PushConstants(
+                _pipelineLayout,
+                VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
                 new ByteSize(0),
                 push
             );
@@ -880,6 +922,109 @@ public sealed partial class VulkanRenderer
                 ]
             );
         }
+
+        // Blit the capture down its mip chain (all six layers at once) so roughness can sample a blurred probe.
+        var wholeImage = _probeImage.GetFullRange(VkImageAspectFlags.ColorBit);
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.FragmentShaderBit,
+            VkPipelineStageFlags.TransferBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit | VkAccessFlags.ShaderReadBit,
+                    DstAccessMask = VkAccessFlags.TransferReadBit | VkAccessFlags.TransferWriteBit,
+                    OldLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    NewLayout = VkImageLayout.General,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _probeImage.VkImage,
+                    SubresourceRange = wholeImage,
+                },
+            ]
+        );
+
+        for (var level = 0; level < ProbeLevels - 1; level++)
+        {
+            var sourceSize = Math.Max(1, ProbeSize >> level);
+            var destinationSize = Math.Max(1, ProbeSize >> (level + 1));
+
+            var blit = new VkImageBlit
+            {
+                SrcSubresource = new VkImageSubresourceLayers
+                {
+                    AspectMask = VkImageAspectFlags.ColorBit,
+                    MipLevel = level,
+                    BaseArrayLayer = 0,
+                    LayerCount = 6,
+                },
+                DstSubresource = new VkImageSubresourceLayers
+                {
+                    AspectMask = VkImageAspectFlags.ColorBit,
+                    MipLevel = level + 1,
+                    BaseArrayLayer = 0,
+                    LayerCount = 6,
+                },
+            };
+            blit.SrcOffsets[0] = new VkOffset3D(0, 0, 0);
+            blit.SrcOffsets[1] = new VkOffset3D(sourceSize, sourceSize, 1);
+            blit.DstOffsets[0] = new VkOffset3D(0, 0, 0);
+            blit.DstOffsets[1] = new VkOffset3D(destinationSize, destinationSize, 1);
+
+            _commandBuffer.BlitImage(
+                _probeImage.VkImage,
+                VkImageLayout.General,
+                _probeImage.VkImage,
+                VkImageLayout.General,
+                [blit],
+                VkFilter.Linear
+            );
+
+            // The next level reads what this blit just wrote, so order the write before it.
+            _commandBuffer.PipelineBarrier(
+                VkPipelineStageFlags.TransferBit,
+                VkPipelineStageFlags.TransferBit,
+                VkDependencyFlags.None,
+                [],
+                [],
+                [
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.TransferWriteBit,
+                        DstAccessMask = VkAccessFlags.TransferReadBit,
+                        OldLayout = VkImageLayout.General,
+                        NewLayout = VkImageLayout.General,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = _probeImage.VkImage,
+                        SubresourceRange = wholeImage,
+                    },
+                ]
+            );
+        }
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.TransferBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.TransferReadBit | VkAccessFlags.TransferWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.General,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _probeImage.VkImage,
+                    SubresourceRange = wholeImage,
+                },
+            ]
+        );
     }
 
     /// <summary>Transitions a colour image between attachment and sampled layouts.</summary>

@@ -51,6 +51,9 @@ public sealed partial class VulkanRenderer : IDisposable
     /// <summary>Reflection probe face size: six faces of this resolution capture the local scene.</summary>
     private const int ProbeSize = 256;
 
+    /// <summary>Probe mip levels: level 0 is the capture, deeper levels are blitted for roughness blur.</summary>
+    private const int ProbeLevels = 3;
+
     /// <summary>Near plane of the probe faces; the range comes from the scene.</summary>
     private const float ProbeNearPlane = 0.05f;
 
@@ -95,6 +98,8 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkSampler _shadowSampler;
     private readonly ImageViewEx _shadowView;
     private readonly VkPipeline _shadowPipeline;
+    private readonly VkPipeline _shadowMaskedPipeline;
+    private readonly ShaderStages _shadowMaskedStages;
     private readonly GpuTexture[] _textures;
     private readonly int _textureCount;
     private readonly int _queueFamily;
@@ -128,6 +133,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkFormat _hdrFormat;
     private readonly VkSampler _hdrSampler;
     private readonly VkSampler _depthSampler;
+    private VkSampler _probeSampler;
     private readonly VmaAllocation _particleAllocation;
     private readonly VkBuffer _particleBuffer;
 
@@ -729,7 +735,7 @@ public sealed partial class VulkanRenderer : IDisposable
 
         var probeInfo = new VkDescriptorImageInfo
         {
-            Sampler = _hdrSampler,
+            Sampler = _probeSampler,
             ImageView = _probeArrayView.VkImageView,
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
@@ -999,6 +1005,15 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        _shadowMaskedStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.ShadowMaskedVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.ShadowMaskedFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
         // One pipeline layout for every pass: same descriptors, same push constants.
         var pushRange = new VkPushConstantRange
         {
@@ -1118,6 +1133,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var skyReflectionPipeline = VkPipeline.NullHandle;
         var probeSkyPipeline = VkPipeline.NullHandle;
         var shadowPipeline = VkPipeline.NullHandle;
+        var shadowMaskedPipeline = VkPipeline.NullHandle;
         var pointShadowPipeline = VkPipeline.NullHandle;
         var skyPipeline = VkPipeline.NullHandle;
         var particlePipeline = VkPipeline.NullHandle;
@@ -1219,6 +1235,12 @@ public sealed partial class VulkanRenderer : IDisposable
             Layout = _pipelineLayout,
         };
         shadowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, shadowInfo, null);
+
+        // Masked casters get the same depth state and bias, plus a fragment stage that discards cut-out texels.
+        var shadowMaskedInfo = shadowInfo;
+        shadowMaskedInfo.StageCount = _shadowMaskedStages.Count;
+        shadowMaskedInfo.Stages = _shadowMaskedStages;
+        shadowMaskedPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, shadowMaskedInfo, null);
 
         var cubeShadowInfo = shadowInfo;
         // StageCount is a separate field from Stages: copying the create info leaves it at the sun
@@ -1518,6 +1540,7 @@ public sealed partial class VulkanRenderer : IDisposable
         _skyReflectionPipeline = skyReflectionPipeline;
         _probeSkyPipeline = probeSkyPipeline;
         _shadowPipeline = shadowPipeline;
+        _shadowMaskedPipeline = shadowMaskedPipeline;
         _pointShadowPipeline = pointShadowPipeline;
         _skyPipeline = skyPipeline;
         _particlePipeline = particlePipeline;
@@ -1831,7 +1854,7 @@ public sealed partial class VulkanRenderer : IDisposable
                 Math.Clamp(scene.ReflectionProbeStrength, 0, 1),
                 scene.ReflectionProbeEnabled ? 1 : 0,
                 MathF.Max(scene.ReflectionProbeRange, 1),
-                0
+                ProbeLevels - 1
             ),
         };
 

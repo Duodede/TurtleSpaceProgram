@@ -92,7 +92,7 @@ static void RunWindowed(LaunchOptions options)
         var content = GltfImporter.Load(AssetPaths.Resolve(Path.Combine("models", "test_cube.gltf")));
         demo = DemoScene.Create(content);
         scene = demo.Scene;
-        textures = content.Textures;
+        textures = [.. content.Textures, .. demo.ExtraTextures];
     }
 
     // The showcase scene decides for itself; the switch is how other scenes opt in without an editor.

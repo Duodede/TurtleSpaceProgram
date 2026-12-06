@@ -455,22 +455,18 @@ internal static class ShaderSources
 
             // Reflection probe: a six-face capture of the local scene. Curved metal needs this: the procedural
             // sky carries none of the things standing next to it. The cube-face lookup is the same one the
-            // point shadow pass uses. Five taps rough the capture up by roughness, which also hides the texel
-            // steps of a small probe magnified over a large sphere.
+            // point shadow pass uses; the sample LOD follows roughness (the capture chain is blitted down).
             if ((pc.materialFlags & 8) != 0 && frame.probeParams.y > 0.5)
             {
                 int probeLayer;
                 vec2 probeUv;
                 CubeFace(reflection, probeLayer, probeUv);
 
-                float spread = 0.006 + (roughness * 0.06);
-                float layer = float(probeLayer);
-
-                vec3 probed = texture(probeMap, vec3(probeUv, layer)).rgb * 0.4;
-                probed += texture(probeMap, vec3(probeUv + vec2(spread, 0.0), layer)).rgb * 0.15;
-                probed += texture(probeMap, vec3(probeUv - vec2(spread, 0.0), layer)).rgb * 0.15;
-                probed += texture(probeMap, vec3(probeUv + vec2(0.0, spread), layer)).rgb * 0.15;
-                probed += texture(probeMap, vec3(probeUv - vec2(0.0, spread), layer)).rgb * 0.15;
+                vec3 probed = textureLod(
+                    probeMap,
+                    vec3(probeUv, float(probeLayer)),
+                    roughness * frame.probeParams.w
+                ).rgb;
 
                 float probeWeight = frame.probeParams.x * (1.0 - roughness);
                 environment = mix(environment, probed, clamp(probeWeight, 0.0, 1.0));
@@ -1163,4 +1159,69 @@ internal static class ShaderSources
 
     public static readonly string ShadowVertex =
         string.Join(Environment.NewLine + Environment.NewLine, ShadowVertexHead, FrameBlock, PushBlock, ShadowVertexBody);
+
+    /// <summary>
+    ///     Alpha-masked shadow caster. The plain sun shadow pipeline has no fragment stage (that is what keeps the
+    ///     rasteriser's early depth and polygon offset working); masked materials need one so they can discard
+    ///     the sub-cutoff fragments instead of casting a solid silhouette.
+    /// </summary>
+    private const string ShadowMaskedVertexHead = """
+        #version 450
+
+        layout(location = 0) in vec3 position;
+        layout(location = 2) in vec2 uv;
+        """;
+
+    private const string ShadowMaskedVertexBody = """
+        layout(location = 0) out vec3 vShadowWorld;
+        layout(location = 1) out vec2 vUv;
+
+        void main()
+        {
+            mat4 shadowViewProj = pc.shadowMatrixIndex >= 0
+                ? frame.pointShadowMatrices[pc.shadowMatrixIndex]
+                : frame.lightViewProj;
+
+            vShadowWorld = (pc.model * vec4(position, 1.0)).xyz;
+            vUv = uv;
+
+            gl_Position = shadowViewProj * pc.model * vec4(position, 1.0);
+        }
+        """;
+
+    private const string ShadowMaskedFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec3 vShadowWorld;
+        layout(location = 1) in vec2 vUv;
+
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[16];
+        """;
+
+    private const string ShadowMaskedFragmentBody = """
+        void main()
+        {
+            float alpha = pc.baseColor.a;
+            if (pc.baseColorTexture >= 0)
+                alpha *= texture(materialTextures[pc.baseColorTexture], vUv).a;
+
+            if ((pc.materialFlags & 3) == 1 && alpha < pc.alphaCutoff)
+                discard;
+        }
+        """;
+
+    public static readonly string ShadowMaskedVertex = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        ShadowMaskedVertexHead,
+        FrameBlock,
+        PushBlock,
+        ShadowMaskedVertexBody
+    );
+
+    public static readonly string ShadowMaskedFragment = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        ShadowMaskedFragmentHead,
+        PushBlock,
+        ShadowMaskedFragmentBody
+    );
 }
