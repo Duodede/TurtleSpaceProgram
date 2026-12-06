@@ -1279,11 +1279,14 @@ internal static class ShaderSources
             return leave > enter;
         }
 
-        // Emissivity and radiating temperature at one point of the jet. The plume is modelled as three regions:
-        //   - a narrow, shock-heated core column: the flame itself,
-        //   - a bright shear-layer rim where the exhaust afterburns with ambient oxygen,
-        //   - a wide, faint turbulent envelope (the plume proper).
-        // Shock diamonds appear as sharp bright knots on the core, which is what reads as a rocket flame.
+        // Emissivity and radiating temperature at one point of the jet.
+        //
+        // Geometry follows the physics of an underexpanded jet:
+        //   - the outer boundary is MONOTONIC: it may neck in briefly when the jet is over-expanded, then it
+        //     expands (with only a few percent of turbulent ripple). A sine wave along the whole boundary would
+        //     be a sausage, not a jet.
+        //   - the shock cells live INSIDE that boundary: the first cell ends in a Mach disk, then reflected
+        //     shocks decay, so the bright knots sit on the axis with a radius that shrinks cell by cell.
         float PlumeSample(vec3 position, out float temperature)
         {
             temperature = 0.0;
@@ -1293,63 +1296,77 @@ internal static class ShaderSources
             vec3 axis = normalize(pp.axisExitRadius.xyz);
             float exitRadius = pp.axisExitRadius.w;
             float tanHalfAngle = max(pp.geometry.x, 0.02);
-            float barrel = pp.geometry.y;
+            float neck = clamp(pp.geometry.z, 0.0, 0.7);
             float tipFade = clamp(pp.geometry.w, 0.05, 0.9);
             float time = pp.state.z;
 
             vec3 relative = position - apex;
             float x = dot(relative, axis);
             if (x <= 0.0 || x >= jetLength)
-                return 0.0;
+            return 0.0;
 
             float u = x / jetLength;
             float radius = length(relative - (axis * x));
 
-            // Barrel shock: the boundary ripples as the shock cells expand and compress. The jet stays close to
-            // the nozzle radius for the first cells, then the turbulent envelope opens up.
-            float cell = cos((u * pp.thermal.w * 6.2831853) + pp.geometry.z);
-            float growth = mix(0.25, 1.0, u * u);
-            float boundary = (exitRadius + (tanHalfAngle * x * growth)) * (1.0 + (barrel * cell * 0.4));
+            // Turbulence: a coarse roll plus a fine filament field, both scrolling downstream. It perturbs the
+            // boundary by a few percent, never by a shock-sized amplitude.
+            float turbulence = PlumeNoise(vec3(u * 6.0, (u * 9.0) - (time * 6.5), time * 1.1));
+            float filaments = PlumeNoise(vec3(radius * 16.0, (u * 22.0) - (time * 17.0), time * 2.3));
+
+            // Outer boundary: monotonic expansion, minus a short neck right behind the lip when over-expanded.
+            float neckProfile = 1.0 - (neck * (1.0 - smoothstep(0.0, 0.28, u)));
+            float boundary = (exitRadius + (tanHalfAngle * x * 0.45)) * neckProfile;
+            boundary *= 1.0 + (0.035 * (turbulence - 0.5));
 
             if (radius >= boundary)
                 return 0.0;
 
             float normalized = radius / max(boundary, 1.0e-4);
 
-            // Turbulence: a coarse roll plus a fine filament field, both scrolling downstream.
-            float turbulence = PlumeNoise(vec3(normalized * 5.0, (u * 8.0) - (time * 6.5), time * 1.1));
-            float filaments = PlumeNoise(vec3(normalized * 16.0, (u * 22.0) - (time * 17.0), time * 2.3));
+            // Shock cells: descending strength and descending radius, exactly like a real shock train.
+            float cellPhase = u * max(pp.thermal.w, 1.0);
+            float cellIndex = floor(cellPhase);
+            float cellFraction = fract(cellPhase);
+            float cellStrength = 1.0 / (1.0 + (0.9 * cellIndex));
 
-            // 1) The flame column: stays near the nozzle radius, shock heated.
-            float coreWidth = clamp((exitRadius * (1.0 + (0.55 * u))) / boundary, 0.02, 0.85);
+            // The first cell terminates in a Mach disk; later cells are weaker reflected shocks.
+            float shockRadius = exitRadius * (1.10 + (0.55 * clamp(pp.thermal.z, 0.0, 2.5)));
+            shockRadius /= 1.0 + (0.30 * cellIndex);
+            float insideShock = 1.0 - smoothstep(shockRadius * 0.70, shockRadius, radius);
+
+            // Bright knot at the end of each cell (the diamond), sharp instead of a soft ripple.
+            float knot = pow(max(0.0, cos(cellFraction * 6.2831853)), 14.0);
+            float knotBoost = pp.thermal.z * knot * insideShock * cellStrength;
+
+            // 1) The flame column: shock-heated gas inside the shock train.
+            float coreWidth = clamp(shockRadius / boundary, 0.02, 0.9);
             float core = 1.0 - smoothstep(0.0, coreWidth, normalized);
             core *= core;
-            core *= 0.7 + (0.6 * filaments);
+            core *= 0.65 + (0.7 * filaments);
+            core *= 1.0 + (knotBoost * 2.4);
 
-            // 2) Shear-layer rim: afterburning at the jet boundary, the bright orange edge of a real plume.
-            float rim = exp(-pow((normalized - 0.78) / 0.18, 2.0));
-            rim *= 0.45 + (1.1 * turbulence);
+            // 2) Shear-layer rim: afterburning with ambient oxygen along the jet boundary.
+            float rim = exp(-pow((normalized - 0.80) / 0.17, 2.0));
+            rim *= 0.40 + (1.05 * turbulence);
 
-            // 3) Envelope: the wide, faint, turbulent gas that makes the plume visible in vacuum.
+            // 3) Envelope: the wide, faint turbulent gas of the plume proper.
             float envelope = (1.0 - normalized) * (1.0 - normalized);
-            envelope *= 0.25 + (0.9 * filaments);
-
-            // Sharp shock knots on the core: this is what reads as Mach diamonds.
-            float knot = pow(max(0.0, cos((u * pp.thermal.w * 6.2831853) + pp.geometry.z)), 12.0);
-            core *= 1.0 + (pp.thermal.z * knot * 2.2);
+            envelope *= 0.18 + (0.75 * filaments);
+            if (cellIndex < 0.5)
+                envelope *= 0.45; // the near field is the flame, not the cloud
 
             float axial = 1.0 - smoothstep(0.62, 1.0, u);
             float tipTaper = 1.0 - (smoothstep(1.0 - tipFade, 1.0, u) * 0.5);
 
             float coreWeight = core * 3.0;
-            float rimWeight = rim * 1.1;
-            float envelopeWeight = envelope * 0.18;
+            float rimWeight = rim * 1.0;
+            float envelopeWeight = envelope * 0.16;
 
             float density = (coreWeight + rimWeight + envelopeWeight) * axial * tipTaper * pp.state.x;
             density *= pp.densitySheath.x * 0.6;
 
-            // Temperature: the core burns at the afterburning peak, the rim slightly cooler, the envelope cools
-            // towards the tail. One sample carries one temperature, so weight it by the region contribution.
+            // Temperature: core at the afterburning peak (plus the shock heating at the knots), rim slightly
+            // cooler, envelope cools towards the tail.
             float total = max(coreWeight + rimWeight + envelopeWeight, 1.0e-4);
             float coreShare = coreWeight / total;
             float rimShare = rimWeight / total;
@@ -1358,7 +1375,7 @@ internal static class ShaderSources
             float tip = pp.thermal.y;
 
             temperature = (peak * (coreShare + (rimShare * 0.82))) + (tip * (1.0 - coreShare - rimShare));
-            temperature *= 1.0 + (pp.thermal.z * knot * coreShare * 1.4);
+            temperature *= 1.0 + (knotBoost * coreShare * 1.6);
 
             return density;
         }

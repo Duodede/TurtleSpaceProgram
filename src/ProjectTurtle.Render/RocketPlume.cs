@@ -358,7 +358,8 @@ public static class RocketPlume
             ExitRadius = MathF.Max(plume.ExitRadius, 0.01f),
             HalfAngleTangent = shape.HalfAngleTangent,
             BarrelAmplitude = shape.BarrelAmplitude,
-            CellPhase = 0.0f,
+            // Over-expanded jets neck in briefly behind the lip; under-expanded ones never do.
+            CellPhase = Math.Clamp((1.0f - shape.PressureRatio) * 0.4f, 0.0f, 0.55f),
             TipFade = 0.35f,
             CoreTemperature = shape.ExitTemperature,
             TipTemperature = MathF.Max(shape.ExitTemperature * 0.32f, 850.0f),
@@ -372,7 +373,7 @@ public static class RocketPlume
             // solid propellant burn fuel-rich, so mixing with ambient oxygen reheats the exhaust well above its
             // nozzle-exit static temperature. That is why the bright part of a rocket plume sits downstream.
             PeakTemperature = peak,
-            Intensity = Intensity(peak) * 0.10f * MathF.Max(throttle, 0.25f),
+            Intensity = Intensity(peak) * 0.045f * MathF.Max(throttle, 0.25f),
             EmissionGain = 1.0f,
             Absorption = 0.06f + (soot * 0.25f),
             Throttle = throttle,
