@@ -73,6 +73,8 @@ internal static class ShaderSources
             int normalTexture;
             float normalScale;
             int shadowMatrixIndex; // -1 = directional/sun, 0..5 = cube face of the point light
+            int alphaMode;         // 0 opaque, 1 masked, 2 blended
+            float alphaCutoff;     // coverage threshold for masked materials
         } pc;
         """;
 
@@ -285,8 +287,18 @@ internal static class ShaderSources
             vec3 v = normalize(frame.cameraPosition.xyz - vWorldPosition);
 
             vec3 baseColor = pc.baseColor.rgb;
+            float alpha = pc.baseColor.a;
             if (pc.baseColorTexture >= 0)
-                baseColor *= texture(materialTextures[pc.baseColorTexture], vUv).rgb;
+            {
+                vec4 sampled = texture(materialTextures[pc.baseColorTexture], vUv);
+                baseColor *= sampled.rgb;
+                alpha *= sampled.a;
+            }
+
+            // Masked materials keep depth writes but drop sub-cutoff coverage; blended materials are drawn by
+            // the blend pipeline, which consumes the alpha written at the end.
+            if (pc.alphaMode == 1 && alpha < pc.alphaCutoff)
+                discard;
 
             float metallic = pc.metallic;
             float roughness = pc.roughness;
@@ -427,7 +439,7 @@ internal static class ShaderSources
             }
 
             // Linear radiance: exposure, ACES and the sRGB transfer happen in the composite pass.
-            outColor = vec4(color, pc.baseColor.a);
+            outColor = vec4(color, alpha);
         }
         """;
 

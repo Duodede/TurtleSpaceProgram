@@ -12,6 +12,37 @@ namespace ProjectTurtle.Render;
 /// </summary>
 public sealed partial class VulkanRenderer
 {
+    /// <summary>Pushes one object's constants and draws its indexed mesh with the currently bound pipeline.</summary>
+    private void DrawObject(in SceneObject sceneObject)
+    {
+        var material = sceneObject.Material;
+        var push = new ObjectConstants
+        {
+            Model = sceneObject.Model,
+            BaseColor = material.BaseColor,
+            Emissive = material.Emissive,
+            Metallic = material.Metallic,
+            Roughness = material.Roughness,
+            BaseColorTexture = material.BaseColorTexture,
+            MetallicRoughnessTexture = material.MetallicRoughnessTexture,
+            NormalTexture = material.NormalTexture,
+            NormalScale = material.NormalScale,
+            ShadowMatrixIndex = -1,
+            AlphaMode = (int)material.AlphaMode,
+            AlphaCutoff = material.AlphaCutoff,
+        };
+
+        _commandBuffer.PushConstants(
+            _pipelineLayout,
+            VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+            new ByteSize(0),
+            push
+        );
+
+        BindMesh(sceneObject.MeshIndex);
+        _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+    }
+
     private unsafe void RecordShadowPass(Scene scene)
     {
         var shadowImage = _shadowImage.VkImage;
@@ -66,6 +97,11 @@ public sealed partial class VulkanRenderer
 
         foreach (var sceneObject in scene.Objects)
         {
+            // Transparent surfaces do not cast opaque shadows; masked ones still do (their depth pass has no
+            // fragment stage to apply the cutoff, so a masked caster is solid in the sun map).
+            if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+                continue;
+
             var push = new ObjectConstants
             {
                 Model = sceneObject.Model,
@@ -180,6 +216,9 @@ public sealed partial class VulkanRenderer
 
             foreach (var sceneObject in scene.Objects)
             {
+                if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+                    continue;
+
                 var push = new ObjectConstants
                 {
                     Model = sceneObject.Model,
@@ -346,31 +385,40 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrPipeline);
 
-        foreach (var sceneObject in scene.Objects)
+        // Opaque and masked first: they write depth, so every transparent fragment behind them is rejected.
+        for (var i = 0; i < scene.Objects.Length; i++)
         {
-            var push = new ObjectConstants
-            {
-                Model = sceneObject.Model,
-                BaseColor = sceneObject.Material.BaseColor,
-                Emissive = sceneObject.Material.Emissive,
-                Metallic = sceneObject.Material.Metallic,
-                Roughness = sceneObject.Material.Roughness,
-                BaseColorTexture = sceneObject.Material.BaseColorTexture,
-                MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
-                NormalTexture = sceneObject.Material.NormalTexture,
-                NormalScale = sceneObject.Material.NormalScale,
-                ShadowMatrixIndex = -1,
-            };
+            var sceneObject = scene.Objects[i];
+            if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+                continue;
 
-            _commandBuffer.PushConstants(
-                _pipelineLayout,
-                VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
-                new ByteSize(0),
-                push
-            );
+            DrawObject(sceneObject);
+        }
 
-            BindMesh(sceneObject.MeshIndex);
-            _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+        // Transparent pass: back to front, depth tested against the opaque pass, depth writes off.
+        var blendCount = 0;
+        for (var i = 0; i < scene.Objects.Length && blendCount < MaxTransparentObjects; i++)
+        {
+            var sceneObject = scene.Objects[i];
+            if (sceneObject.Material.AlphaMode != AlphaMode.Blend)
+                continue;
+
+            // Row-vector matrices keep the translation in the last row.
+            var origin = sceneObject.Model.W;
+            var toCamera = new float3(origin.X, origin.Y, origin.Z) - scene.Camera.Position;
+
+            _transparentIndices[blendCount] = i;
+            _transparentDistances[blendCount] = toCamera.Length();
+            blendCount++;
+        }
+
+        if (blendCount > 0)
+        {
+            TransparentOrder.SortBackToFront(_transparentIndices, _transparentDistances, blendCount);
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrBlendPipeline);
+
+            for (var i = 0; i < blendCount; i++)
+                DrawObject(scene.Objects[_transparentIndices[i]]);
         }
 
         // Particles are not drawn here: they need the depth buffer readable, which the attachment layout does

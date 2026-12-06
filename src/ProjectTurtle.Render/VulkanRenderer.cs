@@ -45,6 +45,9 @@ public sealed partial class VulkanRenderer : IDisposable
     /// <summary>Half-resolution levels in the bloom chain; level 0 is half the window size.</summary>
     private const int BloomLevels = 5;
 
+    /// <summary>Upper bound on sorted alpha-blended draws per frame; scenes beyond this fall back to scene order.</summary>
+    private const int MaxTransparentObjects = 256;
+
     private readonly VmaAllocator _allocator;
     private readonly CommandBuffer _commandBuffer;
     private readonly VkCommandPool _commandPool;
@@ -67,6 +70,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly Instance _instance;
     private readonly GpuMesh[] _meshes;
     private readonly VkPipeline _pbrPipeline;
+    private readonly VkPipeline _pbrBlendPipeline;
     private readonly VkPipelineLayout _pipelineLayout;
     private readonly Queue _queue;
     private VkSemaphore[] _renderFinished = [];
@@ -858,6 +862,17 @@ public sealed partial class VulkanRenderer : IDisposable
             MaxDepthBounds = 1,
         };
 
+        // Transparent surfaces are depth tested against the opaque pass but must not occlude each other.
+        var pbrBlendDepthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = true,
+            DepthWriteEnable = false,
+            DepthCompareOp = VkCompareOp.LessOrEqual,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+
         var mainRaster = new VkPipelineRasterizationStateCreateInfo
         {
             PolygonMode = VkPolygonMode.Fill,
@@ -900,6 +915,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var dynamicStateArray = new[] { VkDynamicState.Viewport, VkDynamicState.Scissor };
         VkPipelineDynamicStateCreateInfo dynamicState;
         var pbrPipeline = VkPipeline.NullHandle;
+        var pbrBlendPipeline = VkPipeline.NullHandle;
         var shadowPipeline = VkPipeline.NullHandle;
         var pointShadowPipeline = VkPipeline.NullHandle;
         var skyPipeline = VkPipeline.NullHandle;
@@ -933,6 +949,34 @@ public sealed partial class VulkanRenderer : IDisposable
             Layout = _pipelineLayout,
         };
         pbrPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrInfo, null);
+
+        // Blend-mode variant: same shaders and depth test, but alpha blending and no depth writes, so the
+        // sorted transparent pass composites over whatever the opaque pass left behind.
+        var alphaBlendAttachment = new VkPipelineColorBlendAttachmentState
+        {
+            BlendEnable = true,
+            SrcColorBlendFactor = VkBlendFactor.SrcAlpha,
+            DstColorBlendFactor = VkBlendFactor.OneMinusSrcAlpha,
+            ColorBlendOp = VkBlendOp.Add,
+            SrcAlphaBlendFactor = VkBlendFactor.One,
+            DstAlphaBlendFactor = VkBlendFactor.Zero,
+            AlphaBlendOp = VkBlendOp.Add,
+            ColorWriteMask =
+                VkColorComponentFlags.RBit
+                | VkColorComponentFlags.GBit
+                | VkColorComponentFlags.BBit
+                | VkColorComponentFlags.ABit,
+        };
+        var alphaBlend = new VkPipelineColorBlendStateCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &alphaBlendAttachment,
+        };
+
+        var pbrBlendInfo = pbrInfo;
+        pbrBlendInfo.ColorBlendState = &alphaBlend;
+        pbrBlendInfo.DepthStencilState = &pbrBlendDepthState;
+        pbrBlendPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrBlendInfo, null);
 
         var shadowInfo = new VkGraphicsPipelineCreateInfo
         {
@@ -1222,6 +1266,7 @@ public sealed partial class VulkanRenderer : IDisposable
         }
 
         _pbrPipeline = pbrPipeline;
+        _pbrBlendPipeline = pbrBlendPipeline;
         _shadowPipeline = shadowPipeline;
         _pointShadowPipeline = pointShadowPipeline;
         _skyPipeline = skyPipeline;
@@ -1374,6 +1419,10 @@ public sealed partial class VulkanRenderer : IDisposable
 
     // Preallocated so the frame loop stays allocation free.
     private readonly float4x4[] _pointShadowMatrices = new float4x4[PointShadow.FaceCount];
+
+    // Blend-mode draw order, filled and insertion-sorted every frame (see TransparentOrder).
+    private readonly int[] _transparentIndices = new int[MaxTransparentObjects];
+    private readonly float[] _transparentDistances = new float[MaxTransparentObjects];
 
     private unsafe void* _frameUniformMapped;
     private unsafe void* _particleMapped;

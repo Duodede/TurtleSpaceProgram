@@ -75,6 +75,14 @@ internal sealed class DemoScene
                 Model = float4x4.CreateTranslation(0, -0.5f, 0),
                 Material = GroundMaterial(content.Textures.Length),
             },
+            // Glass cube around the metal sphere: blend mode, sorted after the opaque pass, so the sphere and
+            // the floor behind it show through with a blue tint.
+            new SceneObject
+            {
+                MeshIndex = 0,
+                Model = float4x4.CreateTranslation(0.0f, 0.1f, 1.1f) * float4x4.CreateScale(0.75f),
+                Material = Material.Glass(new float3(0.55f, 0.82f, 1.0f), 0.4f, 0.05f),
+            },
         });
 
         var scene = new Scene

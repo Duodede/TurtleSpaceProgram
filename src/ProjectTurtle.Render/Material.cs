@@ -2,6 +2,19 @@ using Brutal.Numerics;
 
 namespace ProjectTurtle.Render;
 
+/// <summary>How a material's alpha is interpreted, matching glTF's alphaMode.</summary>
+public enum AlphaMode
+{
+    /// <summary>Alpha is ignored; the material is an opaque caster written in the opaque pass.</summary>
+    Opaque = 0,
+
+    /// <summary>Fragments below <see cref="Material.AlphaCutoff" /> are discarded; depth is still written.</summary>
+    Mask = 1,
+
+    /// <summary>Alpha-blended, depth-tested but not depth-written, sorted back to front.</summary>
+    Blend = 2,
+}
+
 /// <summary>
 ///     Metallic-roughness material, the glTF 2.0 parameterisation: base colour, metallic, roughness, emissive,
 ///     with optional texture indices into the renderer's texture table (-1 means "no map").
@@ -28,6 +41,12 @@ public struct Material
     /// <summary>Scales the tangent-space normal's xy before it is applied.</summary>
     public float NormalScale;
 
+    /// <summary>Opaque, masked or blended; see <see cref="AlphaMode" />.</summary>
+    public AlphaMode AlphaMode;
+
+    /// <summary>Coverage threshold used by <see cref="AlphaMode.Mask" />.</summary>
+    public float AlphaCutoff;
+
     public static Material Dielectric(float3 color, float roughness = 0.8f, int baseColorTexture = -1) => new()
     {
         BaseColor = new float4(color, 1),
@@ -38,6 +57,8 @@ public struct Material
         MetallicRoughnessTexture = -1,
         NormalTexture = -1,
         NormalScale = 1,
+        AlphaMode = AlphaMode.Opaque,
+        AlphaCutoff = 0.5f,
     };
 
     public static Material Metal(float3 color, float roughness = 0.25f, int baseColorTexture = -1) => new()
@@ -50,6 +71,8 @@ public struct Material
         MetallicRoughnessTexture = -1,
         NormalTexture = -1,
         NormalScale = 1,
+        AlphaMode = AlphaMode.Opaque,
+        AlphaCutoff = 0.5f,
     };
 
     public static Material Glow(float3 color, float strength) => new()
@@ -62,5 +85,25 @@ public struct Material
         MetallicRoughnessTexture = -1,
         NormalTexture = -1,
         NormalScale = 1,
+        AlphaMode = AlphaMode.Opaque,
+        AlphaCutoff = 0.5f,
+    };
+
+    /// <summary>
+    ///     Alpha-blended surface. <paramref name="alpha" /> multiplies the base colour's alpha; the renderer
+    ///     draws it after the opaque pass, back to front, without writing depth.
+    /// </summary>
+    public static Material Glass(float3 color, float alpha = 0.35f, float roughness = 0.08f) => new()
+    {
+        BaseColor = new float4(color, alpha),
+        Emissive = default,
+        Metallic = 0,
+        Roughness = roughness,
+        BaseColorTexture = -1,
+        MetallicRoughnessTexture = -1,
+        NormalTexture = -1,
+        NormalScale = 1,
+        AlphaMode = AlphaMode.Blend,
+        AlphaCutoff = 0.5f,
     };
 }

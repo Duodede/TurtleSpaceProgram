@@ -469,6 +469,38 @@ Check("steady-state particle updates allocate no memory", () =>
     return allocated > 0 ? $"steady state allocated {allocated} bytes" : null;
 });
 
+Check("transparent draws sort back to front and keep indices in step", () =>
+{
+    Span<int> indices = [0, 1, 2, 3, 4];
+    Span<float> distances = [2.0f, 9.0f, 5.0f, 9.0f, 0.5f];
+
+    TransparentOrder.SortBackToFront(indices, distances, 5);
+
+    // Farthest first; equal distances keep scene order, so index 1 stays ahead of 3.
+    ReadOnlySpan<int> expected = [1, 3, 2, 0, 4];
+    ReadOnlySpan<float> expectedDistances = [9.0f, 9.0f, 5.0f, 2.0f, 0.5f];
+
+    for (var i = 0; i < expected.Length; i++)
+    {
+        if (indices[i] != expected[i])
+            return $"slot {i} holds object {indices[i]}, expected {expected[i]}";
+
+        if (MathF.Abs(distances[i] - expectedDistances[i]) > 1e-3f)
+            return $"slot {i} has distance {distances[i]}, expected {expectedDistances[i]}";
+    }
+
+    // A count past the end must be rejected instead of walking off the span.
+    try
+    {
+        TransparentOrder.SortBackToFront(indices, distances, 6);
+        return "an over-long count was accepted";
+    }
+    catch (ArgumentOutOfRangeException)
+    {
+        return null;
+    }
+});
+
 Check("IBL maps carry energy, HDR range and a grazing BRDF response", () =>
 {
     var maps = IblMaps.Create(float3.Normalize(new float3(-0.35f, -0.75f, -0.55f)));

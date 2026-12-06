@@ -126,6 +126,13 @@ public static class GltfImporter
                 MetallicRoughnessTexture = pbr?.MetallicRoughnessTexture?.Index ?? -1,
                 NormalTexture = source.NormalTexture?.Index ?? -1,
                 NormalScale = source.NormalTexture?.Scale ?? 1.0f,
+                AlphaMode = source.AlphaMode switch
+                {
+                    Brutal.GltfApi.Material.AlphaModeEnum.Blend => AlphaMode.Blend,
+                    Brutal.GltfApi.Material.AlphaModeEnum.Mask => AlphaMode.Mask,
+                    _ => AlphaMode.Opaque,
+                },
+                AlphaCutoff = source.AlphaCutoff,
             };
         }
 

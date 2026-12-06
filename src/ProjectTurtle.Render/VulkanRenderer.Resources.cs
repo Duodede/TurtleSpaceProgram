@@ -639,6 +639,7 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_pointShadowPipeline, null);
         _device.DestroyPipeline(_skyPipeline, null);
         _device.DestroyPipeline(_pbrPipeline, null);
+        _device.DestroyPipeline(_pbrBlendPipeline, null);
         _device.DestroyPipeline(_particlePipeline, null);
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
@@ -717,6 +718,11 @@ public sealed partial class VulkanRenderer
         public int NormalTexture;
         public float NormalScale;
         public int ShadowMatrixIndex;
+
+        /// <summary>0 opaque, 1 masked, 2 blended; matches <see cref="AlphaMode" />.</summary>
+        public int AlphaMode;
+
+        public float AlphaCutoff;
     }
 
     /// <summary>
