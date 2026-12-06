@@ -150,6 +150,55 @@ public sealed partial class VulkanRenderer
             );
         }
 
+        // Planar reflection: half resolution, single sample, with its own depth so the mirrored scene occludes
+        // correctly instead of relying on draw order.
+        var reflectionWidth = Math.Max(1, _extent.Width / 2);
+        var reflectionHeight = Math.Max(1, _extent.Height / 2);
+
+        _reflectionImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "planar-reflection",
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(reflectionWidth, reflectionHeight, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _reflectionView = _reflectionImage.CreateImageView(
+            VkImageViewType._2D,
+            _reflectionImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
+        _reflectionDepthImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "planar-reflection-depth",
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.D32SFloat,
+                ImageExtent = new VkExtent3D(reflectionWidth, reflectionHeight, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _reflectionDepthView = _reflectionDepthImage.CreateImageView(
+            VkImageViewType._2D,
+            _reflectionDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+
         // One semaphore per swapchain image, so presenting image N never waits on image N-1.
         _renderFinished = new VkSemaphore[_images.Length];
         for (var i = 0; i < _renderFinished.Length; i++)
@@ -588,6 +637,7 @@ public sealed partial class VulkanRenderer
         }
 
         _allocator.DestroyBuffer(_frameUniformBuffer, _frameUniformAllocation);
+        _allocator.DestroyBuffer(_mirrorUniformBuffer, _mirrorUniformAllocation);
         _allocator.DestroyBuffer(_particleBuffer, _particleAllocation);
         for (var i = 0; i < _textureCount; i++)
         {
@@ -632,6 +682,11 @@ public sealed partial class VulkanRenderer
             bloomImage.Dispose();
         _bloomDescriptorPool.Dispose();
 
+        _reflectionView.Dispose();
+        _reflectionImage.Dispose();
+        _reflectionDepthView.Dispose();
+        _reflectionDepthImage.Dispose();
+
         _depthView.Dispose();
         _depthImage.Dispose();
         _descriptorPool.Dispose();
@@ -640,6 +695,8 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_skyPipeline, null);
         _device.DestroyPipeline(_pbrPipeline, null);
         _device.DestroyPipeline(_pbrBlendPipeline, null);
+        _device.DestroyPipeline(_pbrMirrorPipeline, null);
+        _device.DestroyPipeline(_skyReflectionPipeline, null);
         _device.DestroyPipeline(_particlePipeline, null);
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
@@ -703,6 +760,13 @@ public sealed partial class VulkanRenderer
 
         // x: soft-particle fade distance in metres, y/z/w: reserved.
         public float4 EffectParams;
+
+        // View-projection of the camera mirrored across the planar reflection plane.
+        public float4x4 MirrorViewProjection;
+
+        // x: plane height, y: 1 while rendering the mirror pass (clips below the plane),
+        // z: reflection strength, w: reserved.
+        public float4 MirrorParams;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
@@ -719,8 +783,8 @@ public sealed partial class VulkanRenderer
         public float NormalScale;
         public int ShadowMatrixIndex;
 
-        /// <summary>0 opaque, 1 masked, 2 blended; matches <see cref="AlphaMode" />.</summary>
-        public int AlphaMode;
+        /// <summary>Bit 0-1: <see cref="AlphaMode" />; bit 2: planar reflection enabled for this surface.</summary>
+        public int MaterialFlags;
 
         public float AlphaCutoff;
     }

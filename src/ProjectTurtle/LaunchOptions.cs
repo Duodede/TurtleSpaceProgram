@@ -33,6 +33,9 @@ internal sealed class LaunchOptions
     /// <summary>Turns the soft-particle depth fade off, for an A/B of the particle pass.</summary>
     public bool NoSoftParticles { get; private init; }
 
+    /// <summary>Skips the planar reflection pass, for an A/B of the mirror.</summary>
+    public bool NoReflection { get; private init; }
+
     /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
     public int? MaxFrames { get; private init; }
 
@@ -49,6 +52,7 @@ internal sealed class LaunchOptions
         var noParticles = false;
         var noBloom = false;
         var noSoftParticles = false;
+        var noReflection = false;
         float? exposure = null;
         float? bloom = null;
         int? maxFrames = null;
@@ -89,6 +93,10 @@ internal sealed class LaunchOptions
 
                 case "--no-soft-particles":
                     noSoftParticles = true;
+                    break;
+
+                case "--no-reflection":
+                    noReflection = true;
                     break;
 
                 case "--exposure":
@@ -136,6 +144,7 @@ internal sealed class LaunchOptions
             NoParticles = noParticles,
             NoBloom = noBloom,
             NoSoftParticles = noSoftParticles,
+            NoReflection = noReflection,
             Exposure = exposure,
             Bloom = bloom,
             MaxFrames = maxFrames,

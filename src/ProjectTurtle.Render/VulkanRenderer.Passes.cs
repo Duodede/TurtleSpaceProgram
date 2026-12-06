@@ -28,7 +28,7 @@ public sealed partial class VulkanRenderer
             NormalTexture = material.NormalTexture,
             NormalScale = material.NormalScale,
             ShadowMatrixIndex = -1,
-            AlphaMode = (int)material.AlphaMode,
+            MaterialFlags = (int)material.AlphaMode | (material.PlanarReflection ? 4 : 0),
             AlphaCutoff = material.AlphaCutoff,
         };
 
@@ -623,6 +623,109 @@ public sealed partial class VulkanRenderer
                     SubresourceRange = _colorRange,
                 },
             ]
+        );
+    }
+
+    /// <summary>
+    ///     Renders the scene from the camera mirrored across the planar reflection plane into a half-resolution
+    ///     target, so flat reflective surfaces can sample real geometry instead of only the procedural sky.
+    ///     Blend objects and particles are skipped: the mirror is meant to be read as a specular environment.
+    /// </summary>
+    private unsafe void RecordReflectionPass(Scene scene)
+    {
+        var extent = new VkExtent2D(Math.Max(1, _extent.Width / 2), Math.Max(1, _extent.Height / 2));
+
+        TransitionColorImage(
+            _reflectionImage.VkImage,
+            VkImageLayout.Undefined,
+            VkImageLayout.ColorAttachmentOptimal,
+            VkAccessFlags.None,
+            VkAccessFlags.ColorAttachmentWriteBit,
+            VkPipelineStageFlags.TopOfPipeBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit
+        );
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.DepthAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _reflectionDepthImage.VkImage,
+                    SubresourceRange = _reflectionDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _reflectionView.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 1) },
+        };
+
+        var depthAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _reflectionDepthView.VkImageView,
+            ImageLayout = VkImageLayout.DepthAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.DontCare,
+            ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(extent),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+                DepthAttachment = &depthAttachment,
+            }
+        );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = extent.Width, Height = extent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(extent)]);
+
+        // The mirror set carries the reflected camera; every other binding is the same as the main pass.
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _mirrorDescriptorSet, []);
+
+        // Sky first: a smooth floor mostly reflects the sky.
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _skyReflectionPipeline);
+        _commandBuffer.Draw(3, 1, 0, 0);
+
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrMirrorPipeline);
+
+        for (var i = 0; i < scene.Objects.Length; i++)
+        {
+            var sceneObject = scene.Objects[i];
+            if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+                continue;
+
+            DrawObject(sceneObject);
+        }
+
+        _commandBuffer.EndRendering();
+
+        TransitionColorImage(
+            _reflectionImage.VkImage,
+            VkImageLayout.ColorAttachmentOptimal,
+            VkImageLayout.ShaderReadOnlyOptimal,
+            VkAccessFlags.ColorAttachmentWriteBit,
+            VkAccessFlags.ShaderReadBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.FragmentShaderBit
         );
     }
 

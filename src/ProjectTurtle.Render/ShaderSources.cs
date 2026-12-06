@@ -57,6 +57,13 @@ internal static class ShaderSources
 
             // x: soft-particle fade distance in metres, y/z/w: reserved.
             vec4 effectParams;
+
+            // View-projection of the camera mirrored across the planar reflection plane.
+            mat4 mirrorViewProj;
+
+            // x: plane height, y: 1 while rendering the mirror pass (clip below the plane),
+            // z: reflection strength, w: 1 when planar reflection is available to the main pass.
+            vec4 mirrorParams;
         } frame;
         """;
 
@@ -73,7 +80,7 @@ internal static class ShaderSources
             int normalTexture;
             float normalScale;
             int shadowMatrixIndex; // -1 = directional/sun, 0..5 = cube face of the point light
-            int alphaMode;         // 0 opaque, 1 masked, 2 blended
+            int materialFlags;     // bits 0-1: alpha mode (0 opaque, 1 masked, 2 blended); bit 2: planar reflection
             float alphaCutoff;     // coverage threshold for masked materials
         } pc;
         """;
@@ -129,6 +136,9 @@ internal static class ShaderSources
 
         // Sky background, generated at startup (see IblMaps) and also the source of every convolution.
         layout(set = 0, binding = 6) uniform sampler2D skyMap;
+
+        // Half-resolution mirror pass output, sampled by planar-reflective surfaces.
+        layout(set = 0, binding = 11) uniform sampler2D reflectionMap;
 
         // Image based lighting, generated at startup (see IblMaps). All three are linear HDR.
         layout(set = 0, binding = 3) uniform sampler2D irradianceMap;
@@ -283,6 +293,11 @@ internal static class ShaderSources
 
         void main()
         {
+            // The mirror pass draws the scene from below the plane; anything at or under the plane would be
+            // the floor (or geometry below it) reflecting into itself, so it is clipped there.
+            if (frame.mirrorParams.y > 0.5 && vWorldPosition.y < frame.mirrorParams.x + 1e-3)
+                discard;
+
             vec3 n = normalize(vNormal);
             vec3 v = normalize(frame.cameraPosition.xyz - vWorldPosition);
 
@@ -297,7 +312,8 @@ internal static class ShaderSources
 
             // Masked materials keep depth writes but drop sub-cutoff coverage; blended materials are drawn by
             // the blend pipeline, which consumes the alpha written at the end.
-            if (pc.alphaMode == 1 && alpha < pc.alphaCutoff)
+            int alphaMode = pc.materialFlags & 3;
+            if (alphaMode == 1 && alpha < pc.alphaCutoff)
                 discard;
 
             float metallic = pc.metallic;
@@ -406,6 +422,24 @@ internal static class ShaderSources
             float mirrorMix = 1.0 - smoothstep(0.08, 0.35, roughness);
             vec3 mirror = textureLod(skyMap, DirectionToEquirect(reflection), 0.0).rgb;
             vec3 environment = mix(prefiltered, mirror, mirrorMix);
+
+            // Planar reflection: the mirror pass rendered the scene from the camera reflected across the plane,
+            // so the lookup is this surface point projected through that camera. Smooth surfaces take more of
+            // the reflection, rough ones keep the environment.
+            if ((pc.materialFlags & 4) != 0 && frame.mirrorParams.w > 0.5)
+            {
+                vec4 mirrorClip = frame.mirrorViewProj * vec4(vWorldPosition, 1.0);
+                if (mirrorClip.w > 0.0)
+                {
+                    vec2 mirrorUv = (mirrorClip.xy / mirrorClip.w) * 0.5 + 0.5;
+                    if (all(greaterThanEqual(mirrorUv, vec2(0.0))) && all(lessThanEqual(mirrorUv, vec2(1.0))))
+                    {
+                        vec3 reflected = textureLod(reflectionMap, mirrorUv, 0.0).rgb;
+                        float weight = frame.mirrorParams.z * (1.0 - roughness);
+                        environment = mix(environment, reflected, clamp(weight, 0.0, 1.0));
+                    }
+                }
+            }
 
             vec2 environmentBrdf = texture(brdfLut, vec2(max(nDotV, 0.001), roughness)).rg;
             vec3 specularIbl = environment * ((f0 * environmentBrdf.x) + environmentBrdf.y);

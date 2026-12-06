@@ -65,7 +65,7 @@ internal sealed class DemoScene
             new SceneObject
             {
                 MeshIndex = sphereIndex,
-                Model = float4x4.CreateTranslation(2.0f, 0.05f, -0.7f) * float4x4.CreateScale(0.35f),
+                Model = float4x4.CreateTranslation(2.0f, 0.22f, -0.7f) * float4x4.CreateScale(0.35f),
                 Material = Material.Glow(new float3(1.0f, 0.45f, 0.15f), 2.5f),
             },
             // Ground.
@@ -104,6 +104,10 @@ internal sealed class DemoScene
             Exposure = 0.62f,
             // The first point light casts the six-face shadow; the demo turns it on so the feature shows.
             PointShadowEnabled = true,
+            // The ground mirrors the scene across its own plane (it sits at y = -0.5).
+            PlanarReflectionEnabled = true,
+            PlanarReflectionHeight = -0.5f,
+            PlanarReflectionStrength = 0.85f,
         };
 
         // Embers: a slow fountain out of the emissive marker. Gravity plus drag gives them an arc, and the
@@ -117,7 +121,7 @@ internal sealed class DemoScene
             SpeedMax = 1.5,
             LifetimeMin = 0.9,
             LifetimeMax = 1.6,
-            SizeMin = 0.05f,
+            SizeMin = 0.22f,
             SizeMax = 0.13f,
             Color = new float3(3.2f, 1.05f, 0.22f),
             Rate = 260.0,
@@ -160,10 +164,12 @@ internal sealed class DemoScene
     {
         var material = Material.Dielectric(
             new float3(0.9f, 0.9f, 0.9f),
-            0.85f,
+            0.22f,
             textureCount > 0 ? 0 : -1
         );
 
+        // The floor is the mirror surface: it samples the half-resolution reflection pass for its specular.
+        material.PlanarReflection = true;
         return material;
     }
 

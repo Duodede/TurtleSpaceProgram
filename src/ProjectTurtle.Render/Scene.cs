@@ -139,6 +139,19 @@ public sealed class Scene
     /// </summary>
     public float ParticleSoftDistance { get; set; } = 0.35f;
 
+    /// <summary>
+    ///     Renders the scene once more from a camera mirrored across <see cref="PlanarReflectionHeight" />, so
+    ///     surfaces with <see cref="Material.PlanarReflection" /> reflect the actual scene instead of only the
+    ///     procedural sky. Costs one half-resolution opaque pass.
+    /// </summary>
+    public bool PlanarReflectionEnabled { get; set; }
+
+    /// <summary>World-space height of the mirror plane, in metres. The plane is horizontal (normal +Y).</summary>
+    public float PlanarReflectionHeight { get; set; } = -0.5f;
+
+    /// <summary>How strongly the planar reflection replaces the environment term, 0..1.</summary>
+    public float PlanarReflectionStrength { get; set; } = 0.85f;
+
     /// <summary>How much of the shadow term to apply; 0 disables occlusion visually.</summary>
     public float ShadowStrength { get; set; } = 1.0f;
 

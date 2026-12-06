@@ -47,6 +47,12 @@ public struct Material
     /// <summary>Coverage threshold used by <see cref="AlphaMode.Mask" />.</summary>
     public float AlphaCutoff;
 
+    /// <summary>
+    ///     When true and the scene has planar reflections enabled, the surface samples the mirrored view for its
+    ///     specular term instead of the procedural environment. Meant for large flat surfaces like a floor.
+    /// </summary>
+    public bool PlanarReflection;
+
     public static Material Dielectric(float3 color, float roughness = 0.8f, int baseColorTexture = -1) => new()
     {
         BaseColor = new float4(color, 1),
