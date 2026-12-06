@@ -457,63 +457,29 @@ public sealed partial class VulkanRenderer
     ///     which is the last pass to touch it.
     /// </summary>
     /// <summary>
-    ///     Builds the per-plume push constants: an orthonormal basis around the exhaust axis, the fuel's colour
-    ///     and soot, and the pressure/turbulence knobs the shaders deform the tube with.
+    ///     Fills the volume push constants: the jet geometry derived from the nozzle physics (exit Mach, exit
+    ///     pressure, shock-cell spacing), the gas optics and the current time for the turbulence scroll.
     /// </summary>
-    private PlumeConstants BuildPlumeConstants(in PlumeInstance plume, float softDistance)
+    private PlumeConstants BuildPlumeConstants(Scene scene, in PlumeInstance plume)
     {
-        var axis = float3.Normalize(plume.Direction);
-
-        // Any reference that is not parallel to the axis gives a stable orthonormal basis.
-        var reference = MathF.Abs(axis.Y) > 0.95f ? new float3(1, 0, 0) : new float3(0, 1, 0);
-        var right = float3.Normalize(float3.Cross(reference, axis));
-        var up = float3.Cross(axis, right);
-
-        var exitTemperature = MathF.Max(plume.ExitTemperature, 800.0f);
-        var tipTemperature = Math.Clamp(plume.TipTemperature, 800.0f, exitTemperature);
-
-        return new PlumeConstants
-        {
-            Origin = plume.Position,
-            Length = MathF.Max(plume.Length, 0.1f),
-            Axis = axis,
-            ExitRadius = MathF.Max(plume.ExitRadius, 0.01f),
-            Right = right,
-            TipTemperature = tipTemperature,
-            Up = up,
-            ExitTemperature = exitTemperature,
-            FuelTint = RocketPlume.FuelTint(plume.Fuel),
-            Throttle = Math.Clamp(plume.Throttle, 0, 1),
-            AtmosphericPressure = Math.Clamp(plume.AtmosphericPressure, 0, 1),
-            Time = 0,
-            MachStrength = MathF.Max(plume.MachStrength, 0),
-            NoiseStrength = Math.Clamp(plume.NoiseStrength, 0, 1),
-            Soot = RocketPlume.Soot(plume.Fuel),
-            SoftDistance = softDistance,
-            // Stefan-Boltzmann radiance, scaled into the HDR range the tone mapper expects. Two wall layers add
-            // up per pixel, so the raw physical value would blow straight through the top of the curve.
-            Intensity = RocketPlume.Intensity(exitTemperature) * 0.28f * Math.Clamp(plume.Throttle, 0, 1),
-            Diamonds = RocketPlume.DiamondCount(plume.Fuel),
-            Distortion = Math.Clamp(plume.Distortion, 0, 1),
-        };
+        return RocketPlume.BuildConstants(
+            plume,
+            MathF.Max(scene.ParticleSoftDistance, 0.05f),
+            scene.PlumeTime
+        );
     }
-
     /// <summary>
-    ///     Draws the plume emission additively into the scene target. This runs inside the particle pass, before
-    ///     the resolve, so the glow blooms and tone maps exactly like any other HDR emitter.
+    ///     Draws the plume emission additively into the scene target. The draw is a camera-facing quad per
+    ///     plume; the fragment shader ray-marches the jet volume, so the plume has real thickness and is
+    ///     integrated correctly instead of being a thin shell.
     /// </summary>
     private void RecordPlumeGlowPass(Scene scene)
     {
         if (scene.PlumeCount <= 0)
             return;
 
-        var meshIndex = scene.PlumeMeshIndex;
-        if (meshIndex < 0 || meshIndex >= _meshes.Length)
-            return;
-
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plumeGlowPipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
-        BindMesh(meshIndex);
 
         for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
         {
@@ -521,8 +487,7 @@ public sealed partial class VulkanRenderer
             if (plume.Throttle <= 0.001f)
                 continue;
 
-            var constants = BuildPlumeConstants(plume, MathF.Max(scene.ParticleSoftDistance, 0.05f));
-            constants.Time = scene.PlumeTime;
+            var constants = BuildPlumeConstants(scene, plume);
 
             _commandBuffer.PushConstants(
                 _pipelineLayout,
@@ -531,26 +496,21 @@ public sealed partial class VulkanRenderer
                 constants
             );
 
-            _commandBuffer.DrawIndexed(_meshes[meshIndex].IndexCount, 1, 0, 0, 0);
+            _commandBuffer.Draw(6, 1, 0, 0);
         }
     }
-
     /// <summary>
-    ///     Draws the heat haze of the same plumes into the transparent target: it samples the resolved scene and
-    ///     shifts it with scrolling noise, which is what makes the air behind the exhaust ripple.
+    ///     Draws the heat haze of the same plumes into the transparent target. It marches the same density field
+    ///     and shifts the resolved scene by an amount proportional to the optical depth, so thick gas shimmers
+    ///     more than the thin tip.
     /// </summary>
     private void RecordPlumeDistortionPass(Scene scene)
     {
         if (scene.PlumeCount <= 0)
             return;
 
-        var meshIndex = scene.PlumeMeshIndex;
-        if (meshIndex < 0 || meshIndex >= _meshes.Length)
-            return;
-
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plumeDistortionPipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
-        BindMesh(meshIndex);
 
         for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
         {
@@ -558,8 +518,7 @@ public sealed partial class VulkanRenderer
             if (plume.Throttle <= 0.001f || plume.Distortion <= 0.001f)
                 continue;
 
-            var constants = BuildPlumeConstants(plume, MathF.Max(scene.ParticleSoftDistance, 0.05f));
-            constants.Time = scene.PlumeTime;
+            var constants = BuildPlumeConstants(scene, plume);
 
             _commandBuffer.PushConstants(
                 _pipelineLayout,
@@ -568,7 +527,7 @@ public sealed partial class VulkanRenderer
                 constants
             );
 
-            _commandBuffer.DrawIndexed(_meshes[meshIndex].IndexCount, 1, 0, 0, 0);
+            _commandBuffer.Draw(6, 1, 0, 0);
         }
     }
 

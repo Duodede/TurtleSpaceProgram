@@ -26,13 +26,11 @@ internal static class PlumeTestScene
     {
         const int groundMesh = 0;
         const int bodyMesh = 1;
-        const int plumeMesh = 2;
 
         var meshes = new[]
         {
             MeshPrimitives.Plane(80.0f, 1),
             MeshPrimitives.Cube(1.0f),
-            MeshPrimitives.Plume(),
         };
 
         var objects = new List<SceneObject>
@@ -95,7 +93,7 @@ internal static class PlumeTestScene
             Meshes = meshes,
             Objects = objects.ToArray(),
             // Three-quarter view from above: the row spreads across the screen and the plumes run away from it.
-            Camera = Camera.LookAt(new float3(-9.6f, 11.5f, 9.0f), new float3(-9.6f, 1.7f, -6.5f), 1.0f),
+            Camera = Camera.LookAt(new float3(8.0f, 5.2f, -4.0f), new float3(-9.6f, 2.2f, -4.0f), 1.0f),
             Lights =
             [
                 Light.Sun(new float3(-0.35f, -0.72f, -0.6f), new float3(1.0f, 0.96f, 0.9f), 2.4f),
@@ -111,7 +109,6 @@ internal static class PlumeTestScene
             ReflectionProbePosition = new float3(-9.6f, 2.4f, -3.0f),
             ReflectionProbeRange = 30.0f,
             ReflectionProbeStrength = 0.8f,
-            PlumeMeshIndex = plumeMesh,
         };
 
         for (var i = 0; i < Pressures.Length; i++)
@@ -120,12 +117,11 @@ internal static class PlumeTestScene
                 Fuels[i],
                 new float3(benchStart + (i * spacing), 1.9f, -1.85f),
                 new float3(0, 0, -1),
-                3.2f,
+                4.2f,
                 0.26f
             );
             plume.AtmosphericPressure = Pressures[i];
-            plume.MachStrength = 1.5f;
-            plume.NoiseStrength = 0.55f;
+
             plume.Distortion = 0.8f;
             scene.Plumes[i] = plume;
         }
@@ -139,7 +135,7 @@ internal static class PlumeTestScene
             0.24f
         );
         impingement.AtmosphericPressure = 0.9f;
-        impingement.MachStrength = 0.8f;
+
         impingement.Distortion = 0.9f;
         scene.Plumes[Pressures.Length] = impingement;
 

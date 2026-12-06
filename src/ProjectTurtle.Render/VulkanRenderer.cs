@@ -1363,7 +1363,7 @@ public sealed partial class VulkanRenderer : IDisposable
         _plumeGlowStages = new ShaderStages(
             _device,
             [
-                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlumeVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlumeVolumeVertex, ShaderKind.VertexShader)),
                 Presets.ShaderStage.Fragment(
                     Compile(ShaderSources.PlumeGlowFragment(multisampledDepth), ShaderKind.FragmentShader)
                 ),
@@ -1374,7 +1374,7 @@ public sealed partial class VulkanRenderer : IDisposable
         _plumeDistortionStages = new ShaderStages(
             _device,
             [
-                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlumeVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlumeVolumeVertex, ShaderKind.VertexShader)),
                 Presets.ShaderStage.Fragment(
                     Compile(ShaderSources.PlumeDistortionFragment(multisampledDepth), ShaderKind.FragmentShader)
                 ),
@@ -1637,7 +1637,7 @@ public sealed partial class VulkanRenderer : IDisposable
             Next = &particleRendering,
             StageCount = _plumeGlowStages.Count,
             Stages = _plumeGlowStages,
-            VertexInputState = vertexInput,
+            VertexInputState = default,
             InputAssemblyState = Presets.InputAssembly.TriangleList,
             ViewportState = &viewportState,
             RasterizationState = &plumeRaster,

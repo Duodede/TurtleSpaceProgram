@@ -557,35 +557,70 @@ Check("blackbody radiance rises with temperature", () =>
     return null;
 });
 
-Check("fuel families differ in temperature, soot and diamonds", () =>
+Check("nozzle area ratio solves to a supersonic exit Mach", () =>
 {
-    if (RocketPlume.NominalTemperature(FuelType.Hydrolox) <= RocketPlume.NominalTemperature(FuelType.Kerosene))
-        return "hydrolox should burn hotter than kerosene";
+    var gamma = 1.2f;
+    var m5 = RocketPlume.ExitMach(5.0f, gamma);
+    var m15 = RocketPlume.ExitMach(15.0f, gamma);
+    var m40 = RocketPlume.ExitMach(40.0f, gamma);
 
-    if (RocketPlume.Soot(FuelType.Solid) <= RocketPlume.Soot(FuelType.Hydrolox))
-        return "solid propellant should be sootier than hydrolox";
+    if (m5 < 2.0f || m5 > 3.4f)
+        return $"area ratio 5 solved to M={m5:F2}";
 
-    if (RocketPlume.DiamondCount(FuelType.Hydrolox) <= RocketPlume.DiamondCount(FuelType.Solid))
-        return "hydrolox should show more shock diamonds than solid";
+    if (!(m5 < m15 && m15 < m40))
+        return $"exit Mach must grow with area ratio ({m5:F2}, {m15:F2}, {m40:F2})";
+
+    // Round trip: the area ratio of the solved Mach number must match the input.
+    var exponent = (gamma + 1.0f) / (2.0f * (gamma - 1.0f));
+    var back = RocketPlume.AreaRatio(m15, gamma, exponent);
+    return MathF.Abs(back - 15.0f) > 0.05f ? $"area ratio round trip gave {back:F2}, expected 15" : null;
+});
+
+Check("pressure ratio drives the plume shape", () =>
+{
+    var seaLevel = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, -1, 0));
+    seaLevel.AtmosphericPressure = 1.0f;
+
+    var vacuum = seaLevel;
+    vacuum.AtmosphericPressure = 0.0f;
+
+    var seaShape = RocketPlume.ComputeShape(seaLevel);
+    var vacuumShape = RocketPlume.ComputeShape(vacuum);
+
+    if (!(vacuumShape.PressureRatio > seaShape.PressureRatio))
+        return "vacuum should raise the exit-to-ambient pressure ratio";
+
+    if (!(vacuumShape.HalfAngleTangent > seaShape.HalfAngleTangent))
+        return "the vacuum plume should expand wider";
+
+    if (seaShape.MachBoost > 0.01f)
+        return $"an over-expanded sea-level jet should not show diamonds (boost {seaShape.MachBoost:F2})";
+
+    if (vacuumShape.MachBoost < 0.2f)
+        return $"an under-expanded jet should show diamonds (boost {vacuumShape.MachBoost:F2})";
+
+    if (vacuumShape.CellLength <= 0.0f || vacuumShape.CellCount < 1.0f)
+        return "shock cells need a positive length and count";
 
     return null;
 });
 
-Check("plume defaults are usable parameters", () =>
+Check("plume volume constants are usable", () =>
 {
     var plume = PlumeInstance.Create(FuelType.Methalox, new float3(1, 2, 3), new float3(0, -1, 0));
+    var constants = RocketPlume.BuildConstants(plume, 0.35f, 12.5f);
 
-    if (plume.Length <= 0 || plume.ExitRadius <= 0)
-        return "length and exit radius must be positive";
+    if (constants.CoreTemperature <= constants.TipTemperature)
+        return "the core must be hotter than the tip";
 
-    if (plume.TipTemperature >= plume.ExitTemperature)
-        return "the plume tip must be cooler than the nozzle exit";
+    if (constants.CoreDensity <= 0 || constants.Intensity <= 0 || constants.Absorption < 0)
+        return "density, intensity and absorption must be sane";
 
-    if (plume.Throttle != 1.0f || plume.Direction.Y > -0.99f)
-        return "Create should default to full throttle and preserve the exhaust direction";
+    if (MathF.Abs(constants.Axis.Y + 1.0f) > 1e-3f)
+        return "the axis should be normalized along the exhaust direction";
 
-    if (plume.AtmosphericPressure is < 0 or > 1)
-        return "ambient pressure must be normalized";
+    if (constants.Time != 12.5f || constants.Length <= 0.0f)
+        return "time and length must be forwarded";
 
     return null;
 });

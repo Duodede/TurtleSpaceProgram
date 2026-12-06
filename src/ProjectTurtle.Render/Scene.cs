@@ -188,9 +188,6 @@ public sealed class Scene
     /// <summary>How many entries of <see cref="Plumes" /> are live.</summary>
     public int PlumeCount { get; set; }
 
-    /// <summary>Index of the plume tube mesh in <see cref="Meshes" />, or -1 when the scene has no plumes.</summary>
-    public int PlumeMeshIndex { get; set; } = -1;
-
     /// <summary>Seconds since the plume started; the frame loop feeds it so the turbulence scrolls.</summary>
     public float PlumeTime { get; set; }
 
