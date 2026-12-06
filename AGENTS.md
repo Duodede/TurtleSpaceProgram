@@ -200,6 +200,7 @@ dotnet run --project src/ProjectTurtle -- --frames 240   # 开窗 240 帧后自�
 3. `dotnet` 首次运行会写 `%USERPROFILE%\.dotnet\*.sentinel`，沙箱内被拒时把 `DOTNET_CLI_HOME` 指到 `_scratch/dotnet-home` 可绕过。
 4. **单文件读写工具在约 5 万字符处截断**：`VulkanRenderer.cs` 曾两次被写成半截（编译报"应输入 }"）。大文件一律拆分，或改完立刻确认文件尾部还在。
 5. 框架的日志会把 `debug.log` 写到**进程当前工作目录**，所以从仓库根启动就会在根目录出现 `debug.log`。它已进 `.gitignore`，发布版需另行配置日志目录。
+6. **git 出网依赖 Watt Toolkit（Watt Toolkit / Steam++，进程名 `Steam++`）**：这台机器的 GitHub 直连是断的（`Failed to connect to github.com port 443`），必须靠它做加速。`git push/fetch`、`dotnet restore`、拉子模块之前先确认它在跑**并且加速已开启**；如果用户忘了开，**先提醒用户开 Watt Toolkit，不要反复重试失败的网络操作、也不要为了绕过去改 remote/proxy 配置**。判断方法：`Get-Process Steam++` 有进程只说明应用开着，还要看它的网络加速是否处于启动状态（系统代理 `ProxyEnable` 或 hosts 重定向）。CI/无网环境按“没有外网”处理。
 
 试跑框架自带样例（单文件、`#:package` 直引 NuGet，无需项目文件）：
 
