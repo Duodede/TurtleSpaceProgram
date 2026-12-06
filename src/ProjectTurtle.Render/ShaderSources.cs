@@ -1279,7 +1279,11 @@ internal static class ShaderSources
             return leave > enter;
         }
 
-        // Density and temperature of the exhaust at a world position. Returns 0 outside the jet.
+        // Emissivity and radiating temperature at one point of the jet. The plume is modelled as three regions:
+        //   - a narrow, shock-heated core column: the flame itself,
+        //   - a bright shear-layer rim where the exhaust afterburns with ambient oxygen,
+        //   - a wide, faint turbulent envelope (the plume proper).
+        // Shock diamonds appear as sharp bright knots on the core, which is what reads as a rocket flame.
         float PlumeSample(vec3 position, out float temperature)
         {
             temperature = 0.0;
@@ -1301,48 +1305,65 @@ internal static class ShaderSources
             float u = x / jetLength;
             float radius = length(relative - (axis * x));
 
-            // Barrel shock: the boundary ripples as the shock cells expand and compress.
+            // Barrel shock: the boundary ripples as the shock cells expand and compress. The jet stays close to
+            // the nozzle radius for the first cells, then the turbulent envelope opens up.
             float cell = cos((u * pp.thermal.w * 6.2831853) + pp.geometry.z);
-
-            // The jet stays collimated for the first few shock cells, then the turbulent envelope opens up;
-            // sqrt(u) growth gives that "narrow core, flaring tail" silhouette instead of a straight cone.
-            float growth = sqrt(clamp(u, 0.0, 1.0));
-            float boundary = (exitRadius + (tanHalfAngle * x * growth)) * (1.0 + (barrel * cell * 0.45));
-            boundary *= 1.0 - (smoothstep(1.0 - tipFade, 1.0, u) * 0.45);
+            float growth = mix(0.25, 1.0, u * u);
+            float boundary = (exitRadius + (tanHalfAngle * x * growth)) * (1.0 + (barrel * cell * 0.4));
 
             if (radius >= boundary)
                 return 0.0;
 
             float normalized = radius / max(boundary, 1.0e-4);
-            float radialProfile = 1.0 - (normalized * normalized);
-            float axialProfile = 1.0 - smoothstep(0.72, 1.0, u);
 
-            // Turbulence: the shear layer breaks up downstream, so the jet gets fuzzier and dimmer.
-            float turbulence = PlumeNoise(vec3(normalized * 3.2, (u * 5.0) - (time * 4.0), time * 0.7));
+            // Turbulence: a coarse roll plus a fine filament field, both scrolling downstream.
+            float turbulence = PlumeNoise(vec3(normalized * 5.0, (u * 8.0) - (time * 6.5), time * 1.1));
+            float filaments = PlumeNoise(vec3(normalized * 16.0, (u * 22.0) - (time * 17.0), time * 2.3));
 
-            // The same mass of gas spread over a wider jet is thinner: density falls as the boundary grows.
-            float dilution = pow(clamp(exitRadius / max(boundary, 1.0e-4), 0.1, 1.0), 0.5);
+            // 1) The flame column: stays near the nozzle radius, shock heated.
+            float coreWidth = clamp((exitRadius * (1.0 + (0.55 * u))) / boundary, 0.02, 0.85);
+            float core = 1.0 - smoothstep(0.0, coreWidth, normalized);
+            core *= core;
+            core *= 0.7 + (0.6 * filaments);
 
-            float core = pp.densitySheath.x * radialProfile * radialProfile;
-            float sheath = pp.densitySheath.y * (1.0 - radialProfile) * turbulence;
-            float density = (core + sheath) * axialProfile * pp.state.x * dilution;
+            // 2) Shear-layer rim: afterburning at the jet boundary, the bright orange edge of a real plume.
+            float rim = exp(-pow((normalized - 0.78) / 0.18, 2.0));
+            rim *= 0.45 + (1.1 * turbulence);
 
-            // Shock heating: compression nodes run hotter, which is what makes the diamonds glow.
-            float shock = pow(0.5 + (0.5 * cell), 2.0);
-            float onAxis = 1.0 - smoothstep(0.0, 0.8, normalized);
+            // 3) Envelope: the wide, faint, turbulent gas that makes the plume visible in vacuum.
+            float envelope = (1.0 - normalized) * (1.0 - normalized);
+            envelope *= 0.25 + (0.9 * filaments);
 
-            // Radiating temperature: the exit plane is comparatively cold (the flow expanded and cooled), then
-            // the shear layer mixes with ambient oxygen and afterburns, peaking a short way downstream before
-            // the gas finally cools. That is why the bright part of a plume sits away from the nozzle.
-            float rise = smoothstep(0.0, 0.22, u);
-            float decay = smoothstep(0.55, 1.0, u);
-            float baseTemperature = mix(pp.thermal.x, pp.distortionSoft.z, rise);
-            baseTemperature = mix(baseTemperature, pp.thermal.y, decay);
-            temperature = baseTemperature * (1.0 + (pp.thermal.z * shock * onAxis));
+            // Sharp shock knots on the core: this is what reads as Mach diamonds.
+            float knot = pow(max(0.0, cos((u * pp.thermal.w * 6.2831853) + pp.geometry.z)), 12.0);
+            core *= 1.0 + (pp.thermal.z * knot * 2.2);
+
+            float axial = 1.0 - smoothstep(0.62, 1.0, u);
+            float tipTaper = 1.0 - (smoothstep(1.0 - tipFade, 1.0, u) * 0.5);
+
+            float coreWeight = core * 3.0;
+            float rimWeight = rim * 1.1;
+            float envelopeWeight = envelope * 0.18;
+
+            float density = (coreWeight + rimWeight + envelopeWeight) * axial * tipTaper * pp.state.x;
+            density *= pp.densitySheath.x * 0.6;
+
+            // Temperature: the core burns at the afterburning peak, the rim slightly cooler, the envelope cools
+            // towards the tail. One sample carries one temperature, so weight it by the region contribution.
+            float total = max(coreWeight + rimWeight + envelopeWeight, 1.0e-4);
+            float coreShare = coreWeight / total;
+            float rimShare = rimWeight / total;
+
+            float peak = pp.distortionSoft.z;
+            float tip = pp.thermal.y;
+
+            temperature = (peak * (coreShare + (rimShare * 0.82))) + (tip * (1.0 - coreShare - rimShare));
+            temperature *= 1.0 + (pp.thermal.z * knot * coreShare * 1.4);
 
             return density;
         }
         """;
+
 
     private const string PlumeVolumeShared = """
         vec2 PlumeResolution()

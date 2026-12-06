@@ -75,7 +75,7 @@ internal static class PlumeTestScene
             new SceneObject
             {
                 MeshIndex = bodyMesh,
-                Model = float4x4.CreateScale(0.7f, 2.4f, 0.7f) * float4x4.CreateTranslation(1.2f, 3.0f, 1.5f),
+                Model = float4x4.CreateScale(0.7f, 2.4f, 0.7f) * float4x4.CreateTranslation(-2.6f, 3.0f, 3.4f),
                 Material = BenchMetal(),
             }
         );
@@ -83,7 +83,7 @@ internal static class PlumeTestScene
             new SceneObject
             {
                 MeshIndex = bodyMesh,
-                Model = float4x4.CreateScale(0.65f, 0.55f, 0.65f) * float4x4.CreateTranslation(1.2f, 1.85f, 1.5f),
+                Model = float4x4.CreateScale(0.65f, 0.55f, 0.65f) * float4x4.CreateTranslation(-2.6f, 1.85f, 3.4f),
                 Material = BenchMetal(),
             }
         );
@@ -93,7 +93,7 @@ internal static class PlumeTestScene
             Meshes = meshes,
             Objects = objects.ToArray(),
             // Three-quarter view from above: the row spreads across the screen and the plumes run away from it.
-            Camera = Camera.LookAt(new float3(8.0f, 5.2f, -4.0f), new float3(-9.6f, 2.2f, -4.0f), 1.0f),
+            Camera = Camera.LookAt(new float3(6.5f, 4.4f, 4.5f), new float3(-9.5f, 2.0f, -3.5f), 1.0f),
             Lights =
             [
                 Light.Sun(new float3(-0.35f, -0.72f, -0.6f), new float3(1.0f, 0.96f, 0.9f), 2.4f),
@@ -129,7 +129,7 @@ internal static class PlumeTestScene
         // Ground impingement: a short, dense plume that has to stop at the floor.
         var impingement = PlumeInstance.Create(
             FuelType.Kerosene,
-            new float3(1.2f, 1.6f, 1.5f),
+            new float3(-2.6f, 1.6f, 3.4f),
             new float3(0, -1, 0),
             2.2f,
             0.24f

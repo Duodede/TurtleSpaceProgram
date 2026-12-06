@@ -353,7 +353,7 @@ public static class RocketPlume
             // An under-expanded jet keeps expanding into the low pressure air, so it reaches much further in
             // vacuum than at sea level, where the ambient air confines it.
             Length = MathF.Max(plume.Length, 0.2f)
-                * (0.8f + (1.25f * (1.0f - Math.Clamp(plume.AtmosphericPressure, 0.0f, 1.0f)))),
+                * (0.8f + (0.9f * (1.0f - Math.Clamp(plume.AtmosphericPressure, 0.0f, 1.0f)))),
             Axis = axis,
             ExitRadius = MathF.Max(plume.ExitRadius, 0.01f),
             HalfAngleTangent = shape.HalfAngleTangent,
