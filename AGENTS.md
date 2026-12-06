@@ -34,6 +34,8 @@
 - 透明材质：`Material.AlphaMode`（Opaque/Mask/Blend）+ `AlphaCutoff`，glTF 导入映射 alphaMode/alphaCutoff。Mask 在 PBR 着色器里 `discard`，仍写深度；Blend 用独立的 PBR 管线（`SrcAlpha/OneMinusSrcAlpha`、不写深度）在不透明之后按距离由远到近绘制（`TransparentOrder`，预分配数组 + 插入排序）。混合物体不进阴影 pass 与反射 pass
 - Masked 阴影：太阳阴影另有一条 `_shadowMaskedPipeline`（同一深度状态 + 深度偏置，多一个片元着色器按 `BaseColorTexture` 的 alpha 与 `AlphaCutoff` `discard`），所以镂空物体投出的是镂空阴影。**点光阴影仍是实心的**（点光 pass 的距离写入 shader 没有 UV/alpha 通道）
 - 软粒子：粒子单独一个 pass（scene pass 不再 resolve），颜色附件 `Load` 后由粒子 pass resolve；深度图 `DepthReadOnlyOptimal` 同时作为只读深度附件被采样（`sampler2DMS`，1× 时用 `sampler2D`，靠 `#define MSAA_DEPTH` 切换）。片元用 `invViewProj` 反投影深度得到场景距离，按 `Scene.ParticleSoftDistance` 淡出
+- 主深度图必须带 `SampledBit`：软粒子和 SSR 都要采样它。漏掉时带样是 **0**（不是报错），表现为“软粒子不淡出、SSR 一条命中都没有”，排查时先看这里
+- 屏幕空间反射：`Scene.ScreenSpaceReflectionEnabled/Strength` + `Material.ScreenSpaceReflection`（push 里的 materialFlags bit 4）。掩码不走额外 G-buffer，而是让 **PBR 给不透明表面把 SSR 开关写进 alpha**（1=反射，0=不反射；blend 保留覆盖率、mask 保留贴图 alpha），SSR pass 用 `alpha >= 0.99 && depth < 1` 判断。pass 在粒子 pass 之后（那里颜色/深度才是最终且可采样），对每个像素用法线（由深度重建位置求 `dFdx/dFdy` 叉积）反投影出反射方向，在深度缓冲里步进 40 步（0.15m 起步、每步 ×1.12）命中后采样解析后的场景色，置信度在屏幕边缘淡出；composite 里按 `a * strength` 混入
 - 阴影：太阳与点光都是 5×5 PCF（25 taps）；太阳 pass 仍是纯顶点管线，点光 pass 仍是距离写入 + 片元管线
 - Bloom：场景 pass 之后从 HDR resolve 做半分辨率 5 级链（软阈值 13-tap 下采样 → 9-tap tent **加性**上采样回填），合成 pass 在 ACES 前加回 `Scene.BloomIntensity`。**阈值与强度是显示参考单位**：预过滤阶段先乘曝光再算亮度，否则整块被太阳照到的地面都会超过阈值，画面糊成一片。每级源纹理各占一个 `set 1` 描述符（单 sampler），resize 时统一重写；上采样用 `Load` + `One/One` 保留下级已有的下采样内容
 - 金属黑边（已修，别再改回去）：split-sum 环境 BRDF 的 Smith 可见性必须用 **IBL 参数化 k = roughness²/2**，不是解析光的 `(r+1)²/8`。用错时 LUT 在掠射角只剩 ~0.02，金属轮廓反射几乎为零，于是每颗金属球都有一圈黑边（冒烟用 LUT 第一列 texel 的 bias ≥ 0.2 兜底）。采样端另外把 `nDotV` 夹到 0.001，避开 LUT 的零列
@@ -59,7 +61,7 @@
   9. 点光 pass 要 `CullMode.None`：地面是单面平面，否则它自己不写深度；写 `gl_FragDepth` 时光栅器 depth bias 失效，管线里也别再开 `DepthBiasEnable` 装作有效
   10. 调试：`--point-shadow-debug` 把阴影项画成灰阶（白=受光、黑=遮挡、灰=超出光源 range），比截 A/B 图快得多；示例场景点光只是补光，默认曝光下阴影本来就淡
   11. 已知限制：只有第一盏点光投影；PCF 是面内 5×5（512² 边缘仍有阶梯）；法线偏移在掠射面上带一点 peter-pan
-- 渲染侧已知限制：没有屏幕空间反射（平面反射只支持水平镜面，且只在不透明几何上生效；探针是六面捕获，位置与分辨率固定）；金属仍是“环境 + 平面/探针反射”，没有真正的本地反射；粒子只支持加性混合（因此不排序），软粒子按像素采样深度、不做逐样本抖动；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；点光阴影不支持 masked 镂空；反射图是半分辨率、无粗糙度模糊，只在低粗糙度表面上权重高
+- 渲染侧已知限制：SSR 只能反射屏幕内的内容（屏幕外/背后的东西没有），法线由深度推导所以曲面和边缘会噪、没有粗糙度模糊；平面反射只支持水平镜面，且只在不透明几何上生效；探针是六面捕获，位置与分辨率固定；金属是“环境 + 平面/探针/SSR 反射”的组合；粒子只支持加性混合（因此不排序）；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；点光阴影不支持 masked 镂空；反射图是半分辨率、无粗糙度模糊，只在低粗糙度表面上权重高
 - 查过 BRUTAL 自带文档与样例，没有阴影参考实现：`docs/` 只有品牌图，`samples/` 里最接近的是 `DemoVulkan.cs`（一个三角形 + 动态渲染），`BeginRendering` 用法与我们一致；框架里与渲染相关的只有 `Brutal.Render.Mesh`、`Brutal.Gltf`、`Brutal.RenderDoc`
 - 尚无骨骼动画、玩法、UI
 

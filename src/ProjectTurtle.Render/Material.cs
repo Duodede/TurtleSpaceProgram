@@ -59,6 +59,12 @@ public struct Material
     /// </summary>
     public bool ReflectionProbe;
 
+    /// <summary>
+    ///     When true and the scene enables screen-space reflections, the surface takes its specular from a
+    ///     ray-marched screen-space pass. Best for smooth surfaces whose reflections stay on screen.
+    /// </summary>
+    public bool ScreenSpaceReflection;
+
     public static Material Dielectric(float3 color, float roughness = 0.8f, int baseColorTexture = -1) => new()
     {
         BaseColor = new float4(color, 1),

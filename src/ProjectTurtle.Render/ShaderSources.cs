@@ -504,7 +504,14 @@ internal static class ShaderSources
             }
 
             // Linear radiance: exposure, ACES and the sRGB transfer happen in the composite pass.
-            outColor = vec4(color, alpha);
+            //
+            // Opaque surfaces hand their alpha channel to the screen-space reflection pass as an opt-in mask
+            // (1 = reflect here). Blend keeps its coverage and masked surfaces keep their texture alpha.
+            float outAlpha = alpha;
+            if (alphaMode == 0)
+                outAlpha = (pc.materialFlags & 16) != 0 ? 1.0 : 0.0;
+
+            outColor = vec4(color, outAlpha);
         }
         """;
 
@@ -667,6 +674,9 @@ internal static class ShaderSources
         // Additive bloom chain, half resolution.
         layout(set = 1, binding = 0) uniform sampler2D bloomMap;
 
+        // Screen-space reflection result (rgb: reflected colour, a: confidence).
+        layout(set = 0, binding = 13) uniform sampler2D ssrMap;
+
         layout(location = 0) out vec4 outColor;
 
         const float PI = 3.14159265359;
@@ -689,6 +699,13 @@ internal static class ShaderSources
             // NDC y = -1 is the top of the target, which is texture row 0, so no flip is needed.
             vec2 uv = (vNdc * 0.5) + 0.5;
             vec3 hdr = textureLod(sceneColor, uv, 0.0).rgb;
+
+            // Screen-space reflections replace the shaded colour where the ray march found something.
+            if (frame.effectParams.z > 0.5)
+            {
+                vec4 ssr = textureLod(ssrMap, uv, 0.0);
+                hdr = mix(hdr, ssr.rgb, clamp(ssr.a * frame.effectParams.y, 0.0, 1.0));
+            }
 
             // Exposure, then bloom: the chain already carries the exposed highlights, so it is added after the
             // exposure multiply and before the tone curve. That keeps bright embers glowing instead of turning
@@ -891,6 +908,134 @@ internal static class ShaderSources
         IblBakeHead,
         IblBakePrefilterBody
     );
+
+    /// <summary>
+    ///     Screen-space reflection pass: marches a ray per reflective pixel through the depth buffer and samples
+    ///     the resolved scene colour on a hit. The depth sampler type follows the scene's sample count, exactly
+    ///     like the particle pass; the scene alpha carries the per-material opt-in written by the PBR pass.
+    /// </summary>
+    private const string SsReflectionFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vNdc;
+
+        layout(set = 0, binding = 8) uniform sampler2D sceneColor;
+
+        #if MSAA_DEPTH
+        layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
+        #else
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+        #endif
+
+        layout(location = 0) out vec4 outColor;
+        """;
+
+    private const string SsReflectionFragmentBody = """
+        vec2 SceneResolution()
+        {
+        #if MSAA_DEPTH
+            return vec2(textureSize(sceneDepth));
+        #else
+            return vec2(textureSize(sceneDepth, 0));
+        #endif
+        }
+
+        float FetchDepth(vec2 uv)
+        {
+            ivec2 resolution = ivec2(SceneResolution());
+            ivec2 pixel = clamp(ivec2(uv * vec2(resolution)), ivec2(0), resolution - ivec2(1));
+            return texelFetch(sceneDepth, pixel, 0).r;
+        }
+
+        vec3 WorldFromDepth(vec2 uv, float depth)
+        {
+            vec4 clip = vec4((uv * 2.0) - 1.0, depth, 1.0);
+            vec4 world = frame.invViewProj * clip;
+            return world.xyz / world.w;
+        }
+
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+
+            // The scene alpha carries the opt-in mask written by the PBR pass.
+            if (textureLod(sceneColor, uv, 0.0).a < 0.99)
+            {
+                outColor = vec4(0.0);
+                return;
+            }
+
+            float depth = FetchDepth(uv);
+            if (depth >= 1.0)
+            {
+                outColor = vec4(0.0);
+                return;
+            }
+
+            vec3 world = WorldFromDepth(uv, depth);
+            vec3 toEye = normalize(frame.cameraPosition.xyz - world);
+
+            // The depth buffer has no normals, so use the derivatives of the reconstructed position.
+            vec3 normal = normalize(cross(dFdx(world), dFdy(world)));
+            if (dot(normal, toEye) < 0.0)
+                normal = -normal;
+
+            // A surface facing the camera reflects away from it: nothing to march.
+            if (dot(normal, toEye) > 0.92)
+            {
+                outColor = vec4(0.0);
+                return;
+            }
+
+            vec3 direction = reflect(-toEye, normal);
+
+            float stepLength = 0.15;
+            vec3 position = world + (normal * 0.03);
+
+            for (int i = 0; i < 40; i++)
+            {
+                position += direction * stepLength;
+                stepLength *= 1.12;
+
+                vec4 clip = frame.viewProj * vec4(position, 1.0);
+                if (clip.w <= 0.0)
+                    break;
+
+                vec2 sampleUv = (clip.xy / clip.w) * 0.5 + 0.5;
+                if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0))))
+                    break;
+
+                float sampledDepth = FetchDepth(sampleUv);
+                vec3 sampledWorld = WorldFromDepth(sampleUv, sampledDepth);
+
+                float rayDistance = length(position - frame.cameraPosition.xyz);
+                float sceneDistance = length(sampledWorld - frame.cameraPosition.xyz);
+                float thickness = 0.8 + (rayDistance * 0.1);
+
+                if (rayDistance > sceneDistance && (rayDistance - sceneDistance) < thickness)
+                {
+                    // Fade to zero at the screen edges: rays that leave the screen have no information.
+                    float edge = min(min(sampleUv.x, 1.0 - sampleUv.x), min(sampleUv.y, 1.0 - sampleUv.y));
+                    float confidence = smoothstep(0.0, 0.12, edge);
+                    outColor = vec4(textureLod(sceneColor, sampleUv, 0.0).rgb, confidence);
+                    return;
+                }
+            }
+
+            outColor = vec4(0.0);
+        }
+        """;
+
+    /// <summary>SSR fragment stage for the scene's sample count (same depth-sampler split as the particles).</summary>
+    public static string SsReflectionFragment(bool multisampledDepth)
+    {
+        var head = SsReflectionFragmentHead.Replace(
+            "#version 450",
+            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+        );
+
+        return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, SsReflectionFragmentBody);
+    }
 
     /// <summary>Shared head of the three bloom stages: each one reads the previous chain level from set 1.</summary>
     private const string BloomFragmentHead = """

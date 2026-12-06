@@ -101,7 +101,10 @@ internal sealed class DemoScene
             new SceneObject
             {
                 MeshIndex = cutoutIndex,
+                // Stand the panel up and turn it towards the scene: a mirror that faces the camera squarely
+                // reflects the camera, which is exactly what screen-space reflections cannot see.
                 Model = float4x4.CreateRotationX(MathF.PI * 0.5f)
+                    * float4x4.CreateRotationY(0.95f)
                     * float4x4.CreateTranslation(-2.5f, 0.7f, 0.2f),
                 Material = MaskedPanel(cutoutTextureIndex),
             },
@@ -136,6 +139,9 @@ internal sealed class DemoScene
             ReflectionProbePosition = new float3(0, 0, 1.1f),
             ReflectionProbeRange = 40.0f,
             ReflectionProbeStrength = 0.9f,
+            // The masked metal panel opts into screen-space reflections.
+            ScreenSpaceReflectionEnabled = true,
+            ScreenSpaceReflectionStrength = 0.75f,
         };
 
         // Embers: a slow fountain out of the emissive marker. Gravity plus drag gives them an arc, and the
@@ -190,9 +196,11 @@ internal sealed class DemoScene
 
     private static Material MaskedPanel(int textureIndex)
     {
-        var material = Material.Dielectric(new float3(0.9f, 0.92f, 0.96f), 0.65f, textureIndex);
+        var material = Material.Metal(new float3(0.9f, 0.92f, 0.96f), 0.22f, textureIndex);
         material.AlphaMode = AlphaMode.Mask;
         material.AlphaCutoff = 0.5f;
+        // The discs are smooth metal: screen-space reflections are what makes them mirror the scene.
+        material.ScreenSpaceReflection = true;
         return material;
     }
 

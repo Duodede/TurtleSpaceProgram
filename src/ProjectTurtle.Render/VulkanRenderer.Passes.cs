@@ -33,7 +33,8 @@ public sealed partial class VulkanRenderer
             ShadowMatrixIndex = shadowMatrixIndex,
             MaterialFlags = (int)material.AlphaMode
                 | (material.PlanarReflection ? 4 : 0)
-                | (material.ReflectionProbe ? 8 : 0),
+                | (material.ReflectionProbe ? 8 : 0)
+                | (material.ScreenSpaceReflection ? 16 : 0),
             AlphaCutoff = material.AlphaCutoff,
         };
 
@@ -592,6 +593,62 @@ public sealed partial class VulkanRenderer
                     SubresourceRange = _colorRange,
                 },
             ]
+        );
+    }
+
+    /// <summary>
+    ///     Ray-marches the resolved colour and depth for reflective pixels and writes the result (colour in rgb,
+    ///     confidence in alpha) into the full-resolution SSR target, which the composite mixes in. Runs after the
+    ///     particle pass: that is the point where the scene colour and depth are final and shader readable.
+    /// </summary>
+    private unsafe void RecordSsReflectionPass()
+    {
+        TransitionColorImage(
+            _ssrImage.VkImage,
+            VkImageLayout.Undefined,
+            VkImageLayout.ColorAttachmentOptimal,
+            VkAccessFlags.None,
+            VkAccessFlags.ColorAttachmentWriteBit,
+            VkPipelineStageFlags.TopOfPipeBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit
+        );
+
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _ssrView.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 0) },
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(_extent),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+            }
+        );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _ssrPipeline);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+        _commandBuffer.Draw(3, 1, 0, 0);
+
+        _commandBuffer.EndRendering();
+
+        TransitionColorImage(
+            _ssrImage.VkImage,
+            VkImageLayout.ColorAttachmentOptimal,
+            VkImageLayout.ShaderReadOnlyOptimal,
+            VkAccessFlags.ColorAttachmentWriteBit,
+            VkAccessFlags.ShaderReadBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.FragmentShaderBit
         );
     }
 

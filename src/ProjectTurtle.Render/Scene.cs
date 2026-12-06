@@ -167,6 +167,15 @@ public sealed class Scene
     /// <summary>How strongly the probe replaces the environment term on flagged surfaces, 0..1.</summary>
     public float ReflectionProbeStrength { get; set; } = 0.9f;
 
+    /// <summary>
+    ///     Enables the screen-space reflection pass: a half-resolution-independent ray march over the resolved
+    ///     colour and depth buffers, applied to surfaces whose material opts in.
+    /// </summary>
+    public bool ScreenSpaceReflectionEnabled { get; set; }
+
+    /// <summary>How strongly the screen-space reflection replaces the shaded colour, 0..1.</summary>
+    public float ScreenSpaceReflectionStrength { get; set; } = 0.65f;
+
     /// <summary>How much of the shadow term to apply; 0 disables occlusion visually.</summary>
     public float ShadowStrength { get; set; } = 1.0f;
 

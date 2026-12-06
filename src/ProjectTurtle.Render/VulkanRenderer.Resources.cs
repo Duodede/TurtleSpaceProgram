@@ -106,7 +106,8 @@ public sealed partial class VulkanRenderer
                 ImageArrayLayers = 1,
                 ImageSamples = _sampleCount,
                 ImageTiling = VkImageTiling.Optimal,
-                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
+                // Sampled as well: the soft-particle and screen-space reflection passes read it back.
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit | VkImageUsageFlags.SampledBit,
                 ImageSharingMode = VkSharingMode.Exclusive,
                 ImageInitialLayout = VkImageLayout.Undefined,
             }
@@ -197,6 +198,29 @@ public sealed partial class VulkanRenderer
         _reflectionDepthView = _reflectionDepthImage.CreateImageView(
             VkImageViewType._2D,
             _reflectionDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+
+        // Screen-space reflection target: full resolution, written by the SSR pass and read by the composite.
+        _ssrImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "ssr",
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _ssrView = _ssrImage.CreateImageView(
+            VkImageViewType._2D,
+            _ssrImage.GetFullRange(VkImageAspectFlags.ColorBit),
             null
         );
 
@@ -900,6 +924,9 @@ public sealed partial class VulkanRenderer
         _probeDepthImage.Dispose();
         _device.DestroySampler(_probeSampler, null);
 
+        _ssrView.Dispose();
+        _ssrImage.Dispose();
+
         _depthView.Dispose();
         _depthImage.Dispose();
         _descriptorPool.Dispose();
@@ -913,6 +940,7 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_pbrMirrorPipeline, null);
         _device.DestroyPipeline(_skyReflectionPipeline, null);
         _device.DestroyPipeline(_probeSkyPipeline, null);
+        _device.DestroyPipeline(_ssrPipeline, null);
         _device.DestroyPipeline(_particlePipeline, null);
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
@@ -929,6 +957,7 @@ public sealed partial class VulkanRenderer
         _bloomDownStages.Dispose();
         _bloomUpStages.Dispose();
         _probeSkyStages.Dispose();
+        _ssrStages.Dispose();
         _device.DestroyVmaAllocator(_allocator);
         _device.DestroyFence(_frameFence, null);
         _device.DestroySemaphore(_imageAvailable, null);
@@ -975,7 +1004,7 @@ public sealed partial class VulkanRenderer
         // Clip space to world, for the soft-particle depth reconstruction.
         public float4x4 InvViewProj;
 
-        // x: soft-particle fade distance in metres, y/z/w: reserved.
+        // x: soft-particle fade distance in metres, y: SSR strength, z: 1 when SSR is enabled, w: reserved.
         public float4 EffectParams;
 
         // View-projection of the camera mirrored across the planar reflection plane.

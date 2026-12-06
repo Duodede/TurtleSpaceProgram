@@ -79,6 +79,8 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkDescriptorSet _probeDescriptorSet;
     private readonly VkPipeline _probeSkyPipeline;
     private readonly ShaderStages _probeSkyStages;
+    private readonly VkPipeline _ssrPipeline;
+    private readonly ShaderStages _ssrStages;
     private VkFormat _format;
     private readonly VkSemaphore _imageAvailable;
     // Assigned by CreateSwapchainResources; empty until the first call, which the constructor makes.
@@ -158,6 +160,10 @@ public sealed partial class VulkanRenderer : IDisposable
     private ImageViewEx _reflectionView;
     private ImageEx _reflectionDepthImage;
     private ImageViewEx _reflectionDepthView;
+
+    // Screen-space reflection output, full resolution, recreated with the swapchain.
+    private ImageEx _ssrImage;
+    private ImageViewEx _ssrView;
 
     // Six-face reflection probe, fixed size, captured every frame when the scene asks for it. One image with
     // six array layers, the same layout the point shadow pass already proved: per-face views for the capture,
@@ -534,8 +540,9 @@ public sealed partial class VulkanRenderer : IDisposable
             _meshes[i] = CreateMesh(meshes[i]);
 
         // Descriptors: frame uniforms, shadows, material textures, IBL, the resolved HDR colour, the per-frame
-        // particle buffer, the scene depth (soft particles), the mirror output and the reflection probe.
-        var bindings = new VkDescriptorSetLayoutBinding[13];
+        // particle buffer, the scene depth (soft particles), the mirror output, the reflection probe and the
+        // screen-space reflection result.
+        var bindings = new VkDescriptorSetLayoutBinding[14];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -602,6 +609,14 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
+        bindings[13] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 13,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -612,7 +627,7 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 3 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (10 + MaxTextures) },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (11 + MaxTextures) },
             new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 3 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
@@ -740,6 +755,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var ssrInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = _ssrView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         var particleBufferInfo = new VkDescriptorBufferInfo
         {
             Buffer = _particleBuffer,
@@ -776,6 +798,7 @@ public sealed partial class VulkanRenderer : IDisposable
             default,
             default,
             default, // reflection probe
+            default, // screen-space reflections
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -879,6 +902,15 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&probeInfo,
             };
 
+            writes[13] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 13,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&ssrInfo,
+            };
+
             _device.UpdateDescriptorSets(writes, []);
         }
 
@@ -886,7 +918,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // a different camera without duplicating every binding by hand.
         _mirrorDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var descriptorCopies = new VkCopyDescriptorSet[13];
+        var descriptorCopies = new VkCopyDescriptorSet[14];
         for (var binding = 0; binding < descriptorCopies.Length; binding++)
         {
             descriptorCopies[binding] = new VkCopyDescriptorSet
@@ -925,7 +957,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Probe capture set: another copy of the frame set, backed by the probe's own uniform buffer.
         _probeDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var probeCopies = new VkCopyDescriptorSet[13];
+        var probeCopies = new VkCopyDescriptorSet[14];
         for (var binding = 0; binding < probeCopies.Length; binding++)
         {
             probeCopies[binding] = new VkCopyDescriptorSet
@@ -1132,6 +1164,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var pbrMirrorPipeline = VkPipeline.NullHandle;
         var skyReflectionPipeline = VkPipeline.NullHandle;
         var probeSkyPipeline = VkPipeline.NullHandle;
+        var ssrPipeline = VkPipeline.NullHandle;
         var shadowPipeline = VkPipeline.NullHandle;
         var shadowMaskedPipeline = VkPipeline.NullHandle;
         var pointShadowPipeline = VkPipeline.NullHandle;
@@ -1268,6 +1301,20 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        _ssrStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(
+                        ShaderSources.SsReflectionFragment(_sampleCount != VkSampleCountFlags._1Bit),
+                        ShaderKind.FragmentShader
+                    )
+                ),
+            ],
+            null
+        );
+
         _particleStages = new ShaderStages(
             _device,
             [
@@ -1374,6 +1421,31 @@ public sealed partial class VulkanRenderer : IDisposable
         probeSkyInfo.StageCount = _probeSkyStages.Count;
         probeSkyInfo.Stages = _probeSkyStages;
         probeSkyPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, probeSkyInfo, null);
+
+        // Screen-space reflection pass: full-screen, no depth attachment, samples the resolved colour and depth.
+        var ssrRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &colorFormat,
+            DepthAttachmentFormat = VkFormat.Undefined,
+        };
+
+        var ssrPipelineInfo = new VkGraphicsPipelineCreateInfo
+        {
+            DynamicState = &dynamicState,
+            Next = &ssrRendering,
+            StageCount = _ssrStages.Count,
+            Stages = _ssrStages,
+            VertexInputState = default,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &viewportState,
+            RasterizationState = &skyRaster,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &skyDepthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = _pipelineLayout,
+        };
+        ssrPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, ssrPipelineInfo, null);
 
         // Particles: additive, depth tested but not written, so embers are occluded by geometry without
         // carving holes into the depth buffer. Additive blending needs no sorting.
@@ -1539,6 +1611,7 @@ public sealed partial class VulkanRenderer : IDisposable
         _pbrMirrorPipeline = pbrMirrorPipeline;
         _skyReflectionPipeline = skyReflectionPipeline;
         _probeSkyPipeline = probeSkyPipeline;
+        _ssrPipeline = ssrPipeline;
         _shadowPipeline = shadowPipeline;
         _shadowMaskedPipeline = shadowMaskedPipeline;
         _pointShadowPipeline = pointShadowPipeline;
@@ -1624,6 +1697,9 @@ public sealed partial class VulkanRenderer : IDisposable
         _reflectionDepthView.Dispose();
         _reflectionDepthImage.Dispose();
 
+        _ssrView.Dispose();
+        _ssrImage.Dispose();
+
         _depthView.Dispose();
         _depthImage.Dispose();
 
@@ -1678,6 +1754,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var ssrInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = _ssrView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         Span<VkWriteDescriptorSet> mainWrites =
         [
             new()
@@ -1703,6 +1786,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorCount = 1,
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&reflectionInfo,
+            },
+            new()
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 13,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&ssrInfo,
             },
         ];
 
@@ -1735,9 +1826,56 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&reflectionInfo,
             },
+            new()
+            {
+                DstSet = _mirrorDescriptorSet,
+                DstBinding = 13,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&ssrInfo,
+            },
         ];
 
         _device.UpdateDescriptorSets(mirrorWrites, []);
+
+        // The probe set was copied too; keep its bindings pointing at live views.
+        Span<VkWriteDescriptorSet> probeWrites =
+        [
+            new()
+            {
+                DstSet = _probeDescriptorSet,
+                DstBinding = 8,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&hdrSceneInfo,
+            },
+            new()
+            {
+                DstSet = _probeDescriptorSet,
+                DstBinding = 10,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&depthInfo,
+            },
+            new()
+            {
+                DstSet = _probeDescriptorSet,
+                DstBinding = 11,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&reflectionInfo,
+            },
+            new()
+            {
+                DstSet = _probeDescriptorSet,
+                DstBinding = 13,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&ssrInfo,
+            },
+        ];
+
+        _device.UpdateDescriptorSets(probeWrites, []);
     }
 
     /// <summary>Current swapchain width in pixels, so the app can decide when to resize.</summary>
@@ -1842,7 +1980,12 @@ public sealed partial class VulkanRenderer : IDisposable
                 0
             ),
             InvViewProj = invViewProjection,
-            EffectParams = new float4(MathF.Max(scene.ParticleSoftDistance, 0), 0, 0, 0),
+            EffectParams = new float4(
+                MathF.Max(scene.ParticleSoftDistance, 0),
+                Math.Clamp(scene.ScreenSpaceReflectionStrength, 0, 1),
+                scene.ScreenSpaceReflectionEnabled ? 1 : 0,
+                0
+            ),
             MirrorViewProjection = mirrorViewProjection,
             MirrorParams = new float4(
                 planeHeight,
@@ -2005,6 +2148,8 @@ public sealed partial class VulkanRenderer : IDisposable
             RecordReflectionPass(scene);
         RecordScenePass(scene, imageIndex);
         RecordParticlePass(particleCount);
+        if (scene.ScreenSpaceReflectionEnabled)
+            RecordSsReflectionPass();
         RecordBloomPass();
         RecordCompositePass(swapchainImage, imageIndex);
 
@@ -2041,3 +2186,4 @@ public sealed partial class VulkanRenderer : IDisposable
     }
 
 }
+
