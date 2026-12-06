@@ -111,6 +111,9 @@ static void RunWindowed(LaunchOptions options)
     if (options.Bloom is { } bloom)
         scene.BloomIntensity = bloom;
 
+    if (options.NoSoftParticles)
+        scene.ParticleSoftDistance = 0;
+
     // The asset showcase is flown by hand; the orbital demo drives its own camera.
     var flyCamera = orbit is null
         ? new FlyCamera(new float3(0, 3.2f, 7), MathF.PI, -0.40f)
@@ -129,8 +132,9 @@ static void RunWindowed(LaunchOptions options)
 
     // Preallocated particle scratch: the fixed-step loop sends samples here, the extract below converts them.
     var particlesEnabled = demo is not null && !options.NoParticles;
-    var particleSamples = new ParticleSample[particlesEnabled ? demo!.Particles.Capacity : 1];
-    var renderParticles = new ParticleInstance[particlesEnabled ? demo!.Particles.Capacity : 1];
+    var particleCapacity = particlesEnabled ? demo!.Particles.Capacity + demo.Dust.Capacity : 1;
+    var particleSamples = new ParticleSample[particleCapacity];
+    var renderParticles = new ParticleInstance[particleCapacity];
 
     var timer = Stopwatch.StartNew();
     var allocatedAtStart = GC.GetAllocatedBytesForCurrentThread();
@@ -180,6 +184,8 @@ static void RunWindowed(LaunchOptions options)
         {
             var particleFocus = orbit is null ? default(double3) : focus;
             var sampleCount = demo!.Particles.CopySamples(particleSamples);
+            sampleCount += demo.Dust.CopySamples(particleSamples.AsSpan(sampleCount));
+
             for (var i = 0; i < sampleCount; i++)
             {
                 var sample = particleSamples[i];

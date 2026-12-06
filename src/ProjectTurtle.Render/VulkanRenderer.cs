@@ -107,6 +107,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkSurfaceKHR _surface;
     private readonly VkFormat _hdrFormat;
     private readonly VkSampler _hdrSampler;
+    private readonly VkSampler _depthSampler;
     private readonly VmaAllocation _particleAllocation;
     private readonly VkBuffer _particleBuffer;
 
@@ -375,6 +376,20 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        _depthSampler = _device.CreateSampler(
+            new VkSamplerCreateInfo
+            {
+                MagFilter = VkFilter.Nearest,
+                MinFilter = VkFilter.Nearest,
+                MipmapMode = VkSamplerMipmapMode.Nearest,
+                AddressModeU = VkSamplerAddressMode.ClampToEdge,
+                AddressModeV = VkSamplerAddressMode.ClampToEdge,
+                AddressModeW = VkSamplerAddressMode.ClampToEdge,
+                MaxLod = 1,
+            },
+            null
+        );
+
         _textures = new GpuTexture[MaxTextures];
         if (textures.Length == 0)
         {
@@ -440,9 +455,9 @@ public sealed partial class VulkanRenderer : IDisposable
         for (var i = 0; i < meshes.Length; i++)
             _meshes[i] = CreateMesh(meshes[i]);
 
-        // Descriptors: frame uniforms, shadows, material textures, IBL, the resolved HDR colour and the
-        // per-frame particle buffer.
-        var bindings = new VkDescriptorSetLayoutBinding[10];
+        // Descriptors: frame uniforms, shadows, material textures, IBL, the resolved HDR colour, the per-frame
+        // particle buffer and the scene depth (soft particles).
+        var bindings = new VkDescriptorSetLayoutBinding[11];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -485,6 +500,14 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.VertexBit,
         };
 
+        bindings[10] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 10,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -494,7 +517,7 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 1 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 7 + MaxTextures },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 8 + MaxTextures },
             new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 1 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
@@ -600,6 +623,14 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        // Sampled by the particle pass while the image is bound as a read-only depth attachment.
+        var depthInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _depthSampler,
+            ImageView = _depthView.VkImageView,
+            ImageLayout = VkImageLayout.DepthReadOnlyOptimal,
+        };
+
         var particleBufferInfo = new VkDescriptorBufferInfo
         {
             Buffer = _particleBuffer,
@@ -626,6 +657,7 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&imageInfo,
             },
             default, // filled below, once the texture array is pinned
+            default,
             default,
             default,
             default,
@@ -707,6 +739,15 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorCount = 1,
                 DescriptorType = VkDescriptorType.StorageBuffer,
                 BufferInfo = (VkDescriptorBufferInfo*)&particleBufferInfo,
+            };
+
+            writes[10] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 10,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&depthInfo,
             };
 
             _device.UpdateDescriptorSets(writes, []);
@@ -931,7 +972,12 @@ public sealed partial class VulkanRenderer : IDisposable
             _device,
             [
                 Presets.ShaderStage.Vertex(Compile(ShaderSources.ParticleVertex, ShaderKind.VertexShader)),
-                Presets.ShaderStage.Fragment(Compile(ShaderSources.ParticleFragment, ShaderKind.FragmentShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(
+                        ShaderSources.ParticleFragment(_sampleCount != VkSampleCountFlags._1Bit),
+                        ShaderKind.FragmentShader
+                    )
+                ),
             ],
             null
         );
@@ -1277,7 +1323,7 @@ public sealed partial class VulkanRenderer : IDisposable
         WriteBloomSource(_bloomCompositeSet, _bloomViews[0]);
     }
 
-    /// <summary>Points the composite pass at the new resolve image. Called after every swapchain rebuild.</summary>
+    /// <summary>Points the composite and particle passes at the views that were just recreated.</summary>
     private unsafe void UpdateHdrSceneDescriptor()
     {
         if (!_descriptorsReady)
@@ -1290,6 +1336,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var depthInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _depthSampler,
+            ImageView = _depthView.VkImageView,
+            ImageLayout = VkImageLayout.DepthReadOnlyOptimal,
+        };
+
         Span<VkWriteDescriptorSet> writes =
         [
             new()
@@ -1299,6 +1352,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorCount = 1,
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&hdrSceneInfo,
+            },
+            new()
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 10,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&depthInfo,
             },
         ];
 
@@ -1359,9 +1420,13 @@ public sealed partial class VulkanRenderer : IDisposable
         var right = float3.Normalize(float3.Cross(forward, camera.Up));
         var up = float3.Cross(right, forward);
 
+        // Soft particles rebuild world positions from the depth buffer, so the inverse is uploaded alongside.
+        var viewProjection = camera.ViewProjection(aspect);
+        float4x4.Invert(viewProjection, out var invViewProjection);
+
         var uniforms = new FrameUniforms
         {
-            ViewProjection = camera.ViewProjection(aspect),
+            ViewProjection = viewProjection,
             LightViewProjection = lightViewProjection,
             CameraPosition = new float4(scene.Camera.Position, 1),
             ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, 0.0008f, 0),
@@ -1377,6 +1442,8 @@ public sealed partial class VulkanRenderer : IDisposable
                 MathF.Max(scene.BloomIntensity, 0),
                 0
             ),
+            InvViewProj = invViewProjection,
+            EffectParams = new float4(MathF.Max(scene.ParticleSoftDistance, 0), 0, 0, 0),
         };
 
         // First point light owns the cube shadow map; the pass below renders it before the main pass.
@@ -1463,7 +1530,8 @@ public sealed partial class VulkanRenderer : IDisposable
 
         RecordShadowPass(scene);
         RecordPointShadowPass(scene, pointLightIndex);
-        RecordScenePass(scene, imageIndex, particleCount);
+        RecordScenePass(scene, imageIndex);
+        RecordParticlePass(particleCount);
         RecordBloomPass();
         RecordCompositePass(swapchainImage, imageIndex);
 

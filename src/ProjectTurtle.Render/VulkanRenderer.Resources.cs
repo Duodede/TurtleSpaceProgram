@@ -624,6 +624,7 @@ public sealed partial class VulkanRenderer
         _hdrResolveView.Dispose();
         _hdrResolveImage.Dispose();
         _device.DestroySampler(_hdrSampler, null);
+        _device.DestroySampler(_depthSampler, null);
 
         foreach (var bloomView in _bloomViews)
             bloomView.Dispose();
@@ -695,6 +696,12 @@ public sealed partial class VulkanRenderer
 
         // x: bloom threshold, y: soft knee, z: bloom intensity, w: unused.
         public float4 BloomParams;
+
+        // Clip space to world, for the soft-particle depth reconstruction.
+        public float4x4 InvViewProj;
+
+        // x: soft-particle fade distance in metres, y/z/w: reserved.
+        public float4 EffectParams;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>

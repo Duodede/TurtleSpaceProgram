@@ -133,6 +133,12 @@ public sealed class Scene
     /// <summary>Number of valid entries in <see cref="Particles" />; the renderer clamps it to its own capacity.</summary>
     public int ParticleCount { get; set; }
 
+    /// <summary>
+    ///     Depth range, in metres, over which a particle fades out as it approaches scene geometry. 0 disables
+    ///     the soft fade (particles then end on a hard intersection line).
+    /// </summary>
+    public float ParticleSoftDistance { get; set; } = 0.35f;
+
     /// <summary>How much of the shadow term to apply; 0 disables occlusion visually.</summary>
     public float ShadowStrength { get; set; } = 1.0f;
 

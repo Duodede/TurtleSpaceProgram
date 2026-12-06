@@ -51,6 +51,12 @@ internal static class ShaderSources
 
             // x: bloom threshold, y: soft knee, z: bloom intensity, w: unused.
             vec4 bloomParams;
+
+            // World position from a depth-buffer sample: used by the soft-particle fade.
+            mat4 invViewProj;
+
+            // x: soft-particle fade distance in metres, y/z/w: reserved.
+            vec4 effectParams;
         } frame;
         """;
 
@@ -175,15 +181,15 @@ internal static class ShaderSources
             float texel = frame.shadowParams.x;
             float occluded = 0.0;
 
-            // 3x3 PCF; enough to take the staircase off a 2048 map at this scene scale.
-            for (int x = -1; x <= 1; x++)
-            for (int y = -1; y <= 1; y++)
+            // 5x5 PCF: 25 taps take the staircase off a 2048 map without making the penumbra mushy.
+            for (int x = -2; x <= 2; x++)
+            for (int y = -2; y <= 2; y++)
             {
                 float stored = texture(shadowMap, uv + vec2(x, y) * texel).r;
                 occluded += (projected.z - bias) > stored ? 0.0 : 1.0;
             }
 
-            float lit = occluded / 9.0;
+            float lit = occluded / 25.0;
             return mix(1.0, lit, frame.shadowParams.y);
         }
 
@@ -262,14 +268,15 @@ internal static class ShaderSources
             float texel = 1.0 / mapSize;
             float lit = 0.0;
 
-            for (int x = -1; x <= 1; x++)
-            for (int y = -1; y <= 1; y++)
+            // 5x5 taps inside the face; the bias above already covers the slope error the wider kernel sees.
+            for (int x = -2; x <= 2; x++)
+            for (int y = -2; y <= 2; y++)
             {
                 float stored = texture(pointShadowMap, vec3(uv + (vec2(float(x), float(y)) * texel), float(layer))).r;
                 lit += ((sampleDistance / range) - bias) <= stored ? 1.0 : 0.0;
             }
 
-            return lit / 9.0;
+            return lit / 25.0;
         }
 
         void main()
@@ -699,6 +706,7 @@ internal static class ShaderSources
 
         layout(location = 0) out vec2 vCorner;
         layout(location = 1) out vec4 vColor;
+        layout(location = 2) out vec3 vWorldPosition;
         """;
 
     private const string ParticleVertexBody = """
@@ -725,21 +733,58 @@ internal static class ShaderSources
 
             vCorner = corner;
             vColor = particle.colorAndAlpha;
+            vWorldPosition = world;
 
             gl_Position = frame.viewProj * vec4(world, 1.0);
         }
         """;
 
+    /// <summary>
+    ///     The depth sampler type depends on the scene's sample count: a multisampled depth image needs
+    ///     <c>sampler2DMS</c> and cannot be sampled as <c>sampler2D</c>. The fetch itself is identical.
+    /// </summary>
     private const string ParticleFragmentHead = """
         #version 450
 
         layout(location = 0) in vec2 vCorner;
         layout(location = 1) in vec4 vColor;
+        layout(location = 2) in vec3 vWorldPosition;
 
         layout(location = 0) out vec4 outColor;
+
+        #if MSAA_DEPTH
+        layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
+        #else
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+        #endif
         """;
 
     private const string ParticleFragmentBody = """
+        // textureSize() has no LOD argument for multisampled samplers, hence the two helpers.
+        vec2 SceneResolution()
+        {
+        #if MSAA_DEPTH
+            return vec2(textureSize(sceneDepth));
+        #else
+            return vec2(textureSize(sceneDepth, 0));
+        #endif
+        }
+
+        // Soft particles: a billboard that intersects geometry fades out instead of ending on a hard line.
+        // The opaque depth is read back through the inverse view-projection and compared in metres.
+        float SceneDistance()
+        {
+            ivec2 pixel = ivec2(gl_FragCoord.xy);
+            float rawDepth = texelFetch(sceneDepth, pixel, 0).r;
+
+            vec2 resolution = SceneResolution();
+            vec2 ndc = ((gl_FragCoord.xy / resolution) * 2.0) - 1.0;
+
+            vec4 scenePoint = frame.invViewProj * vec4(ndc, rawDepth, 1.0);
+            vec3 sceneWorld = scenePoint.xyz / scenePoint.w;
+            return length(sceneWorld - frame.cameraPosition.xyz);
+        }
+
         void main()
         {
             // Round soft sprite: hard quad corners would read as squares, especially once additive.
@@ -747,8 +792,12 @@ internal static class ShaderSources
             float falloff = smoothstep(1.0, 0.0, radius);
             float core = falloff * falloff;
 
+            float softDistance = max(frame.effectParams.x, 1e-3);
+            float fragmentDistance = length(vWorldPosition - frame.cameraPosition.xyz);
+            float soft = clamp((SceneDistance() - fragmentDistance) / softDistance, 0.0, 1.0);
+
             // Premultiplied additive output: the colour is scaled by opacity, then accumulated one-to-one.
-            float alpha = vColor.a * core;
+            float alpha = vColor.a * core * soft;
             outColor = vec4(vColor.rgb * alpha, alpha);
         }
         """;
@@ -761,11 +810,19 @@ internal static class ShaderSources
         ParticleVertexBody
     );
 
-    public static readonly string ParticleFragment = string.Join(
-        Environment.NewLine + Environment.NewLine,
-        ParticleFragmentHead,
-        ParticleFragmentBody
-    );
+    /// <summary>
+    ///     Builds the particle fragment stage for the scene's sample count. The only difference is the depth
+    ///     sampler type: a multisampled depth image cannot be declared as <c>sampler2D</c>.
+    /// </summary>
+    public static string ParticleFragment(bool multisampledDepth)
+    {
+        var head = ParticleFragmentHead.Replace(
+            "#version 450",
+            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+        );
+
+        return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, ParticleFragmentBody);
+    }
 
     /// <summary>
     ///     Fragment stage of the point shadow pass only. The directional pass has no fragment shader at all:

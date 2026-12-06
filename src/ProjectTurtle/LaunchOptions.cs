@@ -30,6 +30,9 @@ internal sealed class LaunchOptions
     /// <summary>Overrides the bloom intensity for tuning; null keeps what the scene authored.</summary>
     public float? Bloom { get; private init; }
 
+    /// <summary>Turns the soft-particle depth fade off, for an A/B of the particle pass.</summary>
+    public bool NoSoftParticles { get; private init; }
+
     /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
     public int? MaxFrames { get; private init; }
 
@@ -45,6 +48,7 @@ internal sealed class LaunchOptions
         var pointShadowDebug = false;
         var noParticles = false;
         var noBloom = false;
+        var noSoftParticles = false;
         float? exposure = null;
         float? bloom = null;
         int? maxFrames = null;
@@ -81,6 +85,10 @@ internal sealed class LaunchOptions
 
                 case "--no-bloom":
                     noBloom = true;
+                    break;
+
+                case "--no-soft-particles":
+                    noSoftParticles = true;
                     break;
 
                 case "--exposure":
@@ -127,6 +135,7 @@ internal sealed class LaunchOptions
             PointShadowDebug = pointShadowDebug,
             NoParticles = noParticles,
             NoBloom = noBloom,
+            NoSoftParticles = noSoftParticles,
             Exposure = exposure,
             Bloom = bloom,
             MaxFrames = maxFrames,

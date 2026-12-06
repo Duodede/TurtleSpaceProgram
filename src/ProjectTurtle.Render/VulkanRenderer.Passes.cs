@@ -233,10 +233,10 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
-    ///     Draws the sky, the opaque PBR geometry and the additive particles into the linear HDR target. The
-    ///     multisampled image is resolved into <c>_hdrResolveImage</c>, which the composite pass samples.
+    ///     Draws the sky and the opaque PBR geometry into the linear HDR target. The multisampled image is
+    ///     resolved later, by the particle pass, which is the last pass to touch the scene colour.
     /// </summary>
-    private unsafe void RecordScenePass(Scene scene, int imageIndex, int particleCount)
+    private unsafe void RecordScenePass(Scene scene, int imageIndex)
     {
         var multisampled = _sampleCount != VkSampleCountFlags._1Bit;
 
@@ -313,9 +313,6 @@ public sealed partial class VulkanRenderer
             LoadOp = VkAttachmentLoadOp.Clear,
             StoreOp = VkAttachmentStoreOp.Store,
             ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 1) },
-            ResolveMode = multisampled ? VkResolveModeFlags.AverageBit : VkResolveModeFlags.None,
-            ResolveImageView = multisampled ? _hdrResolveView.VkImageView : default,
-            ResolveImageLayout = VkImageLayout.ColorAttachmentOptimal,
         };
 
         var depthAttachment = new VkRenderingAttachmentInfo
@@ -376,7 +373,101 @@ public sealed partial class VulkanRenderer
             _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
         }
 
-        // Particles last: additive blend, depth tested against the opaque pass but not written.
+        // Particles are not drawn here: they need the depth buffer readable, which the attachment layout does
+        // not allow inside the pass that writes it. RecordParticlePass runs next.
+        _commandBuffer.EndRendering();
+    }
+
+    /// <summary>
+    ///     Draws the additive particles and resolves the scene colour. This is a second dynamic-rendering pass
+    ///     over the same multisampled colour target (loaded, not cleared) because the particle shader samples
+    ///     the depth buffer, and a depth image cannot be read while it is a writable attachment. The depth is
+    ///     transitioned to <c>DepthReadOnlyOptimal</c> first; the colour is resolved at the end of this pass,
+    ///     which is the last pass to touch it.
+    /// </summary>
+    private unsafe void RecordParticlePass(int particleCount)
+    {
+        var multisampled = _sampleCount != VkSampleCountFlags._1Bit;
+
+        // The particle pass loads the colour the scene pass wrote, so the write must be ordered before the load.
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.ColorAttachmentReadBit | VkAccessFlags.ColorAttachmentWriteBit,
+                    OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                    NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = multisampled ? _hdrColorImage.VkImage : _hdrResolveImage.VkImage,
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+
+        var depthWriteStages =
+            VkPipelineStageFlags.EarlyFragmentTestsBit | VkPipelineStageFlags.LateFragmentTestsBit;
+
+        _commandBuffer.PipelineBarrier(
+            depthWriteStages,
+            VkPipelineStageFlags.EarlyFragmentTestsBit | VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentReadBit | VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.DepthAttachmentOptimal,
+                    NewLayout = VkImageLayout.DepthReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _depthImage.VkImage,
+                    SubresourceRange = _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = multisampled ? _hdrColorView.VkImageView : _hdrResolveView.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Load,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ResolveMode = multisampled ? VkResolveModeFlags.AverageBit : VkResolveModeFlags.None,
+            ResolveImageView = multisampled ? _hdrResolveView.VkImageView : default,
+            ResolveImageLayout = VkImageLayout.ColorAttachmentOptimal,
+        };
+
+        var depthAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _depthView.VkImageView,
+            ImageLayout = VkImageLayout.DepthReadOnlyOptimal,
+            LoadOp = VkAttachmentLoadOp.Load,
+            StoreOp = VkAttachmentStoreOp.DontCare,
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(_extent),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+                DepthAttachment = &depthAttachment,
+            }
+        );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+
         if (particleCount > 0)
         {
             _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _particlePipeline);
@@ -386,8 +477,7 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.EndRendering();
 
-        // The resolve image is written as a colour attachment (directly, or as the resolve destination), and
-        // the composite pass samples it next.
+        // Resolve image is written as the resolve destination (or directly at 1x); bloom and composite sample it.
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.ColorAttachmentOutputBit,
             VkPipelineStageFlags.FragmentShaderBit,

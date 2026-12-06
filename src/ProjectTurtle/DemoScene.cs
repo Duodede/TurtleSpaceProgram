@@ -13,19 +13,32 @@ internal sealed class DemoScene
 {
     private readonly Scene _scene;
     private readonly ParticleSystem _particles;
+    private readonly ParticleSystem _dust;
     private readonly ParticleEmitter _emitter;
+    private readonly ParticleEmitter _dustEmitter;
 
-    private DemoScene(Scene scene, ParticleSystem particles, in ParticleEmitter emitter)
+    private DemoScene(
+        Scene scene,
+        ParticleSystem particles,
+        ParticleSystem dust,
+        in ParticleEmitter emitter,
+        in ParticleEmitter dustEmitter
+    )
     {
         _scene = scene;
         _particles = particles;
+        _dust = dust;
         _emitter = emitter;
+        _dustEmitter = dustEmitter;
     }
 
     public Scene Scene => _scene;
 
     /// <summary>Live embers, stepped on the fixed simulation clock and extracted by the frame loop.</summary>
     public ParticleSystem Particles => _particles;
+
+    /// <summary>Slow ground dust: it clips into the floor, which is where the soft-particle fade shows.</summary>
+    public ParticleSystem Dust => _dust;
 
     public static DemoScene Create(GltfContent content)
     {
@@ -108,7 +121,29 @@ internal sealed class DemoScene
             Drag = 1.6,
         };
 
-        var demo = new DemoScene(scene, particles, emitter);
+        // Ground dust: wide, slow, dim billboards that sink into the floor so the soft fade is visible.
+        var dustEmitter = new ParticleEmitter
+        {
+            Position = new double3(-1.9, 0.55, -0.5),
+            Direction = new double3(0.2, 0.15, 0.1),
+            Spread = 0.8,
+            SpeedMin = 0.08,
+            SpeedMax = 0.4,
+            LifetimeMin = 2.2,
+            LifetimeMax = 3.6,
+            SizeMin = 0.18f,
+            SizeMax = 0.42f,
+            Color = new float3(0.5f, 0.43f, 0.33f),
+            Rate = 24.0,
+        };
+
+        var dust = new ParticleSystem(256, 0x51D5u)
+        {
+            Gravity = new double3(0, 0.015, 0),
+            Drag = 0.4,
+        };
+
+        var demo = new DemoScene(scene, particles, dust, emitter, dustEmitter);
         demo.Update(0);
         return demo;
     }
@@ -129,6 +164,9 @@ internal sealed class DemoScene
     {
         _particles.Emit(_emitter, dt);
         _particles.Step(dt);
+
+        _dust.Emit(_dustEmitter, dt);
+        _dust.Step(dt);
     }
 
     /// <summary>Slowly orbits the camera so the lighting and the shadow stay readable.</summary>
