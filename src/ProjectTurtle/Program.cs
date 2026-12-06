@@ -83,7 +83,7 @@ static void RunWindowed(LaunchOptions options)
 
     if (options.PlumeTest)
     {
-        scene = PlumeTestScene.Create();
+        scene = PlumeTestScene.Create(options.PlumeFocus);
         textures = [];
     }
     else if (options.Orbit)

@@ -141,6 +141,12 @@ public struct PlumeInstance
     /// <summary>Heat-haze strength for the screen-space distortion, 0..1.</summary>
     public float Distortion;
 
+    /// <summary>
+    ///     Multiplier on the radiance. The volume integration is physically scaled, but tone mapping still needs
+    ///     an artistic gain per engine, so this is the knob for "this flame reads too hot / too dim".
+    /// </summary>
+    public float EmissionScale;
+
     /// <summary>Builds an engine with fuel-appropriate defaults.</summary>
     public static PlumeInstance Create(
         FuelType fuel,
@@ -165,6 +171,7 @@ public struct PlumeInstance
             Nozzle = nozzle,
             AtmosphericPressure = 0.35f,
             Distortion = 0.7f,
+            EmissionScale = 1.0f,
         };
     }
 }
@@ -303,7 +310,7 @@ public static class RocketPlume
 
         // Under-expanded flow turns outwards at the nozzle lip; over-expanded flow is squeezed inwards.
         var expansion = MathF.Sqrt(MathF.Max(ratio, 0.02f));
-        var halfAngle = 0.10f + (0.055f * MathF.Min(expansion, 6.0f));
+        var halfAngle = 0.16f + (0.055f * MathF.Min(expansion, 6.0f));
         if (ratio < 1.0f)
             halfAngle *= 0.45f;
 
@@ -373,7 +380,7 @@ public static class RocketPlume
             // solid propellant burn fuel-rich, so mixing with ambient oxygen reheats the exhaust well above its
             // nozzle-exit static temperature. That is why the bright part of a rocket plume sits downstream.
             PeakTemperature = peak,
-            Intensity = Intensity(peak) * 0.045f * MathF.Max(throttle, 0.25f),
+            Intensity = Intensity(peak) * 0.045f * MathF.Max(throttle, 0.25f) * MathF.Max(plume.EmissionScale, 0.0f),
             EmissionGain = 1.0f,
             Absorption = 0.06f + (soot * 0.25f),
             Throttle = throttle,

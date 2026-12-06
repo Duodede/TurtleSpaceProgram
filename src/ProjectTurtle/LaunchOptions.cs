@@ -42,6 +42,9 @@ internal sealed class LaunchOptions
     /// <summary>Opens the dedicated plume test bench instead of the asset showcase.</summary>
     public bool PlumeTest { get; private init; }
 
+    /// <summary>Frames a single engine of the plume bench (index into the bench's engine list).</summary>
+    public int? PlumeFocus { get; private init; }
+
     /// <summary>Writes the last rendered frame to this PNG path; null disables the readback.</summary>
     public string? ScreenshotPath { get; private init; }
 
@@ -64,6 +67,7 @@ internal sealed class LaunchOptions
         var noReflection = false;
         var noProbe = false;
         var plumeTest = false;
+        int? plumeFocus = null;
         string? screenshotPath = null;
         float? exposure = null;
         float? bloom = null;
@@ -117,6 +121,13 @@ internal sealed class LaunchOptions
 
                 case "--plume-test":
                     plumeTest = true;
+                    break;
+
+                case "--plume-focus":
+                    if (i + 1 >= args.Length || !int.TryParse(args[++i], out var focusIndex))
+                        throw new ArgumentException("--plume-focus expects an engine index", nameof(args));
+
+                    plumeFocus = focusIndex;
                     break;
 
                 case "--screenshot":
@@ -174,6 +185,7 @@ internal sealed class LaunchOptions
             NoReflection = noReflection,
             NoProbe = noProbe,
             PlumeTest = plumeTest,
+            PlumeFocus = plumeFocus,
             ScreenshotPath = screenshotPath,
             Exposure = exposure,
             Bloom = bloom,

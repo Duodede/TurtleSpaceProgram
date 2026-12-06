@@ -1338,16 +1338,38 @@ internal static class ShaderSources
             float knot = pow(max(0.0, cos(cellFraction * 6.2831853)), 14.0);
             float knotBoost = pp.thermal.z * knot * insideShock * cellStrength;
 
+            // Mach disk: the first shock cell terminates in a normal shock disc. Its radius grows with the
+            // pressure ratio; downstream of the disc the flow is subsonic and re-expands.
+            float machDiskU = 1.0 / max(pp.thermal.w, 1.0);
+            float machBoost = clamp(pp.thermal.z, 0.0, 2.5);
+            float machDiskRadius = exitRadius * (0.55 + (0.45 * machBoost));
+            float machDiskWidth = 0.030 + (0.020 * machBoost);
+            float diskBand = exp(-pow((u - machDiskU) / machDiskWidth, 2.0));
+            float diskMask = 1.0 - smoothstep(machDiskRadius * 0.80, machDiskRadius, radius);
+            float machDisk = diskBand * diskMask * machBoost;
+
+            // Reflected shocks: from the Mach disk rim the flow re-expands and a fresh oblique shock forms at
+            // the boundary; the cells decay so the reflected cone fades downstream.
+            float reflected = 0.0;
+            if (u > machDiskU)
+            {
+                float reflectedRadius = machDiskRadius + ((u - machDiskU) * x * 0.30);
+                float reflectedWidth = max(exitRadius * 0.30, 0.008);
+                reflected = exp(-pow((radius - reflectedRadius) / reflectedWidth, 2.0));
+                reflected /= 1.0 + (1.6 * (u - machDiskU) * max(pp.thermal.w, 1.0));
+            }
+
             // 1) The flame column: shock-heated gas inside the shock train.
             float coreWidth = clamp(shockRadius / boundary, 0.02, 0.9);
             float core = 1.0 - smoothstep(0.0, coreWidth, normalized);
             core *= core;
             core *= 0.65 + (0.7 * filaments);
-            core *= 1.0 + (knotBoost * 2.4);
+            core *= 1.0 + (knotBoost * 2.4) + (machDisk * 4.5);
 
             // 2) Shear-layer rim: afterburning with ambient oxygen along the jet boundary.
             float rim = exp(-pow((normalized - 0.80) / 0.17, 2.0));
             rim *= 0.40 + (1.05 * turbulence);
+            rim += reflected * 0.9;
 
             // 3) Envelope: the wide, faint turbulent gas of the plume proper.
             float envelope = (1.0 - normalized) * (1.0 - normalized);
@@ -1375,7 +1397,7 @@ internal static class ShaderSources
             float tip = pp.thermal.y;
 
             temperature = (peak * (coreShare + (rimShare * 0.82))) + (tip * (1.0 - coreShare - rimShare));
-            temperature *= 1.0 + (knotBoost * coreShare * 1.6);
+            temperature *= 1.0 + (knotBoost * coreShare * 1.6) + (machDisk * 0.45);
 
             return density;
         }

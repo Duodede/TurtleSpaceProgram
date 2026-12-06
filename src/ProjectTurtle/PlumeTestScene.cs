@@ -22,7 +22,7 @@ internal static class PlumeTestScene
         FuelType.Hydrolox,
     ];
 
-    public static Scene Create()
+    public static Scene Create(int? focus = null)
     {
         const int groundMesh = 0;
         const int bodyMesh = 1;
@@ -117,10 +117,12 @@ internal static class PlumeTestScene
                 Fuels[i],
                 new float3(benchStart + (i * spacing), 1.9f, -1.85f),
                 new float3(0, 0, -1),
-                4.2f,
+                5.0f,
                 0.26f
             );
             plume.AtmosphericPressure = Pressures[i];
+            // The sea-level jets see far less gas than the vacuum one, so give them a little extra gain.
+            plume.EmissionScale = 1.7f;
 
             plume.Distortion = 0.8f;
             scene.Plumes[i] = plume;
@@ -137,9 +139,23 @@ internal static class PlumeTestScene
         impingement.AtmosphericPressure = 0.9f;
 
         impingement.Distortion = 0.9f;
+        impingement.EmissionScale = 1.5f;
         scene.Plumes[Pressures.Length] = impingement;
 
         scene.PlumeCount = Pressures.Length + 1;
+
+        // --plume-focus N: frame one engine from a three-quarter side view so a single flame can be judged
+        // without the others overlapping it.
+        if (focus is { } focusIndex && focusIndex >= 0 && focusIndex < scene.PlumeCount)
+        {
+            var plume = scene.Plumes[focusIndex];
+            var axis = float3.Normalize(plume.Direction);
+            var target = plume.Position + (axis * (plume.Length * 0.32f));
+
+            scene.Camera = Camera.LookAt(target + new float3(6.5f, 1.6f, 0.0f), target, 1.0f);
+            scene.Plumes[0] = plume;
+            scene.PlumeCount = 1;
+        }
 
         return scene;
     }
