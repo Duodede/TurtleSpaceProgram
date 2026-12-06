@@ -81,7 +81,12 @@ static void RunWindowed(LaunchOptions options)
     OrbitScene? orbit = null;
     DemoScene? demo = null;
 
-    if (options.Orbit)
+    if (options.PlumeTest)
+    {
+        scene = PlumeTestScene.Create();
+        textures = [];
+    }
+    else if (options.Orbit)
     {
         orbit = OrbitScene.Create();
         scene = orbit.Scene;
@@ -120,10 +125,18 @@ static void RunWindowed(LaunchOptions options)
     if (options.NoProbe)
         scene.ReflectionProbeEnabled = false;
 
-    // The asset showcase is flown by hand; the orbital demo drives its own camera.
-    var flyCamera = orbit is null
-        ? new FlyCamera(new float3(0, 3.2f, 7), MathF.PI, -0.40f)
-        : null;
+    // The asset showcase is flown by hand; the orbital demo drives its own camera. Other scenes seed the fly
+    // camera from their own framing, so a custom bench keeps the composition it defines.
+    FlyCamera? flyCamera = null;
+    if (orbit is null)
+    {
+        var forward = float3.Normalize(scene.Camera.Target - scene.Camera.Position);
+        flyCamera = new FlyCamera(
+            scene.Camera.Position,
+            MathF.Atan2(forward.X, forward.Z),
+            MathF.Asin(Math.Clamp(forward.Y, -1.0f, 1.0f))
+        );
+    }
 
     var keyLight = scene.ShadowCaster ?? Light.Sun(new float3(0, -1, 0), new float3(1, 1, 1), 1);
     using var renderer = new VulkanRenderer(window, scene.Meshes, textures, keyLight.Direction);
@@ -218,8 +231,12 @@ static void RunWindowed(LaunchOptions options)
             scene.Camera = flyCamera.Camera;
         }
 
-        if (options.StaticCamera)
+        // The static camera is only for the showcase scene: the orbital and plume benches frame themselves.
+        if (options.StaticCamera && orbit is null && !options.PlumeTest)
             scene.Camera = Camera.LookAt(new float3(0, 3.2f, 7), new float3(0, 0.2f, 0), 1.0f);
+
+        // Plume turbulence is animated from wall clock time so it keeps moving even while paused.
+        scene.PlumeTime = (float)now;
 
         renderer.DrawFrame(scene);
 

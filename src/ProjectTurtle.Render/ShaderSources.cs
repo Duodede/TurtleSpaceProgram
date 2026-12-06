@@ -1102,6 +1102,347 @@ internal static class ShaderSources
         return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, SsReflectionFragmentBody);
     }
 
+    // ---------------------------------------------------------------------------------------------------
+    // Rocket plume
+    // ---------------------------------------------------------------------------------------------------
+
+    /// <summary>Push block shared by every plume stage. Layout must match <c>PlumeConstants</c>.</summary>
+    private const string PlumePushBlock = """
+        layout(push_constant) uniform PlumePush
+        {
+            vec4 originLength;
+            vec4 axisExitRadius;
+            vec4 rightTipTemperature;
+            vec4 upExitTemperature;
+            vec4 fuelTintThrottle;
+            vec4 atmosphereTimeMachNoise;
+            vec4 sootSoftIntensityDiamonds;
+            vec4 distortionPad;
+        } pp;
+        """;
+
+    private const string PlumeNoiseGlsl = """
+        float PlumeHash(vec3 p)
+        {
+            return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+        }
+
+        float PlumeValueNoise(vec3 p)
+        {
+            vec3 cell = floor(p);
+            vec3 local = fract(p);
+            local = local * local * (3.0 - (2.0 * local));
+
+            float n000 = PlumeHash(cell);
+            float n100 = PlumeHash(cell + vec3(1.0, 0.0, 0.0));
+            float n010 = PlumeHash(cell + vec3(0.0, 1.0, 0.0));
+            float n110 = PlumeHash(cell + vec3(1.0, 1.0, 0.0));
+            float n001 = PlumeHash(cell + vec3(0.0, 0.0, 1.0));
+            float n101 = PlumeHash(cell + vec3(1.0, 0.0, 1.0));
+            float n011 = PlumeHash(cell + vec3(0.0, 1.0, 1.0));
+            float n111 = PlumeHash(cell + vec3(1.0, 1.0, 1.0));
+
+            float x00 = mix(n000, n100, local.x);
+            float x10 = mix(n010, n110, local.x);
+            float x01 = mix(n001, n101, local.x);
+            float x11 = mix(n011, n111, local.x);
+
+            return mix(mix(x00, x10, local.y), mix(x01, x11, local.y), local.z);
+        }
+
+        float PlumeNoise(vec3 p)
+        {
+            return (0.55 * PlumeValueNoise(p)) + (0.3 * PlumeValueNoise(p * 2.1)) + (0.15 * PlumeValueNoise(p * 4.3));
+        }
+        """;
+
+    /// <summary>
+    ///     Planckian colour, same fit as <c>RocketPlume.Blackbody</c> on the CPU. Keeping both in sync matters:
+    ///     the CPU side drives the demo and the smoke test, the GPU side drives the per-fragment temperature
+    ///     gradient along the plume.
+    /// </summary>
+    private const string PlumeBlackbodyGlsl = """
+        float PlumeToLinear(float channel)
+        {
+            return channel <= 0.04045 ? (channel / 12.92) : pow((channel + 0.055) / 1.055, 2.4);
+        }
+
+        vec3 PlumeBlackbody(float kelvin)
+        {
+            float t = clamp(kelvin, 1000.0, 40000.0) / 100.0;
+            float red;
+            float green;
+            float blue;
+
+            if (t <= 66.0)
+            {
+                red = 255.0;
+                green = (99.4708025861 * log(t)) - 161.1195681661;
+            }
+            else
+            {
+                red = 329.698727446 * pow(t - 60.0, -0.1332047592);
+                green = 288.1221695283 * pow(t - 60.0, -0.0755148492);
+            }
+
+            if (t >= 66.0)
+                blue = 255.0;
+            else if (t <= 19.0)
+                blue = 0.0;
+            else
+                blue = (138.5177312231 * log(t - 10.0)) - 305.0447927307;
+
+            return vec3(
+                PlumeToLinear(clamp(red, 0.0, 255.0) / 255.0),
+                PlumeToLinear(clamp(green, 0.0, 255.0) / 255.0),
+                PlumeToLinear(clamp(blue, 0.0, 255.0) / 255.0)
+            );
+        }
+        """;
+
+    private const string PlumeVertexHead = """
+        #version 450
+
+        layout(location = 0) in vec3 position;
+        layout(location = 2) in vec2 uv;
+        """;
+
+    private const string PlumeVertexBody = """
+        layout(location = 0) out vec2 vUv;
+        layout(location = 1) out vec3 vWorldPosition;
+        layout(location = 2) out vec3 vNormal;
+        layout(location = 3) out float vRadius;
+
+        void main()
+        {
+            float axial = uv.x;
+            float angle = uv.y * 6.28318530718;
+
+            vec3 axis = normalize(pp.axisExitRadius.xyz);
+            vec3 right = normalize(pp.rightTipTemperature.xyz);
+            vec3 up = normalize(pp.upExitTemperature.xyz);
+
+            float atmosphere = clamp(pp.atmosphereTimeMachNoise.x, 0.0, 1.0);
+            float throttle = clamp(pp.fuelTintThrottle.w, 0.0, 1.0);
+            float time = pp.atmosphereTimeMachNoise.y;
+
+            // Vacuum plumes are long and bloom outward; sea-level plumes pinch just past the exit and die.
+            float lengthScale = mix(2.6, 0.85, atmosphere) * mix(0.55, 1.0, throttle);
+            float length = pp.originLength.w * lengthScale;
+
+            float expansion = mix(3.0, 1.0, atmosphere);
+            float radius = pp.axisExitRadius.w * (1.0 + ((expansion - 1.0) * pow(axial, 0.55)));
+
+            // Over-expansion: at sea level the jet contracts right after the nozzle.
+            float pinch = (1.0 - atmosphere) * 0.32 * exp(-pow((axial - 0.16) / 0.10, 2.0));
+            radius *= max(1.0 - pinch, 0.2);
+
+            // The tip dissolves rather than ending in a hard ring.
+            radius *= 1.0 - (smoothstep(0.75, 1.0, axial) * 0.55);
+
+            // Turbulence: scrolled noise so the surface ripples as the gas flows.
+            float axialNoise = PlumeNoise(vec3(angle * 1.4, (axial * 5.0) - (time * 6.0), time * 0.8));
+            radius *= 1.0 + (pp.atmosphereTimeMachNoise.w * (axialNoise - 0.5) * mix(1.0, 2.2, axial));
+
+            vec3 radial = (cos(angle) * right) + (sin(angle) * up);
+            vec3 world = pp.originLength.xyz + (axis * (axial * length)) + (radial * radius);
+
+            vUv = uv;
+            vWorldPosition = world;
+            vNormal = normalize(radial + (axis * 0.2));
+            vRadius = radius;
+
+            gl_Position = frame.viewProj * vec4(world, 1.0);
+        }
+        """;
+
+    public static readonly string PlumeVertex = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        PlumeVertexHead,
+        FrameBlock,
+        PlumePushBlock,
+        PlumeNoiseGlsl,
+        PlumeVertexBody
+    );
+
+    private const string PlumeGlowFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vUv;
+        layout(location = 1) in vec3 vWorldPosition;
+        layout(location = 2) in vec3 vNormal;
+        layout(location = 3) in float vRadius;
+
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+        layout(location = 0) out vec4 outColor;
+        """;
+
+    private const string PlumeDepthGlsl = """
+        vec2 PlumeResolution()
+        {
+        #if MSAA_DEPTH
+            return vec2(textureSize(sceneDepth));
+        #else
+            return vec2(textureSize(sceneDepth, 0));
+        #endif
+        }
+
+        float PlumeSceneDistance(vec2 fragmentCoord)
+        {
+            vec2 resolution = PlumeResolution();
+            vec2 uv = fragmentCoord / resolution;
+            ivec2 pixel = clamp(ivec2(fragmentCoord), ivec2(0), ivec2(resolution) - ivec2(1));
+            float rawDepth = texelFetch(sceneDepth, pixel, 0).r;
+            vec4 world = frame.invViewProj * vec4((uv * 2.0) - 1.0, rawDepth, 1.0);
+            return length((world.xyz / world.w) - frame.cameraPosition.xyz);
+        }
+        """;
+
+    private const string PlumeGlowFragmentBody = """
+        void main()
+        {
+            float axial = clamp(vUv.x, 0.0, 1.0);
+            float time = pp.atmosphereTimeMachNoise.y;
+            float atmosphere = clamp(pp.atmosphereTimeMachNoise.x, 0.0, 1.0);
+
+            float temperature = mix(
+                pp.upExitTemperature.w,
+                pp.rightTipTemperature.w,
+                smoothstep(0.0, 1.0, axial)
+            );
+
+            vec3 emission = PlumeBlackbody(temperature) * pp.sootSoftIntensityDiamonds.z;
+            emission *= pp.fuelTintThrottle.xyz;
+
+            // Soot: the core runs rich, dimming and reddening towards the base.
+            float soot = clamp(pp.sootSoftIntensityDiamonds.x, 0.0, 1.0);
+            emission *= mix(1.0, 0.45, soot * (1.0 - axial));
+
+            // Shock diamonds: bright nodes down the axis, strongest at low ambient pressure.
+            float diamonds = max(pp.sootSoftIntensityDiamonds.w, 1.0);
+            float diamondPhase = axial * diamonds * 3.14159265;
+            float diamond = pow(abs(cos(diamondPhase)), 6.0);
+            float mach = 1.0 + (pp.atmosphereTimeMachNoise.z * diamond * (1.0 - atmosphere));
+
+            // Turbulence and the axial falloff give the plume its fluid read.
+            float noise = PlumeNoise(vec3(vUv.y * 2.7, (axial * 4.0) - (time * 5.0), time * 1.1));
+            float density = (1.0 - smoothstep(0.25, 1.0, axial)) * (0.5 + (0.5 * noise));
+
+            // Grazing walls are thicker; both sides add up, which is what makes the core look solid.
+            vec3 toEye = normalize(frame.cameraPosition.xyz - vWorldPosition);
+            float grazing = 1.0 - abs(dot(normalize(vNormal), toEye));
+            density *= mix(0.6, 1.0, grazing);
+
+            density *= clamp(pp.fuelTintThrottle.w, 0.0, 1.0);
+
+            // Terrain interaction: fade where the plume goes behind the scene, so it stops at the ground.
+            float sceneDistance = PlumeSceneDistance(gl_FragCoord.xy);
+            float fragmentDistance = length(vWorldPosition - frame.cameraPosition.xyz);
+            float soft = clamp(
+                (sceneDistance - fragmentDistance) / max(pp.sootSoftIntensityDiamonds.y, 0.05),
+                0.0,
+                1.0
+            );
+
+            outColor = vec4(emission * density * mach * soft, density);
+        }
+        """;
+
+    /// <summary>Plume glow: additive emission, no depth writes, drawn in the particle pass.</summary>
+    public static string PlumeGlowFragment(bool multisampledDepth)
+    {
+        var head = PlumeGlowFragmentHead.Replace(
+            "#version 450",
+            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+        );
+
+        if (multisampledDepth)
+            head = head.Replace(
+                "uniform sampler2D sceneDepth;",
+                "uniform sampler2DMS sceneDepth;"
+            );
+
+        return string.Join(
+            Environment.NewLine + Environment.NewLine,
+            head,
+            FrameBlock,
+            PlumePushBlock,
+            PlumeNoiseGlsl,
+            PlumeBlackbodyGlsl,
+            PlumeDepthGlsl,
+            PlumeGlowFragmentBody
+        );
+    }
+
+    private const string PlumeDistortionFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vUv;
+        layout(location = 1) in vec3 vWorldPosition;
+        layout(location = 2) in vec3 vNormal;
+        layout(location = 3) in float vRadius;
+
+        layout(set = 0, binding = 8) uniform sampler2D sceneColor;
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+
+        layout(location = 0) out vec4 outColor;
+        """;
+
+    private const string PlumeDistortionFragmentBody = """
+        void main()
+        {
+            float axial = clamp(vUv.x, 0.0, 1.0);
+            float time = pp.atmosphereTimeMachNoise.y;
+            float atmosphere = clamp(pp.atmosphereTimeMachNoise.x, 0.0, 1.0);
+
+            vec2 resolution = PlumeResolution();
+            vec2 screenUv = gl_FragCoord.xy / resolution;
+            float throttle = clamp(pp.fuelTintThrottle.w, 0.0, 1.0);
+            float density = (1.0 - smoothstep(0.2, 1.0, axial)) * throttle;
+
+            // Two noise fields, each its own scroll, so the air shimmers instead of sliding as one sheet.
+            float noiseX = PlumeNoise(vec3(vUv.y * 3.1, (axial * 3.0) - (time * 4.0), time * 0.9)) - 0.5;
+            float noiseY =
+                PlumeNoise(vec3((vUv.y * 3.1) + 11.0, (axial * 2.4) - (time * 3.4), (time * 1.2) + 5.0)) - 0.5;
+
+            float heat = pp.distortionPad.x * density * 0.045;
+            vec2 offset = vec2(noiseX, noiseY) * heat * mix(0.6, 1.4, 1.0 - atmosphere);
+
+            vec3 behind = textureLod(
+                sceneColor,
+                clamp(screenUv + offset, vec2(0.001), vec2(0.999)),
+                0.0
+            ).rgb;
+
+            outColor = vec4(behind, clamp(density * pp.distortionPad.x * 0.3, 0.0, 0.5));
+        }
+        """;
+
+    /// <summary>Plume heat haze: refracts the resolved scene, drawn with the transparent surfaces.</summary>
+    public static string PlumeDistortionFragment(bool multisampledDepth)
+    {
+        var head = PlumeDistortionFragmentHead.Replace(
+            "#version 450",
+            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+        );
+
+        if (multisampledDepth)
+            head = head.Replace(
+                "uniform sampler2D sceneDepth;",
+                "uniform sampler2DMS sceneDepth;"
+            );
+
+        return string.Join(
+            Environment.NewLine + Environment.NewLine,
+            head,
+            FrameBlock,
+            PlumePushBlock,
+            PlumeNoiseGlsl,
+            PlumeDepthGlsl,
+            PlumeDistortionFragmentBody
+        );
+    }
+
     /// <summary>Shared head of the three bloom stages: each one reads the previous chain level from set 1.</summary>
     private const string BloomFragmentHead = """
         #version 450
@@ -1435,3 +1776,4 @@ internal static class ShaderSources
         ShadowMaskedFragmentBody
     );
 }
+

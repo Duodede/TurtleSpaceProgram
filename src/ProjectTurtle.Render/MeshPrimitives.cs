@@ -54,6 +54,56 @@ public static class MeshPrimitives
         return new MeshData("cube", vertices, indices);
     }
 
+    /// <summary>
+    ///     Unit plume tube around +Y: y = 0 is the nozzle exit, y = 1 the far end. The plume shader ignores the
+    ///     positions and rebuilds the surface from uv.x (axial 0..1) and uv.y (angle 0..1), so the mesh only has
+    ///     to provide the topology and that parameterisation. Both sides are drawn (the shader renders with
+    ///     culling off, which is what gives the plume volume when the near and far walls add up additively).
+    /// </summary>
+    public static MeshData Plume(int rings = 28, int segments = 28)
+    {
+        var vertices = new MeshVertex[(rings + 1) * (segments + 1)];
+        var indices = new uint[rings * segments * 6];
+
+        for (var ring = 0; ring <= rings; ring++)
+        {
+            var u = ring / (float)rings;
+            for (var segment = 0; segment <= segments; segment++)
+            {
+                var v = segment / (float)segments;
+                var angle = v * MathF.Tau;
+                var radius = 0.35f + (0.65f * u);
+                var radial = new float3(MathF.Cos(angle), 0, MathF.Sin(angle));
+
+                vertices[(ring * (segments + 1)) + segment] = new MeshVertex(
+                    (radial * radius) + new float3(0, u, 0),
+                    float3.Normalize(radial + new float3(0, 0.2f, 0)),
+                    new float2(u, v),
+                    new float4(-MathF.Sin(angle), 0, MathF.Cos(angle), 1)
+                );
+            }
+        }
+
+        var index = 0;
+        for (var ring = 0; ring < rings; ring++)
+        for (var segment = 0; segment < segments; segment++)
+        {
+            var a = (uint)((ring * (segments + 1)) + segment);
+            var b = a + 1;
+            var c = (uint)(((ring + 1) * (segments + 1)) + segment);
+            var d = c + 1;
+
+            indices[index++] = a;
+            indices[index++] = c;
+            indices[index++] = b;
+            indices[index++] = b;
+            indices[index++] = c;
+            indices[index++] = d;
+        }
+
+        return new MeshData("plume", vertices, indices);
+    }
+
     public static MeshData Sphere(float radius = 0.5f, int segments = 32, int rings = 16)
     {
         var vertices = new MeshVertex[(segments + 1) * (rings + 1)];

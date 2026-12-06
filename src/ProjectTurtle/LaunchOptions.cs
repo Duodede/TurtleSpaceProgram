@@ -39,6 +39,9 @@ internal sealed class LaunchOptions
     /// <summary>Skips the reflection probe capture, for an A/B of the local reflections.</summary>
     public bool NoProbe { get; private init; }
 
+    /// <summary>Opens the dedicated plume test bench instead of the asset showcase.</summary>
+    public bool PlumeTest { get; private init; }
+
     /// <summary>Writes the last rendered frame to this PNG path; null disables the readback.</summary>
     public string? ScreenshotPath { get; private init; }
 
@@ -60,6 +63,7 @@ internal sealed class LaunchOptions
         var noSoftParticles = false;
         var noReflection = false;
         var noProbe = false;
+        var plumeTest = false;
         string? screenshotPath = null;
         float? exposure = null;
         float? bloom = null;
@@ -109,6 +113,10 @@ internal sealed class LaunchOptions
 
                 case "--no-probe":
                     noProbe = true;
+                    break;
+
+                case "--plume-test":
+                    plumeTest = true;
                     break;
 
                 case "--screenshot":
@@ -165,6 +173,7 @@ internal sealed class LaunchOptions
             NoSoftParticles = noSoftParticles,
             NoReflection = noReflection,
             NoProbe = noProbe,
+            PlumeTest = plumeTest,
             ScreenshotPath = screenshotPath,
             Exposure = exposure,
             Bloom = bloom,

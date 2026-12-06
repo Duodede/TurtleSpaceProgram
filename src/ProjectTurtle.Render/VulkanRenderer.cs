@@ -81,6 +81,10 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly ShaderStages _probeSkyStages;
     private readonly VkPipeline _ssrPipeline;
     private readonly ShaderStages _ssrStages;
+    private readonly VkPipeline _plumeGlowPipeline;
+    private readonly ShaderStages _plumeGlowStages;
+    private readonly VkPipeline _plumeDistortionPipeline;
+    private readonly ShaderStages _plumeDistortionStages;
     private VkFormat _format;
     private readonly VkSemaphore _imageAvailable;
     // Assigned by CreateSwapchainResources; empty until the first call, which the constructor makes.
@@ -1202,6 +1206,8 @@ public sealed partial class VulkanRenderer : IDisposable
         var skyReflectionPipeline = VkPipeline.NullHandle;
         var probeSkyPipeline = VkPipeline.NullHandle;
         var ssrPipeline = VkPipeline.NullHandle;
+        var plumeGlowPipeline = VkPipeline.NullHandle;
+        var plumeDistortionPipeline = VkPipeline.NullHandle;
         var shadowPipeline = VkPipeline.NullHandle;
         var shadowMaskedPipeline = VkPipeline.NullHandle;
         var pointShadowPipeline = VkPipeline.NullHandle;
@@ -1352,6 +1358,30 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        var multisampledDepth = _sampleCount != VkSampleCountFlags._1Bit;
+
+        _plumeGlowStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlumeVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(ShaderSources.PlumeGlowFragment(multisampledDepth), ShaderKind.FragmentShader)
+                ),
+            ],
+            null
+        );
+
+        _plumeDistortionStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlumeVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(ShaderSources.PlumeDistortionFragment(multisampledDepth), ShaderKind.FragmentShader)
+                ),
+            ],
+            null
+        );
+
         _particleStages = new ShaderStages(
             _device,
             [
@@ -1484,6 +1514,7 @@ public sealed partial class VulkanRenderer : IDisposable
         };
         ssrPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, ssrPipelineInfo, null);
 
+
         // Particles: additive, depth tested but not written, so embers are occluded by geometry without
         // carving holes into the depth buffer. Additive blending needs no sorting.
         var particleDepthState = new VkPipelineDepthStencilStateCreateInfo
@@ -1538,6 +1569,94 @@ public sealed partial class VulkanRenderer : IDisposable
         };
         particlePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, particlePipelineInfo, null);
 
+
+        // Rocket plumes: the glow is additive emission drawn in the particle pass (before the resolve); the
+        // distortion is drawn with the transparent surfaces, because it refracts the resolved scene.
+        var plumeRaster = new VkPipelineRasterizationStateCreateInfo
+        {
+            DepthClampEnable = false,
+            RasterizerDiscardEnable = false,
+            PolygonMode = VkPolygonMode.Fill,
+            CullMode = VkCullModeFlags.None,
+            FrontFace = VkFrontFace.CounterClockwise,
+            DepthBiasEnable = false,
+            LineWidth = 1,
+        };
+
+        var plumeDepthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = true,
+            DepthWriteEnable = false,
+            DepthCompareOp = VkCompareOp.LessOrEqual,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+
+        var plumeGlowBlendAttachment = new VkPipelineColorBlendAttachmentState
+        {
+            BlendEnable = true,
+            SrcColorBlendFactor = VkBlendFactor.One,
+            DstColorBlendFactor = VkBlendFactor.One,
+            ColorBlendOp = VkBlendOp.Add,
+            SrcAlphaBlendFactor = VkBlendFactor.Zero,
+            DstAlphaBlendFactor = VkBlendFactor.One,
+            AlphaBlendOp = VkBlendOp.Add,
+            ColorWriteMask = VkColorComponentFlags.RBit | VkColorComponentFlags.GBit | VkColorComponentFlags.BBit,
+        };
+        var plumeGlowBlend = new VkPipelineColorBlendStateCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &plumeGlowBlendAttachment,
+        };
+
+        var plumeDistortionBlendAttachment = new VkPipelineColorBlendAttachmentState
+        {
+            BlendEnable = true,
+            SrcColorBlendFactor = VkBlendFactor.SrcAlpha,
+            DstColorBlendFactor = VkBlendFactor.OneMinusSrcAlpha,
+            ColorBlendOp = VkBlendOp.Add,
+            SrcAlphaBlendFactor = VkBlendFactor.One,
+            DstAlphaBlendFactor = VkBlendFactor.OneMinusSrcAlpha,
+            AlphaBlendOp = VkBlendOp.Add,
+            ColorWriteMask =
+                VkColorComponentFlags.RBit
+                | VkColorComponentFlags.GBit
+                | VkColorComponentFlags.BBit
+                | VkColorComponentFlags.ABit,
+        };
+        var plumeDistortionBlend = new VkPipelineColorBlendStateCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &plumeDistortionBlendAttachment,
+        };
+
+        var plumeGlowInfo = new VkGraphicsPipelineCreateInfo
+        {
+            DynamicState = &dynamicState,
+            Next = &particleRendering,
+            StageCount = _plumeGlowStages.Count,
+            Stages = _plumeGlowStages,
+            VertexInputState = vertexInput,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &viewportState,
+            RasterizationState = &plumeRaster,
+            MultisampleState = &multisampleState,
+            DepthStencilState = &plumeDepthState,
+            ColorBlendState = &plumeGlowBlend,
+            Layout = _pipelineLayout,
+        };
+        plumeGlowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, plumeGlowInfo, null);
+
+        var plumeDistortionInfo = plumeGlowInfo;
+        plumeDistortionInfo.StageCount = _plumeDistortionStages.Count;
+        plumeDistortionInfo.Stages = _plumeDistortionStages;
+        plumeDistortionInfo.ColorBlendState = &plumeDistortionBlend;
+        plumeDistortionPipeline = _device.CreateGraphicsPipeline(
+            VkPipelineCache.NullHandle,
+            plumeDistortionInfo,
+            null
+        );
         // Composite: samples the resolved HDR image, applies exposure, ACES and the sRGB transfer, and writes
         // the swapchain image. Single sample, no depth attachment.
         var compositeFormat = _format;
@@ -1649,6 +1768,8 @@ public sealed partial class VulkanRenderer : IDisposable
         _skyReflectionPipeline = skyReflectionPipeline;
         _probeSkyPipeline = probeSkyPipeline;
         _ssrPipeline = ssrPipeline;
+        _plumeGlowPipeline = plumeGlowPipeline;
+        _plumeDistortionPipeline = plumeDistortionPipeline;
         _shadowPipeline = shadowPipeline;
         _shadowMaskedPipeline = shadowMaskedPipeline;
         _pointShadowPipeline = pointShadowPipeline;
@@ -2224,7 +2345,7 @@ public sealed partial class VulkanRenderer : IDisposable
         if (planarReflection)
             RecordReflectionPass(scene);
         RecordScenePass(scene, imageIndex);
-        RecordParticlePass(particleCount);
+        RecordParticlePass(scene, particleCount);
         RecordTransparentPass(scene);
         if (scene.ScreenSpaceReflectionEnabled)
             RecordSsReflectionPass();

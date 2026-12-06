@@ -1,0 +1,164 @@
+using Brutal.Numerics;
+using ProjectTurtle.Render;
+
+namespace ProjectTurtle.App;
+
+/// <summary>
+///     Dedicated plume test bench. Four engines in a row fire away from the camera with different propellants
+///     and ambient pressures (sea level on the left, vacuum on the right), plus one engine firing straight down
+///     into the floor for the terrain interaction. Nothing else is in the scene, so the plume is the subject:
+///     blackbody colour, pressure-dependent expansion, Mach diamonds, turbulence and heat haze.
+/// </summary>
+internal static class PlumeTestScene
+{
+    /// <summary>Ambient pressure per engine, left to right: sea level to vacuum.</summary>
+    private static readonly float[] Pressures = [1.0f, 0.6f, 0.2f, 0.0f];
+
+    private static readonly FuelType[] Fuels =
+    [
+        FuelType.Kerosene,
+        FuelType.Solid,
+        FuelType.Methalox,
+        FuelType.Hydrolox,
+    ];
+
+    public static Scene Create()
+    {
+        const int groundMesh = 0;
+        const int bodyMesh = 1;
+        const int plumeMesh = 2;
+
+        var meshes = new[]
+        {
+            MeshPrimitives.Plane(80.0f, 1),
+            MeshPrimitives.Cube(1.0f),
+            MeshPrimitives.Plume(),
+        };
+
+        var objects = new List<SceneObject>
+        {
+            new()
+            {
+                MeshIndex = groundMesh,
+                Model = float4x4.CreateTranslation(0, 0, 0),
+                Material = BenchGround(),
+            },
+        };
+
+        // Engine row: bodies along X, nozzles at -Z, so all four plumes run parallel away from the camera.
+        var benchStart = -13.2f;
+        const float spacing = 2.4f;
+
+        for (var i = 0; i < Pressures.Length; i++)
+        {
+            var x = benchStart + (i * spacing);
+
+            objects.Add(
+                new SceneObject
+                {
+                    MeshIndex = bodyMesh,
+                    Model = float4x4.CreateScale(1.1f, 1.0f, 2.0f) * float4x4.CreateTranslation(x, 1.9f, 0),
+                    Material = BenchMetal(),
+                }
+            );
+
+            objects.Add(
+                new SceneObject
+                {
+                    MeshIndex = bodyMesh,
+                    Model = float4x4.CreateScale(0.85f, 0.85f, 0.7f) * float4x4.CreateTranslation(x, 1.9f, -1.45f),
+                    Material = BenchMetal(),
+                }
+            );
+        }
+
+        // Fifth engine on a pylon, firing straight down into the floor.
+        objects.Add(
+            new SceneObject
+            {
+                MeshIndex = bodyMesh,
+                Model = float4x4.CreateScale(0.7f, 2.4f, 0.7f) * float4x4.CreateTranslation(1.2f, 3.0f, 1.5f),
+                Material = BenchMetal(),
+            }
+        );
+        objects.Add(
+            new SceneObject
+            {
+                MeshIndex = bodyMesh,
+                Model = float4x4.CreateScale(0.65f, 0.55f, 0.65f) * float4x4.CreateTranslation(1.2f, 1.85f, 1.5f),
+                Material = BenchMetal(),
+            }
+        );
+
+        var scene = new Scene
+        {
+            Meshes = meshes,
+            Objects = objects.ToArray(),
+            // Three-quarter view from above: the row spreads across the screen and the plumes run away from it.
+            Camera = Camera.LookAt(new float3(-9.6f, 11.5f, 9.0f), new float3(-9.6f, 1.7f, -6.5f), 1.0f),
+            Lights =
+            [
+                Light.Sun(new float3(-0.35f, -0.72f, -0.6f), new float3(1.0f, 0.96f, 0.9f), 2.4f),
+                Light.Point(new float3(-9.0f, 5.0f, 6.0f), new float3(0.45f, 0.55f, 1.0f), 30.0f, 12.0f),
+                Light.Point(new float3(-2.0f, 3.5f, 4.0f), new float3(1.0f, 0.62f, 0.35f), 24.0f, 10.0f),
+            ],
+            ShadowRadius = 18.0f,
+            Exposure = 0.8f,
+            PointShadowEnabled = false,
+            // The chrome bench reflects the plumes through the probe: a free check that the new emissive
+            // geometry coexists with the reflection paths.
+            ReflectionProbeEnabled = true,
+            ReflectionProbePosition = new float3(-9.6f, 2.4f, -3.0f),
+            ReflectionProbeRange = 30.0f,
+            ReflectionProbeStrength = 0.8f,
+            PlumeMeshIndex = plumeMesh,
+        };
+
+        for (var i = 0; i < Pressures.Length; i++)
+        {
+            var plume = PlumeInstance.Create(
+                Fuels[i],
+                new float3(benchStart + (i * spacing), 1.9f, -1.85f),
+                new float3(0, 0, -1),
+                3.2f,
+                0.26f
+            );
+            plume.AtmosphericPressure = Pressures[i];
+            plume.MachStrength = 1.5f;
+            plume.NoiseStrength = 0.55f;
+            plume.Distortion = 0.8f;
+            scene.Plumes[i] = plume;
+        }
+
+        // Ground impingement: a short, dense plume that has to stop at the floor.
+        var impingement = PlumeInstance.Create(
+            FuelType.Kerosene,
+            new float3(1.2f, 1.6f, 1.5f),
+            new float3(0, -1, 0),
+            2.2f,
+            0.24f
+        );
+        impingement.AtmosphericPressure = 0.9f;
+        impingement.MachStrength = 0.8f;
+        impingement.Distortion = 0.9f;
+        scene.Plumes[Pressures.Length] = impingement;
+
+        scene.PlumeCount = Pressures.Length + 1;
+
+        return scene;
+    }
+
+    private static Material BenchMetal()
+    {
+        var material = Material.Metal(new float3(0.55f, 0.57f, 0.62f), 0.32f);
+        material.ReflectionProbe = true;
+        return material;
+    }
+
+    private static Material BenchGround()
+    {
+        return Material.Metal(new float3(0.22f, 0.23f, 0.26f), 0.42f);
+    }
+}
+
+

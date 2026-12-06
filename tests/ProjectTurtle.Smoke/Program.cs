@@ -525,6 +525,96 @@ Check("BRDF LUT carries energy and a grazing response", () =>
     return null;
 });
 
+
+Check("blackbody colour follows Wien's law", () =>
+{
+    var cool = RocketPlume.Blackbody(1800.0f);
+    var warm = RocketPlume.Blackbody(3200.0f);
+    var hot = RocketPlume.Blackbody(9000.0f);
+
+    // Below ~2000 K red dominates; by ~9000 K blue has taken over. This is what makes a kerosene plume
+    // orange and a hydrolox plume blue-white without any hand-authored colour ramps.
+    if (cool.X <= cool.Z)
+        return $"1800 K should be red dominant, got ({cool.X:F2}, {cool.Y:F2}, {cool.Z:F2})";
+
+    if (hot.Z <= hot.X)
+        return $"9000 K should be blue dominant, got ({hot.X:F2}, {hot.Y:F2}, {hot.Z:F2})";
+
+    if (warm.X < 0.5f || warm.Z > warm.X)
+        return $"3200 K should be a warm white, got ({warm.X:F2}, {warm.Y:F2}, {warm.Z:F2})";
+
+    return null;
+});
+
+Check("blackbody radiance rises with temperature", () =>
+{
+    if (RocketPlume.Intensity(3000.0f) <= RocketPlume.Intensity(1500.0f))
+        return "Stefan-Boltzmann scaling must be monotonic";
+
+    if (RocketPlume.Intensity(1_000_000.0f) > 40.5f)
+        return "intensity clamp is not applied";
+
+    return null;
+});
+
+Check("fuel families differ in temperature, soot and diamonds", () =>
+{
+    if (RocketPlume.NominalTemperature(FuelType.Hydrolox) <= RocketPlume.NominalTemperature(FuelType.Kerosene))
+        return "hydrolox should burn hotter than kerosene";
+
+    if (RocketPlume.Soot(FuelType.Solid) <= RocketPlume.Soot(FuelType.Hydrolox))
+        return "solid propellant should be sootier than hydrolox";
+
+    if (RocketPlume.DiamondCount(FuelType.Hydrolox) <= RocketPlume.DiamondCount(FuelType.Solid))
+        return "hydrolox should show more shock diamonds than solid";
+
+    return null;
+});
+
+Check("plume defaults are usable parameters", () =>
+{
+    var plume = PlumeInstance.Create(FuelType.Methalox, new float3(1, 2, 3), new float3(0, -1, 0));
+
+    if (plume.Length <= 0 || plume.ExitRadius <= 0)
+        return "length and exit radius must be positive";
+
+    if (plume.TipTemperature >= plume.ExitTemperature)
+        return "the plume tip must be cooler than the nozzle exit";
+
+    if (plume.Throttle != 1.0f || plume.Direction.Y > -0.99f)
+        return "Create should default to full throttle and preserve the exhaust direction";
+
+    if (plume.AtmosphericPressure is < 0 or > 1)
+        return "ambient pressure must be normalized";
+
+    return null;
+});
+
+Check("plume tube mesh carries the axial parameter", () =>
+{
+    var mesh = MeshPrimitives.Plume(8, 12);
+
+    if (mesh.Vertices.Length != 9 * 13)
+        return $"unexpected vertex count {mesh.Vertices.Length}";
+
+    if (mesh.Indices.Length != 8 * 12 * 6)
+        return $"unexpected index count {mesh.Indices.Length}";
+
+    // The shader rebuilds the surface from uv.x, so it has to run the full 0..1 range.
+    var maxU = 0.0f;
+    var minU = 1.0f;
+    foreach (var vertex in mesh.Vertices)
+    {
+        maxU = MathF.Max(maxU, vertex.Uv.X);
+        minU = MathF.Min(minU, vertex.Uv.X);
+    }
+
+    if (minU > 1e-4f || MathF.Abs(maxU - 1.0f) > 1e-4f)
+        return $"axial parameter runs {minU:F3}..{maxU:F3}, expected 0..1";
+
+    return null;
+});
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 
@@ -548,6 +638,8 @@ void Check(string name, Func<string?> body)
         Console.WriteLine($"  FAIL  {name}: threw {ex.GetType().Name}: {ex.Message}");
     }
 }
+
+
 
 static string? InvalidIndices(MeshData mesh, int vertexCount)
 {
@@ -585,6 +677,7 @@ static double AverageByteRed(TextureSource texture)
 
     return count == 0 ? 0 : (double)total / count;
 }
+
 
 /// <summary>Reads one (scale, bias) texel of the 8-bit BRDF LUT.</summary>
 static float2 BrdfTexel(TextureSource lut, int x, int y)

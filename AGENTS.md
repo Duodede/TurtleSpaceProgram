@@ -13,7 +13,7 @@
 - `src/ProjectTurtle.Sim` — `SimWorld`（SoA + 空闲槽回收 + 代数句柄）、`FixedStepClock`、`EntityId`
 - `src/ProjectTurtle.Render` — `VulkanRenderer`（前向渲染：阴影 pass + HDR 场景 pass + 色调映射合成 pass，动态渲染）、`Camera`、`MeshPrimitives`（立方体/球/平面）、`Material`（金属度-粗糙度）、`Scene`（含粒子实例）、`CameraRelative`、`ShaderSources`、`ParticleInstance`
 - `src/ProjectTurtle` — 入口、GLFW 窗口（`GLFW_NO_API` 交给 Vulkan）、帧循环、`DemoScene`（临时演示内容，接入资产后删除）
-- `tests/ProjectTurtle.Smoke` — 17 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择 + 点光阴影面映射 + 粒子系统的过期/确定性/容量/零分配 + 透明排序 + BRDF LUT），退出码即结果
+- `tests/ProjectTurtle.Smoke` — 22 项 headless 检查（模拟 + 几何 + 相机矩阵 + glTF 导入 + 光源选择 + 点光阴影面映射 + 粒子系统的过期/确定性/容量/零分配 + 透明排序 + BRDF LUT + 黑体辐射/燃料参数/尾焰网格），退出码即结果
 - 已能出画面：棋盘贴图地面 + glTF 立方体，定向太阳光阴影（2048² 深度图，5×5 PCF）+ 3 盏点光（窗口化反平方衰减），第一盏点光的六面阴影（6×512²）
 - 光源：`Scene.Lights` 最多 8 盏（`Scene.MaxLights`，与 UBO 和着色器数组同尺寸）；第一盏定向光投射 2048² 阴影；第一盏点光投射 6×512² 六面阴影，由 `Scene.PointShadowEnabled` 控制（示例场景默认开启，`--point-shadow` 让别的场景也能开）；6 个面矩阵进 UBO，push constant 里的 `shadowMatrixIndex` 选择用哪个
 - 纹理管线：图片（PNG/BMP，`Stb.Load`）→ CPU 生成 mip 链 → VMA 暂存一次上传全部层级 → `R8G8B8A8SRGB` 采样；材质带 `BaseColorTexture`/`MetallicRoughnessTexture` 索引（-1 = 无贴图），描述符数组固定 16 槽
@@ -37,6 +37,7 @@
 - 主深度图必须带 `SampledBit`：软粒子和 SSR 都要采样它。漏掉时带样是 **0**（不是报错），表现为“软粒子不淡出、SSR 一条命中都没有”，排查时先看这里
 - 屏幕空间反射：`Scene.ScreenSpaceReflectionEnabled/Strength` + `Material.ScreenSpaceReflection`（push 里的 materialFlags bit 4）。掩码不走额外 G-buffer，而是让 **PBR 给不透明表面把 SSR 开关写进 alpha**（1=反射，0=不反射；blend 保留覆盖率、mask 保留贴图 alpha），SSR pass 用 `alpha >= 0.99 && depth < 1` 判断。pass 在粒子 pass 之后（那里颜色/深度才是最终且可采样），对每个像素用法线（由深度重建位置求 `dFdx/dFdy` 叉积）反投影出反射方向，在深度缓冲里步进 40 步（0.15m 起步、每步 ×1.12）命中后采样解析后的场景色，置信度在屏幕边缘淡出；composite 里按 `a * strength` 混入
 - 帧顺序（改 pass 前先看这里）：太阳阴影 → 点光阴影 → 探针捕获 → 平面反射 → 场景 pass（仅 Opaque/Mask，MSAA、不 resolve）→ 粒子 pass（Load + resolve）→ 透明 pass（独立目标 + resolve）→ SSR → bloom → composite
+- 火箭尾焰：`Scene.Plumes[]` / `PlumeCount` / `PlumeMeshIndex` / `PlumeTime` + `PlumeInstance`（位置、方向、油门、长度、喷口半径、出口/尾端温度、燃料、大气压、马赫强度、噪声、热扰动）。几何是 `MeshPrimitives.Plume()` 的单位圆管，**顶点着色器按参数重造表面**：`uv.x` 是轴向，真空里把长度拉到 2.6 倍、半径扩到 3 倍，海平面则刚过喷口就收缩（over-expansion pinch），再叠滚动 value noise 做湍流。片元按 **Planck 黑体**着色（Tanner Helland 拟合；`RocketPlume.Blackbody` 与 GLSL `PlumeBlackbody` 两处必须同步），温度沿轴从出口降到尾端、亮度用 `T^4`，燃料只给 tint / 烟灰 / 马赫环数量。马赫环是沿轴的 `pow(abs(cos(u*N*π)),6)` 亮度调制，低压才明显。渲染**两个 pass**：加性发光在粒子 pass 里（resolve 之前，所以进 bloom），热扰动在透明 pass 里（采样解析后的场景色 + 两路滚动噪声偏移）。接地用深度反投影做软淡出，尾焰会“停”在地面而不是穿过去。`--plume-test` 打开专用测试台：四台不同燃料/大气压并排 + 一台对地
 - 阴影：太阳与点光都是 5×5 PCF（25 taps）；太阳 pass 仍是纯顶点管线，点光 pass 仍是距离写入 + 片元管线
 - Bloom：场景 pass 之后从 HDR resolve 做半分辨率 5 级链（软阈值 13-tap 下采样 → 9-tap tent **加性**上采样回填），合成 pass 在 ACES 前加回 `Scene.BloomIntensity`。**阈值与强度是显示参考单位**：预过滤阶段先乘曝光再算亮度，否则整块被太阳照到的地面都会超过阈值，画面糊成一片。每级源纹理各占一个 `set 1` 描述符（单 sampler），resize 时统一重写；上采样用 `Load` + `One/One` 保留下级已有的下采样内容
 - 金属黑边（已修，别再改回去）：split-sum 环境 BRDF 的 Smith 可见性必须用 **IBL 参数化 k = roughness²/2**，不是解析光的 `(r+1)²/8`。用错时 LUT 在掠射角只剩 ~0.02，金属轮廓反射几乎为零，于是每颗金属球都有一圈黑边（冒烟用 LUT 第一列 texel 的 bias ≥ 0.2 兜底）。采样端另外把 `nDotV` 夹到 0.001，避开 LUT 的零列
@@ -62,7 +63,7 @@
   9. 点光 pass 要 `CullMode.None`：地面是单面平面，否则它自己不写深度；写 `gl_FragDepth` 时光栅器 depth bias 失效，管线里也别再开 `DepthBiasEnable` 装作有效
   10. 调试：`--point-shadow-debug` 把阴影项画成灰阶（白=受光、黑=遮挡、灰=超出光源 range），比截 A/B 图快得多；示例场景点光只是补光，默认曝光下阴影本来就淡
   11. 已知限制：只有第一盏点光投影；PCF 是面内 5×5（512² 边缘仍有阶梯）；法线偏移在掠射面上带一点 peter-pan
-- 渲染侧已知限制：SSR 只能反射屏幕内的内容（屏幕外/背后的东西没有），法线由深度推导所以曲面和边缘会噪、没有粗糙度模糊；平面反射只支持水平镜面，且只在不透明几何上生效；探针是六面捕获，位置与分辨率固定；金属是“环境 + 平面/探针/SSR 反射”的组合；粒子只支持加性混合（因此不排序）；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；点光阴影不支持 masked 镂空；反射图是半分辨率、无粗糙度模糊，只在低粗糙度表面上权重高
+- 渲染侧已知限制：SSR 只能反射屏幕内的内容（屏幕外/背后的东西没有），法线由深度推导所以曲面和边缘会噪、没有粗糙度模糊；平面反射只支持水平镜面，且只在不透明几何上生效；探针是六面捕获，位置与分辨率固定；金属是“环境 + 平面/探针/SSR 反射”的组合；粒子只支持加性混合（因此不排序）；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；点光阴影不支持 masked 镂空；反射图是半分辨率、无粗糙度模糊，只在低粗糙度表面上权重高；尾焰是**管状表面**不是体积（靠双面加性叠出体积感），没有烟雾/凝结尾迹、没有与地形碰撞后的溅射粒子，热扰动只是屏幕空间偏移、不折射真实光线
 - 查过 BRUTAL 自带文档与样例，没有阴影参考实现：`docs/` 只有品牌图，`samples/` 里最接近的是 `DemoVulkan.cs`（一个三角形 + 动态渲染），`BeginRendering` 用法与我们一致；框架里与渲染相关的只有 `Brutal.Render.Mesh`、`Brutal.Gltf`、`Brutal.RenderDoc`
 - 尚无骨骼动画、玩法、UI
 

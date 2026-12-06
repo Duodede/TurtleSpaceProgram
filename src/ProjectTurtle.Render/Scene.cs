@@ -176,6 +176,24 @@ public sealed class Scene
     /// <summary>How strongly the screen-space reflection replaces the shaded colour, 0..1.</summary>
     public float ScreenSpaceReflectionStrength { get; set; } = 0.65f;
 
+    /// <summary>Maximum number of engines drawn per frame.</summary>
+    public const int MaxPlumes = 8;
+
+    /// <summary>
+    ///     Rocket plumes: emission (blackbody colour, pressure-dependent shape, Mach diamonds, turbulence) plus a
+    ///     screen-space heat distortion. <see cref="PlumeCount" /> entries are drawn.
+    /// </summary>
+    public PlumeInstance[] Plumes { get; set; } = new PlumeInstance[MaxPlumes];
+
+    /// <summary>How many entries of <see cref="Plumes" /> are live.</summary>
+    public int PlumeCount { get; set; }
+
+    /// <summary>Index of the plume tube mesh in <see cref="Meshes" />, or -1 when the scene has no plumes.</summary>
+    public int PlumeMeshIndex { get; set; } = -1;
+
+    /// <summary>Seconds since the plume started; the frame loop feeds it so the turbulence scrolls.</summary>
+    public float PlumeTime { get; set; }
+
     /// <summary>
     ///     Screen-space refraction strength for blended surfaces: how far the scene lookup is pushed by the
     ///     surface normal. 0 turns refraction off and leaves plain alpha blending.

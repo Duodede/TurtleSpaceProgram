@@ -144,6 +144,7 @@ internal sealed class DemoScene
             ScreenSpaceReflectionStrength = 0.75f,
         };
 
+
         // Embers: a slow fountain out of the emissive marker. Gravity plus drag gives them an arc, and the
         // HDR colours (above 1) are what the tone mapper turns into a hot core.
         var emitter = new ParticleEmitter
@@ -271,3 +272,5 @@ internal sealed class DemoScene
         _scene.Camera = camera;
     }
 }
+
+

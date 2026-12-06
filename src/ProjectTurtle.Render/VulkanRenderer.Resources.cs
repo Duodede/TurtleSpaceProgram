@@ -968,6 +968,10 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_skyReflectionPipeline, null);
         _device.DestroyPipeline(_probeSkyPipeline, null);
         _device.DestroyPipeline(_ssrPipeline, null);
+        _device.DestroyPipeline(_plumeGlowPipeline, null);
+        _device.DestroyPipeline(_plumeDistortionPipeline, null);
+        _plumeGlowStages.Dispose();
+        _plumeDistortionStages.Dispose();
         _device.DestroyPipeline(_particlePipeline, null);
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
