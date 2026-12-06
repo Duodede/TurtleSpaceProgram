@@ -29,6 +29,8 @@
 - 重要坑：`float[]` 的 HDR 贴图上传进 `R16G16B16A16_SFLOAT` 必须先打包成 half（8 B/texel）。直接拷 32 位 float 会让驱动把两个 texel 的字节读成一个，画面变成纯色条纹/彩虹带（排查时先怀疑这条）
 - HDR IBL：天空 1024×512、辐照度 32×16、预过滤链 512×256（8 级）全部是 RGBA16F，太阳圆盘（峰值 ~60）不被截断；启动时 GPU 烘焙（此前 CPU 版本约 1 秒）。天空函数同时存在于烘焙着色器（`ShaderSources.IblBakeHead`）与像素着色器，改天空色要两处一起改
 - 平面反射：`Scene.PlanarReflectionEnabled/Height/Strength` + `Material.PlanarReflection`，每帧用**镜像相机**把不透明几何与天空多画一遍到半分辨率反射图（自带深度，`CullMode.None`）。镜像相机的 up **不要取反**（取反后反射图是正立的，采到地面上就成了错的镜像）；镜像 pass 用第二份 frame UBO + 主描述符集的拷贝，着色器按 `frame.mirrorParams.y` 在镜像里裁掉平面以下几何
+- 反射探针：`Scene.ReflectionProbeEnabled/Position/Range/Strength` + `Material.ReflectionProbe`。每帧把不透明几何 + 天空画进 **6 层 256² 的 HDR array**（采样端用 2D-array 视图 + 与点光阴影同一套 `CubeFace`）；捕获用第三份 frame UBO + 描述符集拷贝，六个面的矩阵复用 UBO 里的 `pointShadowMatrices`，PBR 顶点着色器在 `shadowMatrixIndex >= 0` 时取它；探针天空由 `ProbeSkyFragment` 按面反算方向采天空贴图。着色器端用 5-tap 按粗糙度扩散，掩盖小探针放大后的 texel 台阶。**探针没有 mip**，所以它给的是“略糊的镜面”，不是真正的粗糙度卷积
+- 截图：`--screenshot <path>` 在 `--frames n` 的最后一帧回读交换链并写 PNG（`VulkanRenderer.SaveLastFrame`，会 `WaitIdle`）。它给的是精确像素、不依赖窗口状态，验收对比优先用它而不是桌面截图
 - 透明材质：`Material.AlphaMode`（Opaque/Mask/Blend）+ `AlphaCutoff`，glTF 导入映射 alphaMode/alphaCutoff。Mask 在 PBR 着色器里 `discard`，仍写深度；Blend 用独立的 PBR 管线（`SrcAlpha/OneMinusSrcAlpha`、不写深度）在不透明之后按距离由远到近绘制（`TransparentOrder`，预分配数组 + 插入排序）。混合物体不进阴影 pass 与反射 pass
 - 软粒子：粒子单独一个 pass（scene pass 不再 resolve），颜色附件 `Load` 后由粒子 pass resolve；深度图 `DepthReadOnlyOptimal` 同时作为只读深度附件被采样（`sampler2DMS`，1× 时用 `sampler2D`，靠 `#define MSAA_DEPTH` 切换）。片元用 `invViewProj` 反投影深度得到场景距离，按 `Scene.ParticleSoftDistance` 淡出
 - 阴影：太阳与点光都是 5×5 PCF（25 taps）；太阳 pass 仍是纯顶点管线，点光 pass 仍是距离写入 + 片元管线
@@ -56,7 +58,7 @@
   9. 点光 pass 要 `CullMode.None`：地面是单面平面，否则它自己不写深度；写 `gl_FragDepth` 时光栅器 depth bias 失效，管线里也别再开 `DepthBiasEnable` 装作有效
   10. 调试：`--point-shadow-debug` 把阴影项画成灰阶（白=受光、黑=遮挡、灰=超出光源 range），比截 A/B 图快得多；示例场景点光只是补光，默认曝光下阴影本来就淡
   11. 已知限制：只有第一盏点光投影；PCF 是面内 5×5（512² 边缘仍有阶梯）；法线偏移在掠射面上带一点 peter-pan
-- 渲染侧已知限制：没有屏幕空间反射（平面反射只支持水平镜面，且只在不透明几何上生效）；金属自身仍是环境 + 平面反射，没有真正的本地反射；粒子只支持加性混合（因此不排序），软粒子按像素采样深度、不做逐样本抖动；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；masked 材质的阴影在太阳 pass 里是实心的（纯顶点管线没有 discard）；反射图是半分辨率、无粗糙度模糊，只在低粗糙度表面上权重高
+- 渲染侧已知限制：没有屏幕空间反射（平面反射只支持水平镜面，且只在不透明几何上生效；探针是六面捕获，位置与分辨率固定）；金属仍是“环境 + 平面/探针反射”，没有真正的本地反射；粒子只支持加性混合（因此不排序），软粒子按像素采样深度、不做逐样本抖动；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；masked 材质的阴影在太阳 pass 里是实心的（纯顶点管线没有 discard）；反射图是半分辨率、无粗糙度模糊，只在低粗糙度表面上权重高；探针无 mip，反射会带 texel 台阶
 - 查过 BRUTAL 自带文档与样例，没有阴影参考实现：`docs/` 只有品牌图，`samples/` 里最接近的是 `DemoVulkan.cs`（一个三角形 + 动态渲染），`BeginRendering` 用法与我们一致；框架里与渲染相关的只有 `Brutal.Render.Mesh`、`Brutal.Gltf`、`Brutal.RenderDoc`
 - 尚无骨骼动画、玩法、UI
 

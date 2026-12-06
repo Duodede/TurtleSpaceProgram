@@ -152,6 +152,21 @@ public sealed class Scene
     /// <summary>How strongly the planar reflection replaces the environment term, 0..1.</summary>
     public float PlanarReflectionStrength { get; set; } = 0.85f;
 
+    /// <summary>
+    ///     Captures the scene once per frame into a six-face probe at <see cref="ReflectionProbePosition" />, so
+    ///     surfaces with <see cref="Material.ReflectionProbe" /> reflect the local scene. Costs six small draws.
+    /// </summary>
+    public bool ReflectionProbeEnabled { get; set; }
+
+    /// <summary>World position of the probe. Put it where reflective objects are, not at the origin by rote.</summary>
+    public float3 ReflectionProbePosition { get; set; }
+
+    /// <summary>Far plane of the probe faces; anything beyond it is not captured.</summary>
+    public float ReflectionProbeRange { get; set; } = 60.0f;
+
+    /// <summary>How strongly the probe replaces the environment term on flagged surfaces, 0..1.</summary>
+    public float ReflectionProbeStrength { get; set; } = 0.9f;
+
     /// <summary>How much of the shadow term to apply; 0 disables occlusion visually.</summary>
     public float ShadowStrength { get; set; } = 1.0f;
 

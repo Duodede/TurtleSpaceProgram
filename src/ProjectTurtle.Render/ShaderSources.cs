@@ -64,6 +64,9 @@ internal static class ShaderSources
             // x: plane height, y: 1 while rendering the mirror pass (clip below the plane),
             // z: reflection strength, w: 1 when planar reflection is available to the main pass.
             vec4 mirrorParams;
+
+            // x: probe strength, y: 1 when a probe capture is available, z: probe range, w: reserved.
+            vec4 probeParams;
         } frame;
         """;
 
@@ -79,8 +82,8 @@ internal static class ShaderSources
             int metallicRoughnessTexture;
             int normalTexture;
             float normalScale;
-            int shadowMatrixIndex; // -1 = directional/sun, 0..5 = cube face of the point light
-            int materialFlags;     // bits 0-1: alpha mode (0 opaque, 1 masked, 2 blended); bit 2: planar reflection
+            int shadowMatrixIndex; // -1 = directional/sun, 0..5 = cube face of the point light or probe
+            int materialFlags;     // bits 0-1: alpha mode; bit 2: planar reflection; bit 3: reflection probe
             float alphaCutoff;     // coverage threshold for masked materials
         } pc;
         """;
@@ -112,7 +115,13 @@ internal static class ShaderSources
             vec3 tangentWorld = mat3(pc.model) * tangent.xyz;
             vTangent = vec4(tangentWorld, tangent.w);
 
-            gl_Position = frame.viewProj * world;
+            // The probe capture renders the scene once per cube face and selects the face matrix through the
+            // same push field the shadow pass uses; -1 means the normal camera.
+            mat4 viewProj = pc.shadowMatrixIndex >= 0
+                ? frame.pointShadowMatrices[pc.shadowMatrixIndex]
+                : frame.viewProj;
+
+            gl_Position = viewProj * world;
         }
         """;
 
@@ -139,6 +148,9 @@ internal static class ShaderSources
 
         // Half-resolution mirror pass output, sampled by planar-reflective surfaces.
         layout(set = 0, binding = 11) uniform sampler2D reflectionMap;
+
+        // Six-face local reflection probe, sampled by probe-reflective surfaces.
+        layout(set = 0, binding = 12) uniform sampler2DArray probeMap;
 
         // Image based lighting, generated at startup (see IblMaps). All three are linear HDR.
         layout(set = 0, binding = 3) uniform sampler2D irradianceMap;
@@ -441,6 +453,29 @@ internal static class ShaderSources
                 }
             }
 
+            // Reflection probe: a six-face capture of the local scene. Curved metal needs this: the procedural
+            // sky carries none of the things standing next to it. The cube-face lookup is the same one the
+            // point shadow pass uses. Five taps rough the capture up by roughness, which also hides the texel
+            // steps of a small probe magnified over a large sphere.
+            if ((pc.materialFlags & 8) != 0 && frame.probeParams.y > 0.5)
+            {
+                int probeLayer;
+                vec2 probeUv;
+                CubeFace(reflection, probeLayer, probeUv);
+
+                float spread = 0.006 + (roughness * 0.06);
+                float layer = float(probeLayer);
+
+                vec3 probed = texture(probeMap, vec3(probeUv, layer)).rgb * 0.4;
+                probed += texture(probeMap, vec3(probeUv + vec2(spread, 0.0), layer)).rgb * 0.15;
+                probed += texture(probeMap, vec3(probeUv - vec2(spread, 0.0), layer)).rgb * 0.15;
+                probed += texture(probeMap, vec3(probeUv + vec2(0.0, spread), layer)).rgb * 0.15;
+                probed += texture(probeMap, vec3(probeUv - vec2(0.0, spread), layer)).rgb * 0.15;
+
+                float probeWeight = frame.probeParams.x * (1.0 - roughness);
+                environment = mix(environment, probed, clamp(probeWeight, 0.0, 1.0));
+            }
+
             vec2 environmentBrdf = texture(brdfLut, vec2(max(nDotV, 0.001), roughness)).rg;
             vec3 specularIbl = environment * ((f0 * environmentBrdf.x) + environmentBrdf.y);
 
@@ -566,6 +601,61 @@ internal static class ShaderSources
 
     public static readonly string SkyVertex =
         string.Join(Environment.NewLine + Environment.NewLine, FullscreenVertexHead, FrameBlock, FullscreenVertexBody);
+
+    /// <summary>
+    ///     Sky for the reflection probe capture. Each face layer is filled by evaluating the sky along the
+    ///     direction the cube-face mapping assigns to that texel, so the probe is sampled with the same
+    ///     <c>CubeFace</c> helper the point shadow pass uses. The face index arrives in the push constant.
+    /// </summary>
+    private const string ProbeSkyFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vNdc;
+
+        layout(set = 0, binding = 6) uniform sampler2D skyMap;
+
+        layout(location = 0) out vec4 outColor;
+
+        const float PI = 3.14159265359;
+
+        vec2 DirectionToEquirect(vec3 dir)
+        {
+            return vec2(
+                atan(dir.z, dir.x) * (0.5 / PI) + 0.5,
+                1.0 - acos(clamp(dir.y, -1.0, 1.0)) / PI
+            );
+        }
+
+        // Inverse of the CubeFace helper in the PBR shader: layer + face uv -> world direction.
+        vec3 CubeDirection(int layer, vec2 uv)
+        {
+            vec2 st = (uv * 2.0) - 1.0;
+
+            if (layer == 0) return vec3(1.0, -st.y, -st.x);
+            if (layer == 1) return vec3(-1.0, -st.y, st.x);
+            if (layer == 2) return vec3(st.x, 1.0, st.y);
+            if (layer == 3) return vec3(st.x, -1.0, -st.y);
+            if (layer == 4) return vec3(st.x, -st.y, 1.0);
+            return vec3(-st.x, -st.y, -1.0);
+        }
+        """;
+
+    private const string ProbeSkyFragmentBody = """
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            vec3 direction = normalize(CubeDirection(pc.shadowMatrixIndex, uv));
+            outColor = vec4(textureLod(skyMap, DirectionToEquirect(direction), 0.0).rgb, 1.0);
+        }
+        """;
+
+    public static readonly string ProbeSkyFragment = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        ProbeSkyFragmentHead,
+        FrameBlock,
+        PushBlock,
+        ProbeSkyFragmentBody
+    );
 
     public static readonly string SkyFragment =
         string.Join(Environment.NewLine + Environment.NewLine, SkyFragmentHead, FrameBlock, SkyFragmentBody);

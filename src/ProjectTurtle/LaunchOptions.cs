@@ -36,6 +36,12 @@ internal sealed class LaunchOptions
     /// <summary>Skips the planar reflection pass, for an A/B of the mirror.</summary>
     public bool NoReflection { get; private init; }
 
+    /// <summary>Skips the reflection probe capture, for an A/B of the local reflections.</summary>
+    public bool NoProbe { get; private init; }
+
+    /// <summary>Writes the last rendered frame to this PNG path; null disables the readback.</summary>
+    public string? ScreenshotPath { get; private init; }
+
     /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
     public int? MaxFrames { get; private init; }
 
@@ -53,6 +59,8 @@ internal sealed class LaunchOptions
         var noBloom = false;
         var noSoftParticles = false;
         var noReflection = false;
+        var noProbe = false;
+        string? screenshotPath = null;
         float? exposure = null;
         float? bloom = null;
         int? maxFrames = null;
@@ -97,6 +105,17 @@ internal sealed class LaunchOptions
 
                 case "--no-reflection":
                     noReflection = true;
+                    break;
+
+                case "--no-probe":
+                    noProbe = true;
+                    break;
+
+                case "--screenshot":
+                    if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
+                        throw new ArgumentException("--screenshot expects a file path", nameof(args));
+
+                    screenshotPath = args[++i];
                     break;
 
                 case "--exposure":
@@ -145,6 +164,8 @@ internal sealed class LaunchOptions
             NoBloom = noBloom,
             NoSoftParticles = noSoftParticles,
             NoReflection = noReflection,
+            NoProbe = noProbe,
+            ScreenshotPath = screenshotPath,
             Exposure = exposure,
             Bloom = bloom,
             MaxFrames = maxFrames,

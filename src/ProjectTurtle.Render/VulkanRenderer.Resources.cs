@@ -1,5 +1,6 @@
 using Brutal;
 using Brutal.Numerics;
+using Brutal.StbApi;
 using Brutal.VulkanApi;
 using Brutal.VulkanApi.Abstractions;
 using Brutal.VulkanApi.Vma;
@@ -224,6 +225,74 @@ public sealed partial class VulkanRenderer
                 ImageInitialLayout = VkImageLayout.Undefined,
             }
         );
+
+    /// <summary>
+    ///     Creates the reflection probe: one six-layer HDR target (per-face views for the capture, one array
+    ///     view for sampling) plus a single depth buffer reused by every face.
+    /// </summary>
+    private void CreateProbeResources()
+    {
+        _probeImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "reflection-probe",
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(ProbeSize, ProbeSize, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 6,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+
+        for (var face = 0; face < 6; face++)
+        {
+            _probeFaceViews[face] = _probeImage.CreateImageView(
+                VkImageViewType._2D,
+                new VkImageSubresourceRange
+                {
+                    AspectMask = VkImageAspectFlags.ColorBit,
+                    BaseMipLevel = 0,
+                    LevelCount = 1,
+                    BaseArrayLayer = face,
+                    LayerCount = 1,
+                },
+                null
+            );
+        }
+
+        _probeArrayView = _probeImage.CreateImageView(
+            VkImageViewType._2DArray,
+            _probeImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
+        _probeDepthImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "reflection-probe-depth",
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.D32SFloat,
+                ImageExtent = new VkExtent3D(ProbeSize, ProbeSize, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _probeDepthView = _probeDepthImage.CreateImageView(
+            VkImageViewType._2D,
+            _probeDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+    }
 
     /// <summary>Allocates one bloom source set and points it at <paramref name="view" />.</summary>
     private unsafe VkDescriptorSet AllocateBloomSourceSet(DescriptorSetLayoutEx layout, ImageViewEx view)
@@ -622,6 +691,139 @@ public sealed partial class VulkanRenderer
         return levels.ToArray();
     }
 
+    /// <summary>
+    ///     Reads the last presented swapchain image back to the CPU and writes it as a PNG. Meant for verification
+    ///     and bug reports: it is exact pixels, unlike a desktop screenshot, and it does not depend on window
+    ///     state. Idles the device, so call it between frames.
+    /// </summary>
+    public unsafe void SaveLastFrame(string path)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_lastImageIndex < 0)
+            throw new InvalidOperationException("No frame has been presented yet, so there is nothing to save");
+
+        _device.WaitIdle();
+
+        var width = _extent.Width;
+        var height = _extent.Height;
+        var byteSize = ByteSize.Of(width * height * 4);
+
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = byteSize, Usage = VkBufferUsageFlags.TransferDstBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var readbackBuffer,
+            out var readbackAllocation,
+            out var readbackInfo
+        );
+
+        var pool = _device.CreateCommandPool(
+            new VkCommandPoolCreateInfo
+            {
+                QueueFamilyIndex = _queueFamily,
+                Flags = VkCommandPoolCreateFlags.TransientBit,
+            },
+            null
+        );
+        var commands = _device.AllocateCommandBuffer(
+            new VkCommandBufferAllocateInfo { CommandPool = pool, Level = VkCommandBufferLevel.Primary }
+        );
+
+        commands.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+        // The image was left in PresentSrcKHR by the present call; park it in TransferSrc for the copy.
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.BottomOfPipeBit,
+            VkPipelineStageFlags.TransferBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.TransferReadBit,
+                    OldLayout = VkImageLayout.PresentSrcKHR,
+                    NewLayout = VkImageLayout.TransferSrcOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _images[_lastImageIndex],
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+
+        commands.CopyImageToBuffer(
+            _images[_lastImageIndex],
+            VkImageLayout.TransferSrcOptimal,
+            readbackBuffer,
+            [
+                new VkBufferImageCopy
+                {
+                    BufferOffset = new ByteSize64(0),
+                    ImageSubresource = new VkImageSubresourceLayers
+                    {
+                        AspectMask = VkImageAspectFlags.ColorBit,
+                        MipLevel = 0,
+                        BaseArrayLayer = 0,
+                        LayerCount = 1,
+                    },
+                    ImageOffset = new VkOffset3D(0, 0, 0),
+                    ImageExtent = new VkExtent3D(width, height, 1),
+                },
+            ]
+        );
+
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TransferBit,
+            VkPipelineStageFlags.BottomOfPipeBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.TransferReadBit,
+                    DstAccessMask = VkAccessFlags.None,
+                    OldLayout = VkImageLayout.TransferSrcOptimal,
+                    NewLayout = VkImageLayout.PresentSrcKHR,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _images[_lastImageIndex],
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+
+        commands.End();
+        _queue.Submit([], [], [commands], [], VkFence.NullHandle);
+        _device.WaitIdle();
+        _device.DestroyCommandPool(pool, null);
+
+        // The swapchain is B8G8R8A8 on this machine; PNG wants RGBA.
+        var source = new ReadOnlySpan<byte>((void*)readbackInfo.PMappedData, width * height * 4);
+        var swapRedBlue = _format is VkFormat.B8G8R8A8UNorm or VkFormat.B8G8R8A8SRGB;
+        var pixels = new byte[width * height * 4];
+
+        for (var i = 0; i < width * height; i++)
+        {
+            var offset = i * 4;
+            pixels[offset + 0] = swapRedBlue ? source[offset + 2] : source[offset + 0];
+            pixels[offset + 1] = source[offset + 1];
+            pixels[offset + 2] = swapRedBlue ? source[offset + 0] : source[offset + 2];
+            pixels[offset + 3] = 255;
+        }
+
+        if (!Stb.WritePng(path, width, height, 4, pixels))
+            throw new IOException($"Failed to write screenshot '{path}'");
+
+        _allocator.DestroyBuffer(readbackBuffer, readbackAllocation);
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -638,6 +840,7 @@ public sealed partial class VulkanRenderer
 
         _allocator.DestroyBuffer(_frameUniformBuffer, _frameUniformAllocation);
         _allocator.DestroyBuffer(_mirrorUniformBuffer, _mirrorUniformAllocation);
+        _allocator.DestroyBuffer(_probeUniformBuffer, _probeUniformAllocation);
         _allocator.DestroyBuffer(_particleBuffer, _particleAllocation);
         for (var i = 0; i < _textureCount; i++)
         {
@@ -686,6 +889,13 @@ public sealed partial class VulkanRenderer
         _reflectionDepthView.Dispose();
         _reflectionDepthImage.Dispose();
 
+        foreach (var probeView in _probeFaceViews)
+            probeView.Dispose();
+        _probeArrayView.Dispose();
+        _probeImage.Dispose();
+        _probeDepthView.Dispose();
+        _probeDepthImage.Dispose();
+
         _depthView.Dispose();
         _depthImage.Dispose();
         _descriptorPool.Dispose();
@@ -696,6 +906,7 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_pbrBlendPipeline, null);
         _device.DestroyPipeline(_pbrMirrorPipeline, null);
         _device.DestroyPipeline(_skyReflectionPipeline, null);
+        _device.DestroyPipeline(_probeSkyPipeline, null);
         _device.DestroyPipeline(_particlePipeline, null);
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
@@ -711,6 +922,7 @@ public sealed partial class VulkanRenderer
         _bloomPrefilterStages.Dispose();
         _bloomDownStages.Dispose();
         _bloomUpStages.Dispose();
+        _probeSkyStages.Dispose();
         _device.DestroyVmaAllocator(_allocator);
         _device.DestroyFence(_frameFence, null);
         _device.DestroySemaphore(_imageAvailable, null);
@@ -766,6 +978,9 @@ public sealed partial class VulkanRenderer
         // x: plane height, y: 1 while rendering the mirror pass (clips below the plane),
         // z: reflection strength, w: reserved.
         public float4 MirrorParams;
+
+        // x: probe strength, y: 1 when a probe capture is available, z: probe range, w: reserved.
+        public float4 ProbeParams;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
@@ -782,7 +997,7 @@ public sealed partial class VulkanRenderer
         public float NormalScale;
         public int ShadowMatrixIndex;
 
-        /// <summary>Bit 0-1: <see cref="AlphaMode" />; bit 2: planar reflection enabled for this surface.</summary>
+        /// <summary>Bit 0-1: <see cref="AlphaMode" />; bit 2: planar reflection; bit 3: reflection probe.</summary>
         public int MaterialFlags;
 
         public float AlphaCutoff;

@@ -53,6 +53,12 @@ public struct Material
     /// </summary>
     public bool PlanarReflection;
 
+    /// <summary>
+    ///     When true and the scene has a reflection probe enabled, the surface samples the six-face probe capture
+    ///     for its specular term, so curved metal reflects the local scene instead of only the procedural sky.
+    /// </summary>
+    public bool ReflectionProbe;
+
     public static Material Dielectric(float3 color, float roughness = 0.8f, int baseColorTexture = -1) => new()
     {
         BaseColor = new float4(color, 1),

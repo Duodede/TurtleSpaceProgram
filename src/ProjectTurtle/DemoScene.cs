@@ -54,12 +54,13 @@ internal sealed class DemoScene
         var objects = new List<SceneObject>(content.Objects);
         objects.AddRange(new[]
         {
-            // Polished metal sphere: the clearest read on the image based lighting.
+            // Polished metal sphere: the clearest read on the image based lighting. The reflection probe makes
+            // it mirror the cubes and floor standing next to it instead of only the procedural sky.
             new SceneObject
             {
                 MeshIndex = sphereIndex,
                 Model = float4x4.CreateTranslation(0.0f, 0.0f, 1.1f),
-                Material = Material.Metal(new float3(0.95f, 0.93f, 0.88f), 0.18f),
+                Material = ProbeMetal(new float3(0.95f, 0.93f, 0.88f), 0.18f),
             },
             // Emissive marker, so the emissive path stays exercised. The embers rise out of it.
             new SceneObject
@@ -108,6 +109,12 @@ internal sealed class DemoScene
             PlanarReflectionEnabled = true,
             PlanarReflectionHeight = -0.5f,
             PlanarReflectionStrength = 0.85f,
+            // The probe sits inside the metal sphere (back faces cull, so the sphere does not capture itself);
+            // from there the sphere sees the floor and cubes around it.
+            ReflectionProbeEnabled = true,
+            ReflectionProbePosition = new float3(0, 0, 1.1f),
+            ReflectionProbeRange = 40.0f,
+            ReflectionProbeStrength = 0.9f,
         };
 
         // Embers: a slow fountain out of the emissive marker. Gravity plus drag gives them an arc, and the
@@ -158,6 +165,13 @@ internal sealed class DemoScene
         var demo = new DemoScene(scene, particles, dust, emitter, dustEmitter);
         demo.Update(0);
         return demo;
+    }
+
+    private static Material ProbeMetal(float3 color, float roughness)
+    {
+        var material = Material.Metal(color, roughness);
+        material.ReflectionProbe = true;
+        return material;
     }
 
     private static Material GroundMaterial(int textureCount)

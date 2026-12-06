@@ -4,7 +4,7 @@
 
 ## 状态
 
-脚手架阶段：Vulkan 前向渲染器已出画面——程序化几何（立方体/球/平面）、金属度-粗糙度 PBR（Cook-Torrance）、PNG 纹理（baseColor / metallicRoughness，16 槽描述符数组）、**HDR 管线（RGBA16F + 4× MSAA，独立合成 pass 做 Exposure → ACES → sRGB → 抖动）**、**半分辨率 5 级 bloom**、**透明材质（Opaque / Mask / Blend，按距离排序的混合 pass）**、天空盒背景 + HDR IBL（程序化天空、GPU 端烘焙的辐照度与预过滤链、split-sum BRDF LUT）、**平面反射（地面镜像反射整个场景）**、**加性 billboard 粒子系统（Sim 层确定性模拟，SSBO + 实例化，软粒子深度淡出）**、切线空间法线贴图、4× MSAA、最多 8 盏光源（定向 + 点光，窗口化反平方衰减）、定向光阴影（2048² 深度图 + 5×5 PCF）、点光阴影（第一盏点光，6×512² 六面深度 array，线性距离 + 5×5 PCF）、glTF 2.0 静态导入（网格/材质/节点层级/贴图/alphaMode）、CPU mip 链 + 每贴图采样器（wrap/过滤，8× 各向异性）；固定步长模拟与相机相对坐标管线打通。**金属掠射黑边已修**（split-sum 环境 BRDF 用了 IBL 参数化的 Smith 可见性）。尚无骨骼动画、玩法。
+脚手架阶段：Vulkan 前向渲染器已出画面——程序化几何（立方体/球/平面）、金属度-粗糙度 PBR（Cook-Torrance）、PNG 纹理（baseColor / metallicRoughness，16 槽描述符数组）、**HDR 管线（RGBA16F + 4× MSAA，独立合成 pass 做 Exposure → ACES → sRGB → 抖动）**、**半分辨率 5 级 bloom**、**透明材质（Opaque / Mask / Blend，按距离排序的混合 pass）**、天空盒背景 + HDR IBL（程序化天空、GPU 端烘焙的辐照度与预过滤链、split-sum BRDF LUT）、**平面反射（地面）与六面反射探针（金属）**、**加性 billboard 粒子系统（Sim 层确定性模拟，SSBO + 实例化，软粒子深度淡出）**、切线空间法线贴图、4× MSAA、最多 8 盏光源（定向 + 点光，窗口化反平方衰减）、定向光阴影（2048² 深度图 + 5×5 PCF）、点光阴影（第一盏点光，6×512² 六面深度 array，线性距离 + 5×5 PCF）、glTF 2.0 静态导入（网格/材质/节点层级/贴图/alphaMode）、CPU mip 链 + 每贴图采样器（wrap/过滤，8× 各向异性）、`--screenshot` 精确帧回读；固定步长模拟与相机相对坐标管线打通。**金属掠射黑边已修**（split-sum 环境 BRDF 用了 IBL 参数化的 Smith 可见性）。尚无骨骼动画、玩法。
 
 跑起来会打印实际创建的交换链与后处理目标：`vulkan: 1280x720, 2 swapchain images, B8G8R8A8UNorm, HDR RGBA16F scene target + ACES tonemap + 5-level bloom, PBR + 2048px shadow map + 6x512px point shadow + particles, 8x anisotropic sampling, 4x MSAA, dynamic rendering`。
 
@@ -44,7 +44,8 @@ dotnet run --project src/ProjectTurtle -- --orbit     # 轨道演示：行星 + 
 # 查点光阴影：--point-shadow-debug 把阴影项画成灰阶（白=受光、黑=遮挡、灰=超出光源 range）
 # 粒子 A/B：--no-particles 关掉示例场景的余烬发射器；--no-soft-particles 关掉深度淡出
 # 调画面：--bloom <0..n> 改 bloom 强度、--no-bloom 关掉、--exposure <n> 改曝光
-# 反射 A/B：--no-reflection 关掉地面平面反射（只影响启用了镜像的材质）
+# 反射 A/B：--no-reflection 关掉地面平面反射，--no-probe 关掉反射探针（金属球）
+# 验收截图：--screenshot out.png（回读最后一帧写 PNG，不依赖窗口状态）
 dotnet run --project src/ProjectTurtle -- --headless   # 不开窗，纯模拟
 dotnet run --project tests/ProjectTurtle.Smoke         # 冒烟检查，退出码 0 = 全过
 ```

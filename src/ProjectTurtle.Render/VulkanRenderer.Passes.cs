@@ -13,7 +13,10 @@ namespace ProjectTurtle.Render;
 public sealed partial class VulkanRenderer
 {
     /// <summary>Pushes one object's constants and draws its indexed mesh with the currently bound pipeline.</summary>
-    private void DrawObject(in SceneObject sceneObject)
+    /// <param name="shadowMatrixIndex">
+    ///     -1 for the normal camera, 0..5 to use one of the face matrices in the frame block (probe capture).
+    /// </param>
+    private void DrawObject(in SceneObject sceneObject, int shadowMatrixIndex = -1)
     {
         var material = sceneObject.Material;
         var push = new ObjectConstants
@@ -27,8 +30,10 @@ public sealed partial class VulkanRenderer
             MetallicRoughnessTexture = material.MetallicRoughnessTexture,
             NormalTexture = material.NormalTexture,
             NormalScale = material.NormalScale,
-            ShadowMatrixIndex = -1,
-            MaterialFlags = (int)material.AlphaMode | (material.PlanarReflection ? 4 : 0),
+            ShadowMatrixIndex = shadowMatrixIndex,
+            MaterialFlags = (int)material.AlphaMode
+                | (material.PlanarReflection ? 4 : 0)
+                | (material.ReflectionProbe ? 8 : 0),
             AlphaCutoff = material.AlphaCutoff,
         };
 
@@ -727,6 +732,154 @@ public sealed partial class VulkanRenderer
             VkPipelineStageFlags.ColorAttachmentOutputBit,
             VkPipelineStageFlags.FragmentShaderBit
         );
+    }
+
+    /// <summary>
+    ///     Captures the local scene into the six faces of the reflection probe. Each face is a small 1x pass with
+    ///     its own depth slice; the PBR shader selects the face matrix through the push constant, and the probe
+    ///     sky shader fills the empty directions with the procedural sky.
+    /// </summary>
+    private unsafe void RecordProbeCapturePass(Scene scene)
+    {
+        var extent = new VkExtent2D(ProbeSize, ProbeSize);
+
+        for (var face = 0; face < 6; face++)
+        {
+            var layerRange = new VkImageSubresourceRange
+            {
+                AspectMask = VkImageAspectFlags.ColorBit,
+                BaseMipLevel = 0,
+                LevelCount = 1,
+                BaseArrayLayer = face,
+                LayerCount = 1,
+            };
+
+            _commandBuffer.PipelineBarrier(
+                VkPipelineStageFlags.ColorAttachmentOutputBit,
+                VkPipelineStageFlags.ColorAttachmentOutputBit,
+                VkDependencyFlags.None,
+                [],
+                [],
+                [
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.None,
+                        DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                        OldLayout = VkImageLayout.Undefined,
+                        NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = _probeImage.VkImage,
+                        SubresourceRange = layerRange,
+                    },
+                ]
+            );
+
+            _commandBuffer.PipelineBarrier(
+                VkPipelineStageFlags.EarlyFragmentTestsBit,
+                VkPipelineStageFlags.EarlyFragmentTestsBit,
+                VkDependencyFlags.None,
+                [],
+                [],
+                [
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.None,
+                        DstAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                        OldLayout = VkImageLayout.Undefined,
+                        NewLayout = VkImageLayout.DepthAttachmentOptimal,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = _probeDepthImage.VkImage,
+                        SubresourceRange = _probeDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                    },
+                ]
+            );
+
+            var colorAttachment = new VkRenderingAttachmentInfo
+            {
+                ImageView = _probeFaceViews[face].VkImageView,
+                ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+                LoadOp = VkAttachmentLoadOp.Clear,
+                StoreOp = VkAttachmentStoreOp.Store,
+                ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 1) },
+            };
+
+            var depthAttachment = new VkRenderingAttachmentInfo
+            {
+                ImageView = _probeDepthView.VkImageView,
+                ImageLayout = VkImageLayout.DepthAttachmentOptimal,
+                LoadOp = VkAttachmentLoadOp.Clear,
+                StoreOp = VkAttachmentStoreOp.DontCare,
+                ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
+            };
+
+            _commandBuffer.BeginRendering(
+                new VkRenderingInfo
+                {
+                    RenderArea = new VkRect2D(extent),
+                    LayerCount = 1,
+                    ColorAttachmentCount = 1,
+                    ColorAttachments = &colorAttachment,
+                    DepthAttachment = &depthAttachment,
+                }
+            );
+
+            _commandBuffer.SetViewport(0, [new VkViewport { Width = extent.Width, Height = extent.Height, MaxDepth = 1 }]);
+            _commandBuffer.SetScissor(0, [new VkRect2D(extent)]);
+
+            _commandBuffer.BindDescriptorSet(
+                VkPipelineBindPoint.Graphics,
+                _pipelineLayout,
+                0,
+                _probeDescriptorSet,
+                []
+            );
+
+            // Sky first: directions with no geometry become the procedural sky, not black.
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _probeSkyPipeline);
+            _commandBuffer.PushConstants(
+                _pipelineLayout,
+                VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+                new ByteSize(0),
+                new ObjectConstants { ShadowMatrixIndex = face, AlphaCutoff = 0.5f }
+            );
+            _commandBuffer.Draw(3, 1, 0, 0);
+
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrMirrorPipeline);
+
+            for (var i = 0; i < scene.Objects.Length; i++)
+            {
+                var sceneObject = scene.Objects[i];
+                if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+                    continue;
+
+                DrawObject(sceneObject, face);
+            }
+
+            _commandBuffer.EndRendering();
+
+            _commandBuffer.PipelineBarrier(
+                VkPipelineStageFlags.ColorAttachmentOutputBit,
+                VkPipelineStageFlags.FragmentShaderBit,
+                VkDependencyFlags.None,
+                [],
+                [],
+                [
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                        DstAccessMask = VkAccessFlags.ShaderReadBit,
+                        OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                        NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = _probeImage.VkImage,
+                        SubresourceRange = layerRange,
+                    },
+                ]
+            );
+        }
     }
 
     /// <summary>Transitions a colour image between attachment and sampled layouts.</summary>

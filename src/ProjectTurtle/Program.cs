@@ -117,6 +117,9 @@ static void RunWindowed(LaunchOptions options)
     if (options.NoReflection)
         scene.PlanarReflectionEnabled = false;
 
+    if (options.NoProbe)
+        scene.ReflectionProbeEnabled = false;
+
     // The asset showcase is flown by hand; the orbital demo drives its own camera.
     var flyCamera = orbit is null
         ? new FlyCamera(new float3(0, 3.2f, 7), MathF.PI, -0.40f)
@@ -219,6 +222,17 @@ static void RunWindowed(LaunchOptions options)
             scene.Camera = Camera.LookAt(new float3(0, 3.2f, 7), new float3(0, 0.2f, 0), 1.0f);
 
         renderer.DrawFrame(scene);
+
+        // Verification aid: read the exact presented pixels back once, near the end of the run.
+        if (options.ScreenshotPath is { } screenshotPath)
+        {
+            var captureFrame = options.MaxFrames is { } limit ? Math.Max(0, limit - 1) : 120;
+            if (frames == captureFrame)
+            {
+                renderer.SaveLastFrame(screenshotPath);
+                Console.WriteLine($"screenshot: {screenshotPath}");
+            }
+        }
 
         // Frame pacing in the title bar: cheap and always visible while flying around.
         titleTimer += deltaSeconds;
