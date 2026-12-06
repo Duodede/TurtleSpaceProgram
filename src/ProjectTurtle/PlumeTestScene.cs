@@ -122,7 +122,7 @@ internal static class PlumeTestScene
             );
             plume.AtmosphericPressure = Pressures[i];
             // The sea-level jets see far less gas than the vacuum one, so give them a little extra gain.
-            plume.EmissionScale = 1.7f;
+            plume.EmissionScale = 2.8f;
 
             plume.Distortion = 0.8f;
             scene.Plumes[i] = plume;
@@ -150,9 +150,17 @@ internal static class PlumeTestScene
         {
             var plume = scene.Plumes[focusIndex];
             var axis = float3.Normalize(plume.Direction);
-            var target = plume.Position + (axis * (plume.Length * 0.32f));
 
-            scene.Camera = Camera.LookAt(target + new float3(6.5f, 1.6f, 0.0f), target, 1.0f);
+            // Perpendicular side view, framed from the jet length so the whole flame fits the frame.
+            var target = plume.Position + (axis * (plume.Length * 0.42f));
+            var side = float3.Normalize(float3.Cross(new float3(0, 1, 0), axis));
+            var distance = MathF.Max(plume.Length, 0.5f) * 1.15f;
+
+            scene.Camera = Camera.LookAt(
+                target + (side * distance) + new float3(0, distance * 0.30f, 0),
+                target,
+                1.0f
+            );
             scene.Plumes[0] = plume;
             scene.PlumeCount = 1;
         }

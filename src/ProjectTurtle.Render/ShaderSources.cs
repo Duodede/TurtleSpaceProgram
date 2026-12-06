@@ -1308,6 +1308,25 @@ internal static class ShaderSources
             float u = x / jetLength;
             float radius = length(relative - (axis * x));
 
+            // Curl-style advection: a divergence-free-ish swirl built from two noise fields, growing with the
+            // downstream distance. Sampling the field through this displacement is what gives the flame its
+            // stringy, torn filaments instead of smooth blobs.
+            vec3 tangentA = normalize(cross(axis, abs(axis.y) > 0.9 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
+            vec3 tangentB = cross(axis, tangentA);
+            float swirlTime = time * 1.7;
+            float swirlA = PlumeNoise(vec3(u * 3.5, swirlTime, 0.5)) - 0.5;
+            float swirlB = PlumeNoise(vec3(u * 3.5, swirlTime + 11.0, 4.5)) - 0.5;
+            float swirlAmount = (0.12 + (0.55 * u)) * exitRadius;
+            vec3 swirl = ((tangentA * swirlA) + (tangentB * swirlB)) * swirlAmount;
+
+            position -= swirl;
+            relative = position - apex;
+            x = dot(relative, axis);
+            radius = length(relative - (axis * x));
+            if (x <= 0.0 || x >= jetLength)
+            return 0.0;
+            u = x / jetLength;
+
             // Turbulence: a coarse roll plus a fine filament field, both scrolling downstream. It perturbs the
             // boundary by a few percent, never by a shock-sized amplitude.
             float turbulence = PlumeNoise(vec3(u * 6.0, (u * 9.0) - (time * 6.5), time * 1.1));
@@ -1344,7 +1363,9 @@ internal static class ShaderSources
             float machBoost = clamp(pp.thermal.z, 0.0, 2.5);
             float machDiskRadius = exitRadius * (0.55 + (0.45 * machBoost));
             float machDiskWidth = 0.030 + (0.020 * machBoost);
-            float diskBand = exp(-pow((u - machDiskU) / machDiskWidth, 2.0));
+            // The normal shock is a shallow bowl that bows downstream towards the axis, not a flat disc.
+            float bowlOffset = 0.020 * machDiskRadius * (1.0 - pow(clamp(radius / max(machDiskRadius, 1e-4), 0.0, 1.0), 2.0));
+            float diskBand = exp(-pow((u - machDiskU - bowlOffset) / machDiskWidth, 2.0));
             float diskMask = 1.0 - smoothstep(machDiskRadius * 0.80, machDiskRadius, radius);
             float machDisk = diskBand * diskMask * machBoost;
 

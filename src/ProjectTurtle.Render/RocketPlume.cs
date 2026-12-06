@@ -341,6 +341,30 @@ public static class RocketPlume
         };
     }
 
+    /// <summary>Characteristic velocity used to turn chamber pressure and throat area into mass flow, m/s.</summary>
+    private const float CharacteristicVelocity = 1600.0f;
+
+    /// <summary>Reference engine for the radiance normalisation: 0.28 m exit, area ratio 15, 7 MPa.</summary>
+    private const float ReferenceMassFlow =
+        7.0e6f * (MathF.PI * 0.28f * 0.28f / 15.0f) / CharacteristicVelocity;
+
+    /// <summary>
+    ///     Relative radiance of one engine. Mass flow comes from the throat area and chamber pressure, and the
+    ///     emission follows Stefan-Boltzmann on the afterburning peak temperature. Normalised so the reference
+    ///     engine returns 1.0: relative brightness between engines is physical, the absolute level is one global
+    ///     calibration constant in <see cref="BuildConstants" />.
+    /// </summary>
+    public static float RadiantScale(in PlumeInstance plume)
+    {
+        var exitArea = MathF.PI * plume.Nozzle.ExitRadius * plume.Nozzle.ExitRadius;
+        var throatArea = exitArea / MathF.Max(plume.Nozzle.AreaRatio, 1.0f);
+        var massFlow = plume.Nozzle.ChamberPressure * throatArea / CharacteristicVelocity;
+
+        var peak = Math.Clamp(plume.Nozzle.ChamberTemperature * 0.78f, 1600.0f, 3200.0f);
+        var thermal = MathF.Pow(peak / 2400.0f, 4.0f);
+
+        return (massFlow / ReferenceMassFlow) * thermal * Math.Clamp(plume.Throttle, 0.0f, 1.0f);
+    }
     /// <summary>Builds the push constants the volume shader needs from an engine instance.</summary>
     public static PlumeConstants BuildConstants(in PlumeInstance plume, float softDistance, float time)
     {
@@ -380,7 +404,7 @@ public static class RocketPlume
             // solid propellant burn fuel-rich, so mixing with ambient oxygen reheats the exhaust well above its
             // nozzle-exit static temperature. That is why the bright part of a rocket plume sits downstream.
             PeakTemperature = peak,
-            Intensity = Intensity(peak) * 0.045f * MathF.Max(throttle, 0.25f) * MathF.Max(plume.EmissionScale, 0.0f),
+            Intensity = Intensity(peak) * 0.030f * RadiantScale(plume) * MathF.Max(plume.EmissionScale, 0.0f),
             EmissionGain = 1.0f,
             Absorption = 0.06f + (soot * 0.25f),
             Throttle = throttle,
