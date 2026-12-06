@@ -1330,7 +1330,9 @@ internal static class ShaderSources
             // Turbulence: a coarse roll plus a fine filament field, both scrolling downstream. It perturbs the
             // boundary by a few percent, never by a shock-sized amplitude.
             float turbulence = PlumeNoise(vec3(u * 6.0, (u * 9.0) - (time * 6.5), time * 1.1));
-            float filaments = PlumeNoise(vec3(radius * 16.0, (u * 22.0) - (time * 17.0), time * 2.3));
+            float filaments = PlumeNoise(vec3(radius * 26.0, (u * 38.0) - (time * 26.0), time * 3.1));
+            float micro = PlumeNoise(vec3(radius * 62.0, (u * 88.0) - (time * 58.0), time * 5.4));
+            filaments = clamp((filaments * 0.65) + (micro * 0.55), 0.0, 1.6);
 
             // Outer boundary: monotonic expansion, minus a short neck right behind the lip when over-expanded.
             float neckProfile = 1.0 - (neck * (1.0 - smoothstep(0.0, 0.28, u)));
@@ -1504,6 +1506,11 @@ internal static class ShaderSources
 
                 travel += stepSize;
             }
+
+            // Display calibration: the integral is physically scaled, so the hottest core accumulates values
+            // far above what the tone curve can show. A saturating transfer keeps the gradient inside the core
+            // (and the shock knots visible) instead of clipping everything to flat white.
+            emission = emission / (1.0 + (emission * 0.55));
 
             outColor = vec4(emission, 0.0);
         }
