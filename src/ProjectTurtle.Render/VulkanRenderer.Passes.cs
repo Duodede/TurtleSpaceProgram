@@ -433,7 +433,8 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrPipeline);
 
-        // Opaque and masked first: they write depth, so every transparent fragment behind them is rejected.
+        // Opaque and masked only: blended surfaces live in their own pass, after the scene colour has been
+        // resolved, because they refract it.
         for (var i = 0; i < scene.Objects.Length; i++)
         {
             var sceneObject = scene.Objects[i];
@@ -441,32 +442,6 @@ public sealed partial class VulkanRenderer
                 continue;
 
             DrawObject(sceneObject);
-        }
-
-        // Transparent pass: back to front, depth tested against the opaque pass, depth writes off.
-        var blendCount = 0;
-        for (var i = 0; i < scene.Objects.Length && blendCount < MaxTransparentObjects; i++)
-        {
-            var sceneObject = scene.Objects[i];
-            if (sceneObject.Material.AlphaMode != AlphaMode.Blend)
-                continue;
-
-            // Row-vector matrices keep the translation in the last row.
-            var origin = sceneObject.Model.W;
-            var toCamera = new float3(origin.X, origin.Y, origin.Z) - scene.Camera.Position;
-
-            _transparentIndices[blendCount] = i;
-            _transparentDistances[blendCount] = toCamera.Length();
-            blendCount++;
-        }
-
-        if (blendCount > 0)
-        {
-            TransparentOrder.SortBackToFront(_transparentIndices, _transparentDistances, blendCount);
-            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrBlendPipeline);
-
-            for (var i = 0; i < blendCount; i++)
-                DrawObject(scene.Objects[_transparentIndices[i]]);
         }
 
         // Particles are not drawn here: they need the depth buffer readable, which the attachment layout does
@@ -593,6 +568,99 @@ public sealed partial class VulkanRenderer
                     SubresourceRange = _colorRange,
                 },
             ]
+        );
+    }
+
+    /// <summary>
+    ///     Draws the alpha-blended surfaces into their own premultiplied target, back to front. They run after the
+    ///     opaque pass has been resolved because they refract the scene colour behind them; the depth buffer is
+    ///     read-only here, so glass is still occluded by opaque geometry. The composite pass merges the layer.
+    /// </summary>
+    private unsafe void RecordTransparentPass(Scene scene)
+    {
+        var multisampled = _sampleCount != VkSampleCountFlags._1Bit;
+
+        TransitionColorImage(
+            multisampled ? _transparentColorImage.VkImage : _transparentResolveImage.VkImage,
+            VkImageLayout.Undefined,
+            VkImageLayout.ColorAttachmentOptimal,
+            VkAccessFlags.None,
+            VkAccessFlags.ColorAttachmentWriteBit,
+            VkPipelineStageFlags.TopOfPipeBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit
+        );
+
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = multisampled ? _transparentColorView.VkImageView : _transparentResolveView.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 0) },
+            ResolveMode = multisampled ? VkResolveModeFlags.AverageBit : VkResolveModeFlags.None,
+            ResolveImageView = multisampled ? _transparentResolveView.VkImageView : default,
+            ResolveImageLayout = VkImageLayout.ColorAttachmentOptimal,
+        };
+
+        var depthAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _depthView.VkImageView,
+            ImageLayout = VkImageLayout.DepthReadOnlyOptimal,
+            LoadOp = VkAttachmentLoadOp.Load,
+            StoreOp = VkAttachmentStoreOp.DontCare,
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(_extent),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+                DepthAttachment = &depthAttachment,
+            }
+        );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+
+        // Back to front, depth tested against the opaque pass, depth writes off.
+        var blendCount = 0;
+        for (var i = 0; i < scene.Objects.Length && blendCount < MaxTransparentObjects; i++)
+        {
+            var sceneObject = scene.Objects[i];
+            if (sceneObject.Material.AlphaMode != AlphaMode.Blend)
+                continue;
+
+            // Row-vector matrices keep the translation in the last row.
+            var origin = sceneObject.Model.W;
+            var toCamera = new float3(origin.X, origin.Y, origin.Z) - scene.Camera.Position;
+
+            _transparentIndices[blendCount] = i;
+            _transparentDistances[blendCount] = toCamera.Length();
+            blendCount++;
+        }
+
+        if (blendCount > 0)
+        {
+            TransparentOrder.SortBackToFront(_transparentIndices, _transparentDistances, blendCount);
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrBlendPipeline);
+            _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+
+            for (var i = 0; i < blendCount; i++)
+                DrawObject(scene.Objects[_transparentIndices[i]]);
+        }
+
+        _commandBuffer.EndRendering();
+
+        TransitionColorImage(
+            _transparentResolveImage.VkImage,
+            VkImageLayout.ColorAttachmentOptimal,
+            VkImageLayout.ShaderReadOnlyOptimal,
+            VkAccessFlags.ColorAttachmentWriteBit,
+            VkAccessFlags.ShaderReadBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.FragmentShaderBit
         );
     }
 

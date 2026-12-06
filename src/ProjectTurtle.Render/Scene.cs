@@ -176,6 +176,12 @@ public sealed class Scene
     /// <summary>How strongly the screen-space reflection replaces the shaded colour, 0..1.</summary>
     public float ScreenSpaceReflectionStrength { get; set; } = 0.65f;
 
+    /// <summary>
+    ///     Screen-space refraction strength for blended surfaces: how far the scene lookup is pushed by the
+    ///     surface normal. 0 turns refraction off and leaves plain alpha blending.
+    /// </summary>
+    public float TransparentRefraction { get; set; } = 1.0f;
+
     /// <summary>How much of the shadow term to apply; 0 disables occlusion visually.</summary>
     public float ShadowStrength { get; set; } = 1.0f;
 

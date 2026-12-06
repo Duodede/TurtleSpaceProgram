@@ -224,6 +224,24 @@ public sealed partial class VulkanRenderer
             null
         );
 
+        // Transparent layer: same MSAA count as the scene so it can share the depth attachment.
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            _transparentColorImage = CreateHdrImage("transparent-msaa", _sampleCount);
+            _transparentColorView = _transparentColorImage.CreateImageView(
+                VkImageViewType._2D,
+                _transparentColorImage.GetFullRange(VkImageAspectFlags.ColorBit),
+                null
+            );
+        }
+
+        _transparentResolveImage = CreateHdrImage("transparent-resolve", VkSampleCountFlags._1Bit);
+        _transparentResolveView = _transparentResolveImage.CreateImageView(
+            VkImageViewType._2D,
+            _transparentResolveImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
         // One semaphore per swapchain image, so presenting image N never waits on image N-1.
         _renderFinished = new VkSemaphore[_images.Length];
         for (var i = 0; i < _renderFinished.Length; i++)
@@ -926,6 +944,15 @@ public sealed partial class VulkanRenderer
 
         _ssrView.Dispose();
         _ssrImage.Dispose();
+
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            _transparentColorView.Dispose();
+            _transparentColorImage.Dispose();
+        }
+
+        _transparentResolveView.Dispose();
+        _transparentResolveImage.Dispose();
 
         _depthView.Dispose();
         _depthImage.Dispose();

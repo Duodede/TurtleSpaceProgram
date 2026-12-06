@@ -143,6 +143,16 @@ internal static class ShaderSources
         // Cube shadow map for the first point light.
         layout(set = 0, binding = 7) uniform sampler2DArray pointShadowMap;
 
+        // Resolved scene colour and depth, read by blended (refractive) surfaces. Opaque fragments never
+        // sample these; the declarations only serve the refraction branch.
+        layout(set = 0, binding = 8) uniform sampler2D sceneColor;
+
+        #if MSAA_DEPTH
+        layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
+        #else
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+        #endif
+
         // Sky background, generated at startup (see IblMaps) and also the source of every convolution.
         layout(set = 0, binding = 6) uniform sampler2D skyMap;
 
@@ -479,6 +489,45 @@ internal static class ShaderSources
 
             color += pc.emissive;
 
+            // Blended surfaces are drawn into their own target after the opaque pass, where the resolved
+            // scene colour and depth can be read back. Refract the scene behind the surface with a normal-based
+            // screen offset, tint it by the base colour and fade where the surface meets geometry.
+            if (alphaMode == 2)
+            {
+                #if MSAA_DEPTH
+                ivec2 resolution = ivec2(textureSize(sceneDepth));
+                #else
+                ivec2 resolution = ivec2(textureSize(sceneDepth, 0));
+                #endif
+
+                vec2 screenUv = gl_FragCoord.xy / vec2(resolution);
+                vec2 screenNormal = vec2(dot(n, frame.cameraRight.xyz), -dot(n, frame.cameraUp.xyz));
+
+                float distanceToEye = max(length(vWorldPosition - frame.cameraPosition.xyz), 0.5);
+                vec2 refractionUv = clamp(
+                    screenUv + (screenNormal * (0.05 * frame.effectParams.w)) / distanceToEye,
+                    vec2(0.001),
+                    vec2(0.999)
+                );
+
+                vec3 behind = textureLod(sceneColor, refractionUv, 0.0).rgb;
+
+                // Soft intersection: fade the surface out as it approaches what is behind it.
+                float rawDepth = texelFetch(sceneDepth, ivec2(screenUv * vec2(resolution)), 0).r;
+                vec4 scenePoint = frame.invViewProj * vec4((screenUv * 2.0) - 1.0, rawDepth, 1.0);
+                vec3 sceneWorld = scenePoint.xyz / scenePoint.w;
+                float sceneDistance = length(sceneWorld - frame.cameraPosition.xyz);
+                float soft = clamp(
+                    (sceneDistance - distanceToEye) / max(frame.effectParams.w * 0.35, 1e-3),
+                    0.0,
+                    1.0
+                );
+
+                // Mostly the refracted scene, slightly the shaded glass surface for its highlights.
+                color = mix(behind * baseColor, color, 0.18);
+                alpha *= soft;
+            }
+
             // Debug view: paint the point light's shadow term, so the projected shape and any acne are
             // visible without having to isolate the light.
             if (frame.pointShadowParams.z > 0.5 && frame.pointShadowParams.x >= 0.0)
@@ -539,8 +588,16 @@ internal static class ShaderSources
     public static readonly string PbrVertex =
         string.Join(Environment.NewLine + Environment.NewLine, PbrVertexHead, FrameBlock, PushBlock, PbrVertexBody);
 
-    public static readonly string PbrFragment =
-        string.Join(Environment.NewLine + Environment.NewLine, PbrFragmentHead, FrameBlock, PushBlock, PbrFragmentBody);
+    /// <summary>Forward PBR fragment stage, compiled for the scene's sample count (the refraction branch samples depth).</summary>
+    public static string PbrFragment(bool multisampledDepth)
+    {
+        var head = PbrFragmentHead.Replace(
+            "#version 450",
+            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+        );
+
+        return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, PushBlock, PbrFragmentBody);
+    }
 
     // A full-screen triangle generated from the vertex index; used by the sky and the composite pass.
     private const string FullscreenVertexHead = """
@@ -677,6 +734,9 @@ internal static class ShaderSources
         // Screen-space reflection result (rgb: reflected colour, a: confidence).
         layout(set = 0, binding = 13) uniform sampler2D ssrMap;
 
+        // Transparent layer: premultiplied colour in rgb, coverage in a.
+        layout(set = 0, binding = 14) uniform sampler2D transparentMap;
+
         layout(location = 0) out vec4 outColor;
 
         const float PI = 3.14159265359;
@@ -706,6 +766,11 @@ internal static class ShaderSources
                 vec4 ssr = textureLod(ssrMap, uv, 0.0);
                 hdr = mix(hdr, ssr.rgb, clamp(ssr.a * frame.effectParams.y, 0.0, 1.0));
             }
+
+            // Transparent surfaces rendered into their own target (they refract the resolved scene); the layer
+            // is premultiplied, so compositing is a lerp towards it.
+            vec4 transparent = textureLod(transparentMap, uv, 0.0);
+            hdr = (hdr * (1.0 - clamp(transparent.a, 0.0, 1.0))) + transparent.rgb;
 
             // Exposure, then bloom: the chain already carries the exposed highlights, so it is added after the
             // exposure multiply and before the tone curve. That keeps bright embers glowing instead of turning

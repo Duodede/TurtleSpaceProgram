@@ -41,3 +41,4 @@ dotnet run --project src/ProjectTurtle -- --headless   # 不开窗，纯模�?do
 ## 许可
 
 游戏代码未定。使�?BRUTAL 需遵守 BRUTAL License v1.0（Credits + 启动 logo + NOTICE.txt），�?[AGENTS.md](AGENTS.md) §7�
+
