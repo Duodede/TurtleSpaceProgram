@@ -102,6 +102,15 @@ static void RunWindowed(LaunchOptions options)
     if (options.PointShadowDebug)
         scene.PointShadowDebug = true;
 
+    if (options.NoBloom)
+        scene.BloomIntensity = 0;
+
+    if (options.Exposure is { } exposure)
+        scene.Exposure = exposure;
+
+    if (options.Bloom is { } bloom)
+        scene.BloomIntensity = bloom;
+
     // The asset showcase is flown by hand; the orbital demo drives its own camera.
     var flyCamera = orbit is null
         ? new FlyCamera(new float3(0, 3.2f, 7), MathF.PI, -0.40f)

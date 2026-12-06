@@ -48,6 +48,9 @@ internal static class ShaderSources
 
             // x: exposure applied by the composite pass, y: 1/width, z: 1/height, w: unused.
             vec4 postParams;
+
+            // x: bloom threshold, y: soft knee, z: bloom intensity, w: unused.
+            vec4 bloomParams;
         } frame;
         """;
 
@@ -522,6 +525,9 @@ internal static class ShaderSources
         // Resolved linear HDR scene colour.
         layout(set = 0, binding = 8) uniform sampler2D sceneColor;
 
+        // Additive bloom chain, half resolution.
+        layout(set = 1, binding = 0) uniform sampler2D bloomMap;
+
         layout(location = 0) out vec4 outColor;
 
         const float PI = 3.14159265359;
@@ -545,7 +551,13 @@ internal static class ShaderSources
             vec2 uv = (vNdc * 0.5) + 0.5;
             vec3 hdr = textureLod(sceneColor, uv, 0.0).rgb;
 
-            vec3 mapped = ToneMapAces(hdr * frame.postParams.x);
+            // Exposure, then bloom: the chain already carries the exposed highlights, so it is added after the
+            // exposure multiply and before the tone curve. That keeps bright embers glowing instead of turning
+            // into flat white patches.
+            vec3 exposed = (hdr * frame.postParams.x)
+                + (textureLod(bloomMap, uv, 0.0).rgb * frame.bloomParams.z);
+
+            vec3 mapped = ToneMapAces(exposed);
 
             // The swapchain format is UNORM, so the sRGB transfer lives here rather than in hardware.
             mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
@@ -564,6 +576,113 @@ internal static class ShaderSources
         CompositeFragmentHead,
         FrameBlock,
         CompositeFragmentBody
+    );
+
+    /// <summary>Shared head of the three bloom stages: each one reads the previous chain level from set 1.</summary>
+    private const string BloomFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec2 vNdc;
+
+        layout(set = 1, binding = 0) uniform sampler2D sourceMap;
+
+        layout(location = 0) out vec4 outColor;
+        """;
+
+    /// <summary>Thresholds the HDR image into the half-resolution chain. Runs once per frame.</summary>
+    private const string BloomPrefilterFragmentBody = """
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+
+            // Exposure first: bloom threshold and intensity are authored in display-referred units, so the
+            // scene exposure has to be applied here rather than only in the composite.
+            vec3 color = textureLod(sourceMap, uv, 0.0).rgb * frame.postParams.x;
+
+            float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+            float threshold = frame.bloomParams.x;
+            float knee = max(frame.bloomParams.y, 1e-3);
+
+            // Soft knee: a hard cut makes highlights pop in and out as a material crosses the threshold.
+            float soft = clamp(luma - threshold + knee, 0.0, 2.0 * knee);
+            soft = (soft * soft) / (4.0 * knee);
+            float contribution = max(soft, luma - threshold) / max(luma, 1e-4);
+
+            outColor = vec4(color * contribution, 1.0);
+        }
+        """;
+
+    /// <summary>13-tap box downsample (the Call of Duty filter): wide enough to hide the pixel grid.</summary>
+    private const string BloomDownFragmentBody = """
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            vec2 texel = 1.0 / vec2(textureSize(sourceMap, 0));
+
+            vec3 a = textureLod(sourceMap, uv + (texel * vec2(-2.0, 2.0)), 0.0).rgb;
+            vec3 b = textureLod(sourceMap, uv + (texel * vec2(0.0, 2.0)), 0.0).rgb;
+            vec3 c = textureLod(sourceMap, uv + (texel * vec2(2.0, 2.0)), 0.0).rgb;
+            vec3 d = textureLod(sourceMap, uv + (texel * vec2(-2.0, 0.0)), 0.0).rgb;
+            vec3 e = textureLod(sourceMap, uv, 0.0).rgb;
+            vec3 f = textureLod(sourceMap, uv + (texel * vec2(2.0, 0.0)), 0.0).rgb;
+            vec3 g = textureLod(sourceMap, uv + (texel * vec2(-2.0, -2.0)), 0.0).rgb;
+            vec3 h = textureLod(sourceMap, uv + (texel * vec2(0.0, -2.0)), 0.0).rgb;
+            vec3 i = textureLod(sourceMap, uv + (texel * vec2(2.0, -2.0)), 0.0).rgb;
+            vec3 j = textureLod(sourceMap, uv + (texel * vec2(-1.0, 1.0)), 0.0).rgb;
+            vec3 k = textureLod(sourceMap, uv + (texel * vec2(1.0, 1.0)), 0.0).rgb;
+            vec3 l = textureLod(sourceMap, uv + (texel * vec2(-1.0, -1.0)), 0.0).rgb;
+            vec3 m = textureLod(sourceMap, uv + (texel * vec2(1.0, -1.0)), 0.0).rgb;
+
+            vec3 color = (e * 0.125)
+                + ((a + c + g + i) * 0.03125)
+                + ((b + d + f + h) * 0.0625)
+                + ((j + k + l + m) * 0.125);
+
+            outColor = vec4(color, 1.0);
+        }
+        """;
+
+    /// <summary>9-tap tent upsample, blended additively into the level below.</summary>
+    private const string BloomUpFragmentBody = """
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            vec2 texel = 1.0 / vec2(textureSize(sourceMap, 0));
+
+            vec3 color = vec3(0.0);
+            color += textureLod(sourceMap, uv + (texel * vec2(-1.0, -1.0)), 0.0).rgb * 0.0625;
+            color += textureLod(sourceMap, uv + (texel * vec2(0.0, -1.0)), 0.0).rgb * 0.125;
+            color += textureLod(sourceMap, uv + (texel * vec2(1.0, -1.0)), 0.0).rgb * 0.0625;
+            color += textureLod(sourceMap, uv + (texel * vec2(-1.0, 0.0)), 0.0).rgb * 0.125;
+            color += textureLod(sourceMap, uv, 0.0).rgb * 0.25;
+            color += textureLod(sourceMap, uv + (texel * vec2(1.0, 0.0)), 0.0).rgb * 0.125;
+            color += textureLod(sourceMap, uv + (texel * vec2(-1.0, 1.0)), 0.0).rgb * 0.0625;
+            color += textureLod(sourceMap, uv + (texel * vec2(0.0, 1.0)), 0.0).rgb * 0.125;
+            color += textureLod(sourceMap, uv + (texel * vec2(1.0, 1.0)), 0.0).rgb * 0.0625;
+
+            outColor = vec4(color, 1.0);
+        }
+        """;
+
+    public static readonly string BloomPrefilterFragment = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        BloomFragmentHead,
+        FrameBlock,
+        BloomPrefilterFragmentBody
+    );
+
+    public static readonly string BloomDownFragment = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        BloomFragmentHead,
+        FrameBlock,
+        BloomDownFragmentBody
+    );
+
+    public static readonly string BloomUpFragment = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        BloomFragmentHead,
+        FrameBlock,
+        BloomUpFragmentBody
     );
 
     /// <summary>Two vec4s per particle, matching <c>ProjectTurtle.Render.ParticleInstance</c> byte for byte.</summary>

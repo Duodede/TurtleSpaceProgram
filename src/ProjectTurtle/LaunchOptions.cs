@@ -21,6 +21,15 @@ internal sealed class LaunchOptions
     /// <summary>Skip the demo's ember particles, for an A/B of what the particle pass costs.</summary>
     public bool NoParticles { get; private init; }
 
+    /// <summary>Adds no bloom back in the composite pass, for an A/B of the highlight chain.</summary>
+    public bool NoBloom { get; private init; }
+
+    /// <summary>Overrides the scene exposure for tuning; null keeps what the scene authored.</summary>
+    public float? Exposure { get; private init; }
+
+    /// <summary>Overrides the bloom intensity for tuning; null keeps what the scene authored.</summary>
+    public float? Bloom { get; private init; }
+
     /// <summary>Close automatically after this many frames. Null runs until the user closes the window.</summary>
     public int? MaxFrames { get; private init; }
 
@@ -35,6 +44,9 @@ internal sealed class LaunchOptions
         var pointShadow = false;
         var pointShadowDebug = false;
         var noParticles = false;
+        var noBloom = false;
+        float? exposure = null;
+        float? bloom = null;
         int? maxFrames = null;
         var fixedStep = 1.0 / 120.0;
 
@@ -67,6 +79,26 @@ internal sealed class LaunchOptions
                     noParticles = true;
                     break;
 
+                case "--no-bloom":
+                    noBloom = true;
+                    break;
+
+                case "--exposure":
+                    if (i + 1 >= args.Length || !float.TryParse(args[++i], out var exposureValue) ||
+                        exposureValue <= 0 || !float.IsFinite(exposureValue))
+                        throw new ArgumentException("--exposure expects a positive finite number", nameof(args));
+
+                    exposure = exposureValue;
+                    break;
+
+                case "--bloom":
+                    if (i + 1 >= args.Length || !float.TryParse(args[++i], out var bloomValue) ||
+                        bloomValue < 0 || !float.IsFinite(bloomValue))
+                        throw new ArgumentException("--bloom expects a non-negative finite number", nameof(args));
+
+                    bloom = bloomValue;
+                    break;
+
                 case "--frames":
                     if (i + 1 >= args.Length || !int.TryParse(args[++i], out var frames) || frames <= 0)
                         throw new ArgumentException("--frames expects a positive integer", nameof(args));
@@ -94,6 +126,9 @@ internal sealed class LaunchOptions
             PointShadow = pointShadow,
             PointShadowDebug = pointShadowDebug,
             NoParticles = noParticles,
+            NoBloom = noBloom,
+            Exposure = exposure,
+            Bloom = bloom,
             MaxFrames = maxFrames,
             FixedStepSeconds = fixedStep,
         };

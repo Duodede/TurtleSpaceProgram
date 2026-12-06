@@ -98,6 +98,18 @@ public sealed class Scene
     public float Exposure { get; set; } = 0.7f;
 
     /// <summary>
+    ///     How much of the blurred HDR highlight chain is added back before tone mapping. 0 disables the effect
+    ///     visually; the chain still runs, which costs very little at half resolution.
+    /// </summary>
+    public float BloomIntensity { get; set; } = 0.35f;
+
+    /// <summary>Luminance (after exposure) above which HDR pixels start contributing to bloom.</summary>
+    public float BloomThreshold { get; set; } = 1.0f;
+
+    /// <summary>Width of the soft knee below the threshold, in luminance units.</summary>
+    public float BloomKnee { get; set; } = 0.5f;
+
+    /// <summary>
     ///     Enables the first point light's shadow. Off by default because it costs a six-face depth pass;
     ///     scenes that want it (the asset showcase) turn it on.
     /// </summary>

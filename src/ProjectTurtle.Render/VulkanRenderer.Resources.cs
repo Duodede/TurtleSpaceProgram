@@ -137,12 +137,76 @@ public sealed partial class VulkanRenderer
             null
         );
 
+        // Bloom chain: progressively smaller single-sample HDR targets, level 0 at half the window size.
+        for (var level = 0; level < BloomLevels; level++)
+        {
+            var levelWidth = Math.Max(1, _extent.Width >> (level + 1));
+            var levelHeight = Math.Max(1, _extent.Height >> (level + 1));
+            _bloomImages[level] = CreateBloomImage($"bloom-{level}", levelWidth, levelHeight);
+            _bloomViews[level] = _bloomImages[level].CreateImageView(
+                VkImageViewType._2D,
+                _bloomImages[level].GetFullRange(VkImageAspectFlags.ColorBit),
+                null
+            );
+        }
+
         // One semaphore per swapchain image, so presenting image N never waits on image N-1.
         _renderFinished = new VkSemaphore[_images.Length];
         for (var i = 0; i < _renderFinished.Length; i++)
         {
             _renderFinished[i] = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
         }
+    }
+
+    private ImageEx CreateBloomImage(string name, int width, int height) =>
+        _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = name,
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(width, height, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+
+    /// <summary>Allocates one bloom source set and points it at <paramref name="view" />.</summary>
+    private unsafe VkDescriptorSet AllocateBloomSourceSet(DescriptorSetLayoutEx layout, ImageViewEx view)
+    {
+        var set = _device.AllocateDescriptorSet(_bloomDescriptorPool, layout);
+        WriteBloomSource(set, view);
+        return set;
+    }
+
+    /// <summary>Rewrites the single sampled texture in a bloom source set.</summary>
+    private unsafe void WriteBloomSource(VkDescriptorSet set, ImageViewEx view)
+    {
+        var imageInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = view.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
+        Span<VkWriteDescriptorSet> writes =
+        [
+            new()
+            {
+                DstSet = set,
+                DstBinding = 0,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&imageInfo,
+            },
+        ];
+
+        _device.UpdateDescriptorSets(writes, []);
     }
 
     private ImageEx CreateHdrImage(string name, VkSampleCountFlags samples) =>
@@ -561,6 +625,12 @@ public sealed partial class VulkanRenderer
         _hdrResolveImage.Dispose();
         _device.DestroySampler(_hdrSampler, null);
 
+        foreach (var bloomView in _bloomViews)
+            bloomView.Dispose();
+        foreach (var bloomImage in _bloomImages)
+            bloomImage.Dispose();
+        _bloomDescriptorPool.Dispose();
+
         _depthView.Dispose();
         _depthImage.Dispose();
         _descriptorPool.Dispose();
@@ -570,6 +640,9 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_pbrPipeline, null);
         _device.DestroyPipeline(_particlePipeline, null);
         _device.DestroyPipeline(_compositePipeline, null);
+        _device.DestroyPipeline(_bloomPrefilterPipeline, null);
+        _device.DestroyPipeline(_bloomDownPipeline, null);
+        _device.DestroyPipeline(_bloomUpPipeline, null);
         _device.DestroyPipelineLayout(_pipelineLayout, null);
         _shadowStages.Dispose();
         _pointShadowStages.Dispose();
@@ -577,6 +650,9 @@ public sealed partial class VulkanRenderer
         _pbrStages.Dispose();
         _particleStages.Dispose();
         _compositeStages.Dispose();
+        _bloomPrefilterStages.Dispose();
+        _bloomDownStages.Dispose();
+        _bloomUpStages.Dispose();
         _device.DestroyVmaAllocator(_allocator);
         _device.DestroyFence(_frameFence, null);
         _device.DestroySemaphore(_imageAvailable, null);
@@ -616,6 +692,9 @@ public sealed partial class VulkanRenderer
 
         // x: exposure applied by the tone mapping pass, y: 1/width, z: 1/height, w: unused.
         public float4 PostParams;
+
+        // x: bloom threshold, y: soft knee, z: bloom intensity, w: unused.
+        public float4 BloomParams;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>

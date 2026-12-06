@@ -461,6 +461,7 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _compositePipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 1, _bloomCompositeSet, []);
         _commandBuffer.Draw(3, 1, 0, 0);
 
         _commandBuffer.EndRendering();
@@ -486,4 +487,174 @@ public sealed partial class VulkanRenderer
             ]
         );
     }
+
+    /// <summary>Transitions a colour image between attachment and sampled layouts.</summary>
+    private unsafe void TransitionColorImage(
+        VkImage image,
+        VkImageLayout oldLayout,
+        VkImageLayout newLayout,
+        VkAccessFlags srcAccess,
+        VkAccessFlags dstAccess,
+        VkPipelineStageFlags srcStage,
+        VkPipelineStageFlags dstStage
+    )
+    {
+        _commandBuffer.PipelineBarrier(
+            srcStage,
+            dstStage,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = srcAccess,
+                    DstAccessMask = dstAccess,
+                    OldLayout = oldLayout,
+                    NewLayout = newLayout,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = image,
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+    }
+
+    /// <summary>Draws one bloom stage: the full-screen triangle with the stage's pipeline and source set.</summary>
+    private unsafe void DrawBloomStage(
+        ImageViewEx target,
+        VkExtent2D extent,
+        VkPipeline pipeline,
+        VkDescriptorSet sourceSet,
+        bool loadExisting
+    )
+    {
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = target.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = loadExisting ? VkAttachmentLoadOp.Load : VkAttachmentLoadOp.DontCare,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 0) },
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(extent),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+            }
+        );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = extent.Width, Height = extent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(extent)]);
+
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, pipeline);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 1, sourceSet, []);
+        _commandBuffer.Draw(3, 1, 0, 0);
+
+        _commandBuffer.EndRendering();
+    }
+
+    /// <summary>
+    ///     Builds the bloom chain from the resolved HDR scene: threshold into level 0, downsample to the
+    ///     smallest level, then upsample back additively so every level widens the same highlights. Level 0 is
+    ///     what the composite pass adds before the tone curve.
+    /// </summary>
+    private unsafe void RecordBloomPass()
+    {
+        const VkPipelineStageFlags ColorStage = VkPipelineStageFlags.ColorAttachmentOutputBit;
+        const VkPipelineStageFlags SampleStage = VkPipelineStageFlags.FragmentShaderBit;
+
+        // Prefilter: the HDR resolve is already shader-readable when the scene pass hands it over.
+        TransitionColorImage(
+            _bloomImages[0].VkImage,
+            VkImageLayout.Undefined,
+            VkImageLayout.ColorAttachmentOptimal,
+            VkAccessFlags.None,
+            VkAccessFlags.ColorAttachmentWriteBit,
+            VkPipelineStageFlags.TopOfPipeBit,
+            ColorStage
+        );
+        DrawBloomStage(_bloomViews[0], BloomExtent(0), _bloomPrefilterPipeline, _bloomPrefilterSet, false);
+        TransitionColorImage(
+            _bloomImages[0].VkImage,
+            VkImageLayout.ColorAttachmentOptimal,
+            VkImageLayout.ShaderReadOnlyOptimal,
+            VkAccessFlags.ColorAttachmentWriteBit,
+            VkAccessFlags.ShaderReadBit,
+            ColorStage,
+            SampleStage
+        );
+
+        // Downsample: each level reads the previous one.
+        for (var level = 1; level < BloomLevels; level++)
+        {
+            TransitionColorImage(
+                _bloomImages[level].VkImage,
+                VkImageLayout.Undefined,
+                VkImageLayout.ColorAttachmentOptimal,
+                VkAccessFlags.None,
+                VkAccessFlags.ColorAttachmentWriteBit,
+                VkPipelineStageFlags.TopOfPipeBit,
+                ColorStage
+            );
+            DrawBloomStage(
+                _bloomViews[level],
+                BloomExtent(level),
+                _bloomDownPipeline,
+                _bloomDownSets[level - 1],
+                false
+            );
+            TransitionColorImage(
+                _bloomImages[level].VkImage,
+                VkImageLayout.ColorAttachmentOptimal,
+                VkImageLayout.ShaderReadOnlyOptimal,
+                VkAccessFlags.ColorAttachmentWriteBit,
+                VkAccessFlags.ShaderReadBit,
+                ColorStage,
+                SampleStage
+            );
+        }
+
+        // Upsample: add each level into the one above it; the destination keeps its downsample content.
+        for (var level = BloomLevels - 1; level >= 1; level--)
+        {
+            TransitionColorImage(
+                _bloomImages[level - 1].VkImage,
+                VkImageLayout.ShaderReadOnlyOptimal,
+                VkImageLayout.ColorAttachmentOptimal,
+                VkAccessFlags.ShaderReadBit,
+                VkAccessFlags.ColorAttachmentWriteBit,
+                SampleStage,
+                ColorStage
+            );
+            DrawBloomStage(
+                _bloomViews[level - 1],
+                BloomExtent(level - 1),
+                _bloomUpPipeline,
+                _bloomUpSets[level - 1],
+                true
+            );
+            TransitionColorImage(
+                _bloomImages[level - 1].VkImage,
+                VkImageLayout.ColorAttachmentOptimal,
+                VkImageLayout.ShaderReadOnlyOptimal,
+                VkAccessFlags.ColorAttachmentWriteBit,
+                VkAccessFlags.ShaderReadBit,
+                ColorStage,
+                SampleStage
+            );
+        }
+    }
+
+    private VkExtent2D BloomExtent(int level) =>
+        new(
+            Math.Max(1, _extent.Width >> (level + 1)),
+            Math.Max(1, _extent.Height >> (level + 1))
+        );
 }

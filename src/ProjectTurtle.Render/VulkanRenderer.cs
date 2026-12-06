@@ -42,6 +42,9 @@ public sealed partial class VulkanRenderer : IDisposable
     /// <summary>Bytes per <see cref="ParticleInstance" />: two vec4s, matching the shader's Particle block.</summary>
     private const int ParticleStride = 32;
 
+    /// <summary>Half-resolution levels in the bloom chain; level 0 is half the window size.</summary>
+    private const int BloomLevels = 5;
+
     private readonly VmaAllocator _allocator;
     private readonly CommandBuffer _commandBuffer;
     private readonly VkCommandPool _commandPool;
@@ -88,6 +91,9 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkPipeline _skyPipeline;
     private readonly VkPipeline _particlePipeline;
     private readonly VkPipeline _compositePipeline;
+    private readonly VkPipeline _bloomPrefilterPipeline;
+    private readonly VkPipeline _bloomDownPipeline;
+    private readonly VkPipeline _bloomUpPipeline;
     private readonly VkSampleCountFlags _sampleCount;
     private readonly ShaderStages _skyStages;
     private readonly ShaderStages _pbrStages;
@@ -95,11 +101,26 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly ShaderStages _pointShadowStages;
     private readonly ShaderStages _particleStages;
     private readonly ShaderStages _compositeStages;
+    private readonly ShaderStages _bloomPrefilterStages;
+    private readonly ShaderStages _bloomDownStages;
+    private readonly ShaderStages _bloomUpStages;
     private readonly VkSurfaceKHR _surface;
     private readonly VkFormat _hdrFormat;
     private readonly VkSampler _hdrSampler;
     private readonly VmaAllocation _particleAllocation;
     private readonly VkBuffer _particleBuffer;
+
+    // Bloom chain: one sampler-only descriptor set per pass source (prefilter, each downsample, each
+    // upsample, and the composite), because a descriptor set is what pins the source texture.
+    private readonly ImageEx[] _bloomImages = new ImageEx[BloomLevels];
+    private readonly ImageViewEx[] _bloomViews = new ImageViewEx[BloomLevels];
+    private readonly VkDescriptorSetLayout _bloomSetLayout;
+    private readonly DescriptorPoolEx _bloomDescriptorPool;
+    private readonly VkDescriptorSet _bloomPrefilterSet;
+    private readonly VkDescriptorSet[] _bloomDownSets = new VkDescriptorSet[BloomLevels - 1];
+    private readonly VkDescriptorSet[] _bloomUpSets = new VkDescriptorSet[BloomLevels - 1];
+    private readonly VkDescriptorSet _bloomCompositeSet;
+    private bool _bloomSetsReady;
     private ImageEx _hdrColorImage;
     private ImageViewEx _hdrColorView;
     private ImageEx _hdrResolveImage;
@@ -482,6 +503,41 @@ public sealed partial class VulkanRenderer : IDisposable
         );
         _descriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
+        // Bloom source sets: set 1 holds exactly one sampled texture, and each bloom stage (plus the composite)
+        // gets its own set pointing at the level it reads. Views are patched on resize by UpdateBloomSourceSets.
+        var bloomBindings = new VkDescriptorSetLayoutBinding[]
+        {
+            new()
+            {
+                Binding = 0,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                DescriptorCount = 1,
+                StageFlags = VkShaderStageFlags.FragmentBit,
+            },
+        };
+        var bloomSetLayoutEx = _device.CreateDescriptorSetLayout(
+            new DescriptorSetLayoutEx.CreateInfo { Bindings = bloomBindings },
+            null
+        );
+        _bloomSetLayout = bloomSetLayoutEx.Handle;
+
+        Span<VkDescriptorPoolSize> bloomPoolSizes =
+        [
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 2 * BloomLevels },
+        ];
+        _bloomDescriptorPool = _device.CreateDescriptorPool(
+            new DescriptorPoolEx.CreateInfo { MaxSets = 2 * BloomLevels, PoolSizes = bloomPoolSizes },
+            null
+        );
+
+        _bloomPrefilterSet = AllocateBloomSourceSet(bloomSetLayoutEx, _hdrResolveView);
+        for (var level = 0; level < BloomLevels - 1; level++)
+            _bloomDownSets[level] = AllocateBloomSourceSet(bloomSetLayoutEx, _bloomViews[level]);
+        for (var level = 1; level < BloomLevels; level++)
+            _bloomUpSets[level - 1] = AllocateBloomSourceSet(bloomSetLayoutEx, _bloomViews[level]);
+        _bloomCompositeSet = AllocateBloomSourceSet(bloomSetLayoutEx, _bloomViews[0]);
+        _bloomSetsReady = true;
+
         var bufferInfo = new VkDescriptorBufferInfo
         {
             Buffer = _frameUniformBuffer,
@@ -708,7 +764,12 @@ public sealed partial class VulkanRenderer : IDisposable
             Size = new ByteSize32((uint)ByteSize.Of<ObjectConstants>().Bytes),
         };
         var setLayoutHandle = _setLayout;
-        _pipelineLayout = _device.CreatePipelineLayout([setLayoutHandle], [pushRange], null);
+        var bloomSetLayoutHandle = _bloomSetLayout;
+        _pipelineLayout = _device.CreatePipelineLayout(
+            [setLayoutHandle, bloomSetLayoutHandle],
+            [pushRange],
+            null
+        );
 
         var vertexInput = new VertexInput(1, 4).AddBindingWithAttributes<MeshVertex>(0, 0, VkVertexInputRate.Vertex);
 
@@ -803,6 +864,9 @@ public sealed partial class VulkanRenderer : IDisposable
         var skyPipeline = VkPipeline.NullHandle;
         var particlePipeline = VkPipeline.NullHandle;
         var compositePipeline = VkPipeline.NullHandle;
+        var bloomPrefilterPipeline = VkPipeline.NullHandle;
+        var bloomDownPipeline = VkPipeline.NullHandle;
+        var bloomUpPipeline = VkPipeline.NullHandle;
 
         fixed (VkDynamicState* dynamicStatesPtr = dynamicStateArray)
         {
@@ -877,6 +941,34 @@ public sealed partial class VulkanRenderer : IDisposable
             [
                 Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
                 Presets.ShaderStage.Fragment(Compile(ShaderSources.CompositeFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
+        // Bloom chain stages: threshold, downsample, upsample. They share the full-screen vertex shader.
+        _bloomPrefilterStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.BloomPrefilterFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
+        _bloomDownStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.BloomDownFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
+        _bloomUpStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.BloomUpFragment, ShaderKind.FragmentShader)),
             ],
             null
         );
@@ -1014,6 +1106,73 @@ public sealed partial class VulkanRenderer : IDisposable
             Layout = _pipelineLayout,
         };
         compositePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, compositePipelineInfo, null);
+
+        // Bloom chain: prefilter and downsample overwrite their target, upsample adds into the level below.
+        var bloomRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &colorFormat,
+            DepthAttachmentFormat = VkFormat.Undefined,
+        };
+
+        var bloomDepthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = false,
+            DepthWriteEnable = false,
+            DepthCompareOp = VkCompareOp.Always,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+
+        var bloomUpBlendAttachment = new VkPipelineColorBlendAttachmentState
+        {
+            BlendEnable = true,
+            SrcColorBlendFactor = VkBlendFactor.One,
+            DstColorBlendFactor = VkBlendFactor.One,
+            ColorBlendOp = VkBlendOp.Add,
+            SrcAlphaBlendFactor = VkBlendFactor.One,
+            DstAlphaBlendFactor = VkBlendFactor.Zero,
+            AlphaBlendOp = VkBlendOp.Add,
+            ColorWriteMask = VkColorComponentFlags.RBit | VkColorComponentFlags.GBit | VkColorComponentFlags.BBit,
+        };
+        var bloomUpBlend = new VkPipelineColorBlendStateCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &bloomUpBlendAttachment,
+        };
+
+        var bloomPrefilterInfo = new VkGraphicsPipelineCreateInfo
+        {
+            DynamicState = &dynamicState,
+            Next = &bloomRendering,
+            StageCount = _bloomPrefilterStages.Count,
+            Stages = _bloomPrefilterStages,
+            VertexInputState = default,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &viewportState,
+            RasterizationState = &skyRaster,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &bloomDepthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = _pipelineLayout,
+        };
+        bloomPrefilterPipeline = _device.CreateGraphicsPipeline(
+            VkPipelineCache.NullHandle,
+            bloomPrefilterInfo,
+            null
+        );
+
+        var bloomDownInfo = bloomPrefilterInfo;
+        bloomDownInfo.StageCount = _bloomDownStages.Count;
+        bloomDownInfo.Stages = _bloomDownStages;
+        bloomDownPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, bloomDownInfo, null);
+
+        var bloomUpInfo = bloomPrefilterInfo;
+        bloomUpInfo.StageCount = _bloomUpStages.Count;
+        bloomUpInfo.Stages = _bloomUpStages;
+        bloomUpInfo.ColorBlendState = &bloomUpBlend;
+        bloomUpPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, bloomUpInfo, null);
         }
 
         _pbrPipeline = pbrPipeline;
@@ -1022,6 +1181,9 @@ public sealed partial class VulkanRenderer : IDisposable
         _skyPipeline = skyPipeline;
         _particlePipeline = particlePipeline;
         _compositePipeline = compositePipeline;
+        _bloomPrefilterPipeline = bloomPrefilterPipeline;
+        _bloomDownPipeline = bloomDownPipeline;
+        _bloomUpPipeline = bloomUpPipeline;
 
         // Commands and synchronisation.
         _commandPool = _device.CreateCommandPool(
@@ -1044,7 +1206,7 @@ public sealed partial class VulkanRenderer : IDisposable
 
         Summary =
             $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
-            + $"HDR {FormatName(_hdrFormat)} scene target + ACES tonemap, "
+            + $"HDR {FormatName(_hdrFormat)} scene target + ACES tonemap + {BloomLevels}-level bloom, "
             + $"PBR + {ShadowMapSize}px shadow map + 6x{PointShadowSize}px point shadow + particles, "
             + (_supportsAnisotropy ? "8x anisotropic sampling" : "no anisotropic sampling")
             + ", "
@@ -1083,6 +1245,11 @@ public sealed partial class VulkanRenderer : IDisposable
         _hdrResolveView.Dispose();
         _hdrResolveImage.Dispose();
 
+        foreach (var bloomView in _bloomViews)
+            bloomView.Dispose();
+        foreach (var bloomImage in _bloomImages)
+            bloomImage.Dispose();
+
         _depthView.Dispose();
         _depthImage.Dispose();
 
@@ -1093,6 +1260,21 @@ public sealed partial class VulkanRenderer : IDisposable
 
         CreateSwapchainResources(width, height);
         UpdateHdrSceneDescriptor();
+        UpdateBloomSourceSets();
+    }
+
+    /// <summary>Re-points every bloom stage at the views that were just recreated. Called after a resize.</summary>
+    private void UpdateBloomSourceSets()
+    {
+        if (!_bloomSetsReady)
+            return;
+
+        WriteBloomSource(_bloomPrefilterSet, _hdrResolveView);
+        for (var level = 0; level < BloomLevels - 1; level++)
+            WriteBloomSource(_bloomDownSets[level], _bloomViews[level]);
+        for (var level = 1; level < BloomLevels; level++)
+            WriteBloomSource(_bloomUpSets[level - 1], _bloomViews[level]);
+        WriteBloomSource(_bloomCompositeSet, _bloomViews[0]);
     }
 
     /// <summary>Points the composite pass at the new resolve image. Called after every swapchain rebuild.</summary>
@@ -1189,6 +1371,12 @@ public sealed partial class VulkanRenderer : IDisposable
             CameraRight = new float4(right, aspect),
             CameraUp = new float4(up, 0),
             PostParams = new float4(scene.Exposure, 1.0f / _extent.Width, 1.0f / _extent.Height, 0),
+            BloomParams = new float4(
+                MathF.Max(scene.BloomThreshold, 0),
+                MathF.Max(scene.BloomKnee, 0),
+                MathF.Max(scene.BloomIntensity, 0),
+                0
+            ),
         };
 
         // First point light owns the cube shadow map; the pass below renders it before the main pass.
@@ -1276,6 +1464,7 @@ public sealed partial class VulkanRenderer : IDisposable
         RecordShadowPass(scene);
         RecordPointShadowPass(scene, pointLightIndex);
         RecordScenePass(scene, imageIndex, particleCount);
+        RecordBloomPass();
         RecordCompositePass(swapchainImage, imageIndex);
 
         _commandBuffer.End();

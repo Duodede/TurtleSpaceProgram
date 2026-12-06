@@ -28,6 +28,7 @@
 - HDR 管线：场景渲染到 `R16G16B16A16_SFLOAT` + 4× MSAA，resolve 到单采样浮点图，再由独立的合成 pass 做 `Exposure → ACES → sRGB → 抖动` 写交换链。所有几何/天空/粒子 pass 一律输出**线性辐亮度**，不再在着色器里色调映射；`frame.postParams.x` 是曝光。HDR 格式用 `FindSupportedFormat` 选（16F 优先，32F 兜底），还要求格式支持线性和 MSAA，否则直接抛异常而不是悄悄退回 8 位
 - 重要坑：`float[]` 的 HDR 贴图上传进 `R16G16B16A16_SFLOAT` 必须先打包成 half（8 B/texel）。直接拷 32 位 float 会让驱动把两个 texel 的字节读成一个，画面变成纯色条纹/彩虹带（排查时先怀疑这条）
 - HDR IBL：程序化天空 512×256、辐照度 32×16、预过滤链 256×128（7 级）全部是线性浮点，太阳圆盘（峰值 ~60）不再被 8 位截断；只有 BRDF LUT 仍是 8 位数据贴图。CPU 生成约 1 秒，暂时没做离线烘焙
+- Bloom：场景 pass 之后从 HDR resolve 做半分辨率 5 级链（软阈值 13-tap 下采样 → 9-tap tent **加性**上采样回填），合成 pass 在 ACES 前加回 `Scene.BloomIntensity`。**阈值与强度是显示参考单位**：预过滤阶段先乘曝光再算亮度，否则整块被太阳照到的地面都会超过阈值，画面糊成一片。每级源纹理各占一个 `set 1` 描述符（单 sampler），resize 时统一重写；上采样用 `Load` + `One/One` 保留下级已有的下采样内容
 - 金属黑边（已修，别再改回去）：split-sum 环境 BRDF 的 Smith 可见性必须用 **IBL 参数化 k = roughness²/2**，不是解析光的 `(r+1)²/8`。用错时 LUT 在掠射角只剩 ~0.02，金属轮廓反射几乎为零，于是每颗金属球都有一圈黑边（冒烟用 LUT 第一列 texel 的 bias ≥ 0.2 兜底）。采样端另外把 `nDotV` 夹到 0.001，避开 LUT 的零列
 - 金属观感补充：低粗糙度（<0.35）时把原始天空贴图与预过滤链按 `smoothstep` 混合，避免抛光金属只剩预过滤基级（256×128）的糊状反射
 - 粒子系统：`ProjectTurtle.Sim.ParticleSystem`（SoA + freelist + 自带 xorshift32，固定步长、确定性、`Step/Emit/CopySamples` 零分配）产出世界坐标 `ParticleSample`；渲染层用一张 4096 粒子的 host-visible SSBO + 实例化 billboard（每粒子 6 顶点，无顶点缓冲），加性混合（One/One）、深度测试开/写入关，因此不需要排序。`Scene.Particles` + `Scene.ParticleCount` 由帧循环做唯一的相机相对提取；示例场景的余烬发射器在 `DemoScene`，`--no-particles` 可关掉做 A/B
@@ -51,7 +52,7 @@
   9. 点光 pass 要 `CullMode.None`：地面是单面平面，否则它自己不写深度；写 `gl_FragDepth` 时光栅器 depth bias 失效，管线里也别再开 `DepthBiasEnable` 装作有效
   10. 调试：`--point-shadow-debug` 把阴影项画成灰阶（白=受光、黑=遮挡、灰=超出光源 range），比截 A/B 图快得多；示例场景点光只是补光，默认曝光下阴影本来就淡
   11. 已知限制：只有第一盏点光投影；PCF 是面内 3×3（512² 边缘仍有阶梯）；法线偏移在掠射面上带一点 peter-pan
-- 渲染侧已知限制：没有 bloom / 屏幕空间反射，金属只反射程序化天空与地面近似（无本地反射）；粒子只支持加性混合（因此不排序），不支持软粒子/深度淡出；IBL 在启动时同步生成约 1 秒，分辨率再往上需要改离线烘焙或 GPU 预过滤
+- 渲染侧已知限制：没有屏幕空间反射，金属只反射程序化天空与地面近似（无本地反射）；粒子只支持加性混合（因此不排序），不支持软粒子/深度淡出；bloom 没有 lens dirt / 色差等镜头效果，也没有自动曝光；IBL 在启动时同步生成约 1 秒，分辨率再往上需要改离线烘焙或 GPU 预过滤
 - 查过 BRUTAL 自带文档与样例，没有阴影参考实现：`docs/` 只有品牌图，`samples/` 里最接近的是 `DemoVulkan.cs`（一个三角形 + 动态渲染），`BeginRendering` 用法与我们一致；框架里与渲染相关的只有 `Brutal.Render.Mesh`、`Brutal.Gltf`、`Brutal.RenderDoc`
 - 尚无骨骼动画、玩法、UI
 
