@@ -7,27 +7,41 @@ namespace TSP.Core.World;
 /// 虚构星系 Tolar 的演示数据。
 ///
 /// 名字取自龟的主题：Tolar（星）、Tulth（龟鳖目，母星）、Tunar（陆龟属，卫星）。
-/// 数值借用地球—月球—太阳的真实量级，方便用手算结果校验；
-/// 等玩法成型后再换成完全虚构的参数。
+///
+/// <b>尺度是刻意缩小的，不是真实比例。</b>真实地球 200 km 低轨要 7.8 km/s，
+/// 在这个游戏里飞起来像在打弹弓：一次变轨要几分钟、Δv 预算怎么都不够。
+/// 把整套长度按 <see cref="Scale"/> 缩放、引力参数按 Scale³ 缩放后：
+///   · 密度与表面重力趋势保持自洽（周期不变）；
+///   · 200 km 低轨的环绕速度正好 3500 m/s——这是本项目的“手感基准”。
+/// 缩放系数的解：v²(R₀k + h) = μ₀k³，取 v = 3500、h = 200 km 得 k ≈ 0.45742。
 /// </summary>
 public static class TolarSystem
 {
-    /// <summary>恒星 Tolar 的引力参数。</summary>
-    public const double TolarMu = 1.32712440018e20;
+    /// <summary>整套星系相对真实地球—月球—太阳的长度缩放系数。</summary>
+    public const double Scale = 0.45742;
 
-    /// <summary>母星 Tulth。</summary>
-    public const double TulthMu = 3.986004418e14;
+    /// <summary>母星低轨高度（m）。环绕速度基准就是在这个高度定义的。</summary>
+    public const double LowOrbitAltitude = 200_000.0;
 
-    /// <summary>卫星 Tunar。</summary>
-    public const double TunarMu = 4.9028e12;
+    /// <summary>低轨环绕速度基准（m/s）。改动 <see cref="Scale"/> 时必须让这条成立。</summary>
+    public const double LowOrbitSpeed = 3_500.0;
+
+    /// <summary>恒星 Tolar 的引力参数（按 Scale³ 缩放）。</summary>
+    public static readonly double TolarMu = 1.32712440018e20 * Scale * Scale * Scale;
+
+    /// <summary>母星 Tulth 的引力参数。由“200 km 低轨 = 3500 m/s”反解。</summary>
+    public static readonly double TulthMu = 3.986004418e14 * Scale * Scale * Scale;
+
+    /// <summary>卫星 Tunar 的引力参数（按 Scale³ 缩放）。</summary>
+    public static readonly double TunarMu = 4.9028e12 * Scale * Scale * Scale;
 
     public const double Days = 86_400.0;
 
     public static StarSystem Create()
     {
-        const double tolarRadius = 6.957e8;
-        const double tulthRadius = 6.371e6;
-        const double tunarRadius = 1.7374e6;
+        double tolarRadius = 6.957e8 * Scale;
+        double tulthRadius = 6.371e6 * Scale;
+        double tunarRadius = 1.7374e6 * Scale;
 
         var tolar = new CelestialBody(
             id: "tolar",
@@ -37,7 +51,7 @@ public static class TolarSystem
             sphereOfInfluence: double.PositiveInfinity,
             rotationPeriod: 27.0 * Days);
 
-        double tulthSemiMajor = 1.496e11;
+        double tulthSemiMajor = 1.496e11 * Scale;
         double tulthSoi = CelestialBody.ComputeSphereOfInfluence(tulthSemiMajor, TulthMu, TolarMu);
 
         var tulth = new CelestialBody(
@@ -59,7 +73,7 @@ public static class TolarSystem
                 epoch: 0.0),
             rotationPeriod: 1.0 * Days);
 
-        double tunarSemiMajor = 3.844e8;
+        double tunarSemiMajor = 3.844e8 * Scale;
         double tunarSoi = CelestialBody.ComputeSphereOfInfluence(tunarSemiMajor, TunarMu, TulthMu);
 
         var tunar = new CelestialBody(

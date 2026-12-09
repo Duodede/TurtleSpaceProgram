@@ -119,6 +119,32 @@ public class WorldTests
     }
 
     [Fact]
+    public void 母星低轨环绕速度正好是三千五百米每秒()
+    {
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
+
+        double radius = tulth.Radius + TolarSystem.LowOrbitAltitude;
+        double speed = Math.Sqrt(tulth.GravitationalParameter / radius);
+
+        // 这是整套尺度的“手感基准”：世界可以缩小，但低轨速度必须是 3500 m/s。
+        Assert.InRange(speed, TolarSystem.LowOrbitSpeed - 1.0, TolarSystem.LowOrbitSpeed + 1.0);
+    }
+
+    [Fact]
+    public void 缩放后公转周期保持不变()
+    {
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
+        CelestialBody tunar = system.Require("tunar");
+
+        // 长度 ×k、μ ×k³ ⇒ 周期与真实值相同。这是“整体等比缩小”的自检：
+        // 如果有人只改了半径没改 μ，这里会立刻炸。
+        Assert.InRange(tulth.OrbitAroundParent!.Value.Period / 86_400.0, 364.0, 366.0);
+        Assert.InRange(tunar.OrbitAroundParent!.Value.Period / 86_400.0, 27.0, 27.7);
+    }
+
+    [Fact]
     public void 演示星系的层级结构正确()
     {
         StarSystem system = TolarSystem.Create();

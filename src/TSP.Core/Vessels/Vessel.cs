@@ -437,6 +437,7 @@ public sealed class Vessel
     /// 点火期间只能取"当前"（物理积分没有解析解），所以返回最近一步的结果。
     /// </summary>
     public OrbitState StateAt(double time) => IsBurning
+        // 点火中解析轨道不可信（位置被 RK4 积分推着走），用物理状态。
         ? new OrbitState(_position, _velocity)
         : Orbit.StateAt(time);
 
@@ -600,7 +601,7 @@ public sealed class Vessel
         }
         catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
         {
-            // 轨道线这一帧画旧值
+            // 轨道线这一帧画旧值。物理状态仍在 _position / _velocity 里，不受影响。
         }
     }
 
@@ -841,7 +842,8 @@ public sealed class Vessel
     private Double3 DirectionFor(in ManeuverNode node)
     {
         double total = node.DeltaV;
-        if (total <= 0.0) return Orbit.StateAt(_clock).Velocity.Normalized;
+        if (total <= 0.0)
+            return Orbit.StateAt(_clock).Velocity.Normalized;
 
         OrbitState state;
 

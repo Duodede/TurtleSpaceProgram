@@ -8,16 +8,20 @@ namespace TSP.Core.Tests;
 
 public class TransferPlannerTests
 {
-    private const double ParkingRadius = 6_571_000.0;   // 200 km 高度
-
     private static (StarSystem System, CelestialBody Tulth, CelestialBody Tunar) World()
     {
         StarSystem system = TolarSystem.Create();
         return (system, system.Require("tulth"), system.Require("tunar"));
     }
 
+    // 低轨 = 当前天体半径 + 200 km。不能写死 6571 km：星球缩小后那不是低轨，
+    // 而是 3600 km 高的中轨，算出来的 Δv 和“低轨转移”这个测试名对不上。
     private static Orbit ParkingOrbit(CelestialBody body) =>
-        new(new OrbitalElements(ParkingRadius, 0.0, 0.0, 0.0, 0.0, 0.0), body.GravitationalParameter);
+        new(
+            new OrbitalElements(
+                body.Radius + TolarSystem.LowOrbitAltitude,
+                0.0, 0.0, 0.0, 0.0, 0.0),
+            body.GravitationalParameter);
 
     [Fact]
     public void 低轨到卫星的霍曼转移Δv与解析值一致()
@@ -30,10 +34,10 @@ public class TransferPlannerTests
 
         TransferPlan value = plan!.Value;
 
-        // 解析值：r1 = 6.571e6，r2 = 3.844e8，μ = 3.986e14
-        //   Δv1 = 3.13 km/s，Δv2 = 0.83 km/s，转移 ≈ 5 天
-        Assert.InRange(value.DeltaV1, 2_900.0, 3_400.0);
-        Assert.InRange(Math.Abs(value.DeltaV2), 700.0, 950.0);
+        // 解析值（新尺度）：r1 ≈ 3.114e6，r2 ≈ 1.758e8，μ ≈ 3.815e13
+        //   Δv1 ≈ 1.41 km/s，Δv2 ≈ 0.38 km/s，转移仍约 5 天（长度缩放后周期不变）
+        Assert.InRange(value.DeltaV1, 1_300.0, 1_500.0);
+        Assert.InRange(Math.Abs(value.DeltaV2), 330.0, 430.0);
         Assert.InRange(value.TransferTime / 86_400.0, 4.0, 6.0);
 
         Assert.True(value.DepartureTime >= 0.0);
