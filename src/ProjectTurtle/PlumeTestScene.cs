@@ -12,7 +12,7 @@ namespace ProjectTurtle.App;
 internal static class PlumeTestScene
 {
     /// <summary>Ambient pressure per engine, left to right: sea level to vacuum.</summary>
-    private static readonly float[] Pressures = [1.0f, 0.6f, 0.2f, 0.0f];
+    private static readonly float[] Pressures = [1.0f, 0.1f, 0.01f, 0.0f];
 
     private static readonly FuelType[] Fuels =
     [
@@ -44,8 +44,11 @@ internal static class PlumeTestScene
         };
 
         // Engine row: bodies along X, nozzles at -Z, so all four plumes run parallel away from the camera.
+        // The row is high enough that even the vacuum plume (which balloons to several metres) clears the
+        // floor; the dedicated pylon below is the one that deliberately fires into it.
         var benchStart = -13.2f;
         const float spacing = 2.4f;
+        const float rowHeight = 4.2f;
 
         for (var i = 0; i < Pressures.Length; i++)
         {
@@ -55,7 +58,7 @@ internal static class PlumeTestScene
                 new SceneObject
                 {
                     MeshIndex = bodyMesh,
-                    Model = float4x4.CreateScale(1.1f, 1.0f, 2.0f) * float4x4.CreateTranslation(x, 1.9f, 0),
+                    Model = float4x4.CreateScale(1.1f, 1.0f, 2.0f) * float4x4.CreateTranslation(x, rowHeight, 0),
                     Material = BenchMetal(),
                 }
             );
@@ -64,7 +67,7 @@ internal static class PlumeTestScene
                 new SceneObject
                 {
                     MeshIndex = bodyMesh,
-                    Model = float4x4.CreateScale(0.85f, 0.85f, 0.7f) * float4x4.CreateTranslation(x, 1.9f, -1.45f),
+                    Model = float4x4.CreateScale(0.85f, 0.85f, 0.7f) * float4x4.CreateTranslation(x, rowHeight, -1.45f),
                     Material = BenchMetal(),
                 }
             );
@@ -93,7 +96,7 @@ internal static class PlumeTestScene
             Meshes = meshes,
             Objects = objects.ToArray(),
             // Three-quarter view from above: the row spreads across the screen and the plumes run away from it.
-            Camera = Camera.LookAt(new float3(6.5f, 4.4f, 4.5f), new float3(-9.5f, 2.0f, -3.5f), 1.0f),
+            Camera = Camera.LookAt(new float3(7.0f, 7.0f, 5.0f), new float3(-9.5f, 3.8f, -3.5f), 1.0f),
             Lights =
             [
                 Light.Sun(new float3(-0.35f, -0.72f, -0.6f), new float3(1.0f, 0.96f, 0.9f), 2.4f),
@@ -115,14 +118,15 @@ internal static class PlumeTestScene
         {
             var plume = PlumeInstance.Create(
                 Fuels[i],
-                new float3(benchStart + (i * spacing), 1.9f, -1.85f),
+                new float3(benchStart + (i * spacing), rowHeight, -1.85f),
                 new float3(0, 0, -1),
                 5.0f,
                 0.26f
             );
             plume.AtmosphericPressure = Pressures[i];
-            // The sea-level jets see far less gas than the vacuum one, so give them a little extra gain.
-            plume.EmissionScale = 2.8f;
+            // The physical radiance already falls off with ambient density; this only keeps the whole bench
+            // inside a comparable display range.
+            plume.EmissionScale = 1.5f;
 
             plume.Distortion = 0.8f;
             scene.Plumes[i] = plume;
@@ -150,11 +154,12 @@ internal static class PlumeTestScene
         {
             var plume = scene.Plumes[focusIndex];
             var axis = float3.Normalize(plume.Direction);
+            var physicalLength = RocketPlume.ComputeShape(plume).PlumeLength;
 
-            // Perpendicular side view, framed from the jet length so the whole flame fits the frame.
-            var target = plume.Position + (axis * (plume.Length * 0.42f));
+            // Perpendicular side view, framed from the physical jet length so the whole flame fits the frame.
+            var target = plume.Position + (axis * (physicalLength * 0.45f));
             var side = float3.Normalize(float3.Cross(new float3(0, 1, 0), axis));
-            var distance = MathF.Max(plume.Length, 0.5f) * 1.15f;
+            var distance = MathF.Max(physicalLength, 0.5f) * 1.35f;
 
             scene.Camera = Camera.LookAt(
                 target + (side * distance) + new float3(0, distance * 0.30f, 0),

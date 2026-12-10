@@ -5,8 +5,8 @@ namespace ProjectTurtle.Render;
 
 /// <summary>
 ///     Propellant families. The visible colour comes from the gas temperature (Planckian radiation); the fuel
-///     also decides the combustion temperature, the soot load (which absorbs light and reddens the core) and
-///     how bright the afterburning shear layer is.
+///     also decides the combustion temperature, the exhaust gas constant, the soot load (which absorbs light)
+///     and the strength of non-continuum band emission (OH/H2O, CH/C2, NO2).
 /// </summary>
 public enum FuelType
 {
@@ -29,8 +29,8 @@ public enum FuelType
 /// <summary>
 ///     Nozzle and chamber numbers. These are what actually decide the plume shape: the exit Mach number comes
 ///     from the area ratio, the exit pressure from the chamber pressure and Mach, and the ratio of exit pressure
-///     to ambient pressure decides whether the plume pinches (over-expanded) or blooms (under-expanded) and how
-///     many shock cells it has.
+///     to ambient pressure decides whether the plume pinches (over-expanded) or blooms (under-expanded), where
+///     the Mach disk stands and how many shock cells survive.
 /// </summary>
 public struct NozzleParameters
 {
@@ -49,17 +49,20 @@ public struct NozzleParameters
     /// <summary>Stagnation (chamber) temperature in kelvin.</summary>
     public float ChamberTemperature;
 
+    /// <summary>Specific gas constant of the exhaust, J/(kg K).</summary>
+    public float GasConstant;
+
     /// <summary>Typical gas-generator engine: about 7 MPa, area ratio 15, gamma 1.2.</summary>
     public static NozzleParameters Default(FuelType fuel)
     {
-        var (chamber, temperature, gamma) = fuel switch
+        var (chamber, temperature, gamma, gasConstant) = fuel switch
         {
-            FuelType.Kerosene => (7.0e6f, 2900.0f, 1.20f),
-            FuelType.Methalox => (9.0e6f, 3200.0f, 1.20f),
-            FuelType.Hydrolox => (6.0e6f, 3400.0f, 1.26f),
-            FuelType.Hypergolic => (2.5e6f, 2600.0f, 1.24f),
-            FuelType.Solid => (5.0e6f, 2800.0f, 1.18f),
-            _ => (7.0e6f, 2900.0f, 1.20f),
+            FuelType.Kerosene => (7.0e6f, 2900.0f, 1.20f, 346.4f),
+            FuelType.Methalox => (9.0e6f, 3200.0f, 1.20f, 377.9f),
+            FuelType.Hydrolox => (6.0e6f, 3400.0f, 1.26f, 692.9f),
+            FuelType.Hypergolic => (2.5e6f, 2600.0f, 1.24f, 346.4f),
+            FuelType.Solid => (5.0e6f, 2800.0f, 1.18f, 307.9f),
+            _ => (7.0e6f, 2900.0f, 1.20f, 346.4f),
         };
 
         return new NozzleParameters
@@ -69,14 +72,18 @@ public struct NozzleParameters
             Gamma = gamma,
             ExitRadius = 0.28f,
             ChamberTemperature = temperature,
+            GasConstant = gasConstant,
         };
     }
 }
 
 /// <summary>
-///     Derived plume geometry, computed on the CPU once per engine per frame. Everything here has a physical
-///     meaning: the exit Mach number solves the area-ratio relation, the exit pressure comes from isentropic
-///     expansion, and the shock-cell length and plume half-angle follow from the pressure ratio.
+///     Derived plume state, computed on the CPU once per engine per frame. Every field has a physical meaning:
+///     the exit Mach number solves the area-ratio relation, the exit pressure comes from isentropic expansion,
+///     the expansion angle comes from the Prandtl-Meyer function (under-expanded) or an oblique shock
+///     (over-expanded), the shock-cell spacing comes from the Mach angle, and the Mach disk stand-off comes from
+///     the pressure ratio. Ambient pressure therefore drives the whole shape instead of a separate "expansion"
+///     knob.
 /// </summary>
 public struct PlumeShape
 {
@@ -92,22 +99,49 @@ public struct PlumeShape
     /// <summary>Static temperature at the nozzle exit, kelvin.</summary>
     public float ExitTemperature;
 
-    /// <summary>Half-angle of the plume boundary, tangent.</summary>
-    public float HalfAngleTangent;
+    /// <summary>Exit velocity, m/s.</summary>
+    public float ExitVelocity;
 
-    /// <summary>Shock-cell spacing in metres.</summary>
+    /// <summary>Exit density, kg/m3.</summary>
+    public float ExitDensity;
+
+    /// <summary>Mass flow, kg/s (from p0 At / c*).</summary>
+    public float MassFlow;
+
+    /// <summary>Gas turning angle at the lip, radians. Positive expands outwards, negative contracts.</summary>
+    public float ExpansionAngle;
+
+    /// <summary>Tangent of <see cref="ExpansionAngle" />, clamped to a drawable cone.</summary>
+    public float ExpansionTangent;
+
+    /// <summary>Shock-cell spacing in metres (Mach-angle crossing of the exit radius).</summary>
     public float CellLength;
 
-    /// <summary>Number of visible shock cells along the plume.</summary>
+    /// <summary>Number of shock cells inside the visible plume.</summary>
     public float CellCount;
 
-    /// <summary>Brightness boost at the compression nodes, 0 for a smooth over-expanded jet.</summary>
-    public float MachBoost;
+    /// <summary>Strength of the shock train, 0 when the ambient pressure is too low to reflect the waves.</summary>
+    public float ShockStrength;
 
-    /// <summary>Radius ripple along the barrel shock, 0 for a fully mixed jet.</summary>
-    public float BarrelAmplitude;
+    /// <summary>Distance from the exit to the Mach disk, metres; 0 when there is no disk.</summary>
+    public float MachDiskPosition;
 
-    /// <summary>Jet boundary radius at the nozzle exit (the exit radius, after any wall thickness).</summary>
+    /// <summary>Mach disk radius, metres.</summary>
+    public float MachDiskRadius;
+
+    /// <summary>Mach disk contrast, 0..1. Fades out when the jet is near matched or in vacuum.</summary>
+    public float MachDiskStrength;
+
+    /// <summary>Length of the supersonic core, metres.</summary>
+    public float CoreLength;
+
+    /// <summary>Visible plume length, metres.</summary>
+    public float PlumeLength;
+
+    /// <summary>Asymptotic tangent of the visible envelope (turbulent mixing + residual expansion).</summary>
+    public float MixingTangent;
+
+    /// <summary>Jet boundary radius at the nozzle exit.</summary>
     public float BoundaryRadius;
 }
 
@@ -120,10 +154,13 @@ public struct PlumeInstance
     /// <summary>Exhaust direction, pointing away from the nozzle.</summary>
     public float3 Direction;
 
-    /// <summary>0..1. Scales density and temperature; 0 hides the plume.</summary>
+    /// <summary>0..1. Scales chamber pressure and mass flow; 0 hides the plume.</summary>
     public float Throttle;
 
-    /// <summary>Nominal plume length at sea level, metres. A thin atmosphere stretches it further.</summary>
+    /// <summary>
+    ///     Authoring scale for the plume in vacuum, metres. The actual extent is derived from the mixing
+    ///     length (which shrinks with ambient pressure) and clamped to 0.30x .. 1.25x this value.
+    /// </summary>
     public float Length;
 
     /// <summary>Nozzle exit radius in metres.</summary>
@@ -176,7 +213,11 @@ public struct PlumeInstance
     }
 }
 
-/// <summary>Per-plume push constants: exactly 8 float4, matching the shader's push block.</summary>
+/// <summary>
+///     Per-plume push constants: exactly 8 float4, matching the shader's push block. Everything the volume
+///     shader needs is derived from the nozzle state and the ambient pressure; the shader reconstructs the
+///     pressure / Mach / temperature field from these values instead of using hand-authored profiles.
+/// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct PlumeConstants
 {
@@ -186,34 +227,43 @@ public struct PlumeConstants
     public float3 Axis;
     public float ExitRadius;
 
-    public float HalfAngleTangent;
-    public float BarrelAmplitude;
-    public float CellPhase;
-    public float TipFade;
+    /// <summary>tan(expansion angle at the lip); negative when the jet is over-expanded.</summary>
+    public float ExpansionTangent;
 
-    public float CoreTemperature;
-    public float TipTemperature;
-    public float MachBoost;
+    /// <summary>Shock-cell spacing, metres.</summary>
+    public float CellLength;
+
+    /// <summary>Mach disk stand-off from the exit, metres (0 if none).</summary>
+    public float MachDiskPosition;
+
+    /// <summary>Mach disk radius, metres.</summary>
+    public float MachDiskRadius;
+
+    public float ExitTemperature;
+    public float ChamberTemperature;
     public float CellCount;
+    public float MachDiskStrength;
 
-    public float3 FuelTint;
+    public float Gamma;
+    public float PressureRatio;
+    public float ShockStrength;
     public float Soot;
 
-    public float CoreDensity;
-    public float SheathDensity;
+    public float DensityScale;
     public float Intensity;
     public float Absorption;
-
     public float Throttle;
-    public float AtmosphericPressure;
-    public float Time;
-    public float Jitter;
 
+    /// <summary>Linear colour of the non-continuum emission bands (OH/H2O, CH/C2, NO2).</summary>
+    public float3 BandColor;
+
+    /// <summary>How much of the emission is band radiation rather than the soot continuum.</summary>
+    public float BandFraction;
+
+    public float Time;
+    public float MixingTangent;
     public float Distortion;
     public float SoftDistance;
-    /// <summary>Temperature of the afterburning / shock-heated region, kelvin.</summary>
-    public float PeakTemperature;
-    public float EmissionGain;
 }
 
 /// <summary>
@@ -223,6 +273,18 @@ public static class RocketPlume
 {
     /// <summary>Sea-level ambient pressure, pascals.</summary>
     public const float SeaLevelPressure = 101_325.0f;
+
+    /// <summary>Universal gas constant, J/(kmol K).</summary>
+    private const float UniversalGasConstant = 8314.462618f;
+
+    /// <summary>Air gas constant used only to estimate the ambient density for the mixing length.</summary>
+    private const float AirGasConstant = 287.05f;
+
+    /// <summary>Ambient temperature used for the same estimate, kelvin.</summary>
+    private const float AmbientTemperature = 250.0f;
+
+    /// <summary>Lowest ambient pressure the model resolves; keeps vacuum from producing infinities.</summary>
+    private const float VacuumPressure = 1.0f;
 
     /// <summary>Nominal chamber temperature for a fuel family, kelvin.</summary>
     public static float NominalTemperature(FuelType fuel) => NozzleParameters.Default(fuel).ChamberTemperature;
@@ -239,16 +301,33 @@ public static class RocketPlume
             _ => 0.30f,
         };
 
-    /// <summary>Extra tint on top of the blackbody colour, so fuels differ beyond their temperature.</summary>
-    public static float3 FuelTint(FuelType fuel) =>
+    /// <summary>
+    ///     Linear colour of the non-continuum emission. Hydrocarbon and solid exhaust is dominated by the soot
+    ///     continuum (small fractions), hydrolox by the OH/H2O bands (blue), hypergolic by NO2/MMH bands
+    ///     (pink-orange). This is composition, not an arbitrary tint: the same emission integral mixes the
+    ///     Planck continuum with these bands according to the local temperature.
+    /// </summary>
+    public static float3 BandColor(FuelType fuel) =>
         fuel switch
         {
-            FuelType.Kerosene => new float3(1.0f, 0.80f, 0.55f),
-            FuelType.Methalox => new float3(0.84f, 0.92f, 1.0f),
-            FuelType.Hydrolox => new float3(0.70f, 0.85f, 1.0f),
-            FuelType.Hypergolic => new float3(1.0f, 0.64f, 0.60f),
-            FuelType.Solid => new float3(1.0f, 0.86f, 0.42f),
+            FuelType.Kerosene => new float3(1.0f, 0.45f, 0.12f),
+            FuelType.Methalox => new float3(0.62f, 0.78f, 1.0f),
+            FuelType.Hydrolox => new float3(0.38f, 0.58f, 1.0f),
+            FuelType.Hypergolic => new float3(1.0f, 0.38f, 0.48f),
+            FuelType.Solid => new float3(1.0f, 0.55f, 0.15f),
             _ => new float3(1.0f),
+        };
+
+    /// <summary>Fraction of the emitted light that comes from non-continuum bands.</summary>
+    public static float BandFraction(FuelType fuel) =>
+        fuel switch
+        {
+            FuelType.Kerosene => 0.12f,
+            FuelType.Methalox => 0.32f,
+            FuelType.Hydrolox => 0.78f,
+            FuelType.Hypergolic => 0.22f,
+            FuelType.Solid => 0.10f,
+            _ => 0.15f,
         };
 
     /// <summary>
@@ -285,86 +364,271 @@ public static class RocketPlume
     }
 
     /// <summary>
-    ///     Derives the visible plume geometry from the nozzle and the ambient pressure. This is the piece that
-    ///     makes the plume pinch at sea level, bloom in vacuum and show shock diamonds only when the flow is
-    ///     under-expanded.
+    ///     Mach number that isentropically expands from the chamber pressure to <paramref name="pressureRatio" />
+    ///     (p0 / p). Used to find how far the jet would have to expand to match the ambient pressure.
+    /// </summary>
+    public static float MachFromPressureRatio(float pressureRatio, float gamma)
+    {
+        var exponent = (gamma - 1.0f) / gamma;
+        var inner = MathF.Pow(MathF.Max(pressureRatio, 1.0f), exponent) - 1.0f;
+        return MathF.Sqrt(MathF.Max((2.0f / (gamma - 1.0f)) * inner, 0.0f));
+    }
+
+    /// <summary>Prandtl-Meyer angle in radians (the turn available from Mach 1 to <paramref name="mach" />).</summary>
+    public static float PrandtlMeyer(float mach, float gamma)
+    {
+        var m2 = MathF.Max(mach * mach, 1.000001f);
+        var s = MathF.Sqrt((gamma + 1.0f) / (gamma - 1.0f));
+        var a = MathF.Sqrt(((gamma - 1.0f) / (gamma + 1.0f)) * (m2 - 1.0f));
+        return (s * MathF.Atan(a)) - MathF.Atan(MathF.Sqrt(m2 - 1.0f));
+    }
+
+    /// <summary>Normal-shock pressure ratio p2/p1 for an upstream Mach number.</summary>
+    public static float NormalShockPressureRatio(float mach, float gamma)
+    {
+        var m2 = MathF.Max(mach * mach, 1.0f);
+        return 1.0f + ((2.0f * gamma / (gamma + 1.0f)) * (m2 - 1.0f));
+    }
+
+    /// <summary>Normal-shock temperature ratio T2/T1 for an upstream Mach number.</summary>
+    public static float NormalShockTemperatureRatio(float mach, float gamma)
+    {
+        var m2 = MathF.Max(mach * mach, 1.0f);
+        var pressure = NormalShockPressureRatio(mach, gamma);
+        var density = ((gamma + 1.0f) * m2) / (2.0f + ((gamma - 1.0f) * m2));
+        return pressure / MathF.Max(density, 1.0e-4f);
+    }
+
+    /// <summary>
+    ///     Flow deflection of the weak oblique shock that raises the static pressure by
+    ///     <paramref name="pressureRatio" />. Returns 0 when no attached shock can provide that pressure.
+    /// </summary>
+    public static float ObliqueShockDeflection(float mach, float pressureRatio, float gamma)
+    {
+        var m2 = MathF.Max(mach * mach, 1.000001f);
+
+        // p2/p1 = 1 + 2g/(g+1) (M^2 sin^2 b - 1)  ->  solve for the shock angle b.
+        var sin2 = (((pressureRatio - 1.0f) * (gamma + 1.0f)) / (2.0f * gamma * m2)) + (1.0f / m2);
+        if (sin2 >= 1.0f)
+            return 0.0f; // a normal shock is the only solution: no flow deflection.
+
+        var beta = MathF.Asin(MathF.Sqrt(MathF.Max(sin2, 0.0f)));
+        var sinBeta = MathF.Sin(beta);
+        var cosBeta = MathF.Cos(beta);
+        var cos2Beta = (cosBeta * cosBeta) - (sinBeta * sinBeta);
+
+        var numerator = 2.0f * (cosBeta / MathF.Max(sinBeta, 1.0e-4f)) * ((m2 * sinBeta * sinBeta) - 1.0f);
+        var denominator = (m2 * (gamma + cos2Beta)) + 2.0f;
+        return MathF.Atan(MathF.Max(numerator / denominator, 0.0f));
+    }
+
+    /// <summary>Hermite smoothstep over [edge0, edge1].</summary>
+    public static float SmoothStep(float edge0, float edge1, float x)
+    {
+        var t = Math.Clamp((x - edge0) / MathF.Max(edge1 - edge0, 1.0e-6f), 0.0f, 1.0f);
+        return t * t * (3.0f - (2.0f * t));
+    }
+
+    /// <summary>
+    ///     Derives the complete visible plume state from the nozzle and the ambient pressure. This is the single
+    ///     source of truth for the shape, the shock train, the Mach disk and the mixing envelope: the renderer
+    ///     and the smoke test both consume it.
     /// </summary>
     public static PlumeShape ComputeShape(in PlumeInstance plume)
     {
         var nozzle = plume.Nozzle;
         var gamma = Math.Clamp(nozzle.Gamma, 1.05f, 1.7f);
+        var gasConstant = nozzle.GasConstant > 1.0f
+            ? nozzle.GasConstant
+            : UniversalGasConstant / 24.0f;
+
         var areaRatio = MathF.Max(nozzle.AreaRatio, 1.0f);
+        var throttle = Math.Clamp(plume.Throttle, 0.0f, 1.0f);
+        var exitRadius = MathF.Max(nozzle.ExitRadius, 1.0e-3f);
+        var chamberTemperature = MathF.Max(nozzle.ChamberTemperature, 300.0f);
+
+        // Throttling a pump-fed engine lowers the chamber pressure (and therefore the exit pressure) first;
+        // the chamber temperature stays close to its design value.
+        var chamberPressure = MathF.Max(nozzle.ChamberPressure * MathF.Max(throttle, 0.02f), 1.0f);
 
         var exitMach = ExitMach(areaRatio, gamma);
-        var machTerm = 1.0f + ((gamma - 1.0f) * 0.5f * exitMach * exitMach);
-        var pressureRatioIsentropic = MathF.Pow(machTerm, -gamma / (gamma - 1.0f));
+        var machTerm = 1.0f + (((gamma - 1.0f) * 0.5f) * exitMach * exitMach);
+        var exitPressure = chamberPressure * MathF.Pow(machTerm, -gamma / (gamma - 1.0f));
+        var exitTemperature = chamberTemperature / machTerm;
+        var exitSoundSpeed = MathF.Sqrt(gamma * gasConstant * exitTemperature);
+        var exitVelocity = exitMach * exitSoundSpeed;
+        var exitDensity = exitPressure / (gasConstant * exitTemperature);
 
-        var exitPressure = nozzle.ChamberPressure * pressureRatioIsentropic;
-        var exitTemperature = nozzle.ChamberTemperature / machTerm;
+        var exitArea = MathF.PI * exitRadius * exitRadius;
+        var throatArea = exitArea / areaRatio;
+
+        // Characteristic velocity c* = p0 At / mdot. Derived from the gas state instead of a hard-coded 1600 m/s,
+        // so hydrogen-rich exhaust (higher R) gets the larger c* it physically has.
+        var cStar = MathF.Sqrt((gasConstant * chamberTemperature) / gamma)
+            * MathF.Pow(2.0f / (gamma + 1.0f), 0.5f - (gamma / (gamma - 1.0f)));
+        var massFlow = chamberPressure * throatArea / MathF.Max(cStar, 1.0f);
 
         var ambient = MathF.Max(plume.AtmosphericPressure, 0.0f) * SeaLevelPressure;
-        ambient = MathF.Max(ambient, 1.0f);
+        ambient = MathF.Max(ambient, VacuumPressure);
 
-        var ratio = exitPressure / ambient;
-        var throttle = Math.Clamp(plume.Throttle, 0.0f, 1.0f);
+        var pressureRatio = exitPressure / ambient;
 
-        // Under-expanded flow turns outwards at the nozzle lip; over-expanded flow is squeezed inwards.
-        var expansion = MathF.Sqrt(MathF.Max(ratio, 0.02f));
-        var halfAngle = 0.16f + (0.055f * MathF.Min(expansion, 6.0f));
-        if (ratio < 1.0f)
-            halfAngle *= 0.45f;
+        // --- Expansion / compression at the lip -------------------------------------------------------------
+        // Under-expanded: the jet turns through the Prandtl-Meyer angle left between the exit Mach and the Mach
+        // at which the flow would reach ambient pressure. Over-expanded: an oblique shock turns the flow into
+        // itself. Both branches are governed by the same pressure ratio.
+        float expansionAngle;
+        if (pressureRatio >= 1.0f)
+        {
+            var targetMach = MachFromPressureRatio(chamberPressure / ambient, gamma);
+            expansionAngle = PrandtlMeyer(MathF.Min(targetMach, 25.0f), gamma) - PrandtlMeyer(exitMach, gamma);
+            expansionAngle = Math.Clamp(expansionAngle, 0.0f, 1.45f);
+        }
+        else
+        {
+            expansionAngle = -ObliqueShockDeflection(exitMach, ambient / exitPressure, gamma);
+            expansionAngle = Math.Clamp(expansionAngle, -1.20f, 0.0f);
+        }
 
-        // Shock-cell spacing scales with the exit diameter and the pressure ratio. This is the well known
-        // correlation for the first cell length; later cells are shorter, so the shader fades them.
-        var exitDiameter = 2.0f * MathF.Max(nozzle.ExitRadius, 1.0e-3f);
-        var cellLength = exitDiameter * (0.55f + (0.35f * MathF.Sqrt(MathF.Min(expansion, 25.0f))));
+        var expansionTangent = Math.Clamp(MathF.Tan(expansionAngle), -1.2f, 1.6f);
 
-        var length = MathF.Max(plume.Length, 0.2f);
-        var cellCount = Math.Clamp(length / MathF.Max(cellLength, 1.0e-3f), 1.0f, 14.0f);
+        // --- Shock train ------------------------------------------------------------------------------------
+        // A pressure wave leaving the lip crosses the jet at the Mach angle, reflects off the axis and returns:
+        // one cell is d_e * sqrt(M^2 - 1). The pressure-ratio correction captures the observed lengthening as
+        // the jet becomes more underexpanded; it is deliberately weak (the spacing is set by M_e).
+        var exitDiameter = 2.0f * exitRadius;
+        var machAngleFactor = MathF.Sqrt(MathF.Max((exitMach * exitMach) - 1.0f, 0.0f));
+        var mismatch = MathF.Abs(MathF.Log(MathF.Max(pressureRatio, 1.0e-3f)));
+        var cellLength = MathF.Max(exitDiameter * machAngleFactor, 0.55f * exitDiameter);
+        cellLength *= Math.Clamp(1.0f + (0.08f * mismatch), 0.75f, 2.50f);
 
-        // Diamonds only exist while the jet is under-expanded; once the pressure matches, the flow is smooth.
-        var machBoost = ratio > 1.05f ? Math.Clamp(1.1f * MathF.Log(ratio + 1.0f), 0.0f, 2.6f) : 0.0f;
-        var barrel = ratio > 1.05f ? Math.Clamp(0.35f * MathF.Log(ratio + 1.0f), 0.0f, 1.0f) : 0.12f;
+        // Shock waves need something to reflect from. Below a few hundred pascals the ambient gas is too thin
+        // to support a shock train: the jet becomes a free expansion with no barrel shocks and no Mach disk.
+        var confinement = SmoothStep(5.0f, 200.0f, ambient);
+        var shockStrength = Math.Clamp(MathF.Abs(pressureRatio - 1.0f) * confinement, 0.0f, 3.0f);
+
+        // --- Visible length ---------------------------------------------------------------------------------
+        // The luminous plume ends where turbulent mixing has slowed and cooled the gas. The mixing length scales
+        // with the density ratio and the exit diameter; the authored Length is the vacuum reference extent.
+        var ambientDensity = ambient / (AirGasConstant * AmbientTemperature);
+        var densityRatio = exitDensity / MathF.Max(ambientDensity, 1.0e-8f);
+        var mixingLength = exitDiameter * (14.0f + (1.5f * MathF.Min(exitMach, 8.0f)))
+            * MathF.Sqrt(Math.Clamp(densityRatio, 1.0e-4f, 1.0e4f));
+
+        var referenceLength = MathF.Max(plume.Length, 0.2f);
+        var plumeLength = Math.Clamp(mixingLength, 0.30f * referenceLength, 1.25f * referenceLength);
+
+        // --- Mach disk --------------------------------------------------------------------------------------
+        // A normal shock can only stand in the jet once the expanded gas is cold/slow enough for the shock to
+        // match ambient pressure; that is where the classic 0.67 d sqrt(pe/pa) stand-off comes from. It fades
+        // in above pe/pa ~ 2 and disappears in vacuum because there is no back pressure to shock against.
+        var machDiskStrength = SmoothStep(2.0f, 4.0f, pressureRatio) * confinement;
+
+        // The first shock station is always defined: it is the Mach disk when one exists, and the first
+        // expansion minimum of the cell train when it does not. The shader uses it to anchor the cell phase.
+        var machDiskPosition = 0.55f * cellLength;
+        var machDiskRadius = 0.0f;
+
+        if (machDiskStrength > 0.005f)
+        {
+            machDiskPosition = 0.67f * exitDiameter * MathF.Sqrt(MathF.Max(pressureRatio, 1.0f));
+            machDiskPosition = Math.Clamp(machDiskPosition, 0.55f * cellLength, 0.75f * plumeLength);
+            machDiskRadius = exitRadius
+                * Math.Clamp(0.55f + (0.14f * MathF.Log(MathF.Max(pressureRatio, 1.0f))), 0.35f, 1.50f);
+        }
+
+        // The supersonic core survives for a few cells when there is no Mach disk, and ends at the disk when
+        // there is one; everything past it is a subsonic, turbulent plume.
+        var coreLength = MathF.Min(
+            plumeLength,
+            MathF.Max(machDiskPosition + (0.5f * cellLength), 3.5f * cellLength)
+        );
+        var cellCount = Math.Clamp(coreLength / MathF.Max(cellLength, 1.0e-3f), 0.5f, 12.0f);
+
+        // --- Envelope ---------------------------------------------------------------------------------------
+        // The visible edge follows the free expansion near the lip and relaxes to the turbulent spreading angle
+        // farther out. In a thin atmosphere the free-expansion angle survives much farther, so the plume keeps
+        // ballooning; at sea level the ambient gas confines it to a narrow mixing cone.
+        var ambientFraction = Math.Clamp(ambient / MathF.Max(exitPressure, 1.0f), 0.0f, 1.0f);
+        var freeTangent = MathF.Max(expansionTangent, 0.0f);
+        var mixingTangent = MathF.Max(0.12f, freeTangent * (1.0f - ambientFraction));
+        mixingTangent = MathF.Min(mixingTangent, 0.60f);
 
         return new PlumeShape
         {
             ExitMach = exitMach,
             ExitPressure = exitPressure,
-            PressureRatio = ratio,
-            ExitTemperature = exitTemperature * MathF.Max(throttle, 0.25f),
-            HalfAngleTangent = halfAngle * MathF.Pow(throttle, 0.35f),
+            PressureRatio = pressureRatio,
+            ExitTemperature = exitTemperature,
+            ExitVelocity = exitVelocity,
+            ExitDensity = exitDensity,
+            MassFlow = massFlow,
+            ExpansionAngle = expansionAngle,
+            ExpansionTangent = expansionTangent,
             CellLength = cellLength,
             CellCount = cellCount,
-            MachBoost = machBoost,
-            BarrelAmplitude = barrel,
-            BoundaryRadius = nozzle.ExitRadius,
+            ShockStrength = shockStrength,
+            MachDiskPosition = machDiskPosition,
+            MachDiskRadius = machDiskRadius,
+            MachDiskStrength = machDiskStrength,
+            CoreLength = coreLength,
+            PlumeLength = plumeLength,
+            MixingTangent = mixingTangent,
+            BoundaryRadius = exitRadius,
         };
     }
 
-    /// <summary>Characteristic velocity used to turn chamber pressure and throat area into mass flow, m/s.</summary>
-    private const float CharacteristicVelocity = 1600.0f;
-
     /// <summary>Reference engine for the radiance normalisation: 0.28 m exit, area ratio 15, 7 MPa.</summary>
-    private const float ReferenceMassFlow =
-        7.0e6f * (MathF.PI * 0.28f * 0.28f / 15.0f) / CharacteristicVelocity;
+    private static readonly float ReferenceMassFlow = ComputeReferenceMassFlow();
+
+    private static float ComputeReferenceMassFlow()
+    {
+        var nozzle = NozzleParameters.Default(FuelType.Kerosene);
+        var gamma = nozzle.Gamma;
+        var exitMach = ExitMach(nozzle.AreaRatio, gamma);
+        var machTerm = 1.0f + (((gamma - 1.0f) * 0.5f) * exitMach * exitMach);
+        var exitTemperature = nozzle.ChamberTemperature / machTerm;
+        var cStar = MathF.Sqrt((nozzle.GasConstant * nozzle.ChamberTemperature) / gamma)
+            * MathF.Pow(2.0f / (gamma + 1.0f), 0.5f - (gamma / (gamma - 1.0f)));
+        var exitArea = MathF.PI * nozzle.ExitRadius * nozzle.ExitRadius;
+        var throatArea = exitArea / nozzle.AreaRatio;
+        return nozzle.ChamberPressure * throatArea / cStar;
+    }
 
     /// <summary>
-    ///     Relative radiance of one engine. Mass flow comes from the throat area and chamber pressure, and the
-    ///     emission follows Stefan-Boltzmann on the afterburning peak temperature. Normalised so the reference
-    ///     engine returns 1.0: relative brightness between engines is physical, the absolute level is one global
-    ///     calibration constant in <see cref="BuildConstants" />.
+    ///     Relative mass flow of one engine, normalised to the reference engine. The absolute emission still
+    ///     follows Stefan-Boltzmann on the local gas temperature in the shader, so this factor only carries the
+    ///     amount of gas: a bigger/hotter engine is brighter because it has more emitting volume, not because a
+    ///     hand-tuned gain says so.
     /// </summary>
     public static float RadiantScale(in PlumeInstance plume)
     {
-        var exitArea = MathF.PI * plume.Nozzle.ExitRadius * plume.Nozzle.ExitRadius;
-        var throatArea = exitArea / MathF.Max(plume.Nozzle.AreaRatio, 1.0f);
-        var massFlow = plume.Nozzle.ChamberPressure * throatArea / CharacteristicVelocity;
-
-        var peak = Math.Clamp(plume.Nozzle.ChamberTemperature * 0.78f, 1600.0f, 3200.0f);
-        var thermal = MathF.Pow(peak / 2400.0f, 4.0f);
-
-        return (massFlow / ReferenceMassFlow) * thermal * Math.Clamp(plume.Throttle, 0.0f, 1.0f);
+        var shape = ComputeShape(plume);
+        return (shape.MassFlow / ReferenceMassFlow) * Math.Clamp(plume.Throttle, 0.0f, 1.0f);
     }
+
+    /// <summary>
+    ///     Peak temperature of the afterburning shear layer. The exhaust leaves the nozzle cold (about 1 300 K);
+    ///     the bright part of the plume is residual fuel burning with ambient oxygen, so the peak falls as the
+    ///     ambient density (and therefore the oxygen supply) falls.
+    /// </summary>
+    public static float AfterburnTemperature(in PlumeInstance plume, in PlumeShape shape)
+    {
+        var oxygen = Math.Clamp(1.0f / (1.0f + (0.35f * shape.PressureRatio)), 0.02f, 0.95f);
+        var fuel = plume.Fuel switch
+        {
+            FuelType.Kerosene => 0.74f,
+            FuelType.Methalox => 0.66f,
+            FuelType.Hydrolox => 0.82f,
+            FuelType.Hypergolic => 0.60f,
+            FuelType.Solid => 0.70f,
+            _ => 0.68f,
+        };
+
+        var peak = plume.Nozzle.ChamberTemperature * (0.50f + (0.35f * fuel * oxygen));
+        return Math.Clamp(peak, 1200.0f, 3600.0f);
+    }
+
     /// <summary>Builds the push constants the volume shader needs from an engine instance.</summary>
     public static PlumeConstants BuildConstants(in PlumeInstance plume, float softDistance, float time)
     {
@@ -372,45 +636,37 @@ public static class RocketPlume
         var axis = float3.Normalize(plume.Direction);
         var throttle = Math.Clamp(plume.Throttle, 0.0f, 1.0f);
         var soot = Soot(plume.Fuel);
-
-        // Density and emission scale with the mass flow (throttle) and are damped by soot self-absorption.
-        var peak = Math.Clamp(plume.Nozzle.ChamberTemperature * 0.78f, 1600.0f, 3200.0f);
-        var coreDensity = 5.5f * throttle;
-        var sheathDensity = 0.8f * throttle;
+        var band = BandColor(plume.Fuel);
 
         return new PlumeConstants
         {
             Apex = plume.Position,
-            // An under-expanded jet keeps expanding into the low pressure air, so it reaches much further in
-            // vacuum than at sea level, where the ambient air confines it.
-            Length = MathF.Max(plume.Length, 0.2f)
-                * (0.8f + (0.9f * (1.0f - Math.Clamp(plume.AtmosphericPressure, 0.0f, 1.0f)))),
+            Length = shape.PlumeLength,
             Axis = axis,
             ExitRadius = MathF.Max(plume.ExitRadius, 0.01f),
-            HalfAngleTangent = shape.HalfAngleTangent,
-            BarrelAmplitude = shape.BarrelAmplitude,
-            // Over-expanded jets neck in briefly behind the lip; under-expanded ones never do.
-            CellPhase = Math.Clamp((1.0f - shape.PressureRatio) * 0.4f, 0.0f, 0.55f),
-            TipFade = 0.35f,
-            CoreTemperature = shape.ExitTemperature,
-            TipTemperature = MathF.Max(shape.ExitTemperature * 0.32f, 850.0f),
-            MachBoost = shape.MachBoost,
+            ExpansionTangent = shape.ExpansionTangent,
+            CellLength = shape.CellLength,
+            MachDiskPosition = shape.MachDiskPosition,
+            MachDiskRadius = shape.MachDiskRadius,
+            ExitTemperature = shape.ExitTemperature,
+            ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),
             CellCount = shape.CellCount,
-            FuelTint = FuelTint(plume.Fuel),
+            MachDiskStrength = shape.MachDiskStrength,
+            Gamma = Math.Clamp(plume.Nozzle.Gamma, 1.05f, 1.7f),
+            PressureRatio = MathF.Max(shape.PressureRatio, 1.0e-3f),
+            ShockStrength = shape.ShockStrength,
             Soot = soot,
-            CoreDensity = coreDensity,
-            SheathDensity = sheathDensity,
-            // The plume radiates from the afterburning shear layer, not from the cold exit plane: kerosene and
-            // solid propellant burn fuel-rich, so mixing with ambient oxygen reheats the exhaust well above its
-            // nozzle-exit static temperature. That is why the bright part of a rocket plume sits downstream.
-            PeakTemperature = peak,
-            Intensity = Intensity(peak) * 0.030f * RadiantScale(plume) * MathF.Max(plume.EmissionScale, 0.0f),
-            EmissionGain = 1.0f,
-            Absorption = 0.06f + (soot * 0.25f),
+            // The shader works in relative density (1 at the exit plane); this is the one global density
+            // calibration. The local T^4 emission is evaluated per sample in the shader, not baked into a
+            // per-engine gain, so a cooler high-altitude plume dims by physics rather than by a fudge factor.
+            DensityScale = 8.0f * throttle,
+            Intensity = 0.70f * RadiantScale(plume) * MathF.Max(plume.EmissionScale, 0.0f),
+            Absorption = 0.04f + (soot * 0.16f),
             Throttle = throttle,
-            AtmosphericPressure = Math.Clamp(plume.AtmosphericPressure, 0.0f, 1.0f),
+            BandColor = band,
+            BandFraction = BandFraction(plume.Fuel),
             Time = time,
-            Jitter = 0.0f,
+            MixingTangent = shape.MixingTangent,
             Distortion = Math.Clamp(plume.Distortion, 0.0f, 1.0f),
             SoftDistance = MathF.Max(softDistance, 0.05f),
         };
@@ -463,4 +719,3 @@ public static class RocketPlume
     private static float ToLinear(float channel) =>
         channel <= 0.04045f ? channel / 12.92f : MathF.Pow((channel + 0.055f) / 1.055f, 2.4f);
 }
-

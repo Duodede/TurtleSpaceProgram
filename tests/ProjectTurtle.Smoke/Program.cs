@@ -581,26 +581,85 @@ Check("pressure ratio drives the plume shape", () =>
     var seaLevel = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, -1, 0));
     seaLevel.AtmosphericPressure = 1.0f;
 
+    var altitude = seaLevel;
+    altitude.AtmosphericPressure = 0.03f;
+
     var vacuum = seaLevel;
     vacuum.AtmosphericPressure = 0.0f;
 
     var seaShape = RocketPlume.ComputeShape(seaLevel);
+    var altitudeShape = RocketPlume.ComputeShape(altitude);
     var vacuumShape = RocketPlume.ComputeShape(vacuum);
 
-    if (!(vacuumShape.PressureRatio > seaShape.PressureRatio))
-        return "vacuum should raise the exit-to-ambient pressure ratio";
+    if (!(altitudeShape.PressureRatio > seaShape.PressureRatio))
+        return "a thinner atmosphere should raise the exit-to-ambient pressure ratio";
 
-    if (!(vacuumShape.HalfAngleTangent > seaShape.HalfAngleTangent))
-        return "the vacuum plume should expand wider";
+    if (!(vacuumShape.PressureRatio > altitudeShape.PressureRatio))
+        return "vacuum should be the highest pressure ratio";
 
-    if (seaShape.MachBoost > 0.01f)
-        return $"an over-expanded sea-level jet should not show diamonds (boost {seaShape.MachBoost:F2})";
+    // Sea level is over-expanded for this nozzle (pe < pa): the lip turns the flow inwards. Both the thin
+    // atmosphere and vacuum are under-expanded, and the free expansion angle grows with the pressure ratio.
+    if (seaShape.ExpansionAngle >= 0.0f)
+        return $"an over-expanded jet should neck in (angle {seaShape.ExpansionAngle:F3})";
 
-    if (vacuumShape.MachBoost < 0.2f)
-        return $"an under-expanded jet should show diamonds (boost {vacuumShape.MachBoost:F2})";
+    if (!(altitudeShape.ExpansionAngle > 0.0f))
+        return $"an under-expanded jet should turn outwards (angle {altitudeShape.ExpansionAngle:F3})";
 
-    if (vacuumShape.CellLength <= 0.0f || vacuumShape.CellCount < 1.0f)
+    if (!(vacuumShape.ExpansionTangent > altitudeShape.ExpansionTangent))
+        return "the vacuum plume should expand at a wider angle";
+
+    if (!(altitudeShape.PlumeLength > seaShape.PlumeLength))
+        return "the plume should lengthen as the ambient pressure falls";
+
+    if (vacuumShape.PlumeLength < altitudeShape.PlumeLength)
+        return "vacuum must not shorten the plume relative to a thin atmosphere";
+
+    if (!(vacuumShape.MixingTangent > altitudeShape.MixingTangent))
+        return "the vacuum envelope should keep expanding after the thin-atmosphere one has mixed out";
+
+    if (!(altitudeShape.MixingTangent > seaShape.MixingTangent))
+        return "the thin-atmosphere envelope should spread faster than the sea-level one";
+
+    // The Mach disk exists only when there is enough back pressure to stand a normal shock, which rules out
+    // vacuum. At 3 kPa the pressure ratio is high enough for a strong, well-formed disk.
+    if (seaShape.MachDiskStrength > 0.01f)
+        return $"a near-matched sea-level jet should not show a Mach disk (strength {seaShape.MachDiskStrength:F2})";
+
+    if (altitudeShape.MachDiskStrength < 0.2f || altitudeShape.MachDiskPosition <= 0.0f)
+        return $"a high-altitude jet should show a Mach disk (strength {altitudeShape.MachDiskStrength:F2})";
+
+    if (vacuumShape.MachDiskStrength > 0.01f)
+        return "a free expansion in vacuum cannot hold a Mach disk";
+
+    if (altitudeShape.CellLength <= 0.0f || altitudeShape.CellCount < 1.0f)
         return "shock cells need a positive length and count";
+
+    return null;
+});
+
+Check("nozzle thermodynamics drive exit speed and mass flow", () =>
+{
+    var plume = PlumeInstance.Create(FuelType.Hydrolox, new float3(0, 0, 0), new float3(0, -1, 0));
+    var shape = RocketPlume.ComputeShape(plume);
+
+    // Hydrolox has a much larger gas constant than kerosene, so c* (and the exit velocity) is higher.
+    if (shape.ExitVelocity < 1500.0f)
+        return $"hydrolox exit velocity should be supersonic and fast, got {shape.ExitVelocity:F0} m/s";
+
+    if (shape.MassFlow <= 0.0f)
+        return "mass flow must be positive";
+
+    if (!(shape.ExitTemperature > 500.0f && shape.ExitTemperature < plume.Nozzle.ChamberTemperature))
+        return "the exit static temperature must sit between ambient and chamber temperature";
+
+    // Normal shock relations are the other half of the thermal model.
+    var pressure = RocketPlume.NormalShockPressureRatio(3.0f, 1.2f);
+    var temperature = RocketPlume.NormalShockTemperatureRatio(3.0f, 1.2f);
+    if (pressure < 5.0f || pressure > 15.0f)
+        return $"normal shock pressure ratio for M=3 is wrong ({pressure:F2})";
+
+    if (!(temperature > 1.5f && temperature < 3.5f))
+        return $"normal shock temperature ratio for M=3 is wrong ({temperature:F2})";
 
     return null;
 });
@@ -608,19 +667,28 @@ Check("pressure ratio drives the plume shape", () =>
 Check("plume volume constants are usable", () =>
 {
     var plume = PlumeInstance.Create(FuelType.Methalox, new float3(1, 2, 3), new float3(0, -1, 0));
+    plume.AtmosphericPressure = 0.03f;
+
     var constants = RocketPlume.BuildConstants(plume, 0.35f, 12.5f);
 
-    if (constants.CoreTemperature <= constants.TipTemperature)
-        return "the core must be hotter than the tip";
+    if (constants.ExitTemperature <= 0.0f || constants.ExitTemperature >= constants.ChamberTemperature)
+        return "the exit temperature must be below the chamber temperature";
 
-    if (constants.CoreDensity <= 0 || constants.Intensity <= 0 || constants.Absorption < 0)
-        return "density, intensity and absorption must be sane";
+    if (constants.Length <= 0 || constants.CellLength <= 0 || constants.Intensity <= 0 || constants.Absorption < 0)
+        return "length, cell length, intensity and absorption must be sane";
+
+    if (constants.MachDiskStrength <= 0.0f || constants.MachDiskPosition <= 0.0f)
+        return "the high-altitude test case needs a Mach disk in the push constants";
 
     if (MathF.Abs(constants.Axis.Y + 1.0f) > 1e-3f)
         return "the axis should be normalized along the exhaust direction";
 
     if (constants.Time != 12.5f || constants.Length <= 0.0f)
         return "time and length must be forwarded";
+
+    // The push block has to stay exactly 128 bytes (8 float4), the Vulkan guaranteed minimum.
+    if (System.Runtime.InteropServices.Marshal.SizeOf<PlumeConstants>() != 128)
+        return $"push block is {System.Runtime.InteropServices.Marshal.SizeOf<PlumeConstants>()} bytes, expected 128";
 
     return null;
 });

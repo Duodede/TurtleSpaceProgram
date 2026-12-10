@@ -1188,36 +1188,53 @@ internal static class ShaderSources
                 PlumeToLinear(clamp(blue, 0.0, 255.0) / 255.0)
             );
         }
+
+        // Stefan-Boltzmann relative radiance, the same curve as RocketPlume.Intensity on the CPU.
+        float PlumeIntensity(float kelvin)
+        {
+            float ratio = clamp(kelvin, 800.0, 6000.0) / 1600.0;
+            float r2 = ratio * ratio;
+            return min(r2 * r2, 40.0);
+        }
         """;
     /// <summary>Push block shared by every plume stage. Layout must match <c>PlumeConstants</c>.</summary>
     private const string PlumePushBlock = """
         layout(push_constant) uniform PlumePush
         {
-            vec4 apexLength;
-            vec4 axisExitRadius;
-            vec4 geometry;
-            vec4 thermal;
-            vec4 fuelTintSoot;
-            vec4 densitySheath;
-            vec4 state;
-            vec4 distortionSoft;
+            vec4 apexLength;        // xyz = exit plane centre, w = visible length
+            vec4 axisExitRadius;    // xyz = exhaust direction, w = nozzle exit radius
+            vec4 geometry;          // x = tan(lip angle), y = cell length, z = first shock station, w = Mach disk radius
+            vec4 thermal;           // x = exit temperature, y = chamber temperature, z = cell count, w = Mach disk strength
+            vec4 gasParams;         // x = gamma, y = pe/pa, z = shock strength, w = soot
+            vec4 emissionParams;    // x = density scale, y = intensity, z = absorption, w = throttle
+            vec4 bandParams;        // rgb = band emission colour, w = band fraction
+            vec4 stateParams;       // x = time, y = mixing tangent, z = distortion, w = soft distance
         } pp;
         """;
 
     private const string PlumeVolumeVertexBody = """
         layout(location = 0) out vec3 vWorldPosition;
 
+        // Radius of the sphere that contains the whole marching volume. The same function is used by the
+        // fragment bounds test, so the proxy quad can never clip the field.
+        float PlumeBoundsRadius()
+        {
+            float jetLength = max(pp.apexLength.w, 0.01);
+            float exitRadius = max(pp.axisExitRadius.w, 0.001);
+            float lobe = max(max(pp.geometry.x, pp.stateParams.y), 0.12);
+            float maxRadius = exitRadius + (jetLength * (lobe + 0.10)) + pp.geometry.w;
+            return (0.5 * jetLength) + maxRadius;
+        }
+
         void main()
         {
             vec3 apex = pp.apexLength.xyz;
             float jetLength = pp.apexLength.w;
             vec3 axis = normalize(pp.axisExitRadius.xyz);
-            float exitRadius = pp.axisExitRadius.w;
-            float tanHalfAngle = max(pp.geometry.x, 0.02);
+            float bound = PlumeBoundsRadius();
 
             // Bounding sphere of the jet volume; the quad is built in the camera's screen plane so it always
             // covers the marcher's working set without any per-plume draw state.
-            float bound = (exitRadius * 2.0) + (jetLength * (tanHalfAngle + 0.15));
             vec3 center = apex + (axis * (jetLength * 0.5));
 
             vec3 right = frame.cameraRight.xyz;
@@ -1249,179 +1266,316 @@ internal static class ShaderSources
 
     /// <summary>Shared ray bounds + density field for the plume volume.</summary>
     private const string PlumeVolumeFieldGlsl = """
-        // Conservative ray/sphere clip around the plume's bounding volume.
+        // Radius of the sphere that contains the marching volume. Keep in sync with the vertex shader.
+        float PlumeBoundsRadius()
+        {
+            float jetLength = max(pp.apexLength.w, 0.01);
+            float exitRadius = max(pp.axisExitRadius.w, 0.001);
+            float lobe = max(max(pp.geometry.x, pp.stateParams.y), 0.12);
+            float maxRadius = exitRadius + (jetLength * (lobe + 0.10)) + pp.geometry.w;
+            return (0.5 * jetLength) + maxRadius;
+        }
+
+        // Conservative ray/cylinder clip around the marching volume. A sphere wastes most of the samples on
+        // empty space for a long plume; the cylinder keeps the step size small enough to resolve the Mach disk
+        // and the shock cells. The vertex proxy still uses the larger bounding sphere.
         bool PlumeRayBounds(vec3 origin, vec3 direction, out float enter, out float leave)
         {
             vec3 apex = pp.apexLength.xyz;
-            float jetLength = pp.apexLength.w;
+            float jetLength = max(pp.apexLength.w, 0.01);
             vec3 axis = normalize(pp.axisExitRadius.xyz);
             float exitRadius = pp.axisExitRadius.w;
-            float tanHalfAngle = max(pp.geometry.x, 0.02);
+            float lobe = max(max(pp.geometry.x, pp.stateParams.y), 0.08);
+            float radius = exitRadius + (jetLength * lobe) + max(pp.geometry.w, 0.05) + 0.15;
 
-            float bound = (exitRadius * 2.0) + (jetLength * (tanHalfAngle + 0.15));
-            vec3 center = apex + (axis * (jetLength * 0.5));
-            vec3 offset = origin - center;
+            vec3 q = origin - apex;
+            float x0 = dot(q, axis);
+            float dx = dot(direction, axis);
+            vec3 qPerp = q - (axis * x0);
+            vec3 dPerp = direction - (axis * dx);
 
-            float b = dot(offset, direction);
-            float c = dot(offset, offset) - (bound * bound);
-            float discriminant = (b * b) - c;
+            float a = dot(dPerp, dPerp);
+            float b = 2.0 * dot(qPerp, dPerp);
+            float c = dot(qPerp, qPerp) - (radius * radius);
 
-            if (discriminant <= 0.0)
+            float t0 = 0.0;
+            float t1 = 1.0e20;
+
+            if (a > 1.0e-7)
+            {
+                float discriminant = (b * b) - (4.0 * a * c);
+                if (discriminant <= 0.0)
+                {
+                    enter = 0.0;
+                    leave = 0.0;
+                    return false;
+                }
+
+                float root = sqrt(discriminant);
+                t0 = max(t0, (-b - root) / (2.0 * a));
+                t1 = min(t1, (-b + root) / (2.0 * a));
+            }
+            else if (c > 0.0)
             {
                 enter = 0.0;
                 leave = 0.0;
                 return false;
             }
 
-            float root = sqrt(discriminant);
-            enter = max(-b - root, 0.0);
-            leave = -b + root;
+            if (abs(dx) > 1.0e-6)
+            {
+                float ta = (0.0 - x0) / dx;
+                float tb = (jetLength - x0) / dx;
+                t0 = max(t0, min(ta, tb));
+                t1 = min(t1, max(ta, tb));
+            }
+            else if (x0 < 0.0 || x0 > jetLength)
+            {
+                enter = 0.0;
+                leave = 0.0;
+                return false;
+            }
+
+            enter = max(t0, 0.0);
+            leave = t1;
             return leave > enter;
         }
 
-        // Emissivity and radiating temperature at one point of the jet.
-        //
-        // Geometry follows the physics of an underexpanded jet:
-        //   - the outer boundary is MONOTONIC: it may neck in briefly when the jet is over-expanded, then it
-        //     expands (with only a few percent of turbulent ripple). A sine wave along the whole boundary would
-        //     be a sausage, not a jet.
-        //   - the shock cells live INSIDE that boundary: the first cell ends in a Mach disk, then reflected
-        //     shocks decay, so the bright knots sit on the axis with a radius that shrinks cell by cell.
+        float PlumeMachFromPressureRatio(float pressureRatio, float gamma)
+        {
+            float inner = pow(max(pressureRatio, 1.0), (gamma - 1.0) / gamma) - 1.0;
+            return sqrt(max((2.0 / (gamma - 1.0)) * inner, 0.0));
+        }
+
+        float PlumeShockPressureRatio(float mach, float gamma)
+        {
+            float m2 = max(mach * mach, 1.0);
+            return 1.0 + ((2.0 * gamma / (gamma + 1.0)) * (m2 - 1.0));
+        }
+
+        float PlumeShockTemperatureRatio(float mach, float gamma)
+        {
+            float m2 = max(mach * mach, 1.0);
+            float pressure = PlumeShockPressureRatio(mach, gamma);
+            float density = ((gamma + 1.0) * m2) / (2.0 + ((gamma - 1.0) * m2));
+            return pressure / max(density, 1.0e-4);
+        }
+
+        float PlumeShockDensityRatio(float mach, float gamma)
+        {
+            float m2 = max(mach * mach, 1.0);
+            return ((gamma + 1.0) * m2) / (2.0 + ((gamma - 1.0) * m2));
+        }
+
+        // Static pressure divided by ambient at axial distance x. The phase is anchored at the first shock
+        // station (the Mach disk when one exists): half a cell of expansion from the lip, then full cells whose
+        // strength decays as turbulent mixing takes over.
+        float PlumePressureOverAmbient(float x, out float phase)
+        {
+            float jetLength = max(pp.apexLength.w, 1.0e-3);
+            float station = clamp(pp.geometry.z, 1.0e-4, jetLength * 0.95);
+            float cellLength = max(pp.geometry.y, 1.0e-3);
+            float ratio = max(pp.gasParams.y, 1.0e-3);
+            float amplitude = ratio - 1.0;
+
+            phase = (x < station)
+                ? 0.5 * (x / station)
+                : 0.5 + ((x - station) / cellLength);
+
+            float wave = cos(6.28318530718 * phase);
+            float decay = 1.0;
+            if (x > station)
+            {
+                float cells = (x - station) / cellLength;
+                decay = exp(-max(cells, 0.0) / 3.0);
+                float coreEnd = station + (max(pp.thermal.z, 0.5) * cellLength);
+                decay *= 1.0 - smoothstep(coreEnd, coreEnd + (1.5 * cellLength), x);
+            }
+
+            // In a very thin atmosphere the shock train disappears and the jet simply expands, so the pressure
+            // relaxes monotonically instead of oscillating. ShockStrength is the shared switch for that.
+            float shockWeight = clamp(pp.gasParams.z, 0.0, 1.0);
+            float freeScale = max(4.0 * pp.axisExitRadius.w, 0.12 * jetLength);
+            float freeDecay = exp(-x / freeScale);
+            float profile = mix(freeDecay, wave * decay, shockWeight);
+
+            return max(1.0 + (amplitude * profile), 0.008);
+        }
+
+        // Centerline temperature from the pressure field. Density is handled separately from the expansion
+        // envelope (mass conservation), because the isentropic density at a shock-cell minimum drops by orders
+        // of magnitude and would tear the plume into disconnected bubbles.
+        void PlumeCoreState(float x, out float mach, out float temperature)
+        {
+            float gamma = max(pp.gasParams.x, 1.05);
+            float phase;
+            float pressureRatio = PlumePressureOverAmbient(x, phase);
+
+            float chamberTemperature = max(pp.thermal.y, 300.0);
+            float exitTemperature = max(pp.thermal.x, 200.0);
+            float p0OverPe = pow(chamberTemperature / exitTemperature, gamma / (gamma - 1.0));
+            float p0OverAmbient = p0OverPe * max(pp.gasParams.y, 1.0e-3);
+            float pOverP0 = pressureRatio / max(p0OverAmbient, 1.0e-6);
+
+            mach = PlumeMachFromPressureRatio(1.0 / max(pOverP0, 1.0e-9), gamma);
+            mach = clamp(mach, 0.05, 12.0);
+            temperature = chamberTemperature / (1.0 + (0.5 * (gamma - 1.0) * mach * mach));
+        }
+
+        float PlumeEnvelopeRadius(float x, float coreRadius)
+        {
+            float cellLength = max(pp.geometry.y, 1.0e-3);
+            float blend = 1.0 - exp(-x / cellLength);
+            float angle = mix(pp.geometry.x, pp.stateParams.y, blend);
+            float envelope = pp.axisExitRadius.w + (angle * x);
+            envelope = max(envelope, 0.28 * pp.axisExitRadius.w);
+            return max(envelope, coreRadius);
+        }
+
+        // Emissivity and radiating temperature at one point of the jet. The shape, the shock train, the Mach
+        // disk and the temperature all come from the same pressure field: there is no separate authored flame
+        // profile to keep in sync.
         float PlumeSample(vec3 position, out float temperature)
         {
             temperature = 0.0;
 
             vec3 apex = pp.apexLength.xyz;
-            float jetLength = pp.apexLength.w;
+            float jetLength = max(pp.apexLength.w, 1.0e-3);
             vec3 axis = normalize(pp.axisExitRadius.xyz);
-            float exitRadius = pp.axisExitRadius.w;
-            float tanHalfAngle = max(pp.geometry.x, 0.02);
-            float neck = clamp(pp.geometry.z, 0.0, 0.7);
-            float tipFade = clamp(pp.geometry.w, 0.05, 0.9);
-            float time = pp.state.z;
+            float exitRadius = max(pp.axisExitRadius.w, 1.0e-3);
 
             vec3 relative = position - apex;
             float x = dot(relative, axis);
             if (x <= 0.0 || x >= jetLength)
-            return 0.0;
+                return 0.0;
 
             float u = x / jetLength;
             float radius = length(relative - (axis * x));
 
-            // Curl-style advection: a divergence-free-ish swirl built from two noise fields, growing with the
-            // downstream distance. Sampling the field through this displacement is what gives the flame its
-            // stringy, torn filaments instead of smooth blobs.
-            vec3 tangentA = normalize(cross(axis, abs(axis.y) > 0.9 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
+            float mach;
+            float coreTemperature;
+            PlumeCoreState(x, mach, coreTemperature);
+
+            float cellLength = max(pp.geometry.y, 1.0e-3);
+            float station = max(pp.geometry.z, 1.0e-4);
+            float phase = (x < station) ? 0.5 * (x / station) : 0.5 + ((x - station) / cellLength);
+            float shockWeight = clamp(pp.gasParams.z, 0.0, 1.0);
+
+            // The density follows the expansion envelope (mass conservation), not the instantaneous isentropic
+            // pressure. This keeps the jet continuous through the expansion half of each shock cell instead of
+            // tearing it into a row of disconnected bubbles.
+            float envelope = PlumeEnvelopeRadius(x, 0.0);
+
+            float pressureExcess = max(pp.gasParams.y - 1.0, 0.0);
+            float barrelLimit = exitRadius * min(1.15 + (0.55 * sqrt(pressureExcess)), 5.0);
+            float coreRadius = clamp(envelope * 0.55, 0.90 * exitRadius, barrelLimit);
+            coreRadius *= 1.0 + (0.07 * cos(6.28318530718 * phase) * shockWeight);
+
+            // Turbulence is sampled in jet-local Cartesian coordinates and scrolled downstream. This avoids the
+            // axisymmetric bands that a (u, radius) parameterisation produces, so the filaments look torn rather
+            // than like stacked rings.
+            vec3 tangentA = normalize(cross(axis, abs(axis.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
             vec3 tangentB = cross(axis, tangentA);
-            float swirlTime = time * 1.7;
-            float swirlA = PlumeNoise(vec3(u * 3.5, swirlTime, 0.5)) - 0.5;
-            float swirlB = PlumeNoise(vec3(u * 3.5, swirlTime + 11.0, 4.5)) - 0.5;
-            float swirlAmount = (0.12 + (0.55 * u)) * exitRadius;
-            vec3 swirl = ((tangentA * swirlA) + (tangentB * swirlB)) * swirlAmount;
+            vec2 lateral = vec2(dot(relative, tangentA), dot(relative, tangentB));
+            float time = pp.stateParams.x;
+            float scroll = time * (2.0 + (3.0 * pp.emissionParams.w));
 
-            position -= swirl;
-            relative = position - apex;
-            x = dot(relative, axis);
-            radius = length(relative - (axis * x));
-            if (x <= 0.0 || x >= jetLength)
-            return 0.0;
-            u = x / jetLength;
+            vec3 q = vec3(lateral.x / exitRadius, lateral.y / exitRadius, (x / exitRadius) - scroll);
+            float turbulence = (0.55 * PlumeNoise(q * 0.8))
+                + (0.30 * PlumeNoise((q * 2.1) + vec3(3.1, -1.7, 0.0)))
+                + (0.15 * PlumeNoise((q * 4.3) + vec3(-2.3, 5.1, 0.0)));
+            float filaments = PlumeNoise((q * 3.2) + vec3(7.0, 1.0, -scroll * 0.6));
+            filaments = (0.70 * filaments) + (0.30 * PlumeNoise((q * 7.0) + vec3(-5.0, 2.0, -scroll * 1.4)));
+            filaments = smoothstep(0.18, 0.82, filaments);
+            turbulence = clamp(((turbulence - 0.5) * 1.7) + 0.5, 0.0, 1.0);
 
-            // Turbulence: a coarse roll plus a fine filament field, both scrolling downstream. It perturbs the
-            // boundary by a few percent, never by a shock-sized amplitude.
-            float turbulence = PlumeNoise(vec3(u * 6.0, (u * 9.0) - (time * 6.5), time * 1.1));
-            float filaments = PlumeNoise(vec3(radius * 26.0, (u * 38.0) - (time * 26.0), time * 3.1));
-            float micro = PlumeNoise(vec3(radius * 62.0, (u * 88.0) - (time * 58.0), time * 5.4));
-            filaments = clamp((filaments * 0.65) + (micro * 0.55), 0.0, 1.6);
+            envelope *= 1.0 + (0.02 * (turbulence - 0.5) * smoothstep(0.02, 0.35, u));
 
-            // Outer boundary: monotonic expansion, minus a short neck right behind the lip when over-expanded.
-            float neckProfile = 1.0 - (neck * (1.0 - smoothstep(0.0, 0.28, u)));
-            float boundary = (exitRadius + (tanHalfAngle * x * 0.45)) * neckProfile;
-            boundary *= 1.0 + (0.035 * (turbulence - 0.5));
-
-            if (radius >= boundary)
+            float normalized = radius / max(envelope, 1.0e-4);
+            if (normalized >= 1.02)
                 return 0.0;
 
-            float normalized = radius / max(boundary, 1.0e-4);
+            // A broad, soft edge: a hard radial cut shows the ray-march steps as slabs. The visible edge sits
+            // well inside the geometric envelope because the outermost gas is too rarefied to emit.
+            float edge = 1.0 - smoothstep(0.45, 1.0, normalized);
 
-            // Shock cells: descending strength and descending radius, exactly like a real shock train.
-            float cellPhase = u * max(pp.thermal.w, 1.0);
-            float cellIndex = floor(cellPhase);
-            float cellFraction = fract(cellPhase);
-            float cellStrength = 1.0 / (1.0 + (0.9 * cellIndex));
+            float coreEdge = max(coreRadius, 0.25 * exitRadius);
+            float coreSharpness = 1.8;
+            float coreRadiusRatio = radius / coreEdge;
+            float core = exp(-coreSharpness * coreRadiusRatio * coreRadiusRatio);
+            float shearWidth = max(0.22 * coreEdge, 0.06 * exitRadius);
+            float shearOffset = (radius - coreEdge) / shearWidth;
+            float shear = exp(-shearOffset * shearOffset);
+            float halo = pow(max(1.0 - normalized, 0.0), 2.0);
 
-            // The first cell terminates in a Mach disk; later cells are weaker reflected shocks.
-            float shockRadius = exitRadius * (1.10 + (0.55 * clamp(pp.thermal.z, 0.0, 2.5)));
-            shockRadius /= 1.0 + (0.30 * cellIndex);
-            float insideShock = 1.0 - smoothstep(shockRadius * 0.70, shockRadius, radius);
+            // Shock train: the pressure maxima downstream of the first station are the Mach diamonds. The
+            // station itself is the Mach disk, handled separately below.
+            float nodeOffset = (phase - floor(phase + 0.5)) / 0.055;
+            float node = exp(-nodeOffset * nodeOffset);
+            node *= smoothstep(0.80, 1.05, phase);
+            node *= exp(-max(phase - 1.0, 0.0) * 0.55);
+            float nodeRadius = radius / max(0.30 * coreRadius, 0.18 * exitRadius);
+            node *= exp(-2.5 * nodeRadius * nodeRadius);
 
-            // Bright knot at the end of each cell (the diamond), sharp instead of a soft ripple.
-            float knot = pow(max(0.0, cos(cellFraction * 6.2831853)), 14.0);
-            float knotBoost = pp.thermal.z * knot * insideShock * cellStrength;
+            float diskWidth = max(0.012 * jetLength, 0.12 * exitRadius);
+            float diskOffset = (x - station) / diskWidth;
+            float disk = exp(-diskOffset * diskOffset);
+            float diskRadius = max(pp.geometry.w, 0.2 * exitRadius);
+            float diskMask = 1.0 - smoothstep(0.78 * diskRadius, 1.05 * diskRadius, radius);
+            float machDisk = disk * diskMask * pp.thermal.w;
 
-            // Mach disk: the first shock cell terminates in a normal shock disc. Its radius grows with the
-            // pressure ratio; downstream of the disc the flow is subsonic and re-expands.
-            float machDiskU = 1.0 / max(pp.thermal.w, 1.0);
-            float machBoost = clamp(pp.thermal.z, 0.0, 2.5);
-            float machDiskRadius = exitRadius * (0.55 + (0.45 * machBoost));
-            float machDiskWidth = 0.030 + (0.020 * machBoost);
-            // The normal shock is a shallow bowl that bows downstream towards the axis, not a flat disc.
-            float bowlOffset = 0.020 * machDiskRadius * (1.0 - pow(clamp(radius / max(machDiskRadius, 1e-4), 0.0, 1.0), 2.0));
-            float diskBand = exp(-pow((u - machDiskU - bowlOffset) / machDiskWidth, 2.0));
-            float diskMask = 1.0 - smoothstep(machDiskRadius * 0.80, machDiskRadius, radius);
-            float machDisk = diskBand * diskMask * machBoost;
+            // 1) Flame column. The core is dense and hot; the shock diamonds and the Mach disk add emission.
+            float coreWeight = core * (0.35 + (1.15 * filaments));
+            coreWeight *= 1.0 + (machDisk * 1.5);
 
-            // Reflected shocks: from the Mach disk rim the flow re-expands and a fresh oblique shock forms at
-            // the boundary; the cells decay so the reflected cone fades downstream.
-            float reflected = 0.0;
-            if (u > machDiskU)
-            {
-                float reflectedRadius = machDiskRadius + ((u - machDiskU) * x * 0.30);
-                float reflectedWidth = max(exitRadius * 0.30, 0.008);
-                reflected = exp(-pow((radius - reflectedRadius) / reflectedWidth, 2.0));
-                reflected /= 1.0 + (1.6 * (u - machDiskU) * max(pp.thermal.w, 1.0));
-            }
+            // 2) Shear layer: afterburning with ambient oxygen, strongest at the visible boundary.
+            float shearWeight = shear * (0.35 + (0.80 * turbulence) + (0.50 * filaments));
 
-            // 1) The flame column: shock-heated gas inside the shock train.
-            float coreWidth = clamp(shockRadius / boundary, 0.02, 0.9);
-            float core = 1.0 - smoothstep(0.0, coreWidth, normalized);
-            core *= core;
-            core *= 0.65 + (0.7 * filaments);
-            core *= 1.0 + (knotBoost * 2.4) + (machDisk * 4.5);
+            // 3) Halo: the rarefied, wide part of the plume.
+            float haloWeight = halo * (0.015 + (0.07 * filaments)) * edge;
 
-            // 2) Shear-layer rim: afterburning with ambient oxygen along the jet boundary.
-            float rim = exp(-pow((normalized - 0.80) / 0.17, 2.0));
-            rim *= 0.40 + (1.05 * turbulence);
-            rim += reflected * 0.9;
+            float axial = 1.0 - smoothstep(0.72, 1.0, u);
 
-            // 3) Envelope: the wide, faint turbulent gas of the plume proper.
-            float envelope = (1.0 - normalized) * (1.0 - normalized);
-            envelope *= 0.18 + (0.75 * filaments);
-            if (cellIndex < 0.5)
-                envelope *= 0.45; // the near field is the flame, not the cloud
+            // Mass conservation in the expanding envelope. The isentropic pressure minimum of a shock cell
+            // would give a density collapse and tear the plume into disconnected bubbles; this mean profile
+            // stays continuous, and the shocks modulate it by their compression ratio.
+            float expansionArea = max(envelope / exitRadius, 1.0);
+            float meanDensity = pow(expansionArea, -1.6);
+            float compression = PlumeShockDensityRatio(mach, max(pp.gasParams.x, 1.05));
+            float shockCompression = 1.0
+                + (node * shockWeight * 0.80 * (compression - 1.0))
+                + (machDisk * (compression - 1.0));
 
-            float axial = 1.0 - smoothstep(0.62, 1.0, u);
-            float tipTaper = 1.0 - (smoothstep(1.0 - tipFade, 1.0, u) * 0.5);
+            float density = (coreWeight + shearWeight + haloWeight)
+                * meanDensity * shockCompression * axial * edge * pp.emissionParams.x;
 
-            float coreWeight = core * 3.0;
-            float rimWeight = rim * 1.0;
-            float envelopeWeight = envelope * 0.16;
+            // A freely expanding plume rarefies as it grows: without this the broad vacuum cone integrates to
+            // the same brightness along its whole length and reads as a solid balloon.
+            float expansionBroadening = clamp((pp.gasParams.y - 1.0) / 20.0, 0.0, 1.0);
+            density *= mix(1.0, exp(-0.5 * u), expansionBroadening);
 
-            float density = (coreWeight + rimWeight + envelopeWeight) * axial * tipTaper * pp.state.x;
-            density *= pp.densitySheath.x * 0.6;
+            // The normal shock is much hotter than the isentropic core: use the exact normal-shock temperature
+            // ratio at the local upstream Mach number. The oblique shocks at the diamonds heat the gas less.
+            float shockTemperature = coreTemperature * PlumeShockTemperatureRatio(mach, max(pp.gasParams.x, 1.05));
+            float heated = mix(coreTemperature, shockTemperature, clamp(node * 0.55, 0.0, 0.85));
+            heated = mix(heated, shockTemperature * 1.05, clamp(machDisk, 0.0, 0.95));
 
-            // Temperature: core at the afterburning peak (plus the shock heating at the knots), rim slightly
-            // cooler, envelope cools towards the tail.
-            float total = max(coreWeight + rimWeight + envelopeWeight, 1.0e-4);
-            float coreShare = coreWeight / total;
-            float rimShare = rimWeight / total;
+            // Afterburning: residual fuel burns with ambient oxygen. This is why the sea-level plume is much
+            // brighter than the vacuum plume and why the peak sits in the shear layer, not on the axis. The
+            // small floor represents self-oxidising propellants (APCP, hypergolics) and the residual fuel that
+            // keeps a thin-atmosphere plume radiating instead of collapsing to a cold red haze.
+            float oxygen = clamp((1.0 / (1.0 + (0.15 * pp.gasParams.y))) + 0.22, 0.28, 0.95);
+            float afterburn = pp.thermal.y * (0.45 + (0.45 * oxygen)) * (0.35 + (0.65 * shear));
+            heated = mix(heated, max(heated, afterburn), clamp(shear * 0.85, 0.0, 0.95));
 
-            float peak = pp.distortionSoft.z;
-            float tip = pp.thermal.y;
+            // Radiating gas does not equilibrate all the way down to the isentropic static temperature: the
+            // bright part of a rocket plume is still burning / shock-heated. A floor tied to the chamber
+            // temperature represents that non-equilibrium emission without a per-fuel colour ramp.
+            heated = max(heated, pp.thermal.y * 0.45);
 
-            temperature = (peak * (coreShare + (rimShare * 0.82))) + (tip * (1.0 - coreShare - rimShare));
-            temperature *= 1.0 + (knotBoost * coreShare * 1.6) + (machDisk * 0.45);
-
+            // Turbulent mixing creates hot and cool pockets; this is what gives the flame its colour breakup
+            // instead of a single flat orange volume.
+            temperature = clamp(heated * (0.90 + (0.20 * turbulence)), 600.0, 6000.0);
             return density;
         }
         """;
@@ -1471,11 +1625,11 @@ internal static class ShaderSources
             // Terrain interaction: clip the volume at the first opaque surface, so the plume stops at the
             // ground instead of glowing through it.
             float sceneDistance = PlumeSceneDistance(gl_FragCoord.xy);
-            leave = min(leave, sceneDistance + pp.distortionSoft.y);
+            leave = min(leave, sceneDistance + pp.stateParams.w);
             if (leave <= enter)
                 discard;
 
-            const int Steps = 48;
+            const int Steps = 96;
             float stepSize = (leave - enter) / float(Steps);
 
             // Interleaved gradient dither breaks up the stepping without any noise texture.
@@ -1484,6 +1638,8 @@ internal static class ShaderSources
             vec3 emission = vec3(0.0);
             float transmittance = 1.0;
             float travel = enter + (stepSize * dither);
+            vec3 axis = normalize(pp.axisExitRadius.xyz);
+            float jetLength = max(pp.apexLength.w, 1.0e-3);
 
             for (int i = 0; i < Steps; i++)
             {
@@ -1493,15 +1649,22 @@ internal static class ShaderSources
 
                 if (density > 0.0005)
                 {
-                    float along = clamp(travel / max(leave, 1.0e-4), 0.0, 1.0);
+                    // Continuum (soot) plus non-continuum band emission. The band fraction is a property of the
+                    // propellant and its excitation follows the local temperature: colour is not a fixed ramp.
+                    float excitation = smoothstep(600.0, 1300.0, temperature);
+                    vec3 radiance = mix(
+                        PlumeBlackbody(temperature),
+                        pp.bandParams.xyz,
+                        clamp(pp.bandParams.w * excitation, 0.0, 0.85)
+                    );
 
-                    vec3 radiance = PlumeBlackbody(temperature) * pp.fuelTintSoot.xyz * pp.densitySheath.z * pp.distortionSoft.w;
-
-                    // Soot: the core runs rich, which dims and reddens the light near the nozzle.
-                    radiance *= mix(1.0, 0.55, pp.fuelTintSoot.w * (1.0 - along));
+                    // Soot: the core runs rich, which dims the light near the nozzle and absorbs what is behind.
+                    float along = clamp(dot(position - pp.apexLength.xyz, axis) / jetLength, 0.0, 1.0);
+                    radiance *= mix(1.0, 0.55, pp.gasParams.w * (1.0 - along));
+                    radiance *= PlumeIntensity(temperature) * pp.emissionParams.y;
 
                     emission += radiance * density * stepSize * transmittance;
-                    transmittance *= exp(-density * pp.densitySheath.w * stepSize);
+                    transmittance *= exp(-density * pp.emissionParams.z * stepSize);
                 }
 
                 travel += stepSize;
@@ -1510,7 +1673,7 @@ internal static class ShaderSources
             // Display calibration: the integral is physically scaled, so the hottest core accumulates values
             // far above what the tone curve can show. A saturating transfer keeps the gradient inside the core
             // (and the shock knots visible) instead of clipping everything to flat white.
-            emission = emission / (1.0 + (emission * 0.55));
+            emission = emission / (1.0 + (emission * 0.30));
 
             outColor = vec4(emission, 0.0);
         }
@@ -1563,7 +1726,7 @@ internal static class ShaderSources
                 discard;
 
             float sceneDistance = PlumeSceneDistance(gl_FragCoord.xy);
-            leave = min(leave, sceneDistance + pp.distortionSoft.y);
+            leave = min(leave, sceneDistance + pp.stateParams.w);
             if (leave <= enter)
                 discard;
 
@@ -1586,17 +1749,20 @@ internal static class ShaderSources
 
             vec2 resolution = PlumeResolution();
             vec2 screenUv = gl_FragCoord.xy / resolution;
-            float time = pp.state.z;
+            float time = pp.stateParams.x;
 
             // Two scrolling noise fields bent radially around the plume axis give the rising heat pattern.
             float noiseA = PlumeNoise(vec3(screenUv * 9.0, time * 0.8)) - 0.5;
             float noiseB = PlumeNoise(vec3((screenUv * 9.0) + 31.0, (time * 1.1) + 7.0)) - 0.5;
 
-            vec2 offset = vec2(noiseA, noiseB) * opticalDepth * pp.distortionSoft.x * 0.02;
+            // Keep the offset small: the density integral can be large, and an unclamped offset smears the
+            // bright Mach disk across tens of pixels as a ghost bar.
+            vec2 offset = vec2(noiseA, noiseB) * opticalDepth * pp.stateParams.z * 0.004;
+            offset = clamp(offset, vec2(-0.008), vec2(0.008));
             vec3 behind = textureLod(sceneColor, clamp(screenUv + offset, vec2(0.001), vec2(0.999)), 0.0).rgb;
 
-            float alpha = 1.0 - exp(-opticalDepth * 1.4);
-            outColor = vec4(behind, clamp(alpha, 0.0, 0.8));
+            float alpha = 1.0 - exp(-opticalDepth * 0.6);
+            outColor = vec4(behind, clamp(alpha, 0.0, 0.55));
         }
         """;
 
