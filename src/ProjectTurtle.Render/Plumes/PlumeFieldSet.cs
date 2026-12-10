@@ -135,11 +135,11 @@ public sealed class PlumeFieldSet
         layerB = (index * LayersPerField) + b;
     }
 
-    /// <summary>Metadata of the layer that <paramref name="ambientPressure" /> maps to.</summary>
-    public PlumeFieldLayer LayerAt(FuelType fuel, float ambientPressure)
+    /// <summary>Metadata of an absolute layer index (as returned by <see cref="SelectLayer" />).</summary>
+    public PlumeFieldLayer LayerByIndex(FuelType fuel, int absoluteLayer)
     {
         var index = (int)fuel;
-        _fields[index]!.SelectLayer(ambientPressure, out var a, out _, out _);
-        return _fields[index]!.Layers[a];
+        var local = Math.Clamp(absoluteLayer - (index * LayersPerField), 0, LayersPerField - 1);
+        return _fields[index]!.Layers[local];
     }
 }

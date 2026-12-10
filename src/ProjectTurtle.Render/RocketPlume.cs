@@ -239,28 +239,30 @@ public struct PlumeConstants
     /// <summary>Number of layers in the field.</summary>
     public float LayerCount;
 
-    /// <summary>Axial extent of the sampled window, metres.</summary>
-    public float LengthScale;
+    /// <summary>Axial extent of layer A's sampling window, metres.</summary>
+    public float LengthScaleA;
 
-    /// <summary>Radial extent of the sampled window, metres.</summary>
-    public float RadiusScale;
+    /// <summary>Radial extent of layer A's sampling window, metres.</summary>
+    public float RadiusScaleA;
 
-    /// <summary>Global gain on the integrated radiance.</summary>
-    public float Emission;
+    /// <summary>Axial extent of layer B's sampling window, metres.</summary>
+    public float LengthScaleB;
 
-    /// <summary>Extra gain that depends on how much gas the engine moves.</summary>
-    public float RadiantScale;
+    /// <summary>Radial extent of layer B's sampling window, metres.</summary>
+    public float RadiusScaleB;
 
     /// <summary>Linear colour of the non-continuum emission bands (OH/H2O, CH/C2, NO2).</summary>
     public float3 BandColor;
 
-    /// <summary>How much of the emission is band radiation rather than the continuum.</summary>
-    public float BandFraction;
+    /// <summary>Global gain on the integrated radiance.</summary>
+    public float Emission;
 
     public float ExitTemperature;
     public float ChamberTemperature;
     public float Throttle;
-    public float Soot;
+
+    /// <summary>Extra gain that depends on how much gas the engine moves.</summary>
+    public float RadiantScale;
 
     public float Time;
     public float Distortion;
@@ -742,12 +744,13 @@ public static class RocketPlume
 
         var layerPressure = MathF.Max(ambientEffective, 1.0f);
         fields.SelectLayer(plume.Fuel, layerPressure, out var layerA, out var layerB, out var blend);
-        var layer = fields.LayerAt(plume.Fuel, layerPressure);
+        var layerNear = fields.LayerByIndex(plume.Fuel, layerA);
+        var layerFar = fields.LayerByIndex(plume.Fuel, layerB);
 
-        // The baked layer is authoritative on how big the jet is: its window was sized to the plume of that
-        // ambient pressure (metres wide at sea level, tens of metres in vacuum). Clamping it to the analytic
-        // length would sample only the first few percent of a vacuum window and make the plume disappear.
-        var length = layer.LengthScale;
+        // The baked layers do not share a sampling window: the sea-level slice spans metres, the vacuum slice a
+        // hundred. The march covers whichever is longer and the shader normalises each sample per layer before
+        // blending the values; sharing one window tore the plume wherever the two disagreed.
+        var length = MathF.Max(layerNear.LengthScale, layerFar.LengthScale);
         if (terrain.ImpactDistance > 0.0f)
             length = MathF.Min(length, terrain.ImpactDistance + (0.6f * exitRadius));
 
@@ -761,21 +764,20 @@ public static class RocketPlume
             LayerBlend = blend,
             LayerRows = fields.Height,
             LayerCount = fields.LayerCount,
-            LengthScale = layer.LengthScale,
-            RadiusScale = layer.RadiusScale,
-            // Global gain on the integrated radiance. The integral already carries metres (the segment length) and
-            // a density ratio, so this only calibrates texel units into the HDR scene's display range.
-            Emission = 0.62f * MathF.Max(plume.EmissionScale, 0.0f),            RadiantScale = RadiantScale(plume),
-            BandColor = BandColor(plume.Fuel),
-            BandFraction = BandFraction(plume.Fuel),
-            ExitTemperature = layer.ExitTemperature,
+            LengthScaleA = layerNear.LengthScale,
+            RadiusScaleA = layerNear.RadiusScale,
+            LengthScaleB = layerFar.LengthScale,
+            RadiusScaleB = layerFar.RadiusScale,
+            BandColor = BandColor(plume.Fuel) * BandFraction(plume.Fuel),
+            Emission = 0.62f * MathF.Max(plume.EmissionScale, 0.0f),
+            RadiantScale = RadiantScale(plume),
+            ExitTemperature = layerNear.ExitTemperature,
             ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),
             Throttle = throttle,
-            Soot = Soot(plume.Fuel),
             Time = time,
             Distortion = Math.Clamp(plume.Distortion, 0.0f, 1.0f),
             SoftDistance = MathF.Max(softDistance, 0.05f),
-            MarchRadius = MathF.Max(layer.RadiusScale, exitRadius * 1.2f),
+            MarchRadius = MathF.Max(MathF.Max(layerNear.RadiusScale, layerFar.RadiusScale), exitRadius * 1.2f),
             ImpactDistance = terrain.HasImpact ? terrain.ImpactDistance : 0.0f,
             WallJetRadius = terrain.WallJetRadius,
             WallJetStrength = terrain.WallJetStrength,

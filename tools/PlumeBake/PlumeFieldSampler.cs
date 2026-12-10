@@ -191,11 +191,13 @@ internal sealed class PlumeFieldSampler
         //
         // The ring peaks where the shear layer sits (the core edge) and is scaled by how much oxygen the
         // environment supplies, so it vanishes in vacuum, where there is nothing to burn.
-        double ringOffset = (eta - coreRatio) / 0.25;
-        double shearRing = Math.Exp(-(ringOffset * ringOffset));
+        // The burning layer starts at the core edge and dies out outwards.  A Gaussian ring centred beyond the
+        // core (an earlier version) left a cold gap between the isentropic core and the ring, and the plume then
+        // rendered as a thin bright line plus a detached shell, which reads as a flame severed in two.
+        double shearLayer = 1.0 - NozzleFlow.SmoothStep(coreRatio, coreRatio + 0.40, eta);
         double oxygen = Math.Clamp(_model.AmbientDensityRatio / 12.0, 0.0, 1.0);
         double unburnt = Math.Exp(-Math.Max(x - _model.CoreEnd, 0.0) / Math.Max(_model.MixingLength, 1.0e-9));
-        double burn = 0.72 * _nozzle.ChamberTemperature * shearRing * oxygen * unburnt;
+        double burn = 0.72 * _nozzle.ChamberTemperature * shearLayer * oxygen * unburnt;
         if (burn > temperature)
             temperature = Math.Min(burn, _nozzle.ChamberTemperature);
 

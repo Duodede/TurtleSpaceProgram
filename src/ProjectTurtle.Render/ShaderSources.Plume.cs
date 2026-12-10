@@ -16,9 +16,9 @@ internal static partial class ShaderSources
             vec4 apexLength;        // xyz = exit plane centre, w = visible length
             vec4 axisExitRadius;    // xyz = exhaust direction, w = nozzle exit radius
             vec4 fieldLayers;       // x = layer index, y = blend to the next layer, z = rows per layer, w = layer count
-            vec4 fieldScales;       // x = axial extent, y = radial extent, z = emission gain, w = radiant scale
-            vec4 colorParams;       // rgb = band emission colour, w = band fraction
-            vec4 thermal;           // x = exit temperature, y = chamber temperature, z = throttle, w = soot
+            vec4 fieldScales;       // x/y = axial/radial extent of layer A, z/w = the same for layer B
+            vec4 colorParams;       // rgb = band emission colour, w = emission gain
+            vec4 thermal;           // x = exit temperature, y = chamber temperature, z = throttle, w = radiant scale
             vec4 stateParams;       // x = time, y = distortion, z = soft distance, w = march radius
             vec4 terrainParams;     // x = impact distance, y = wall jet radius, z = wall jet strength, w = ground height
         } pp;
@@ -48,7 +48,7 @@ internal static partial class ShaderSources
         {
             vec3 continuum = PlumeChromaticity(kelvin) * PlumeIntensity(kelvin);
             float excitation = smoothstep(600.0, 1300.0, kelvin);
-            return mix(continuum, pp.colorParams.xyz * PlumeIntensity(kelvin), clamp(pp.colorParams.w * excitation, 0.0, 0.85));
+            return mix(continuum, pp.colorParams.xyz * PlumeIntensity(kelvin), clamp(0.15 * excitation, 0.0, 0.85));
         }
 
         // The baked field carries static temperature. Soot and band radiators sit between the static and the
@@ -74,6 +74,14 @@ internal static partial class ShaderSources
             return texture(plumeField, vec2(uv.x, ((layer * rows) + row) / totalRows));
         }
 
+        // The sampled window ends somewhere, and a hard cut there is a hard line across the plume. Fade the
+        // contribution out over the last fourteen percent instead; only the density is faded, because scaling the
+        // temperature would fake a cooling that is not in the field.
+        float PlumeWindowFade(vec2 uv)
+        {
+            return (1.0 - smoothstep(0.86, 1.0, uv.x)) * (1.0 - smoothstep(0.86, 1.0, uv.y));
+        }
+
         // Returns (density ratio, temperature kelvin, mach, unused) at a render-space point, or zero outside the
         // sampled window.
         vec4 PlumeFieldAt(vec3 position)
@@ -82,19 +90,36 @@ internal static partial class ShaderSources
             vec3 axis = normalize(pp.axisExitRadius.xyz);
             vec3 relative = position - apex;
             float x = dot(relative, axis);
-            if (x < 0.0 || x > pp.fieldScales.x)
+            if (x < 0.0)
                 return vec4(0.0);
 
             float r = length(relative - (axis * x));
-            if (r > pp.fieldScales.y)
-                return vec4(0.0);
 
-            vec2 uv = vec2(x / pp.fieldScales.x, r / pp.fieldScales.y);
+        #if 1
+            // Each baked layer carries its own sampling window (a sea-level plume spans metres, a vacuum plume a
+            // hundred), so the point is normalised per layer before the two values are blended. Sharing a single
+            // normalisation stretched one layer into the other's window and tore the plume where they disagreed.
             float layerA = pp.fieldLayers.x;
             float layerB = min(layerA + 1.0, pp.fieldLayers.w - 1.0);
-            vec4 a = PlumeFieldTexel(layerA, uv);
-            vec4 b = PlumeFieldTexel(layerB, uv);
+
+            vec4 a = vec4(0.0);
+            if (x <= pp.fieldScales.x && r <= pp.fieldScales.y)
+            {
+                vec2 uv = vec2(x / max(pp.fieldScales.x, 1.0e-4), r / max(pp.fieldScales.y, 1.0e-4));
+                a = PlumeFieldTexel(layerA, uv);
+                a.x *= PlumeWindowFade(uv);
+            }
+
+            vec4 b = vec4(0.0);
+            if (x <= pp.fieldScales.z && r <= pp.fieldScales.w)
+            {
+                vec2 uv = vec2(x / max(pp.fieldScales.z, 1.0e-4), r / max(pp.fieldScales.w, 1.0e-4));
+                b = PlumeFieldTexel(layerB, uv);
+                b.x *= PlumeWindowFade(uv);
+            }
+
             return mix(a, b, pp.fieldLayers.y);
+        #endif
         }
         """;
 
@@ -390,7 +415,7 @@ internal static partial class ShaderSources
                         if (field.x > 0.0005)
                         {
                             float along = clamp(
-                                dot(position - apex, axis) / max(pp.fieldScales.x, 1.0e-4),
+                                dot(position - apex, axis) / max(max(pp.fieldScales.x, pp.fieldScales.z), 1.0e-4),
                                 0.0,
                                 1.0
                             );
@@ -476,7 +501,7 @@ internal static partial class ShaderSources
             // it did that by scaling the gain down with the sampled window, and once the field began carrying the
             // jet density instead of the ambient one, that made a hundred-metre vacuum plume vanish. The density
             // channel now falls off by itself as the jet expands, which is where the dimming belongs.
-            emission *= pp.fieldScales.z * pp.fieldScales.w * (0.35 + (0.65 * pp.thermal.z));
+            emission *= pp.colorParams.w * pp.thermal.w * (0.35 + (0.65 * pp.thermal.z));
 
             // Keep a gradient inside the hottest core instead of clipping everything to flat white.
             emission = emission / (1.0 + (emission * 0.18));
