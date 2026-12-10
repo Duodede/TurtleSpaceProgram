@@ -88,9 +88,14 @@ internal sealed class PlumeFieldSampler
         double envelope = _model.EnvelopeRadius(x);
         if (r >= envelope)
         {
-            // Outside the jet boundary the texel is pure ambient gas: the format keeps the ambient density in
-            // the field (the runtime suppresses it with the temperature channel) and there is no flow.
-            densityRatio = _model.AmbientDensityRatio;
+            // Outside the jet boundary there is no plume gas at all. The field used to store the ambient state
+            // here, which left a hard step exactly at the envelope: the density inside faded to zero while the
+            // texel just outside jumped to the ambient ratio (1.36 for methalox at 10 kPa) with the temperature
+            // dropping to 250 K. Every render of that boundary was therefore a straight cut across the plume.
+            //
+            // Keeping it zero is also what the runtime wants now: emission is density times an emission function
+            // of temperature, so gas that is not part of the jet contributes nothing either way.
+            densityRatio = 0.0;
             temperature = PlumeLayerModel.AmbientTemperature;
             mach = 0.0;
             return;
