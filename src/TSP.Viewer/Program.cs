@@ -210,6 +210,10 @@ static unsafe void Run()
     // 飞行视图里执行完 Tunar 转移变轨后，warp 拉到 1e4 继续滑行。
     bool coast = Environment.GetCommandLineArgs().Contains("--coast");
 
+    // --ground：开局直接把船放在母星地表（船轴朝天顶、静止）。
+    // 这是“放置”而不是降落，用于目检接触物理；运行中按 G 也可以随时放置。
+    bool startOnGround = Environment.GetCommandLineArgs().Contains("--ground");
+
     // --stress：相机与视图压力测试，用于逼出崩溃
     bool stress = Environment.GetCommandLineArgs().Contains("--stress");
     double flightYaw = 0.65;
@@ -233,6 +237,7 @@ static unsafe void Run()
 
     bool paused = false;
     double lastTime = Glfw.Time;
+    int lastGroundState = -1;
 
     bool dragging = false;
     double lastX = 0.0, lastY = 0.0;
@@ -262,6 +267,7 @@ static unsafe void Run()
     double throttle = 0.0;
     bool toggleSasRequested = false;
     bool toggleRcsRequested = false;
+    bool placeOnGroundRequested = false;
 
     window.OnKey += (handle, key, _, action, _) =>
     {
@@ -345,6 +351,12 @@ static unsafe void Run()
 
             case GlfwKey.X:
                 throttle = 0.0;
+                break;
+
+            case GlfwKey.G:
+                // 直接把船放到当前星下点地表，用于目检接触求解。
+                // 真正飞行时的着陆不需要这个键——撞地会自动进入接触模式。
+                placeOnGroundRequested = true;
                 break;
         }
     };
@@ -676,6 +688,22 @@ static unsafe void Run()
     Log.Info($"[terrain] {terrainBody.Id} 高度图 {terrainSurface.HeightMap.Width}×{terrainSurface.HeightMap.Height}，" +
              $"{(terrainGenerated ? "新生成并已写盘" : "从磁盘加载")}；" +
              $"半径 {terrainSurface.MeanRadius / 1000.0:N0} km，起伏 {terrainSurface.MaxElevation:N0} m");
+
+    // 地形只属于母星；把它挂给飞船用于碰撞。其他天体没有高度场，
+    // Vessel 会自动退化成“平均半径球面”碰撞。
+    vessel.AttachSurface(terrainSurface);
+
+    if (startOnGround)
+    {
+        // 用初始轨道的星下点方向放置，--ma 仍然有效。
+        vessel.PlaceOnSurface(
+            terrainSurface,
+            vessel.PositionAt(simTime).Normalized,
+            simTime);
+
+        Log.Info($"[ground] 已放置：alt={vessel.SurfaceAltitude:F2} m " +
+                 $"body={vessel.Body.Id} landed={vessel.IsOnSurface}");
+    }
 
     var terrainLodSettings = new TerrainLodSettings
     {
@@ -1548,6 +1576,11 @@ static unsafe void Run()
             if (vessel.IsManualThrusting)
                 effectiveScale = 1.0;
 
+            // 贴地时锁 1x：接触求解是固定步长的，高 warp 下一帧跨过几十秒
+            // 会让“落地/弹起”直接跳过整个接触过程。
+            if (vessel.IsOnSurface)
+                effectiveScale = Math.Min(effectiveScale, 1.0);
+
             // ── 不越过节点 ──
             // 高 warp 下一步就能跨过整个转移（1e5 × 0.1 s = 1e4 s 游戏时间），
             // 于是"设了节点却没烧"——捕获点火尤其明显。
@@ -1604,6 +1637,25 @@ static unsafe void Run()
             vessel.Control.Roll = (keyRollLeft ? 1.0 : 0.0) - (keyRollRight ? 1.0 : 0.0);
             vessel.Control.Throttle = throttle;
 
+            if (placeOnGroundRequested)
+            {
+                placeOnGroundRequested = false;
+
+                // 放在当前星下点：方向取飞船相对天体的单位向量。
+                // 放在卫星旁边时也成立，地形会按当前天体自动退化成球面。
+                Double3 up = vessel.PositionAt(simTime).Normalized;
+
+                if (vessel.HasTerrainForCurrentBody)
+                    vessel.PlaceOnSurface(terrainSurface, up, simTime);
+                else
+                    vessel.PlaceOnSurface(up, simTime);
+
+                throttle = 0.0;
+                warpIndex = 0;
+                timeScale = warpRates[warpIndex];
+                ui.Say("placed on ground", simTime);
+            }
+
             // 有节点时自动对准：把船头指向点火方向。
             // 这不是"辅助作弊"，是 KSP 里 SAS 的 hold-target 行为；
             // 没有它，每次转移点火都得手动把船转到位，碎片时间玩不动。
@@ -1632,6 +1684,18 @@ static unsafe void Run()
             // 我们的自动驾驶需要在节点前把船对准，所以改成"一直可转"，
             // 但转速仍受真实作动力矩限制，不会因为 warp 1e5 就瞬间转头。
             vessel.StepAttitude(frameSecondsForControl);
+
+            // 地面状态转换只打一行：落地/起飞是否真的发生，比看画面可靠。
+            int groundState = vessel.IsOnSurface ? 1 : 0;
+            if (groundState != lastGroundState)
+            {
+                Log.Info($"[ground] landed={groundState == 1} " +
+                         $"alt={vessel.SurfaceAltitude:F2}m " +
+                         $"vel={vessel.StateAt(simTime).Velocity.Length:F2}m/s " +
+                         $"validOrbit={vessel.HasValidOrbit}");
+
+                lastGroundState = groundState;
+            }
 
             // 状态变化立刻落盘。崩溃前最后一条状态记录就是最有力的线索：
             // "进 Tunar SOI 之后下一帧崩了"比"某处崩了"有用得多。
@@ -2602,8 +2666,35 @@ static void DrawPanel(
         ImGui.Text($"  prop      {Num(vessel.PropellantMass, "N0"),12} kg");
         ImGui.Text($"  dv        {FormatDeltaV(vessel.DeltaVRemaining),12}");
 
-        ImGui.Text($"  a         {Num(vessel.Orbit.Elements.SemiMajorAxis / 1000.0, "N0"),12} km");
-        ImGui.Text($"  e         {Num(vessel.Orbit.Elements.Eccentricity, "F5"),12}");
+        if (vessel.IsOnSurface)
+        {
+            ImGui.Text($"  landed    {vessel.SurfaceAltitude,10:F2} m");
+            ImGui.Text($"  contacts  {vessel.SurfaceContactCount,10}");
+        }
+        else if (!vessel.HasValidOrbit)
+        {
+            ImGui.Text($"  suborbital  {vessel.SurfaceAltitude,10:F1} m");
+        }
+        else
+        {
+            ImGui.Text($"  a         {Num(vessel.Orbit.Elements.SemiMajorAxis / 1000.0, "N0"),12} km");
+            ImGui.Text($"  e         {Num(vessel.Orbit.Elements.Eccentricity, "F5"),12}");
+        }
+
+        if (ImGui.Button("Place on ground"u8))
+        {
+            Guarded("place on ground", () =>
+            {
+                Double3 up = vessel.PositionAt(currentTime).Normalized;
+
+                if (vessel.HasTerrainForCurrentBody && vessel.Surface is { } surface)
+                    vessel.PlaceOnSurface(surface, up, currentTime);
+                else
+                    vessel.PlaceOnSurface(up, currentTime);
+            });
+        }
+
+        ImGui.TextDisabled("G place on ground / land by impact");
 
         // ── 姿态 ──
         // 这几个数是"手感"的唯一客观依据：轮子饱和了就转不动，矢量偏到头就没了，
@@ -2631,7 +2722,8 @@ static void DrawPanel(
             ImGui.TextDisabled("Z full / X cut / Shift,Ctrl ramp");
         }
 
-        if (vessel.Orbit.ApoapsisRadius is double apo && double.IsFinite(apo))
+        if (!vessel.IsOnSurface && vessel.HasValidOrbit &&
+            vessel.Orbit.ApoapsisRadius is double apo && double.IsFinite(apo))
             ImGui.Text($"  apoapsis  {Num(apo / 1000.0, "N0"),12} km");
 
         // 零件清单。这一批之后，飞船的重量与推力从这个列表里算出来，

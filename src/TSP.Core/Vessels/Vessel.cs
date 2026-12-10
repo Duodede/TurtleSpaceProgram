@@ -3,6 +3,7 @@ using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
 using TSP.Core.Parts;
+using TSP.Core.Terrain;
 using TSP.Core.World;
 
 namespace TSP.Core.Vessels;
@@ -105,11 +106,53 @@ public sealed class Vessel
 
     public bool IsBurning => BurnPhase == BurnPhase.Burning;
 
-    /// <summary>物理状态对应的时刻（点火期间才有效）。</summary>
+    /// <summary>物理状态对应的时刻（点火与地面接触期间有效）。</summary>
     private double _clock;
     private Double3 _position;
     private Double3 _velocity;
     private ManeuverNode _activeBurn;
+
+    // ── 地面接触 ────────────────────────────────────────────
+    //
+    // 轨道滑行仍然用解析轨道求值（快、准、可预测）；只有“碰到地面”之后
+    // 才切到这里的数值积分。两者不能同时跑：地面上若还按轨道公式算，
+    // 下一步就会把船从地里“穿”过去。
+    private bool _onSurface;
+
+    /// <summary>
+    /// 物理状态暂时无法用开普勒轨道表示（例如从地面垂直起飞，角动量≈0）。
+    /// 此时 <c>_position/_velocity</c> 才是真值，必须继续数值积分，不能掉回旧轨道。
+    /// </summary>
+    private bool _stateAuthoritative;
+
+    private TerrainSurface? _surface;
+    private CelestialBody? _surfaceBody;
+    private Double3[] _contactPoints = Array.Empty<Double3>();
+    private int _airborneSteps;
+    private double _surfaceAltitude = double.PositiveInfinity;
+    private int _surfaceContactCount;
+
+    /// <summary>
+    /// 接触刚度与阻尼按“每公斤”给：k = m·60 N/m，c = m·7 N·s/m。
+    /// 8 个底环点合计刚度 ≈ 480·m，静置下沉约 1 cm；单点支撑时约 7 cm。
+    /// 50 Hz 积分下 ω·dt ≈ 1，仍在稳定区。
+    /// </summary>
+    private const double ContactSpringPerMass = 60.0;
+    private const double ContactDampingPerMass = 3.5;
+    private const double ContactFrictionPerMass = 4.0;
+
+    /// <summary>
+    /// 阻尼从 0 渐入到满值的穿透深度（m）。
+    /// 接触瞬间若直接给满阻尼，法向速度会被一步“刹反”，船就弹起来；
+    /// 按穿透深度渐入，先由弹簧接住，再逐步加阻尼。
+    /// </summary>
+    private const double ContactDampingRamp = 0.04;
+
+    /// <summary>库仑摩擦系数。0.8 对应大部分岩石/土壤，能站住约 38° 的坡。</summary>
+    private const double ContactFrictionCoefficient = 0.8;
+
+    /// <summary>允许的穿透量（m）。小于它的穿透只做位置修正，不再加弹簧力。</summary>
+    private const double ContactSlop = 0.005;
 
     /// <summary>
     /// 点火方向（惯性系），在点火瞬间冻结。
@@ -235,6 +278,7 @@ public sealed class Vessel
         Thrust = thrust;
         ExhaustVelocity = exhaustVelocity;
         Assembly = assembly;
+        RebuildContactPoints();
 
         _clock = orbit.Epoch;
         _position = orbit.StateAt(_clock).Position;
@@ -243,6 +287,123 @@ public sealed class Vessel
 
     /// <summary>零件装配体。用旧构造函数创建的测试舰船没有这个字段。</summary>
     public VesselAssembly? Assembly { get; }
+
+    // ─────────────────────────────────────────────────────────
+    // 地面状态（供渲染层与测试读取）
+    // ─────────────────────────────────────────────────────────
+
+    /// <summary>是否处于地面接触模式（物理由接触求解器推进，而不是解析轨道）。</summary>
+    public bool IsOnSurface => _onSurface;
+
+    /// <summary>船体最低接触点相对地表的净空（m）。负值表示已穿透。</summary>
+    public double SurfaceAltitude
+    {
+        get
+        {
+            // 离地后缓存的净空是“离开那一瞬”的旧值；面板/测试要的是当前值。
+            if (!_onSurface)
+            {
+                ProbeSurface(_position, Attitude, out double clearance, out _);
+                return clearance;
+            }
+
+            return _surfaceAltitude;
+        }
+    }
+
+    /// <summary>本步真正压在地形上的接触点数。</summary>
+    public int SurfaceContactCount => _surfaceContactCount;
+
+    /// <summary>
+    /// 当前状态能否用开普勒根数表示。垂直起飞/垂直下落时角动量≈0，
+    /// 根数无定义，面板应显示“suborbital”而不是上一条旧轨道。
+    /// </summary>
+    public bool HasValidOrbit => !_stateAuthoritative;
+
+    /// <summary>当前附着的地形。没有地形时按天体平均半径做球面碰撞。</summary>
+    public TerrainSurface? Surface => _surface;
+
+    /// <summary>挂载的地形是否属于当前天体。切了 SOI 之后不能继续用母星高度场。</summary>
+    public bool HasTerrainForCurrentBody =>
+        _surface is not null && ReferenceEquals(Body, _surfaceBody);
+
+    /// <summary>
+    /// 把地形挂到船上。Viewer 在启动时只给母星挂真实地形；
+    /// 其他天体没有高度场，碰撞退化成“平均半径球面”。
+    /// </summary>
+    public void AttachSurface(TerrainSurface surface)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        _surface = surface;
+        _surfaceBody = Body;
+        RebuildContactPoints();
+    }
+
+    /// <summary>
+    /// 把飞船直接放到地表上（静止、船体轴对齐当地地表法线）。
+    ///
+    /// 这是“放置”而不是“降落”：不检查速度、不扣推进剂，用于编辑器/调试
+    /// 以及新游戏开局。真正的降落走 <see cref="SyncTo"/> 的碰撞检测。
+    /// </summary>
+    public void PlaceOnSurface(TerrainSurface surface, Double3 upDirection, double time)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+
+        PlaceOnSurfaceCore(surface, upDirection, time);
+    }
+
+    /// <summary>
+    /// 没有真实地形时，按天体平均半径的球面放置。
+    /// 卫星/恒星只有渲染球体，没有高度场，用这个重载才不会拿母星地形去套。
+    /// </summary>
+    public void PlaceOnSurface(Double3 upDirection, double time)
+    {
+        _surface = null;
+        _surfaceBody = null;
+        PlaceOnSurfaceCore(null, upDirection, time);
+    }
+
+    private void PlaceOnSurfaceCore(TerrainSurface? surface, Double3 upDirection, double time)
+    {
+        Double3 up = upDirection.Normalized;
+        if (up.LengthSquared < 0.5)
+            throw new ArgumentException("放置方向不能是零向量。", nameof(upDirection));
+
+        if (surface is not null)
+            AttachSurface(surface);
+
+        // 船体轴对齐**当地地表法线**，不是径向：坡地上径向会让船底一侧
+        // 埋进山里，看起来像半个发动机插在土里。滚转参考取世界 +Z，
+        // 保证每次放置姿态一致。
+        Double3 surfaceNormal = surface?.NormalAt(up) ?? up;
+        Double radiusHere = surface?.RadiusAt(up) ?? Body.Radius;
+
+        Attitude = AttitudeState.PointingAlong(surfaceNormal, Double3.UnitZ);
+
+        // 船体原点在质心，底环在质心下方 CenterOfMassHeight。
+        // 初始留 5 cm 净空，让接触求解器自己压实，不靠“硬塞进地面”获得支撑。
+        double centerOfMassHeight = Assembly?.CenterOfMassHeight ?? 0.0;
+        _position = up * (radiusHere + 0.05) + surfaceNormal * centerOfMassHeight;
+        _velocity = Double3.Zero;
+        _clock = time;
+
+        _onSurface = true;
+        _stateAuthoritative = false;
+        _airborneSteps = 0;
+        _surfaceAltitude = 0.05;
+        _surfaceContactCount = 0;
+
+        // 地面模式不接受机动节点：节点是轨道上的东西，落地后继续执行只会
+        // 在起飞瞬间把船拽向一个过期方向。
+        Node = null;
+        BurnPhase = BurnPhase.Idle;
+        _manualBurn = false;
+        BurnTotalDeltaV = 0.0;
+        BurnRemainingDeltaV = 0.0;
+        BurnElapsedTime = 0.0;
+
+        RebuildContactPoints();
+    }
 
     // ─────────────────────────────────────────────────────────
     // 姿态与手动控制
@@ -313,6 +474,10 @@ public sealed class Vessel
     public double StepAttitude(double dt)
     {
         if (!AttitudePhysicsEnabled || dt <= 0.0) return 0.0;
+
+        // 地面上姿态由接触力矩支配（见 StepSurfacePhysics）。这里再推一次会
+        // 让 RCS 绕过地面对船体“凭空”旋转，等于把船拧进地里。
+        if (_onSurface) return 0.0;
 
         // 点火期间姿态由物理步内部推进（见 StepPhysics），这里直接退出。
         //
@@ -436,8 +601,8 @@ public sealed class Vessel
     /// 某时刻相对当前天体的状态。
     /// 点火期间只能取"当前"（物理积分没有解析解），所以返回最近一步的结果。
     /// </summary>
-    public OrbitState StateAt(double time) => IsBurning
-        // 点火中解析轨道不可信（位置被 RK4 积分推着走），用物理状态。
+    public OrbitState StateAt(double time) => IsBurning || _onSurface || _stateAuthoritative
+        // 点火/地面接触/退化轨道期间解析轨道不可信（位置被数值积分推着走），用物理状态。
         ? new OrbitState(_position, _velocity)
         : Orbit.StateAt(time);
 
@@ -536,6 +701,22 @@ public sealed class Vessel
     {
         ArgumentNullException.ThrowIfNull(system);
 
+        // 地面模式：不走解析轨道、不切 SOI。接触求解器是唯一的时间推进者。
+        // 发动机仍然可用——起飞就是“推力把接触力压到零，然后自然脱离”。
+        if (_onSurface)
+        {
+            if (!IsBurning)
+                TryBeginManualThrust(time);
+
+            AdvanceSurface(time);
+
+            // 起飞离地后，本帧剩余时间若还在点火，交回轨道积分。
+            if (!_onSurface && IsBurning)
+                AdvanceBurn(time);
+
+            return;
+        }
+
         if (IsBurning)
         {
             AdvanceBurn(time);
@@ -580,7 +761,77 @@ public sealed class Vessel
         if (IsBurning && _manualBurn)
             AdvanceBurn(time);
 
+        // 垂直起飞后角动量≈0，开普勒根数无定义；在能拟合出轨道之前，
+        // 必须继续用物理状态做二体积分，否则 StateAt 会把船瞬移回旧轨道。
+        if (!IsBurning && _stateAuthoritative)
+        {
+            AdvanceFreeFlight(time);
+
+            if (!_onSurface)
+                UpdateSoi(system, time);
+
+            return;
+        }
+
+        // 高速再入/撞地：解析轨道一步跨过地表时，把状态交接到接触求解器。
+        // 先接管再切 SOI——贴着地面时空域归属由当前天体决定，不应在地表上跳帧。
+        if (TryEnterSurface(time))
+        {
+            AdvanceSurface(time);
+            return;
+        }
+
         UpdateSoi(system, time);
+    }
+
+    /// <summary>
+    /// 解析轨道是否已经穿进地表。命中则把位置/速度交给地面模式。
+    /// 没有真实地形时按天体平均半径的球面处理，保证任何天体都能“砸上去”。
+    /// </summary>
+    private bool TryEnterSurface(double time)
+    {
+        OrbitState state = StateAt(time);
+
+        double hullLength = Assembly?.Length ?? 0.0;
+        double roughGround = (_surface?.MeanRadius ?? Body.Radius) +
+                             (_surface?.MaxElevation ?? 0.0) + hullLength + 10.0;
+
+        // 远轨道直接跳过：不做无意义的 40 次地形采样。
+        if (state.Position.Length > roughGround)
+            return false;
+
+        ProbeSurface(state.Position, Attitude, out double clearance, out _);
+        if (clearance > 0.0)
+            return false;
+
+        _position = state.Position;
+        _velocity = state.Velocity;
+        _clock = time;
+        _onSurface = true;
+        _airborneSteps = 0;
+
+        // 节点驱动的点火撞地就中止：节点属于轨道，落在新天体/地面上后
+        // 继续执行只会把船按一个过期方向推着走。手动油门保留，允许原地起飞。
+        if (IsBurning && !_manualBurn)
+            FinishBurn();
+
+        Node = null;
+
+        // 深穿透时先把船体抬回地表附近，避免第一个弹簧步算出几十万牛的冲击力。
+        // 只抬位置、不改切向速度；径向速度吸收掉 85%，相当于一次非弹性撞地。
+        if (clearance < -0.25)
+        {
+            Double3 up = _position.Normalized;
+            _position += up * (-clearance - 0.05);
+            double radialSpeed = Double3.Dot(_velocity, up);
+            if (radialSpeed < 0.0)
+                _velocity -= up * radialSpeed * 0.85;
+        }
+
+        ProbeSurface(_position, Attitude, out double clampedClearance, out int clampedContacts);
+        _surfaceAltitude = clampedClearance;
+        _surfaceContactCount = clampedContacts;
+        return true;
     }
 
     /// <summary>
@@ -590,18 +841,26 @@ public sealed class Vessel
     /// 而**捕获点火必然穿过 e = 1**（双曲线减速成椭圆），所以这条路径真的会被走到，
     /// 只是一个取决于帧率与步长的概率问题——手动操作时撞上就崩，自检时恰好跳过。
     ///
-    /// 失败时保留上一条轨道：轨道线只用于显示，真正的物理状态在
-    /// <c>_position / _velocity</c> 里，不受影响。
+    /// 失败时不能保留上一条轨道：那会让 <see cref="StateAt"/> 把船瞬移回旧位置。
+    /// 改为把 <c>_position / _velocity</c> 标成权威状态，继续数值积分，
+    /// 等能拟合出合法轨道再切回解析传播。
     /// </summary>
     private void RefitOrbit()
     {
+        // 地面上的速度可能为零，拟合出来是退化轨道；等真正离地时再拟合。
+        if (_onSurface) return;
+
         try
         {
             Orbit = Orbit.FromStateVectors(_position, _velocity, Body.GravitationalParameter, _clock);
+            _stateAuthoritative = false;
         }
         catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
         {
-            // 轨道线这一帧画旧值。物理状态仍在 _position / _velocity 里，不受影响。
+            // 垂直起飞时角动量≈0，开普勒根数根本没有定义。此时不能保留旧轨道：
+            // StateAt 会把船瞬移回旧轨道。改成“物理状态为准”，继续数值积分，
+            // 等横向速度累积到能拟合出轨道再切回解析传播。
+            _stateAuthoritative = true;
         }
     }
 
@@ -648,7 +907,10 @@ public sealed class Vessel
         OrbitState state;
         try
         {
-            state = Orbit.StateAt(time);
+            // 地面/退化轨道时，轨道公式已经不代表当前状态，必须用物理状态。
+            state = _onSurface || _stateAuthoritative
+                ? new OrbitState(_position, _velocity)
+                : Orbit.StateAt(time);
         }
         catch (Exception)
         {
@@ -658,9 +920,12 @@ public sealed class Vessel
         _manualBurn = true;
         _activeBurn = default;
 
-        _position = state.Position;
-        _velocity = state.Velocity;
-        _clock = time;
+        if (!_onSurface && !_stateAuthoritative)
+        {
+            _position = state.Position;
+            _velocity = state.Velocity;
+            _clock = time;
+        }
 
         // 面板上"剩余 Δv"对手动点火来说就是"这箱油还能烧出多少"。
         BurnTotalDeltaV = DeltaVRemaining;
@@ -805,6 +1070,301 @@ public sealed class Vessel
         _manualBurn = false;
         RefitOrbit();
     }
+
+    // ─────────────────────────────────────────────────────────
+    // 地面接触求解
+    // ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 从当前物理时钟推进到 <paramref name="target"/>。地面模式专用。
+    ///
+    /// 步长固定 <see cref="PhysicsStep"/>，与点火积分同一个时钟：
+    /// 否则同一艘船在“落地”和“点火”两种模式下会用不同步长，
+    /// 接触刚度一变就表现为抖动或下陷。
+    /// </summary>
+    private void AdvanceSurface(double target)
+    {
+        int guard = 0;
+
+        while (_onSurface && _clock < target - 1e-12)
+        {
+            // 时间加速下 target 可能跳很远；地面模式在 Viewer 里已被压到 1x，
+            // 这里再兜一道，防止异常输入把主循环卡死。
+            if (++guard > 20_000) break;
+
+            double step = Math.Min(PhysicsStep, target - _clock);
+            StepSurfacePhysics(step);
+        }
+    }
+
+    /// <summary>
+    /// 退化轨道（角动量≈0）下的自由飞行：只受重力，RK4 积分。
+    /// 垂直起飞、垂直下落都会走到这里；一旦横向速度足够，RefitOrbit 会
+    /// 自动切回解析轨道。
+    /// </summary>
+    private void AdvanceFreeFlight(double target)
+    {
+        int guard = 0;
+
+        while (!_onSurface && _clock < target - 1e-12)
+        {
+            if (++guard > 20_000) break;
+
+            double step = Math.Min(PhysicsStep, target - _clock);
+            StepBallistic(step);
+
+            if (TryEnterSurface(_clock))
+                return;
+        }
+
+        RefitOrbit();
+    }
+
+    private void StepBallistic(double dt)
+    {
+        if (dt <= 0.0) return;
+
+        double mu = Body.GravitationalParameter;
+        Double3 r = _position;
+        Double3 v = _velocity;
+        double half = dt * 0.5;
+
+        Double3 a1 = Gravity(r, mu);
+        Double3 v1 = v;
+
+        Double3 a2 = Gravity(r + v1 * half, mu);
+        Double3 v2 = v + a1 * half;
+
+        Double3 a3 = Gravity(r + v2 * half, mu);
+        Double3 v3 = v + a2 * half;
+
+        Double3 a4 = Gravity(r + v3 * dt, mu);
+        Double3 v4 = v + a3 * dt;
+
+        _position = r + (v1 + (v2 + v3) * 2.0 + v4) * (dt / 6.0);
+        _velocity = v + (a1 + (a2 + a3) * 2.0 + a4) * (dt / 6.0);
+        _clock += dt;
+    }
+
+    /// <summary>
+    /// 一个地面物理步：重力 + 推力 + 接触力/力矩，半隐式欧拉。
+    ///
+    /// 接触模型是“每点独立弹簧-阻尼”：
+    ///   F_n = k·穿透深度 − c·法向速度（只阻尼压向地面，不拉回）
+    ///   F_t = −min(μ·F_n, c_t·|v_t|)·v̂_t
+    ///
+    /// 为什么不用纯冲量求解：着陆腿本来就是弹簧，弹簧模型能直接给出
+    /// “压下去一点、弹一下、停住”的手感；纯冲量则会瞬间停住，像撞墙。
+    /// 参考 Tungsten Moon 的四支腿独立阻尼弹簧与 LanderSim 的 no-slip 接触。
+    /// </summary>
+    private void StepSurfacePhysics(double dt)
+    {
+        if (dt <= 0.0) return;
+
+        double mass = TotalMass;
+        if (mass <= 0.0) return;
+
+        InertiaTensor inertia = Inertia;
+        Double3 acceleration = Gravity(_position, Body.GravitationalParameter);
+        Double3 force = acceleration * mass;
+        Double3 torqueWorld = Double3.Zero;
+
+        // ── 推力 ──
+        if (IsBurning)
+        {
+            double throttle = _manualBurn ? Math.Clamp(Control.Throttle, 0.0, 1.0) : 1.0;
+
+            if (Thrust <= 0.0 || PropellantMass <= 1e-12 || throttle <= 1e-9)
+            {
+                FinishBurn();
+            }
+            else
+            {
+                // 节点驱动残余点火（撞地前没烧完）要按剩余 Δv 截断步长，
+                // 否则会在一步里烧过头、把速度算大。
+                if (!_manualBurn)
+                {
+                    double needed = RemainingBurnTime(BurnRemainingDeltaV);
+                    if (needed <= 1e-9)
+                        FinishBurn();
+                    else if (needed < dt)
+                        dt = needed;
+                }
+
+                if (IsBurning && dt > 0.0)
+                {
+                    double massFlow = MassFlowRate * throttle;
+                    double burned = massFlow * dt;
+                    double remainingMass = Math.Max(mass - burned, 1e-9);
+                    double dvCapacity = ExhaustVelocity * Math.Log(mass / remainingMass);
+
+                    Double3 thrustDirection = ThrustDirection();
+                    force += thrustDirection * (dvCapacity / dt * mass);
+
+                    PropellantMass = Math.Max(0.0, PropellantMass - burned);
+                    BurnRemainingDeltaV -= dvCapacity;
+                    BurnElapsedTime += dt;
+
+                    if (BurnRemainingDeltaV <= 1e-9 || PropellantMass <= 0.0)
+                        FinishBurn();
+                }
+            }
+        }
+
+        // ── 接触力 ──
+        Double3 omegaWorld = Attitude.ToWorld(Attitude.AngularVelocity);
+        int contactCount = 0;
+        double minClearance = double.PositiveInfinity;
+
+        foreach (Double3 localPoint in _contactPoints)
+        {
+            Double3 rWorld = Attitude.ToWorld(localPoint);
+            Double3 worldPoint = _position + rWorld;
+
+            if (worldPoint.LengthSquared < 1e-9) continue;
+
+            Double3 direction = worldPoint.Normalized;
+            double groundRadius = SurfaceRadiusAt(direction);
+            double clearance = worldPoint.Length - groundRadius;
+
+            if (clearance < minClearance) minClearance = clearance;
+            if (clearance > 0.0) continue;
+
+            Double3 normal = SurfaceNormalAt(direction);
+            Double3 pointVelocity = _velocity + Double3.Cross(omegaWorld, rWorld);
+            double normalSpeed = Double3.Dot(pointVelocity, normal);
+
+            // 弹簧只负责“顶出去”，阻尼只负责“别弹飞”。
+            // 分离时 normalSpeed > 0，阻尼项不再拉船，否则船会被黏在地上。
+            double penetration = -clearance;
+            double dampingBlend = Math.Clamp(penetration / ContactDampingRamp, 0.0, 1.0);
+            double normalForce = mass * ContactSpringPerMass * penetration
+                                 - mass * ContactDampingPerMass * dampingBlend * Math.Min(normalSpeed, 0.0);
+
+            if (normalForce <= 0.0) continue;
+
+            Double3 tangentVelocity = pointVelocity - normal * normalSpeed;
+            double tangentSpeed = tangentVelocity.Length;
+            Double3 friction = Double3.Zero;
+
+            if (tangentSpeed > 1e-6)
+            {
+                double limit = ContactFrictionCoefficient * normalForce;
+                double viscous = mass * ContactFrictionPerMass * tangentSpeed;
+                friction = -tangentVelocity * (Math.Min(limit, viscous) / tangentSpeed);
+            }
+
+            Double3 contactForce = normal * normalForce + friction;
+            force += contactForce;
+            torqueWorld += Double3.Cross(rWorld, contactForce);
+            contactCount++;
+        }
+
+        // ── 积分 ──
+        _velocity += force * (dt / mass);
+        _position += _velocity * dt;
+
+        if (contactCount > 0 && inertia.IsPositive)
+        {
+            // 接触力矩是父系（当前天体惯性系）的，转入体坐标系再积分。
+            Double3 torqueBody = Attitude.ToBody(torqueWorld);
+            Attitude.Integrate(torqueBody, inertia, dt);
+        }
+
+        _clock += dt;
+
+        // ── 位置修正 ──
+        // 弹簧积分总会留下一点穿透；这里只做“推回地表”的几何修正，
+        // 不额外注入速度，否则静置的船会持续轻微抖动。
+        ProbeSurface(_position, Attitude, out double postClearance, out int postContacts);
+
+        // 深穿透才做几何推回；1 cm 以内的压入交给弹簧平衡。
+        // 每帧都按比例往上推会让静置的船持续获得势能，表现为自己往上漂。
+        if (postClearance < -0.05)
+        {
+            Double3 up = _position.Normalized;
+            _position += up * (-postClearance - 0.02) * 0.5;
+
+            ProbeSurface(_position, Attitude, out postClearance, out postContacts);
+        }
+
+        // 径向“贴地不弹”：接触中仍向下运动的部分直接去掉。
+        // 这不是省掉阻尼，而是消除单步离散带来的反弹；切向摩擦仍然单独计算。
+        if (postContacts > 0)
+        {
+            Double3 up = _position.Normalized;
+            double radialSpeed = Double3.Dot(_velocity, up);
+            if (radialSpeed < 0.0)
+                _velocity -= up * radialSpeed;
+        }
+
+        _surfaceAltitude = postClearance;
+        _surfaceContactCount = postContacts;
+
+        // ── 起飞脱离 ──
+        // 必须连续几帧都没有接触才脱离：单帧“弹起”马上切回解析轨道，
+        // 下一步又落回来，会在接触/轨道之间来回抖。
+        if (postContacts == 0)
+        {
+            _airborneSteps++;
+
+            Double3 up = _position.Normalized;
+            double radialSpeed = Double3.Dot(_velocity, up);
+
+            if (_airborneSteps >= 6 && postClearance > 0.40 && radialSpeed > 0.40)
+            {
+                _onSurface = false;
+                _airborneSteps = 0;
+                RefitOrbit();
+            }
+        }
+        else
+        {
+            _airborneSteps = 0;
+        }
+    }
+
+    /// <summary>船体所有接触点相对地表的最小净空与接触点数。</summary>
+    private void ProbeSurface(
+        Double3 position,
+        in AttitudeState attitude,
+        out double minClearance,
+        out int contactCount)
+    {
+        minClearance = double.PositiveInfinity;
+        contactCount = 0;
+
+        foreach (Double3 localPoint in _contactPoints)
+        {
+            Double3 worldPoint = position + attitude.ToWorld(localPoint);
+            if (worldPoint.LengthSquared < 1e-9) continue;
+
+            Double3 direction = worldPoint.Normalized;
+            double clearance = worldPoint.Length - SurfaceRadiusAt(direction);
+
+            if (clearance < minClearance) minClearance = clearance;
+            if (clearance <= 0.0) contactCount++;
+        }
+
+        if (!double.IsFinite(minClearance))
+            minClearance = double.PositiveInfinity;
+    }
+
+    /// <summary>
+    /// 某方向的地表半径。只有“当前天体 == 挂地形时的天体”才用真实高度场，
+    /// 否则用天体平均半径——飞船切了 SOI 后不能继续拿母星地形去碰撞。
+    /// </summary>
+    private double SurfaceRadiusAt(Double3 direction) =>
+        _surface is not null && ReferenceEquals(Body, _surfaceBody)
+            ? _surface.RadiusAt(direction)
+            : Body.Radius;
+
+    private Double3 SurfaceNormalAt(Double3 direction) =>
+        _surface is not null && ReferenceEquals(Body, _surfaceBody)
+            ? _surface.NormalAt(direction)
+            : direction;
+
+    private void RebuildContactPoints() => _contactPoints = LandingGear.Build(Assembly);
 
     /// <summary>
     /// "本次点火刚刚结束"的一次性标志。
@@ -1017,6 +1577,10 @@ public sealed class Vessel
     public bool UpdateSoi(StarSystem system, double time)
     {
         ArgumentNullException.ThrowIfNull(system);
+
+        // 贴地时不能切参考系：接触求解器是相对当前天体做的，
+        // 中途换帧会把地形/高度场的参考一起换掉。
+        if (_onSurface || _stateAuthoritative) return false;
 
         Double3 worldPosition = WorldPositionAt(time);
         CelestialBody dominant = system.DominantBodyAt(worldPosition, time);
