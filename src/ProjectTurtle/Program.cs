@@ -139,7 +139,13 @@ static void RunWindowed(LaunchOptions options)
     }
 
     var keyLight = scene.ShadowCaster ?? Light.Sun(new float3(0, -1, 0), new float3(1, 1, 1), 1);
-    using var renderer = new VulkanRenderer(window, scene.Meshes, textures, keyLight.Direction);
+    using var renderer = new VulkanRenderer(
+        window,
+        scene.Meshes,
+        textures,
+        keyLight.Direction,
+        AssetPaths.Resolve(Path.Combine("textures", "plumes"))
+    );
     Console.WriteLine($"vulkan: {renderer.Summary}");
 
     if (flyCamera is not null)

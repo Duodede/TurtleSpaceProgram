@@ -115,6 +115,12 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly ImageViewEx[] _pointShadowFaceViews;
     private readonly VkSampler _pointShadowSampler;
     private readonly GpuTexture _brdfLut;
+
+    // Baked plume field (one flattened texture, one layer per propellant and ambient-pressure slice) and the
+    // blackbody chromaticity table the volume shader looks colour up in.
+    private readonly PlumeFieldSet _plumeFields;
+    private readonly GpuTexture _plumeFieldTexture;
+    private readonly GpuTexture _plumeSpectrumTexture;
     private GpuTexture _irradianceMap;
     private GpuTexture _prefilteredMap;
     private GpuTexture _skyMap;
@@ -192,7 +198,13 @@ public sealed partial class VulkanRenderer : IDisposable
     /// <summary>What was actually created, printed at startup. Cheaper than a debugger when something looks off.</summary>
     public string Summary { get; }
 
-    public unsafe VulkanRenderer(GlfwWindow window, MeshData[] meshes, TextureSource[] textures, float3 keyLightDirection)
+    public unsafe VulkanRenderer(
+        GlfwWindow window,
+        MeshData[] meshes,
+        TextureSource[] textures,
+        float3 keyLightDirection,
+        string plumeFieldDirectory
+    )
     {
         // GLFW looks for a system Vulkan loader; Brutal ships its own (libVulkanEx), so touch it first.
         _ = Vulkan.GetInstanceProcAddr;
@@ -465,6 +477,23 @@ public sealed partial class VulkanRenderer : IDisposable
         // baked on the GPU once the pipelines exist (see VulkanRenderer.Ibl.cs).
         _brdfLut = UploadPixels(IblMaps.CreateBrdfLut());
         CreateIblTextures();
+
+        // The plume field is data, not a render target: load the baked slices and upload them as one tall 2D
+        // texture. Throwing here is deliberate; a missing asset means the plume would silently render black.
+        _plumeFields = PlumeFieldSet.Load(plumeFieldDirectory);
+        _plumeFieldTexture = UploadLevels(
+            [new MipLevel(_plumeFields.Texels, _plumeFields.Width, _plumeFields.TextureHeight)],
+            VkFormat.R16G16B16A16SFloat,
+            "plume-field",
+            TextureSampler.Clamped
+        );
+        _plumeSpectrumTexture = UploadLevels(
+            [new MipLevel(PlumeSpectrum.LutTexels(), PlumeSpectrum.TableSize, 1)],
+            VkFormat.R16G16B16A16SFloat,
+            "plume-spectrum",
+            TextureSampler.Clamped
+        );
+
         CreateProbeResources();
 
         // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
@@ -553,7 +582,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Descriptors: frame uniforms, shadows, material textures, IBL, the resolved HDR colour, the per-frame
         // particle buffer, the scene depth (soft particles), the mirror output, the reflection probe and the
         // screen-space reflection result.
-        var bindings = new VkDescriptorSetLayoutBinding[15];
+        var bindings = new VkDescriptorSetLayoutBinding[17];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -636,6 +665,22 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
+        bindings[15] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 15,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
+        bindings[16] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 16,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -646,7 +691,7 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 3 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (12 + MaxTextures) },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (14 + MaxTextures) },
             new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 3 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
@@ -788,6 +833,20 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var plumeFieldInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _plumeFieldTexture.Sampler,
+            ImageView = _plumeFieldTexture.View.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
+        var plumeSpectrumInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _plumeSpectrumTexture.Sampler,
+            ImageView = _plumeSpectrumTexture.View.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         var particleBufferInfo = new VkDescriptorBufferInfo
         {
             Buffer = _particleBuffer,
@@ -826,6 +885,8 @@ public sealed partial class VulkanRenderer : IDisposable
             default, // reflection probe
             default, // screen-space reflections
             default, // transparent layer
+            default, // plume field
+            default, // plume colour table
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -947,6 +1008,24 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&transparentInfo,
             };
 
+            writes[15] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 15,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&plumeFieldInfo,
+            };
+
+            writes[16] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 16,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&plumeSpectrumInfo,
+            };
+
             _device.UpdateDescriptorSets(writes, []);
         }
 
@@ -954,7 +1033,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // a different camera without duplicating every binding by hand.
         _mirrorDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var descriptorCopies = new VkCopyDescriptorSet[15];
+        var descriptorCopies = new VkCopyDescriptorSet[17];
         for (var binding = 0; binding < descriptorCopies.Length; binding++)
         {
             descriptorCopies[binding] = new VkCopyDescriptorSet
@@ -993,7 +1072,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Probe capture set: another copy of the frame set, backed by the probe's own uniform buffer.
         _probeDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var probeCopies = new VkCopyDescriptorSet[15];
+        var probeCopies = new VkCopyDescriptorSet[17];
         for (var binding = 0; binding < probeCopies.Length; binding++)
         {
             probeCopies[binding] = new VkCopyDescriptorSet

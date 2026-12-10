@@ -664,31 +664,38 @@ Check("nozzle thermodynamics drive exit speed and mass flow", () =>
     return null;
 });
 
-Check("plume volume constants are usable", () =>
+Check("plume push block fits the guaranteed push constant budget", () =>
 {
-    var plume = PlumeInstance.Create(FuelType.Methalox, new float3(1, 2, 3), new float3(0, -1, 0));
-    plume.AtmosphericPressure = 0.03f;
+    // Vulkan only guarantees 128 bytes, and eight float4 keep the volume shader's parameters in one block.
+    var size = System.Runtime.InteropServices.Marshal.SizeOf<PlumeConstants>();
+    return size != 128 ? $"plume push block is {size} bytes, expected 128" : null;
+});
 
-    var constants = RocketPlume.BuildConstants(plume, 0.35f, 12.5f);
+Check("terrain impact follows the nozzle, the height and the direction", () =>
+{
+    var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 4, 0), new float3(0, -1, 0));
 
-    if (constants.ExitTemperature <= 0.0f || constants.ExitTemperature >= constants.ChamberTemperature)
-        return "the exit temperature must be below the chamber temperature";
+    var close = RocketPlume.ComputeTerrain(plume, 0.0f, true);
+    if (!close.HasImpact)
+        return "a downward plume above the ground must register an impact";
 
-    if (constants.Length <= 0 || constants.CellLength <= 0 || constants.Intensity <= 0 || constants.Absorption < 0)
-        return "length, cell length, intensity and absorption must be sane";
+    if (MathF.Abs(close.ImpactDistance - 4.0f) > 1.0e-3f)
+        return $"impact distance should be 4 m, got {close.ImpactDistance:F3}";
 
-    if (constants.MachDiskStrength <= 0.0f || constants.MachDiskPosition <= 0.0f)
-        return "the high-altitude test case needs a Mach disk in the push constants";
+    var high = plume;
+    high.Position = new float3(0, 400, 0);
+    var far = RocketPlume.ComputeTerrain(high, 0.0f, true);
+    if (far.WallJetStrength >= close.WallJetStrength)
+        return "the wall jet must fade as the surface gets further away";
 
-    if (MathF.Abs(constants.Axis.Y + 1.0f) > 1e-3f)
-        return "the axis should be normalized along the exhaust direction";
+    // A plume pointing up cannot impinge, and neither can one without a ground plane.
+    var up = plume;
+    up.Direction = new float3(0, 1, 0);
+    if (RocketPlume.ComputeTerrain(up, 0.0f, true).HasImpact)
+        return "an upward plume cannot hit the ground";
 
-    if (constants.Time != 12.5f || constants.Length <= 0.0f)
-        return "time and length must be forwarded";
-
-    // The push block has to stay exactly 128 bytes (8 float4), the Vulkan guaranteed minimum.
-    if (System.Runtime.InteropServices.Marshal.SizeOf<PlumeConstants>() != 128)
-        return $"push block is {System.Runtime.InteropServices.Marshal.SizeOf<PlumeConstants>()} bytes, expected 128";
+    if (RocketPlume.ComputeTerrain(plume, 0.0f, false).HasImpact)
+        return "no ground plane means no impact";
 
     return null;
 });

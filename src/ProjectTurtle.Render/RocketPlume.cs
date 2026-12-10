@@ -214,9 +214,9 @@ public struct PlumeInstance
 }
 
 /// <summary>
-///     Per-plume push constants: exactly 8 float4, matching the shader's push block. Everything the volume
-///     shader needs is derived from the nozzle state and the ambient pressure; the shader reconstructs the
-///     pressure / Mach / temperature field from these values instead of using hand-authored profiles.
+///     Per-plume push constants: exactly 8 float4, matching the shader's push block. The field itself is baked
+///     (see <see cref="PlumeField" />); these constants only carry where to march, which two layers to blend and
+///     the scaling that turns texel values into radiance.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct PlumeConstants
@@ -227,43 +227,93 @@ public struct PlumeConstants
     public float3 Axis;
     public float ExitRadius;
 
-    /// <summary>tan(expansion angle at the lip); negative when the jet is over-expanded.</summary>
-    public float ExpansionTangent;
+    /// <summary>Lower ambient-pressure layer index.</summary>
+    public float LayerA;
 
-    /// <summary>Shock-cell spacing, metres.</summary>
-    public float CellLength;
+    /// <summary>Blend towards <see cref="LayerA" /> + 1, 0..1.</summary>
+    public float LayerBlend;
 
-    /// <summary>Mach disk stand-off from the exit, metres (0 if none).</summary>
-    public float MachDiskPosition;
+    /// <summary>Rows per layer in the flattened field texture.</summary>
+    public float LayerRows;
 
-    /// <summary>Mach disk radius, metres.</summary>
-    public float MachDiskRadius;
+    /// <summary>Number of layers in the field.</summary>
+    public float LayerCount;
 
-    public float ExitTemperature;
-    public float ChamberTemperature;
-    public float CellCount;
-    public float MachDiskStrength;
+    /// <summary>Axial extent of the sampled window, metres.</summary>
+    public float LengthScale;
 
-    public float Gamma;
-    public float PressureRatio;
-    public float ShockStrength;
-    public float Soot;
+    /// <summary>Radial extent of the sampled window, metres.</summary>
+    public float RadiusScale;
 
-    public float DensityScale;
-    public float Intensity;
-    public float Absorption;
-    public float Throttle;
+    /// <summary>Global gain on the integrated radiance.</summary>
+    public float Emission;
+
+    /// <summary>Extra gain that depends on how much gas the engine moves.</summary>
+    public float RadiantScale;
 
     /// <summary>Linear colour of the non-continuum emission bands (OH/H2O, CH/C2, NO2).</summary>
     public float3 BandColor;
 
-    /// <summary>How much of the emission is band radiation rather than the soot continuum.</summary>
+    /// <summary>How much of the emission is band radiation rather than the continuum.</summary>
     public float BandFraction;
 
+    public float ExitTemperature;
+    public float ChamberTemperature;
+    public float Throttle;
+    public float Soot;
+
     public float Time;
-    public float MixingTangent;
     public float Distortion;
     public float SoftDistance;
+
+    /// <summary>
+    ///     Radius of the volume the shader actually marches through, metres. This is the physical envelope, not the
+    ///     field's sampling window: the window is deliberately generous, and clipping the ray to it would spread
+    ///     the fixed number of quadrature nodes over metres of empty gas.
+    /// </summary>
+    public float MarchRadius;
+
+    /// <summary>Distance from the exit plane to the terrain along the axis, metres; 0 when there is no surface.</summary>
+    public float ImpactDistance;
+
+    /// <summary>Radius of the wall jet footprint, metres.</summary>
+    public float WallJetRadius;
+
+    /// <summary>Wall jet emission gain, 0 disables the layer.</summary>
+    public float WallJetStrength;
+
+    /// <summary>Height of the terrain plane in render space, metres.</summary>
+    public float GroundHeight;
+}
+
+/// <summary>
+///     What the renderer knows about the surface under a plume. Filled by the scene (an explicit ground plane),
+///     not by the plume physics: the solver has no idea what is below the engine.
+/// </summary>
+public readonly struct PlumeTerrainInfo
+{
+    /// <summary>Distance from the nozzle exit to the surface along the exhaust axis, metres.</summary>
+    public readonly float ImpactDistance;
+
+    /// <summary>Height of the surface in render space, metres.</summary>
+    public readonly float GroundHeight;
+
+    /// <summary>Radial extent of the wall jet footprint, metres.</summary>
+    public readonly float WallJetRadius;
+
+    /// <summary>Wall jet emission gain, 0 when there is nothing to hit or the jet is too far away.</summary>
+    public readonly float WallJetStrength;
+
+    public PlumeTerrainInfo(float impactDistance, float groundHeight, float wallJetRadius, float wallJetStrength)
+    {
+        ImpactDistance = impactDistance;
+        GroundHeight = groundHeight;
+        WallJetRadius = wallJetRadius;
+        WallJetStrength = wallJetStrength;
+    }
+
+    /// <summary>True when the plume actually reaches the surface.</summary>
+    public bool HasImpact => ImpactDistance > 0.0f && WallJetStrength > 0.0f;
 }
 
 /// <summary>
@@ -629,46 +679,107 @@ public static class RocketPlume
         return Math.Clamp(peak, 1200.0f, 3600.0f);
     }
 
+    /// <summary>
+    ///     Derives what the surface under a plume looks like from the engine state: the axial distance to a ground
+    ///     plane, the footprint of the wall jet and how strongly it radiates.
+    ///     <para>
+    ///         The wall jet figures are empirical: the radial footprint takes the classic
+    ///         <c>2 d_e sqrt(pe/pa)</c> scaling for the barrel the jet would have reached, and the strength decays
+    ///         over roughly eight exit diameters because a plume that stops half a metre short of the ground only
+    ///         grazes it. None of this is a solved flow field, so do not read physics into the constants.
+    ///     </para>
+    /// </summary>
+    public static PlumeTerrainInfo ComputeTerrain(in PlumeInstance plume, float groundHeight, bool hasGround)
+    {
+        if (!hasGround)
+            return default;
+
+        var axis = float3.Normalize(plume.Direction);
+        var exitRadius = MathF.Max(plume.ExitRadius, 0.02f);
+        var apex = plume.Position;
+
+        // Only a plume that actually points down at the surface can impinge on it.
+        if (axis.Y > -0.15f || apex.Y <= groundHeight)
+            return default;
+
+        var height = (apex.Y - groundHeight) / -axis.Y;
+        if (height <= 0.0f)
+            return default;
+
+        var shape = ComputeShape(plume);
+        var pressureRatio = MathF.Max(shape.PressureRatio, 1.0f);
+
+        var radius = exitRadius * Math.Clamp(2.0f * MathF.Sqrt(pressureRatio), 1.5f, 12.0f);
+        var strength = Math.Clamp(MathF.Exp(-height / (8.0f * exitRadius)), 0.0f, 1.0f);
+
+        return new PlumeTerrainInfo(height, groundHeight, radius, strength);
+    }
+
     /// <summary>Builds the push constants the volume shader needs from an engine instance.</summary>
-    public static PlumeConstants BuildConstants(in PlumeInstance plume, float softDistance, float time)
+    public static PlumeConstants BuildConstants(
+        in PlumeInstance plume,
+        float softDistance,
+        float time,
+        PlumeFieldSet fields,
+        in PlumeTerrainInfo terrain
+    )
     {
         var shape = ComputeShape(plume);
         var axis = float3.Normalize(plume.Direction);
         var throttle = Math.Clamp(plume.Throttle, 0.0f, 1.0f);
-        var soot = Soot(plume.Fuel);
-        var band = BandColor(plume.Fuel);
+        var exitRadius = MathF.Max(plume.ExitRadius, 0.01f);
+
+        // A surface close underneath the engine raises the effective back pressure: the jet has nowhere to expand
+        // into, so it behaves like a jet in a denser atmosphere (shorter, wider, earlier shock cells). The factor
+        // is bounded to 4x because this is a proxy, not a solution of the impinging flow.
+        var ambient = MathF.Max(plume.AtmosphericPressure, 0.0f) * SeaLevelPressure;
+        var ambientEffective = ambient;
+        if (terrain.ImpactDistance > 0.0f)
+        {
+            var ratio = exitRadius / MathF.Max(terrain.ImpactDistance, exitRadius);
+            ambientEffective *= Math.Clamp(1.0f + (3.0f * MathF.Pow(ratio, 1.6f)), 1.0f, 4.0f);
+        }
+
+        var layerPressure = MathF.Max(ambientEffective, 1.0f);
+        fields.SelectLayer(plume.Fuel, layerPressure, out var layerA, out var layerB, out var blend);
+        var layer = fields.LayerAt(plume.Fuel, layerPressure);
+
+        // The baked layer is authoritative on how big the jet is: its window was sized to the plume of that
+        // ambient pressure (metres wide at sea level, tens of metres in vacuum). Clamping it to the analytic
+        // length would sample only the first few percent of a vacuum window and make the plume disappear.
+        var length = layer.LengthScale;
+        if (terrain.ImpactDistance > 0.0f)
+            length = MathF.Min(length, terrain.ImpactDistance + (0.6f * exitRadius));
 
         return new PlumeConstants
         {
             Apex = plume.Position,
-            Length = shape.PlumeLength,
+            Length = MathF.Max(length, 0.05f),
             Axis = axis,
-            ExitRadius = MathF.Max(plume.ExitRadius, 0.01f),
-            ExpansionTangent = shape.ExpansionTangent,
-            CellLength = shape.CellLength,
-            MachDiskPosition = shape.MachDiskPosition,
-            MachDiskRadius = shape.MachDiskRadius,
-            ExitTemperature = shape.ExitTemperature,
-            ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),
-            CellCount = shape.CellCount,
-            MachDiskStrength = shape.MachDiskStrength,
-            Gamma = Math.Clamp(plume.Nozzle.Gamma, 1.05f, 1.7f),
-            PressureRatio = MathF.Max(shape.PressureRatio, 1.0e-3f),
-            ShockStrength = shape.ShockStrength,
-            Soot = soot,
-            // The shader works in relative density (1 at the exit plane); this is the one global density
-            // calibration. The local T^4 emission is evaluated per sample in the shader, not baked into a
-            // per-engine gain, so a cooler high-altitude plume dims by physics rather than by a fudge factor.
-            DensityScale = 8.0f * throttle,
-            Intensity = 0.70f * RadiantScale(plume) * MathF.Max(plume.EmissionScale, 0.0f),
-            Absorption = 0.04f + (soot * 0.16f),
-            Throttle = throttle,
-            BandColor = band,
+            ExitRadius = exitRadius,
+            LayerA = layerA,
+            LayerBlend = blend,
+            LayerRows = fields.Height,
+            LayerCount = fields.LayerCount,
+            LengthScale = layer.LengthScale,
+            RadiusScale = layer.RadiusScale,
+            // Global gain on the integrated radiance. The integral already carries metres (the segment length) and
+            // a density ratio, so this only calibrates texel units into the HDR scene's display range.
+            Emission = 1.0f * MathF.Max(plume.EmissionScale, 0.0f),            RadiantScale = RadiantScale(plume),
+            BandColor = BandColor(plume.Fuel),
             BandFraction = BandFraction(plume.Fuel),
+            ExitTemperature = layer.ExitTemperature,
+            ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),
+            Throttle = throttle,
+            Soot = Soot(plume.Fuel),
             Time = time,
-            MixingTangent = shape.MixingTangent,
             Distortion = Math.Clamp(plume.Distortion, 0.0f, 1.0f),
             SoftDistance = MathF.Max(softDistance, 0.05f),
+            MarchRadius = MathF.Max(layer.RadiusScale, exitRadius * 1.2f),
+            ImpactDistance = terrain.HasImpact ? terrain.ImpactDistance : 0.0f,
+            WallJetRadius = terrain.WallJetRadius,
+            WallJetStrength = terrain.WallJetStrength,
+            GroundHeight = terrain.GroundHeight,
         };
     }
 

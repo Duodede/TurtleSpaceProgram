@@ -462,10 +462,13 @@ public sealed partial class VulkanRenderer
     /// </summary>
     private PlumeConstants BuildPlumeConstants(Scene scene, in PlumeInstance plume)
     {
+        var terrain = RocketPlume.ComputeTerrain(plume, scene.GroundPlaneHeight, scene.GroundPlaneEnabled);
         return RocketPlume.BuildConstants(
             plume,
             MathF.Max(scene.ParticleSoftDistance, 0.05f),
-            scene.PlumeTime
+            scene.PlumeTime,
+            _plumeFields,
+            terrain
         );
     }
     /// <summary>

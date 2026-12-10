@@ -140,6 +140,16 @@ public sealed class Scene
     public float ParticleSoftDistance { get; set; } = 0.35f;
 
     /// <summary>
+    ///     Height of an implicit ground plane in render space, used by the plume terrain interaction. Scenes that
+    ///     have real terrain geometry leave <see cref="GroundPlaneEnabled" /> on as well: the plane is the cheap
+    ///     analytic fallback the plume can query without reading the depth buffer.
+    /// </summary>
+    public float GroundPlaneHeight { get; set; }
+
+    /// <summary>Whether the implicit ground plane exists for the plume terrain interaction.</summary>
+    public bool GroundPlaneEnabled { get; set; }
+
+    /// <summary>
     ///     Renders the scene once more from a camera mirrored across <see cref="PlanarReflectionHeight" />, so
     ///     surfaces with <see cref="Material.PlanarReflection" /> reflect the actual scene instead of only the
     ///     procedural sky. Costs one half-resolution opaque pass.

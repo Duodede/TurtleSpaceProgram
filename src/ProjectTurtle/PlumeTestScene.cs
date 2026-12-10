@@ -106,6 +106,10 @@ internal static class PlumeTestScene
             ShadowRadius = 18.0f,
             Exposure = 0.8f,
             PointShadowEnabled = false,
+            // The bench floor is a real plane at y = 0; tell the plume so the impingement case can compute a
+            // distance and light up the wall jet.
+            GroundPlaneEnabled = true,
+            GroundPlaneHeight = 0.0f,
             // The chrome bench reflects the plumes through the probe: a free check that the new emissive
             // geometry coexists with the reflection paths.
             ReflectionProbeEnabled = true,
@@ -126,7 +130,7 @@ internal static class PlumeTestScene
             plume.AtmosphericPressure = Pressures[i];
             // The physical radiance already falls off with ambient density; this only keeps the whole bench
             // inside a comparable display range.
-            plume.EmissionScale = 1.5f;
+            plume.EmissionScale = 0.9f;
 
             plume.Distortion = 0.8f;
             scene.Plumes[i] = plume;
@@ -143,7 +147,7 @@ internal static class PlumeTestScene
         impingement.AtmosphericPressure = 0.9f;
 
         impingement.Distortion = 0.9f;
-        impingement.EmissionScale = 1.5f;
+        impingement.EmissionScale = 0.9f;
         scene.Plumes[Pressures.Length] = impingement;
 
         scene.PlumeCount = Pressures.Length + 1;
