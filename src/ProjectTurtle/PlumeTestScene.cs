@@ -158,7 +158,12 @@ internal static class PlumeTestScene
 
             // Perpendicular side view, framed from the physical jet length so the whole flame fits the frame.
             var target = plume.Position + (axis * (physicalLength * 0.45f));
-            var side = float3.Normalize(float3.Cross(new float3(0, 1, 0), axis));
+
+            // A plume that points straight up or down is parallel to the fallback up vector, which makes the
+            // cross product below degenerate (and Normalize of a zero vector divides by zero). Pick a
+            // horizontal reference instead: the framing stays a side view for every axis.
+            var reference = MathF.Abs(axis.Y) > 0.9f ? new float3(0, 0, 1) : new float3(0, 1, 0);
+            var side = float3.Normalize(float3.Cross(reference, axis));
             var distance = MathF.Max(physicalLength, 0.5f) * 1.35f;
 
             scene.Camera = Camera.LookAt(

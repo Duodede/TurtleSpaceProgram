@@ -261,12 +261,15 @@ tests/ProjectTurtle.Smoke/PlumeChecks.cs   // ≥12 项
 
 每个阶段独立可验收，任何一步卡住都能停在能出画面的状态。
 
-### Phase 0 — 基线、拆分、修缺陷（不改画质）
+### Phase 0 — 基线、拆分、修缺陷（不改画质）✅ 已完成（2026-12-10）
 
-- 冻结基线截图（4 工况 + 接地 × 2 视角）到 `_scratch/plume-audit/baseline/`
-- `ShaderSources` 改 partial，尾焰段切到 `ShaderSources.Plume.cs`
-- 修 `--plume-focus 4` 除零；加 `--plume-legacy` 开关
-- **验收**：`dotnet build` 0 警告 0 错误；冒烟全过；截图与基线逐字节一致（除时间动画）
+- ✅ 还原点：`6c82b44 chore(plume): checkpoint before plume refactor`
+- ✅ `ShaderSources` 改 `partial`，尾焰段（686 行）切到 `ShaderSources.Plume.cs`（1438 + 695 行）
+- ✅ 修 `--plume-focus 4` 除零（轴与 up 平行时换水平参考向量）
+- ✅ 基线截图冻结到 `_scratch/plume-audit/baseline/`（bench + focus 0–4，六张，全部 exit 0）
+- ⏭ `--plume-legacy` 开关**推迟到 Phase 1**——现在只有一套实现，提前加就是死代码；等新路径落地时再加
+- **验收结果**：`dotnet build` **0 警告 0 错误**；冒烟 **23/23 通过**；六张截图与审计基线结构一致（像素差来自 `PlumeTime` 逐帧滚动，无法逐字节比对）
+- **附带产出**：`baseline/focus-4.png` 正好把 §11 的 T1/T2 缺陷拍清楚——底部一条平直的方形切口，地面无溅射、无受光
 
 ### Phase 1 — 离线求解器与场贴图（`tools/PlumeBake`）
 
