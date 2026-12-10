@@ -47,9 +47,6 @@ internal sealed class PlumeLayerModel
     /// <summary>Lowest ambient pressure the model resolves, so the vacuum slice stays finite.</summary>
     public const double MinimumAmbientPressure = 1.0;
 
-    /// <summary>Amplitude of the barrel scallop relative to the smooth envelope radius.</summary>
-    private const double ScallopAmplitude = 0.14;
-
     /// <summary>Shock cells need something to reflect from; below a few hundred pascals there is no train.</summary>
     private const double ConfinementOnset = 5.0;
 
@@ -90,7 +87,15 @@ internal sealed class PlumeLayerModel
             0.55 * nozzle.ExitDiameter);
         CellLength *= Math.Clamp(1.0 + (0.08 * mismatch), 0.75, 2.50);
 
-        ShockWeight = NozzleFlow.SmoothStep(ConfinementOnset, ConfinementFull, AmbientPressure);
+        // --- Shock train strength -------------------------------------------------------------------
+        // Two conditions have to hold at once.  The ambient gas must be thick enough to reflect the waves
+        // (a few hundred pascals), and the jet must be badly mismatched against it: a matched jet has no
+        // cells at all, and the cell train grows with |ln(pe/pa)|.  Scaling on ambient pressure alone, as an
+        // earlier version did, drew a full train on a sea-level kerosene jet that is within a factor of two
+        // of matched, which is exactly what makes a plume look like a decorative sine wave.
+        double pressureMismatch = Math.Abs(Math.Log(Math.Max(PressureRatio, 1.0e-6)));
+        ShockWeight = NozzleFlow.SmoothStep(ConfinementOnset, ConfinementFull, AmbientPressure)
+            * NozzleFlow.SmoothStep(0.35, 1.20, pressureMismatch);
 
         // --- Mixing angle --------------------------------------------------------------------------
         // Far from the lip the visible edge is set by turbulent spreading of a round jet, i.e. only a few
@@ -128,10 +133,13 @@ internal sealed class PlumeLayerModel
         MixingLength = nozzle.ExitDiameter * (9.0 + (1.3 * Math.Min(exitMach, 8.0))) * Math.Sqrt(densityRatio);
         VisibleLength = Math.Max(CoreEnd + MixingLength, 4.0 * nozzle.ExitDiameter);
 
+        // The train only exists inside the supersonic core.  Extending the cell count over the whole visible
+        // length put bright knots in the mixed-out wake, where there is nothing left to shock against.
+        double cellSpan = Math.Max(CoreEnd - StationPosition, 0.0);
         CellCount = ShockWeight < 0.05
             ? 0
             : Math.Min(
-                (int)Math.Floor((VisibleLength - StationPosition) / CellLength),
+                (int)Math.Floor(cellSpan / CellLength),
                 (int)Math.Ceiling(3.0 * Math.Log(1.0 / VisibleAmplitudeLimit)));
 
         // --- Sampling window -----------------------------------------------------------------------
@@ -229,24 +237,31 @@ internal sealed class PlumeLayerModel
 
     /// <summary>
     ///     Jet boundary radius at <paramref name="x" />: the integral of the slope that blends from the
-    ///     free-expansion angle at the lip to the mixing angle downstream, times a scallop that follows the
-    ///     cell train so the envelope bulges between reflections and pinches at them.
+    ///     free-expansion angle at the lip to the mixing angle downstream.
+    ///     <para>
+    ///         Monotone on purpose. A real envelope does not wriggle: the shock cells change the state on the
+    ///         axis, while the visible edge is the shear layer, which only ever grows. An earlier version
+    ///         multiplied this by a sine of the cell phase, and that put a wave into the silhouette that no
+    ///         physical mechanism produces.
+    ///     </para>
     /// </summary>
     public double EnvelopeRadius(double x)
     {
         // The boundary cannot follow the Prandtl-Meyer turn all the way to 90 degrees: in near vacuum the turn
         // asks for tan(theta) > 6, which would balloon the envelope to forty exit diameters.  The reported turn
         // stays the physical one; only the boundary slope used to integrate the envelope is capped.
+        //
+        // The inward side is capped much harder.  An over-expanded jet necks in, but not without limit: below
+        // about a fifth of a radian the formula drove the envelope to a third of the exit radius, which shrank
+        // the hot gas into a needle and left ambient air around it.  Seen from the side that reads as a flame
+        // broken in the middle.
         double freeTangent = Math.Clamp(FreeTangent, -1.2, 1.2);
         double growth = (MixingTangent * x)
             + ((freeTangent - MixingTangent) * CellLength * (1.0 - Math.Exp(-x / CellLength)));
         double smooth = Nozzle.ExitRadius + growth;
 
-        CellPhase phase = CellState(x);
-        double decay = Math.Exp(-Math.Max(phase.Phase - 0.5, 0.0) / 3.0);
-        double scallop = 1.0 + (ScallopAmplitude * ShockWeight * decay * Math.Sin(2.0 * Math.PI * phase.Phase));
-
-        return Math.Max(smooth * scallop, 0.45 * Nozzle.ExitRadius);
+        // The visible boundary of a jet never pinches below the nozzle: the barrel shock sits inside it.
+        return Math.Max(smooth, 0.45 * Nozzle.ExitRadius);
     }
 
     /// <summary>

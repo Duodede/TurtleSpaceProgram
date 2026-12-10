@@ -765,7 +765,7 @@ public static class RocketPlume
             RadiusScale = layer.RadiusScale,
             // Global gain on the integrated radiance. The integral already carries metres (the segment length) and
             // a density ratio, so this only calibrates texel units into the HDR scene's display range.
-            Emission = 1.0f * MathF.Max(plume.EmissionScale, 0.0f),            RadiantScale = RadiantScale(plume),
+            Emission = 0.62f * MathF.Max(plume.EmissionScale, 0.0f),            RadiantScale = RadiantScale(plume),
             BandColor = BandColor(plume.Fuel),
             BandFraction = BandFraction(plume.Fuel),
             ExitTemperature = layer.ExitTemperature,

@@ -460,6 +460,88 @@ public sealed partial class VulkanRenderer
     ///     Fills the volume push constants: the jet geometry derived from the nozzle physics (exit Mach, exit
     ///     pressure, shock-cell spacing), the gas optics and the current time for the turbulence scroll.
     /// </summary>
+    /// <summary>
+    ///     Builds this frame's light list: the scene's lights, then up to <see cref="Scene.PlumeLightBudget" /> plume
+    ///     lights. A flame is the brightest thing in a launch scene and it moves with the vehicle, so nobody can
+    ///     place a static light for it (Waterfall's <c>engineLight</c> makes the same point).
+    ///     <para>
+    ///         Plume lights go last on purpose: the first point light owns the cube shadow map, and that should stay
+    ///         the scene's own light. When the budget or the eight-light cap runs out, the dimmest plume is dropped.
+    ///     </para>
+    /// </summary>
+    private int GatherLights(Scene scene)
+    {
+        var count = Math.Min(scene.Lights.Length, Scene.MaxLights);
+        for (var i = 0; i < count; i++)
+            _lightsScratch[i] = scene.Lights[i];
+
+        _sceneLightCount = count;
+
+        var budget = Math.Min(scene.PlumeLightBudget, Scene.MaxLights - count);
+        if (budget <= 0 || scene.PlumeCount <= 0)
+            return count;
+
+        // The budget is a handful at most, so pick the strongest plumes without sorting the whole list.
+        Span<int> chosen = stackalloc int[Scene.MaxLights];
+        Span<float> strengths = stackalloc float[Scene.MaxLights];
+        var found = 0;
+
+        for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
+        {
+            var plume = scene.Plumes[i];
+            if (plume.Throttle <= 0.01f)
+                continue;
+
+            var strength = plume.Throttle * MathF.Max(plume.EmissionScale, 0.1f);
+            if (found < budget)
+            {
+                chosen[found] = i;
+                strengths[found] = strength;
+                found++;
+                continue;
+            }
+
+            var weakest = 0;
+            for (var j = 1; j < found; j++)
+            {
+                if (strengths[j] < strengths[weakest])
+                    weakest = j;
+            }
+
+            if (strength <= strengths[weakest])
+                continue;
+
+            chosen[weakest] = i;
+            strengths[weakest] = strength;
+        }
+
+        for (var i = 0; i < found && count < Scene.MaxLights; i++)
+        {
+            var plume = scene.Plumes[chosen[i]];
+            var shape = RocketPlume.ComputeShape(plume);
+            var axis = float3.Normalize(plume.Direction);
+
+            // Seat the light a little downstream of the exit plane, where the flame actually starts radiating.
+            var offset = MathF.Min(shape.PlumeLength * 0.2f, 4.0f * MathF.Max(plume.ExitRadius, 0.05f));
+            var position = plume.Position + (axis * offset);
+
+            var range = Math.Clamp(2.0f + (2.5f * shape.PlumeLength), 4.0f, 40.0f);
+            var intensity = 2.5f * strengths[i] * (1.0f + (0.2f * shape.PlumeLength));
+            _lightsScratch[count++] = Light.Point(position, PlumeLightColor(plume), intensity, range);
+        }
+
+        return count;
+    }
+
+    /// <summary>Chromaticity of the flame, normalised to unit peak so intensity stays the only scale.</summary>
+    private static float3 PlumeLightColor(in PlumeInstance plume)
+    {
+        var shape = RocketPlume.ComputeShape(plume);
+        var (red, green, blue) = PlumeSpectrum.LinearColor(shape.ExitTemperature * 1.15f);
+        var peak = MathF.Max(MathF.Max(red, green), MathF.Max(blue, 1.0e-3f));
+        return new float3(red / peak, green / peak, blue / peak);
+    }
+
     private PlumeConstants BuildPlumeConstants(Scene scene, in PlumeInstance plume)
     {
         var terrain = RocketPlume.ComputeTerrain(plume, scene.GroundPlaneHeight, scene.GroundPlaneEnabled);

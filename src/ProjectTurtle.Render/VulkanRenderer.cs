@@ -121,6 +121,13 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly PlumeFieldSet _plumeFields;
     private readonly GpuTexture _plumeFieldTexture;
     private readonly GpuTexture _plumeSpectrumTexture;
+    private readonly GpuTexture _plumeNoiseTexture;
+
+    // Per-frame light list: the scene's own lights followed by the plume lights the flames contribute. Kept as a
+    // field so gathering costs no allocation on the hot path.
+    private readonly Light[] _lightsScratch = new Light[Scene.MaxLights];
+    private int _sceneLightCount;
+    private int _lightCountScratch;
     private GpuTexture _irradianceMap;
     private GpuTexture _prefilteredMap;
     private GpuTexture _skyMap;
@@ -493,6 +500,14 @@ public sealed partial class VulkanRenderer : IDisposable
             "plume-spectrum",
             TextureSampler.Clamped
         );
+        _plumeNoiseTexture = UploadPixels(
+            PlumeNoise.Tiles(),
+            PlumeNoise.Size,
+            PlumeNoise.Size,
+            VkFormat.R8G8B8A8UNorm,
+            "plume-noise",
+            TextureSampler.Default
+        );
 
         CreateProbeResources();
 
@@ -582,7 +597,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Descriptors: frame uniforms, shadows, material textures, IBL, the resolved HDR colour, the per-frame
         // particle buffer, the scene depth (soft particles), the mirror output, the reflection probe and the
         // screen-space reflection result.
-        var bindings = new VkDescriptorSetLayoutBinding[17];
+        var bindings = new VkDescriptorSetLayoutBinding[18];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -681,6 +696,14 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
+        bindings[17] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 17,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -691,7 +714,7 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 3 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (14 + MaxTextures) },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (15 + MaxTextures) },
             new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 3 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
@@ -847,6 +870,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var plumeNoiseInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _plumeNoiseTexture.Sampler,
+            ImageView = _plumeNoiseTexture.View.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         var particleBufferInfo = new VkDescriptorBufferInfo
         {
             Buffer = _particleBuffer,
@@ -887,6 +917,7 @@ public sealed partial class VulkanRenderer : IDisposable
             default, // transparent layer
             default, // plume field
             default, // plume colour table
+            default, // plume noise
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -1026,6 +1057,15 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&plumeSpectrumInfo,
             };
 
+            writes[17] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 17,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&plumeNoiseInfo,
+            };
+
             _device.UpdateDescriptorSets(writes, []);
         }
 
@@ -1033,7 +1073,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // a different camera without duplicating every binding by hand.
         _mirrorDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var descriptorCopies = new VkCopyDescriptorSet[17];
+        var descriptorCopies = new VkCopyDescriptorSet[18];
         for (var binding = 0; binding < descriptorCopies.Length; binding++)
         {
             descriptorCopies[binding] = new VkCopyDescriptorSet
@@ -1072,7 +1112,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Probe capture set: another copy of the frame set, backed by the probe's own uniform buffer.
         _probeDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var probeCopies = new VkCopyDescriptorSet[17];
+        var probeCopies = new VkCopyDescriptorSet[18];
         for (var binding = 0; binding < probeCopies.Length; binding++)
         {
             probeCopies[binding] = new VkCopyDescriptorSet
@@ -2238,6 +2278,10 @@ public sealed partial class VulkanRenderer : IDisposable
             mirrorViewProjection = mirrorView * camera.Projection(aspect);
         }
 
+        // A flame is the brightest thing in a launch scene and it moves, so a scene author cannot place a light for
+        // it. This is the `engineLight` idea from Waterfall: the plume contributes a point light of its own.
+        _lightCountScratch = GatherLights(scene);
+
         var uniforms = new FrameUniforms
         {
             ViewProjection = viewProjection,
@@ -2245,7 +2289,7 @@ public sealed partial class VulkanRenderer : IDisposable
             CameraPosition = new float4(scene.Camera.Position, 1),
             ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, 0.0008f, 0),
             Ambient = new float4(scene.Ambient, 0),
-            LightCount = new float4(Math.Min(scene.Lights.Length, Scene.MaxLights), 0, 0, 0),
+            LightCount = new float4(_lightCountScratch, 0, 0, 0),
             CameraForward = new float4(forward, MathF.Tan(camera.FieldOfView * 0.5f)),
             CameraRight = new float4(right, aspect),
             CameraUp = new float4(up, 0),
@@ -2282,9 +2326,9 @@ public sealed partial class VulkanRenderer : IDisposable
         var pointLightIndex = -1;
         if (scene.PointShadowEnabled)
         {
-            for (var i = 0; i < scene.Lights.Length && i < Scene.MaxLights; i++)
+            for (var i = 0; i < _sceneLightCount; i++)
             {
-                if (scene.Lights[i].Type == LightType.Point)
+                if (_lightsScratch[i].Type == LightType.Point)
                 {
                     pointLightIndex = i;
                     break;
@@ -2294,14 +2338,14 @@ public sealed partial class VulkanRenderer : IDisposable
 
         uniforms.PointShadowParams = new float4(
             pointLightIndex,
-            pointLightIndex >= 0 ? scene.Lights[pointLightIndex].Range : 0,
+            pointLightIndex >= 0 ? _lightsScratch[pointLightIndex].Range : 0,
             scene.PointShadowDebug && pointLightIndex >= 0 ? 1 : 0,
             0
         );
 
         if (pointLightIndex >= 0)
         {
-            var pointLight = scene.Lights[pointLightIndex];
+            var pointLight = _lightsScratch[pointLightIndex];
             PointShadow.BuildMatrices(
                 pointLight.Position,
                 PointShadowNearPlane,
@@ -2315,10 +2359,10 @@ public sealed partial class VulkanRenderer : IDisposable
                 *(float4x4*)(destination + (face * 16)) = _pointShadowMatrices[face];
         }
 
-        var lightCount = Math.Min(scene.Lights.Length, Scene.MaxLights);
+        var lightCount = _lightCountScratch;
         for (var i = 0; i < lightCount; i++)
         {
-            var light = scene.Lights[i];
+            var light = _lightsScratch[i];
             uniforms.Lights[(i * 12) + 0] = light.Position.X;
             uniforms.Lights[(i * 12) + 1] = light.Position.Y;
             uniforms.Lights[(i * 12) + 2] = light.Position.Z;

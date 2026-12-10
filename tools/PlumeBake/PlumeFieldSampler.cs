@@ -159,13 +159,45 @@ internal sealed class PlumeFieldSampler
         double dilution = Math.Pow(_nozzle.ExitRadius / Math.Max(_model.CoreRadius(x), 1.0e-9), DilutionExponent);
         double jetDensityRatio = (localDensity / _nozzle.ExitDensity) * dilution;
 
-        double outerEntrainment = NozzleFlow.SmoothStep(0.30, 1.0, r / Math.Max(envelope, 1.0e-9));
+        // Entrainment has to start at the core edge, not at a fixed fraction of the envelope.  Mixing from
+        // r/envelope > 0.30 while the core reaches 0.62 of the envelope cooled the inside of the core to
+        // ambient, which hollowed the plume out into a bright axis, a cold gap and a hot outer ring: seen from
+        // the side that reads as a flame broken in the middle.
+        double coreRatio = Math.Clamp(_model.CoreRadius(x) / Math.Max(envelope, 1.0e-9), 0.0, 0.95);
+        double eta = r / Math.Max(envelope, 1.0e-9);
+
+        double outerEntrainment = NozzleFlow.SmoothStep(0.30, 1.0, eta);
         double axialEntrainment = 1.0 - Math.Exp(-3.0 * Math.Max(x - _model.CoreEnd, 0.0) / _model.MixingLength);
         double entrainment = Math.Clamp(Math.Max(outerEntrainment, axialEntrainment), 0.0, 1.0);
 
-        densityRatio = NozzleFlow.Mix(jetDensityRatio, _model.AmbientDensityRatio, entrainment);
+        // The density channel carries the gas that belongs to the plume, not the surrounding air.
+        //
+        // Writing the ambient ratio there (as the format originally specified) turned the heated mixing layer
+        // into the brightest part of the image: at sea level the ambient is twelve times the jet density, so the
+        // outer ring out-ran the core by that factor and the plume read as a hollow shell split into bright
+        // rails. Fading to zero outside is also what the shader wants: emission goes as density times an
+        // emission function of temperature, and gas that is not part of the jet should not contribute at all.
+        //
+        // A small floor keeps the far field from ending in a hard step.
+        densityRatio = Math.Max(jetDensityRatio * (1.0 - entrainment), 0.0);
         temperature = NozzleFlow.Mix(localTemperature, PlumeLayerModel.AmbientTemperature, entrainment);
         mach = NozzleFlow.Mix(localMach, 0.0, entrainment);
+
+        // --- Shear-layer afterburning -----------------------------------------------------------------
+        // A fuel-rich plume burns again where it meets ambient oxygen, and that reaction is what gives a
+        // sea-level plume its wide orange envelope.  The isentropic model on its own only describes the cool
+        // core, which is why the flame used to read as a thin neon tube; entrainment alone cools everything
+        // towards ambient, so nothing was radiating outside the axis.
+        //
+        // The ring peaks where the shear layer sits (the core edge) and is scaled by how much oxygen the
+        // environment supplies, so it vanishes in vacuum, where there is nothing to burn.
+        double ringOffset = (eta - coreRatio) / 0.25;
+        double shearRing = Math.Exp(-(ringOffset * ringOffset));
+        double oxygen = Math.Clamp(_model.AmbientDensityRatio / 12.0, 0.0, 1.0);
+        double unburnt = Math.Exp(-Math.Max(x - _model.CoreEnd, 0.0) / Math.Max(_model.MixingLength, 1.0e-9));
+        double burn = 0.72 * _nozzle.ChamberTemperature * shearRing * oxygen * unburnt;
+        if (burn > temperature)
+            temperature = Math.Min(burn, _nozzle.ChamberTemperature);
 
         if (!double.IsFinite(densityRatio) || !double.IsFinite(temperature) || !double.IsFinite(mach))
         {
@@ -253,15 +285,30 @@ internal sealed class PlumeFieldSampler
     /// </summary>
     private double PressurePocket(double x, double r)
     {
-        if (!_model.HasMachDisk || x < _model.MachDiskPosition)
+        if (!_model.HasMachDisk)
         {
             return 0.0;
         }
 
+        // A normal shock is thinner than any grid we can afford, so the texture would carry a one-texel step:
+        // the disk then renders as a hard-edged disc that looks like the plume is severed. Spread the onset over
+        // a couple of texels of the axial axis instead; the physical jump is preserved, only its resolution is
+        // honest about the grid.
+        double shockThickness = Math.Max(0.02 * _model.CellLength, _model.MachDiskPosition * 0.015);
+        if (x < _model.MachDiskPosition - shockThickness)
+        {
+            return 0.0;
+        }
+
+        double onset = NozzleFlow.SmoothStep(
+            _model.MachDiskPosition - shockThickness,
+            _model.MachDiskPosition + shockThickness,
+            x
+        );
         double radius = _model.BubbleRadius(x);
         double radialMask = 1.0 - NozzleFlow.SmoothStep(0.85 * radius, 1.20 * radius, r);
         double axial = Math.Exp(-(x - _model.MachDiskPosition) / (PocketDecay * _model.CellLength));
-        return Math.Clamp(radialMask * axial, 0.0, 1.0);
+        return Math.Clamp(radialMask * axial * onset, 0.0, 1.0);
     }
 
     /// <summary>

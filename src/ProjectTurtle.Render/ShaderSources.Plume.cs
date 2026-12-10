@@ -41,7 +41,7 @@ internal static partial class ShaderSources
         float PlumeIntensity(float kelvin)
         {
             float normalized = max(kelvin, 300.0) / 1300.0;
-            return pow(normalized, 2.65) * smoothstep(650.0, 950.0, kelvin);
+            return pow(normalized, 1.30) * smoothstep(650.0, 950.0, kelvin);
         }
 
         vec3 PlumeRadiance(float kelvin)
@@ -140,6 +140,30 @@ internal static partial class ShaderSources
         }
         """;
 
+    /// <summary>Turbulence: a tileable noise texture sampled in cylindrical coordinates around the jet axis.</summary>
+    private const string PlumeTurbulenceGlsl = """
+        // Two octaves from one tileable texture, scrolled along the axis. The azimuth is mirrored before lookup so
+        // the atan seam does not show up as a crease down one side of the plume; the axial coordinate is scaled by
+        // the field extent, so the pattern keeps its proportions from a 8 m sea-level plume to a 120 m one.
+        float PlumeTurbulence(vec3 position, float along)
+        {
+            vec3 apex = pp.apexLength.xyz;
+            vec3 axis = normalize(pp.axisExitRadius.xyz);
+            vec3 relative = position - apex;
+
+            vec3 tangent = normalize(cross(axis, abs(axis.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+            vec3 binormal = cross(axis, tangent);
+
+            float angle = atan(dot(relative, binormal), dot(relative, tangent)) * 0.15915494309 + 0.5;
+            float mirror = 1.0 - abs((2.0 * angle) - 1.0);
+            float scroll = pp.stateParams.x * 0.22;
+
+            float coarse = texture(plumeNoise, vec2(mirror * 2.0, (along * 1.2) - (scroll * 1.1))).r;
+            float fine = texture(plumeNoise, vec2((mirror * 5.0) + 0.31, (along * 3.4) - (scroll * 2.3))).g;
+            return mix(coarse, fine, 0.45);
+        }
+        """;
+
     private const string PlumeSharedGlsl = """
         vec2 PlumeResolution()
         {
@@ -177,11 +201,13 @@ internal static partial class ShaderSources
     // blobs. Forty-eight stratified samples with a per-pixel dither cost two texture fetches each and resolve the
     // cells without any banding.
     private const string PlumeQuadratureGlsl = """
-        const int PlumeSteps = 48;
+        const int PlumeSteps = 96;
+        const int PlumeNearSteps = 48;
+        const float PlumeNearSplit = 0.15;
 
         // Absorption coefficient per unit density ratio, in inverse metres. Chosen so a dense core (density ratio
         // around one, a few decimetres deep) goes optically thick and a thin envelope stays translucent.
-        const float PlumeAbsorption = 9.0;
+        const float PlumeAbsorption = 2.5;
 
         // Ray/cylinder clip against the field volume. The bound has to be this tight: a sphere around a long thin
         // jet gives its samples metres of empty space to spend on, and the result flickers.
@@ -303,6 +329,7 @@ internal static partial class ShaderSources
         layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
         layout(set = 0, binding = 15) uniform sampler2D plumeField;
         layout(set = 0, binding = 16) uniform sampler2D plumeSpectrum;
+        layout(set = 0, binding = 17) uniform sampler2D plumeNoise;
         layout(location = 0) out vec4 outColor;
         """;
 
@@ -336,43 +363,61 @@ internal static partial class ShaderSources
                 {
                     float span = leave - enter;
                     float dither = PlumeDither(gl_FragCoord.xy);
-                    float stepParameter = 1.0 / float(PlumeSteps);
                     float transmittance = 1.0;
 
-                    // Warp the parameter so samples cluster towards the nozzle: the jet changes over centimetres
-                    // there (barrel shock, first cell) and over metres at the far end. s = t^2 with ds = 2 t dt
-                    // integrates the same integral, just with a varying step.
+                    // Half the samples cover the near field, the rest the tail. A vacuum plume is a hundred
+                    // metres long while everything that matters (the exit, the barrel shock, the first cells)
+                    // happens in the first couple of them, so distributing the samples purely by span left a hard
+                    // notch at the nozzle: some pixels never landed a sample in the bright part at all.
                     for (int i = 0; i < PlumeSteps; i++)
                     {
-                        float t = (float(i) + dither) * stepParameter;
-                        float s = t * t;
-                        float ds = 2.0 * t * stepParameter;
-                        vec3 position = origin + (direction * (enter + (span * s)));
+                        float t;
+                        float stepSize;
+                        if (i < PlumeNearSteps)
+                        {
+                            t = ((float(i) + dither) / float(PlumeNearSteps)) * PlumeNearSplit;
+                            stepSize = span * PlumeNearSplit / float(PlumeNearSteps);
+                        }
+                        else
+                        {
+                            float tail = (float(i - PlumeNearSteps) + dither) / float(PlumeSteps - PlumeNearSteps);
+                            t = PlumeNearSplit + (tail * (1.0 - PlumeNearSplit));
+                            stepSize = span * (1.0 - PlumeNearSplit) / float(PlumeSteps - PlumeNearSteps);
+                        }
+
+                        vec3 position = origin + (direction * (enter + (span * t)));
                         vec4 field = PlumeFieldAt(position);
                         if (field.x > 0.0005)
                         {
-                            // Defensive axial taper: a field that does not fade out on its own would otherwise
-                            // end the plume in a flat disc where the sampled window stops.
                             float along = clamp(
                                 dot(position - apex, axis) / max(pp.fieldScales.x, 1.0e-4),
                                 0.0,
                                 1.0
                             );
-                            float taper = smoothstep(0.0, 0.015, along) * (1.0 - smoothstep(0.90, 1.0, along));
 
-                            // Emission with self absorption. Without it the plume is a purely additive gas: the
-                            // brightness then tracks the path length, so looking down the axis blows out while a
-                            // side view of the same engine is dim. Absorbing what is behind each sample makes the
-                            // dense core saturate at its own radiance instead.
-                            //
-                            // The absorption is gated by the same temperature step as the emission: the baked
-                            // slices carry the surrounding air (twelve times the jet density at sea level), and
-                            // letting that cold shell absorb would black out the flame behind it.
+                            // Only the far end is tapered. There is deliberately no entrance taper: a plume really
+                            // does start abruptly at the exit plane, and scaling a fade to the sampled window
+                            // darkened the first metres of a long vacuum plume into an obvious gap.
+                            float taper = 1.0 - smoothstep(0.90, 1.0, along);
+
+                            // Turbulence paints brightness only, inside the hot gas. Modulating the density
+                            // instead (an earlier version) let the noise chew on the silhouette, which reads as a
+                            // decorative scalloped outline rather than a flame. The absorption keeps using the
+                            // clean field, so the visible boundary stays where the physics puts it.
+                            float develop = smoothstep(0.03, 0.35, along);
+                            float texture = 1.0;
+                            if (develop > 0.0)
+                            {
+                                float turbulence = PlumeTurbulence(position, along);
+                                float interior = smoothstep(1000.0, 1800.0, PlumeDisplayTemperature(field.y, field.z));
+                                texture = mix(1.0, 0.45 + (1.15 * turbulence), develop * interior);
+                            }
+
                             float hot = smoothstep(650.0, 950.0, field.y);
                             float sigma = field.x * PlumeAbsorption * hot;
-                            float absorbed = 1.0 - exp(-sigma * ds * span);
+                            float absorbed = 1.0 - exp(-sigma * stepSize);
                             float display = PlumeDisplayTemperature(field.y, field.z);
-                            emission += PlumeRadiance(display) * taper * absorbed * transmittance;
+                            emission += PlumeRadiance(display) * taper * absorbed * texture * transmittance;
                             transmittance *= 1.0 - absorbed;
                         }
                     }
@@ -427,6 +472,10 @@ internal static partial class ShaderSources
                 }
             }
 
+            // No length normalisation any more. It was added to stop long vacuum plumes saturating the screen, but
+            // it did that by scaling the gain down with the sampled window, and once the field began carrying the
+            // jet density instead of the ambient one, that made a hundred-metre vacuum plume vanish. The density
+            // channel now falls off by itself as the jet expands, which is where the dimming belongs.
             emission *= pp.fieldScales.z * pp.fieldScales.w * (0.35 + (0.65 * pp.thermal.z));
 
             // Keep a gradient inside the hottest core instead of clipping everything to flat white.
@@ -454,6 +503,7 @@ internal static partial class ShaderSources
             PlumePushBlock,
             PlumeSpectrumGlsl,
             PlumeFieldGlsl,
+            PlumeTurbulenceGlsl,
             PlumeWallJetGlsl,
             PlumeSharedGlsl,
             PlumeQuadratureGlsl,
