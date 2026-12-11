@@ -786,7 +786,15 @@ public static class RocketPlume
                 PlumeSimDomain.LateralClustering,
                 domain.GridX
             ),
-            FieldWindow = new float4(domain.GridZ, MathF.Max(domain.HalfWidth, 0.05f), convergence, 0),
+            FieldWindow = new float4(
+                domain.GridZ,
+                MathF.Max(domain.HalfWidth, 0.05f),
+                convergence,
+                // 1 / ambient density: the shader divides the solved density ratio by it to recover the exhaust mass
+                // fraction, which is what decides whether a sample is part of the jet or a trace the solve smeared
+                // across the box.
+                1.0f / MathF.Max(domain.AmbientDensity, 1.0e-12f)
+            ),
             BandColor = BandColor(plume.Fuel) * BandFraction(plume.Fuel),
             // The solved field already carries how much gas is on the ray, so this is a display gain, not a shape
             // knob. It used to be divided by the box length to keep a hundred-metre vacuum plume from blowing out;
@@ -806,12 +814,25 @@ public static class RocketPlume
             Time = time,
             Distortion = Math.Clamp(plume.Distortion, 0.0f, 1.0f),
             SoftDistance = MathF.Max(softDistance, 0.05f),
-            MarchRadius = MathF.Max(domain.HalfWidth, exitRadius * 1.2f),
+            MarchRadius = EmissiveRadius(plume, domain),
             ImpactDistance = terrain.HasImpact ? terrain.ImpactDistance : 0.0f,
             WallJetRadius = terrain.WallJetRadius,
             WallJetStrength = terrain.WallJetStrength,
             GroundHeight = terrain.GroundHeight,
         };
+    }
+
+    /// <summary>
+    ///     Radius of the gas that actually glows, metres: the lip radius plus the mixing-layer spread over the box,
+    ///     not the box width. A vacuum box is several times wider than its own visible plume, and marching 96 samples
+    ///     across that width spends most of them on gas the exhaust gate throws away.
+    /// </summary>
+    private static float EmissiveRadius(in PlumeInstance plume, in PlumeSimDomain domain)
+    {
+        var shape = ComputeShape(plume);
+        var spread = Math.Clamp(shape.MixingTangent, 0.10f, 0.22f);
+        var radius = domain.ExitRadius + (domain.Length * spread);
+        return Math.Clamp(radius * 1.35f, domain.ExitRadius * 1.5f, domain.HalfWidth);
     }
 
     /// <summary>Builds the push constants the volume shader needs from an engine instance.</summary>

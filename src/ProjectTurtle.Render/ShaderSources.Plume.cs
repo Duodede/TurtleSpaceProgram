@@ -81,13 +81,20 @@ internal static partial class ShaderSources
         //     taken from the chamber temperature. The 0.35 factor is a display calibration with a physical anchor:
         //     it sits between the static and the stagnation state, and it is what keeps a vacuum plume a visible
         //     flame instead of a cold, transparent cone.
-        float PlumeDisplayTemperature(float staticTemperature, float mach)
+        //
+        // `frozenGate` (the exhaust mass fraction, 0..1) confines the floor to gas that is still part of the jet: the
+        // floor is a property of the exhaust, not of whatever trace of it the solve smeared across the box. The
+        // Mach term is the other half: only a supersonic expansion freezes. A box that has filled with slow, mixed
+        // gas - which is what a closed solve does at low ambient pressure - must not inherit the floor, or the whole
+        // box glows and the plume reads as a cloud.
+        float PlumeDisplayTemperature(float staticTemperature, float mach, float frozenGate)
         {
             float equilibrium = staticTemperature * (1.0 + (0.06 * mach * mach));
             float chamberTemperature = max(pp.thermal.y, 900.0);
             float frozen = 0.35 * chamberTemperature;
             float cooled = 1.0 - smoothstep(0.55, 0.95, staticTemperature / max(pp.thermal.x, 400.0));
-            return max(equilibrium, frozen * cooled);
+            float supersonic = smoothstep(0.8, 2.2, mach);
+            return max(equilibrium, frozen * cooled * supersonic * clamp(frozenGate, 0.0, 1.0));
         }
         """;
 
@@ -333,6 +340,30 @@ internal static partial class ShaderSources
             vec4 world = frame.invViewProj * vec4((uv * 2.0) - 1.0, rawDepth, 1.0);
             return length((world.xyz / world.w) - frame.cameraPosition.xyz);
         }
+
+        // Mass fraction of exhaust at a sample, from the two channels the solver publishes: r is exhaust mass per
+        // cubic metre (rho * Y) and a is density relative to the ambient reservoir. Their ratio is Y scaled by the
+        // reservoir density, so the CPU hands over 1 / rho_ambient in fieldWindow.w to normalise it.
+        //
+        // This gate is what stops the plume reading as a cloud. A finite-volume solve diffuses a trace of exhaust
+        // through the entire box (the sponge relaxes the far field towards the reservoir, but never to exactly
+        // zero), and once the frozen-expansion floor is in place that trace glows everywhere: a large box full of
+        // two percent exhaust integrates to more light than the jet itself.
+        float PlumeExhaustFraction(vec4 field)
+        {
+            return clamp((field.x / max(field.a, 1.0e-6)) * pp.fieldWindow.w, 0.0, 1.0);
+        }
+
+        // 1 for the baked field (its density channel is jet-only by construction), the exhaust gate for the solved
+        // one, where it is the only thing that keeps the far field from glowing.
+        float PlumeJetGate(vec4 field)
+        {
+        #if SOLVED_FIELD
+            return smoothstep(0.02, 0.12, PlumeExhaustFraction(field));
+        #else
+            return 1.0;
+        #endif
+        }
         """;
 
     // Fixed-step stratified quadrature. A Gauss rule with eight nodes is only valid for a smooth integrand; a plume
@@ -492,7 +523,10 @@ internal static partial class ShaderSources
             // Clip the ray to the volume the gas occupies. Using a generous bound here instead is a trap: it spreads
             // the samples over metres of empty space and the flame aliases into bands.
         #if SOLVED_FIELD
-            float radiusBound = max(max(pp.stateParams.w, exitRadius), pp.fieldDomain.x) + 0.02;
+            // The box is deliberately wider than the visible plume (a vacuum jet balloons, then mixes out), so the
+            // clip radius is the *emissive* envelope handed over from the CPU, not the box: marching 96 samples
+            // across the box spends most of them on gas that is not part of the jet.
+            float radiusBound = max(pp.stateParams.w, exitRadius) + 0.02;
         #else
             float radiusBound = max(pp.stateParams.w, exitRadius) + 0.02;
         #endif
@@ -525,7 +559,8 @@ internal static partial class ShaderSources
 
                         vec3 position = origin + (direction * (enter + (span * t)));
                         vec4 field = PlumeFieldAt(position);
-                        if (field.x > 0.0005)
+                        float jet = PlumeJetGate(field);
+                        if (field.x * jet > 0.0005)
                         {
         #if SOLVED_FIELD
                             float along = clamp(dot(position - apex, axis) / max(jetLength, 1.0e-4), 0.0, 1.0);
@@ -550,7 +585,7 @@ internal static partial class ShaderSources
                             if (develop > 0.0)
                             {
                                 float turbulence = PlumeTurbulence(position, along, field.z);
-                                float interior = smoothstep(1000.0, 1800.0, PlumeDisplayTemperature(field.y, field.z));
+                                float interior = smoothstep(1000.0, 1800.0, PlumeDisplayTemperature(field.y, field.z, jet));
                                 texture = mix(1.0, 0.60 + (0.85 * turbulence), develop * max(interior, 0.35));
                             }
 
@@ -561,8 +596,8 @@ internal static partial class ShaderSources
                             //
                             // Now the radiance a sample adds is j(T) * exhaust mass * ds, which is the radiance of
                             // an optically thin emitter, and the optical depth only attenuates what is behind it.
-                            float display = PlumeDisplayTemperature(field.y, field.z);
-                            float taperAndTexture = taper * texture;
+                            float display = PlumeDisplayTemperature(field.y, field.z, jet);
+                            float taperAndTexture = taper * texture * jet;
 
                             // Absorption: soot and water vapour, per unit exhaust mass, gated on the display
                             // temperature so cold gas does not dim the flame behind it.
