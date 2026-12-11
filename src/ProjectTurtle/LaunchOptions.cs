@@ -42,8 +42,48 @@ internal sealed class LaunchOptions
     /// <summary>Opens the dedicated plume test bench instead of the asset showcase.</summary>
     public bool PlumeTest { get; private init; }
 
+    /// <summary>
+    ///     Renders the plume from the offline baked field instead of the runtime solver. The two paths are the A/B
+    ///     baseline for every look decision, so both stay reachable from the command line.
+    /// </summary>
+    public bool PlumeBaked { get; private init; }
+
+    /// <summary>Overrides the solver's per-frame step count, for profiling a fixed cost per frame.</summary>
+    public int? PlumeSolverSteps { get; private init; }
+
+    /// <summary>Prints each solver box once per boundary-condition change, for 'why is it shaped like that'.</summary>
+    public bool PlumeSimDebug { get; private init; }
+
+    /// <summary>Multiplies every engine's radiance gain, for tuning the display range.</summary>
+    public float? PlumeEmission { get; private init; }
+
+    /// <summary>Turns the plume heat haze off, so the glow can be judged on its own.</summary>
+    public bool NoPlumeHaze { get; private init; }
+
+    /// <summary>
+    ///     Renders the plume from the runtime GPU solver instead of the baked field. Off by default while the
+    ///     solved path is still being calibrated; the baked one stays the visual baseline.
+    /// </summary>
+    public bool PlumeSim { get; private init; }
+
+    /// <summary>Writes the solved volume to a raw RGBA16F file after the last frame, for offline inspection.</summary>
+    public string? PlumeDumpPath { get; private init; }
+
     /// <summary>Frames a single engine of the plume bench (index into the bench's engine list).</summary>
     public int? PlumeFocus { get; private init; }
+
+    /// <summary>
+    ///     Freezes every engine's light-up transient at this many seconds after its own ignition, so a screenshot
+    ///     lands on an exact instant of the start sequence instead of wherever the wall clock happened to be. It
+    ///     also pins the plume animation clock, which makes the frame reproducible.
+    /// </summary>
+    public float? PlumeIgnition { get; private init; }
+
+    /// <summary>
+    ///     Runs the plume bench with every engine already lit, i.e. the pre-0009 behaviour. Kept as the A/B for
+    ///     the start sequence itself.
+    /// </summary>
+    public bool NoPlumeIgnition { get; private init; }
 
     /// <summary>Writes the last rendered frame to this PNG path; null disables the readback.</summary>
     public string? ScreenshotPath { get; private init; }
@@ -67,7 +107,16 @@ internal sealed class LaunchOptions
         var noReflection = false;
         var noProbe = false;
         var plumeTest = false;
+        var plumeBaked = false;
+        var plumeSim = false;
+        int? plumeSolverSteps = null;
+        var plumeSimDebug = false;
+        float? plumeEmission = null;
+        var noPlumeHaze = false;
+        string? plumeDumpPath = null;
         int? plumeFocus = null;
+        float? plumeIgnition = null;
+        var noPlumeIgnition = false;
         string? screenshotPath = null;
         float? exposure = null;
         float? bloom = null;
@@ -123,11 +172,61 @@ internal sealed class LaunchOptions
                     plumeTest = true;
                     break;
 
+                case "--plume-dump":
+                    if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
+                        throw new ArgumentException("--plume-dump expects a file path", nameof(args));
+
+                    plumeDumpPath = args[++i];
+                    break;
+
+                case "--plume-sim":
+                    plumeSim = true;
+                    break;
+
+                case "--plume-baked":
+                    plumeBaked = true;
+                    break;
+
+                case "--plume-sim-steps":
+                    if (i + 1 >= args.Length || !int.TryParse(args[++i], out var simSteps) || simSteps < 0)
+                        throw new ArgumentException("--plume-sim-steps expects a non-negative integer", nameof(args));
+
+                    plumeSolverSteps = simSteps;
+                    break;
+
+                case "--plume-sim-debug":
+                    plumeSimDebug = true;
+                    break;
+
+                case "--plume-emission":
+                    if (i + 1 >= args.Length || !float.TryParse(args[++i], out var emissionValue) ||
+                        emissionValue < 0 || !float.IsFinite(emissionValue))
+                        throw new ArgumentException("--plume-emission expects a non-negative finite number", nameof(args));
+
+                    plumeEmission = emissionValue;
+                    break;
+
+                case "--no-plume-haze":
+                    noPlumeHaze = true;
+                    break;
+
                 case "--plume-focus":
                     if (i + 1 >= args.Length || !int.TryParse(args[++i], out var focusIndex))
                         throw new ArgumentException("--plume-focus expects an engine index", nameof(args));
 
                     plumeFocus = focusIndex;
+                    break;
+
+                case "--plume-ignition":
+                    if (i + 1 >= args.Length || !float.TryParse(args[++i], out var ignitionSecond) ||
+                        ignitionSecond < 0 || !float.IsFinite(ignitionSecond))
+                        throw new ArgumentException("--plume-ignition expects seconds >= 0", nameof(args));
+
+                    plumeIgnition = ignitionSecond;
+                    break;
+
+                case "--no-plume-ignition":
+                    noPlumeIgnition = true;
                     break;
 
                 case "--screenshot":
@@ -185,7 +284,16 @@ internal sealed class LaunchOptions
             NoReflection = noReflection,
             NoProbe = noProbe,
             PlumeTest = plumeTest,
+            PlumeBaked = plumeBaked,
+            PlumeSim = plumeSim,
+            PlumeSolverSteps = plumeSolverSteps,
+            PlumeSimDebug = plumeSimDebug,
+            PlumeEmission = plumeEmission,
+            NoPlumeHaze = noPlumeHaze,
+            PlumeDumpPath = plumeDumpPath,
             PlumeFocus = plumeFocus,
+            PlumeIgnition = plumeIgnition,
+            NoPlumeIgnition = noPlumeIgnition,
             ScreenshotPath = screenshotPath,
             Exposure = exposure,
             Bloom = bloom,

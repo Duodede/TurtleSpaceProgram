@@ -150,12 +150,6 @@ public sealed class Scene
     public bool GroundPlaneEnabled { get; set; }
 
     /// <summary>
-    ///     How many plumes may contribute a point light of their own. Each one takes a slot from
-    ///     <see cref="MaxLights" />; the dimmest plume is dropped first, and zero turns the feature off.
-    /// </summary>
-    public int PlumeLightBudget { get; set; } = 2;
-
-    /// <summary>
     ///     Renders the scene once more from a camera mirrored across <see cref="PlanarReflectionHeight" />, so
     ///     surfaces with <see cref="Material.PlanarReflection" /> reflect the actual scene instead of only the
     ///     procedural sky. Costs one half-resolution opaque pass.

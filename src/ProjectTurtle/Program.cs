@@ -119,6 +119,20 @@ static void RunWindowed(LaunchOptions options)
     if (options.NoSoftParticles)
         scene.ParticleSoftDistance = 0;
 
+    // Tuning knobs for the plume: one gain on every engine's radiance, and a switch for the heat haze, so the two
+    // halves of the plume look can be judged apart.
+    if (options.PlumeEmission is { } plumeEmission)
+    {
+        for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
+            scene.Plumes[i].EmissionScale *= plumeEmission;
+    }
+
+    if (options.NoPlumeHaze)
+    {
+        for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
+            scene.Plumes[i].Distortion = 0.0f;
+    }
+
     if (options.NoReflection)
         scene.PlanarReflectionEnabled = false;
 
@@ -144,8 +158,13 @@ static void RunWindowed(LaunchOptions options)
         scene.Meshes,
         textures,
         keyLight.Direction,
-        AssetPaths.Resolve(Path.Combine("textures", "plumes"))
+        AssetPaths.Resolve(Path.Combine("textures", "plumes")),
+        // The runtime solver is the authority on the plume's shape (ADR 0009 D1): the baked field is the A/B
+        // baseline and the fallback, reached with --plume-baked.
+        !options.PlumeBaked
     );
+    renderer.PlumeSolverStepsOverride = options.PlumeSolverSteps;
+    renderer.PlumeSimDebug = options.PlumeSimDebug;
     Console.WriteLine($"vulkan: {renderer.Summary}");
 
     if (flyCamera is not null)
@@ -180,6 +199,10 @@ static void RunWindowed(LaunchOptions options)
         var now = timer.Elapsed.TotalSeconds;
         var deltaSeconds = (float)Math.Min(now - lastFrameTime, 0.1);
         lastFrameTime = now;
+
+        // The plume solver marches simulated time, so it needs to know how much wall time this frame covers: that is
+        // what keeps the flow advancing at the same rate at 30 fps and at 144 fps.
+        renderer.FrameDeltaSeconds = deltaSeconds;
 
         var steps = clock.Advance(timer.Elapsed.TotalSeconds);
         for (var i = 0; i < steps; i++)
@@ -241,20 +264,31 @@ static void RunWindowed(LaunchOptions options)
         if (options.StaticCamera && orbit is null && !options.PlumeTest)
             scene.Camera = Camera.LookAt(new float3(0, 3.2f, 7), new float3(0, 0.2f, 0), 1.0f);
 
-        // Plume turbulence is animated from wall clock time so it keeps moving even while paused.
-        scene.PlumeTime = (float)now;
+        // The plume's physical clock is the wall clock: the start sequence and the visible flow run at real speed,
+        // and nothing scales time down to make the solve cheaper. What costs too much is the solver's own margin in
+        // simulated seconds, and that is thrown away by the per-frame step budget (see PlumeSimulation) rather than
+        // by slowing the clock. `--plume-ignition` evaluates the same expression at a fixed instant so a screenshot
+        // lands on an exact moment of the transient.
+        ApplyPlumeIgnition(scene, now, options.PlumeIgnition, options.NoPlumeIgnition);
+
+        // Plume animation is driven by the same clock, so the noise and the transient never disagree.
+        scene.PlumeTime = options.PlumeIgnition ?? (float)now;
 
         renderer.DrawFrame(scene);
 
         // Verification aid: read the exact presented pixels back once, near the end of the run.
-        if (options.ScreenshotPath is { } screenshotPath)
+        var captureFrame = options.MaxFrames is { } limit ? Math.Max(0, limit - 1) : 120;
+
+        if (frames == captureFrame && options.ScreenshotPath is { } screenshotPath)
         {
-            var captureFrame = options.MaxFrames is { } limit ? Math.Max(0, limit - 1) : 120;
-            if (frames == captureFrame)
-            {
-                renderer.SaveLastFrame(screenshotPath);
-                Console.WriteLine($"screenshot: {screenshotPath}");
-            }
+            renderer.SaveLastFrame(screenshotPath);
+            Console.WriteLine($"screenshot: {screenshotPath}");
+        }
+
+        if (frames == captureFrame && options.PlumeDumpPath is { } dumpPath)
+        {
+            renderer.DumpPlumeField(dumpPath);
+            Console.WriteLine($"plume dump: {dumpPath}");
         }
 
         // Frame pacing in the title bar: cheap and always visible while flying around.
@@ -278,4 +312,24 @@ static void RunWindowed(LaunchOptions options)
 
     Console.WriteLine($"window: frames={frames} simSteps={clock.StepCount} simSeconds={clock.StepCount * clock.StepSeconds:F3} wall={timer.Elapsed.TotalSeconds:F2}s alloc={allocated}B dropped={clock.DroppedSeconds:F3}s");
     Console.WriteLine($"turtle in render space (camera-relative, float): {turtleLocal.X:F1}, {turtleLocal.Y:F1}, {turtleLocal.Z:F1}");
+}
+
+// Advances every plume that carries a light-up time. Engines authored as "already running" (negative time) keep the
+// state their scene set, which is what every scene without a start sequence relies on.
+static void ApplyPlumeIgnition(Scene scene, double now, float? frozenSeconds, bool disabled)
+{
+    if (disabled)
+        return;
+
+    var limit = Math.Min(scene.PlumeCount, Scene.MaxPlumes);
+    for (var i = 0; i < limit; i++)
+    {
+        var plume = scene.Plumes[i];
+        if (plume.IgnitionTime < 0.0f)
+            continue;
+
+        var elapsed = frozenSeconds ?? (float)(now - plume.IgnitionTime);
+        plume.Ignition = EngineIgnition.Evaluate(elapsed);
+        scene.Plumes[i] = plume;
+    }
 }

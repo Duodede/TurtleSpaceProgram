@@ -725,9 +725,311 @@ Check("plume tube mesh carries the axial parameter", () =>
     return null;
 });
 
+// --- Runtime plume solver: the CPU half of the contract with the compute shaders ---------------
+
+Check("plume solver separates the ping-pong halves", () =>
+{
+    var domain = MakeSolverDomain();
+    if (domain.StateFloats != domain.CellCount * PlumeSimDomain.StateChannels)
+        return $"state floats {domain.StateFloats} does not match {domain.CellCount} cells";
+
+    // Reading half A while writing half B is only safe if the two ranges do not overlap.
+    if (domain.StateFloats < domain.CellCount * 6)
+        return "second half starts inside the first one";
+
+    return null;
+});
+
+Check("plume solver pack carries the grid, the bounds and the bases", () =>
+{
+    var domain = MakeSolverDomain();
+    var constants = domain.Constants(0, domain.StateFloats, 0.45f, 7);
+
+    if (constants.Grid.X != domain.GridX || constants.Grid.Y != domain.GridY || constants.Grid.Z != domain.GridZ)
+        return "grid size is not packed";
+
+    if (constants.Grid.W != 0 || constants.Live.X != domain.StateFloats)
+        return "read/write bases are swapped or scaled";
+
+    if (constants.Domain.X != domain.Length || constants.Domain.Y != domain.HalfWidth)
+        return "domain extents are not packed";
+
+    if (constants.Inflow.X != domain.InflowDensity || constants.Ambient.Y != domain.AmbientPressure)
+        return "inflow or ambient state is not packed";
+
+    if (!(constants.Geometry.Z > 0.0f))
+        return "density floor must stay positive";
+
+    return null;
+});
+
+Check("plume solver time step is stable and shrinks with the grid", () =>
+{
+    // The step is global now, so it has to satisfy the CFL bound of the *worst* cell in the box: half a cell of
+    // travel per step for the fastest wave the box can hold. Halving the cells has to roughly halve the step.
+    var coarse = MakeSolverDomain(axial: 64);
+    var fine = MakeSolverDomain(axial: 128);
+    var step = fine.TimeStep;
+    var fastest = MathF.Sqrt(fine.Gamma * fine.GasConstant * fine.MaxTemperature)
+        + MathF.Sqrt(2.0f * fine.Gamma / (fine.Gamma - 1.0f) * fine.GasConstant * fine.MaxTemperature);
+
+    if (!(step > 0.0f) || !(step < 1.0e-3f))
+        return $"time step {step:G3} s is not in the nanoseconds range a 128^3 box needs";
+
+    var crossing = fine.LateralWidth(fine.GridX / 2) / fastest;
+    if (step > crossing * 2.0f)
+        return $"time step {step:G3} s travels further than a cell of the jet ({crossing:G3} s across)";
+
+    if (!(fine.TimeStep < coarse.TimeStep))
+        return $"the finer grid did not shrink the step ({coarse.TimeStep:G3} -> {fine.TimeStep:G3})";
+
+    return null;
+});
+
+Check("plume solver key follows the boundary conditions", () =>
+{
+    var reference = MakeSolverDomain();
+    var denser = MakeSolverDomain(ambientDensity: reference.AmbientDensity * 1.5f);
+    var same = MakeSolverDomain();
+
+    if (denser.Key == reference.Key)
+        return "ambient pressure change did not change the key";
+
+    if (same.Key != reference.Key)
+        return "identical boxes produced different keys";
+
+    return null;
+});
+
+// The solver lives or dies on its box: an under-expanded plume used to be handed a hundred-metre box sized from the
+// baked envelope, which left the exit plane barely a cell across and the solve filled the grid with noise.
+Check("plume solver box resolves the nozzle at every ambient pressure", () =>
+{
+    var nozzle = NozzleParameters.Default(FuelType.Kerosene);
+    nozzle.ExitRadius = 0.26f;
+
+    foreach (var pressure in new[] { 1.0f, 0.35f, 0.1f, 0.01f, 0.0f })
+    {
+        var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1));
+        plume.Nozzle = nozzle;
+        plume.AtmosphericPressure = pressure;
+
+        var terrain = RocketPlume.ComputeTerrain(plume, 0.0f, false);
+        var domain = PlumeSimDomain.Create(plume, terrain);
+
+        var firstLateral = domain.LateralWidth(domain.GridX / 2);
+        var firstAxial = domain.AxialWidth(0);
+
+        if (firstLateral > (nozzle.ExitRadius / 6.0f))
+            return $"at {pressure:F2} atm the first lateral cell is {firstLateral:F4} m, "
+                + $"{nozzle.ExitRadius / MathF.Max(firstLateral, 1.0e-6f):F1} cells per exit radius";
+
+        if (firstAxial > (2.0f * nozzle.ExitRadius))
+            return $"at {pressure:F2} atm the first axial cell is {firstAxial:F4} m, wider than the nozzle";
+
+        if (domain.Length < PlumeSimDomain.MinLengthInDiameters * 2.0f * nozzle.ExitRadius * 0.999f)
+            return $"at {pressure:F2} atm the box is only {domain.Length / (2.0f * nozzle.ExitRadius):F1} diameters long";
+    }
+
+    return null;
+});
+
+// The display side inverts the same quadratic stretch the solver uses. If the two disagree the field is sampled at
+// the wrong place, which looks like a plume that is the wrong size rather than a plume that is broken.
+Check("plume solver grid mapping round trips", () =>
+{
+    var domain = MakeSolverDomain();
+
+    foreach (var eta in new[] { 0.0f, 0.001f, 0.13f, 0.5f, 0.87f, 1.0f })
+    {
+        var back = domain.UnstretchedAxial(PlumeSimDomain.Stretched(eta, domain.AxialClustering));
+        if (MathF.Abs(back - eta) > 2.0e-3f)
+            return $"axial stretch does not invert ({eta:F4} -> {back:F4})";
+    }
+
+    // The lateral mapping is symmetric about the axis, so the cell next to the axis has to be the narrow one and the
+    // cell at the outer wall the wide one. Reading the width of cell 0 is the outer wall, not the axis.
+    var axisLateral = domain.LateralWidth(domain.GridX / 2);
+    var wallLateral = domain.LateralWidth(0);
+    if (!(axisLateral > 0.0f) || !(wallLateral > axisLateral))
+        return $"lateral cells do not grow outwards ({axisLateral:F5} on the axis -> {wallLateral:F5} at the wall)";
+
+    if (domain.AxialWidth(0) > domain.AxialWidth(domain.GridZ - 1))
+        return "axial cells shrink downstream; the clustering should open the other way";
+
+    return null;
+});
+
+Check("plume solver reservoir is the temperature it advertises", () =>
+{
+    var domain = MakeSolverDomain();
+    var temperature = domain.AmbientPressure / (domain.AmbientDensity * domain.GasConstant);
+
+    // The shader derives the ambient temperature from the pressure and the density; building the density with air's
+    // gas constant while the solver used the exhaust one put the reservoir 25% cold and skewed every ambient sound
+    // speed with it.
+    if (MathF.Abs(temperature - PlumeSimDomain.AmbientTemperature) > 2.0f)
+        return $"reservoir sits at {temperature:F0} K, expected {PlumeSimDomain.AmbientTemperature:F0} K";
+
+    return null;
+});
+
+Check("plume solver envelope bounds the inflow state", () =>
+{
+    var domain = MakeSolverDomain();
+    var constants = domain.Constants(0, domain.StateFloats, 0.4f, 0);
+
+    if (!(constants.Limits.X > domain.InflowTemperature))
+        return "the highest allowed static temperature is below the exit temperature";
+
+    if (!(constants.Limits.Y > domain.InflowPressure))
+        return "the highest allowed pressure is below the exit pressure";
+
+    if (!(constants.Limits.W < domain.AmbientPressure))
+        return "the lowest allowed pressure is above the reservoir pressure";
+
+    if (!(constants.Limits.Z > 0.0f) || !(constants.Limits.Z < PlumeSimDomain.AmbientTemperature))
+        return $"the lowest allowed temperature {constants.Limits.Z:F0} K is not below the reservoir";
+
+    return null;
+});
+
+Check("engine start sequence reaches rated thrust in a quarter second", () =>
+{
+    // The complaint behind this check is that the plume used to take seconds to establish. The transient is now an
+    // authored timeline, so the assertion is on the shape of that timeline, not on a solve.
+    var cold = EngineIgnition.Evaluate(0.0);
+    if (cold.Throttle > 1e-4f || cold.Combustion > 1e-4f)
+        return $"a cold engine must be dark, got throttle {cold.Throttle:F3} combustion {cold.Combustion:F3}";
+
+    var rated = EngineIgnition.Evaluate(EngineIgnition.RatedSeconds);
+    if (rated.Throttle < 0.98f)
+        return $"throttle at rated time is {rated.Throttle:F3}, expected >= 0.98";
+
+    // Thrust must never step backwards during the start.
+    var previous = 0.0f;
+    for (var step = 0; step <= 60; step++)
+    {
+        var state = EngineIgnition.Evaluate(step * 0.005);
+        if (state.Throttle + 1e-4f < previous)
+            return $"throttle fell from {previous:F3} to {state.Throttle:F3} at {step * 0.005:F3} s";
+
+        previous = state.Throttle;
+    }
+
+    return null;
+});
+
+Check("engine start sequence lights after the valve lead, not with it", () =>
+{
+    // Propellant has to reach the chamber before anything burns: the fill lead is visible in the flow, but the
+    // combustion channel stays at zero until the igniter fires.
+    var filling = EngineIgnition.Evaluate(0.5f * EngineIgnition.FillSeconds);
+    if (filling.Throttle <= 0.0f)
+        return "propellant must be flowing during the valve lead";
+
+    if (filling.Combustion > 1e-4f)
+        return $"nothing can burn before the igniter fires, got {filling.Combustion:F3}";
+
+    var lit = EngineIgnition.Evaluate(EngineIgnition.FillSeconds + (2.0f * EngineIgnition.CombustionRiseSeconds));
+    if (lit.Combustion < 0.95f)
+        return $"combustion is {lit.Combustion:F3} two rise times after ignition";
+
+    if (lit.Combustion <= 1.0f)
+        return "the ignition flash has to be brighter than steady state";
+
+    return null;
+});
+
+Check("chamber pressure overshoots and then rings down to rated", () =>
+{
+    var peak = 0.0f;
+    for (var step = 0; step <= 200; step++)
+        peak = MathF.Max(peak, EngineIgnition.Evaluate(step * 0.002).ChamberScale);
+
+    if (peak < 1.05f || peak > 1.25f)
+        return $"chamber pressure peaks at {peak:F3}, expected a visible overshoot below the clamp";
+
+    var settled = EngineIgnition.Evaluate(2.0);
+    if (MathF.Abs(settled.ChamberScale - 1.0f) > 0.01f)
+        return $"chamber pressure settles at {settled.ChamberScale:F3}, expected 1.0";
+
+    if (MathF.Abs(settled.Throttle - 1.0f) > 0.01f || MathF.Abs(settled.Combustion - 1.0f) > 0.01f)
+        return $"a running engine is not at its rated state ({settled.Throttle:F3}, {settled.ChamberScale:F3}, {settled.Combustion:F3})";
+
+    return null;
+});
+
+Check("start sequence is deterministic and finite", () =>
+{
+    for (var step = 0; step <= 400; step++)
+    {
+        var seconds = step * 0.0025;
+        var a = EngineIgnition.Evaluate(seconds);
+        var b = EngineIgnition.Evaluate(seconds);
+
+        if (a.Throttle != b.Throttle || a.Combustion != b.Combustion || a.ChamberScale != b.ChamberScale)
+            return $"the transient is not a pure function of time at {seconds:F3} s";
+
+        if (!float.IsFinite(a.Throttle) || !float.IsFinite(a.ChamberScale) || !float.IsFinite(a.Combustion))
+            return $"non-finite state at {seconds:F3} s";
+
+        if (a.Throttle < 0.0f || a.Throttle > 1.0f || a.Combustion < 0.0f || a.ChamberScale < 0.0f)
+            return $"out-of-range state at {seconds:F3} s";
+    }
+
+    return null;
+});
+
+Check("the start transient drives the plume it is wired to", () =>
+{
+    var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, -1, 0));
+
+    // Authored as already running by default: every scene that has no start sequence must keep behaving.
+    if (plume.IgnitionTime >= 0.0f)
+        return "a scene-authored plume must not start dark by default";
+
+    if (MathF.Abs(plume.EffectiveThrottle - plume.Throttle) > 1e-6f)
+        return "an unstarted plume must run at its authored throttle";
+
+    // A plume mid-start has to be dimmer and shorter than the same plume lit, or the transient is invisible.
+    var lit = plume;
+    lit.Ignition = EngineIgnition.Evaluate(2.0);
+    var halfway = plume;
+    halfway.Ignition = EngineIgnition.Evaluate(0.10);
+
+    if (!(halfway.EffectiveThrottle < lit.EffectiveThrottle))
+        return "the flow must still be climbing a tenth of a second after light-up";
+
+    if (!(RocketPlume.ComputeShape(halfway).PlumeLength < RocketPlume.ComputeShape(lit).PlumeLength))
+        return "the plume must grow while the starting shock travels down it";
+
+    return null;
+});
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 
+static PlumeSimDomain MakeSolverDomain(int axial = 96, float? ambientDensity = null) =>
+    new(
+        32,
+        32,
+        axial,
+        8.0f,
+        1.6f,
+        0.28f,
+        1.2f,
+        346.4f,
+        0.126f,
+        51545.0f,
+        2596.0f,
+        1279.0f,
+        // The reservoir has to be the temperature the domain advertises: p / (R T) with the gas constant the solver
+        // actually uses. This used to be air's R at 250 K, which put the exhaust-gas reservoir 20% cold.
+        ambientDensity ?? (101325.0f / (346.4f * PlumeSimDomain.AmbientTemperature)),
+        101325.0f,
+        0.35f
+    );
 void Check(string name, Func<string?> body)
 {
     try

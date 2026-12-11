@@ -11,6 +11,13 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- The nozzle state and the light-up transient are simulation, not rendering (see ADR 0006 D8): the render
+         layer reads them and turns them into a plume, it does not own the physics. Sim is headless by contract, so
+         this direction of the reference cannot pull a windowing or graphics dependency into it. -->
+    <ProjectReference Include="..\ProjectTurtle.Sim\ProjectTurtle.Sim.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Ahwoo.Brutal.Core" Version="2026.10.4" />
     <PackageReference Include="Ahwoo.Brutal.Glfw" Version="2026.10.5" />
     <PackageReference Include="Ahwoo.Brutal.Gltf" Version="2026.10.3" />

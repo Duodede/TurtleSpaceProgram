@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Brutal.Numerics;
+using ProjectTurtle.Sim;
 
 namespace ProjectTurtle.Render;
 
@@ -154,13 +155,21 @@ public struct PlumeInstance
     /// <summary>Exhaust direction, pointing away from the nozzle.</summary>
     public float3 Direction;
 
-    /// <summary>0..1. Scales chamber pressure and mass flow; 0 hides the plume.</summary>
+    /// <summary>0..1. Authored throttle: the value the engine settles at once it has started.</summary>
     public float Throttle;
 
     /// <summary>
-    ///     Authoring scale for the plume in vacuum, metres. The actual extent is derived from the mixing
-    ///     length (which shrinks with ambient pressure) and clamped to 0.30x .. 1.25x this value.
+    ///     Wall-clock second at which this engine's valves open, in the program's own time base; negative means
+    ///     "already running", which is the authoring default and what every scene without a start sequence uses.
+    ///     The program evaluates <see cref="EngineIgnition" /> against it once per frame.
     /// </summary>
+    public float IgnitionTime;
+
+    /// <summary>Light-up state, written by the program each frame from <see cref="EngineIgnition" />.</summary>
+    public EngineIgnitionState Ignition;
+
+    /// <summary>Authoring scale for the plume in vacuum, metres. The actual extent is derived from the mixing
+    /// length (which shrinks with ambient pressure) and clamped to 0.30x .. 1.25x this value.</summary>
     public float Length;
 
     /// <summary>Nozzle exit radius in metres.</summary>
@@ -202,6 +211,8 @@ public struct PlumeInstance
             Position = position,
             Direction = direction,
             Throttle = throttle,
+            IgnitionTime = -1.0f,
+            Ignition = EngineIgnitionState.Running,
             Length = length,
             ExitRadius = exitRadius,
             Fuel = fuel,
@@ -211,6 +222,13 @@ public struct PlumeInstance
             EmissionScale = 1.0f,
         };
     }
+
+    /// <summary>
+    ///     Throttle after the light-up transient: what the plume is actually running at right now. Scene code that
+    ///     wants to know whether an engine is lit must use this rather than <see cref="Throttle" />, because the
+    ///     authored value stays at its settled setting throughout the start sequence.
+    /// </summary>
+    public float EffectiveThrottle => Math.Clamp(Throttle * Ignition.Throttle, 0.0f, 1.0f);
 }
 
 /// <summary>
@@ -227,29 +245,17 @@ public struct PlumeConstants
     public float3 Axis;
     public float ExitRadius;
 
-    /// <summary>Lower ambient-pressure layer index.</summary>
-    public float LayerA;
+    /// <summary>
+    ///     Baked path: lower layer index, blend towards the next layer, rows per layer, layer count.
+    ///     Solved path: lateral half width (m), axial clustering, lateral clustering, lateral cells.
+    /// </summary>
+    public float4 FieldDomain;
 
-    /// <summary>Blend towards <see cref="LayerA" /> + 1, 0..1.</summary>
-    public float LayerBlend;
-
-    /// <summary>Rows per layer in the flattened field texture.</summary>
-    public float LayerRows;
-
-    /// <summary>Number of layers in the field.</summary>
-    public float LayerCount;
-
-    /// <summary>Axial extent of layer A's sampling window, metres.</summary>
-    public float LengthScaleA;
-
-    /// <summary>Radial extent of layer A's sampling window, metres.</summary>
-    public float RadiusScaleA;
-
-    /// <summary>Axial extent of layer B's sampling window, metres.</summary>
-    public float LengthScaleB;
-
-    /// <summary>Radial extent of layer B's sampling window, metres.</summary>
-    public float RadiusScaleB;
+    /// <summary>
+    ///     Baked path: axial and radial sampling window of layer A, then of layer B.
+    ///     Solved path: axial cells, march radius, warm-up progress (0..1), spare.
+    /// </summary>
+    public float4 FieldWindow;
 
     /// <summary>Linear colour of the non-continuum emission bands (OH/H2O, CH/C2, NO2).</summary>
     public float3 BandColor;
@@ -495,13 +501,18 @@ public static class RocketPlume
             : UniversalGasConstant / 24.0f;
 
         var areaRatio = MathF.Max(nozzle.AreaRatio, 1.0f);
-        var throttle = Math.Clamp(plume.Throttle, 0.0f, 1.0f);
+        var throttle = plume.EffectiveThrottle;
+        var chamberScale = Math.Clamp(plume.Ignition.ChamberScale, 0.0f, 1.25f);
         var exitRadius = MathF.Max(nozzle.ExitRadius, 1.0e-3f);
         var chamberTemperature = MathF.Max(nozzle.ChamberTemperature, 300.0f);
 
-        // Throttling a pump-fed engine lowers the chamber pressure (and therefore the exit pressure) first;
-        // the chamber temperature stays close to its design value.
-        var chamberPressure = MathF.Max(nozzle.ChamberPressure * MathF.Max(throttle, 0.02f), 1.0f);
+        // Throttling a pump-fed engine lowers the chamber pressure (and therefore the exit pressure) first; the
+        // chamber temperature stays close to its design value. During the start the chamber pressure is still
+        // climbing on top of the flow ramp, which is what makes the plume pinch and then bloom as it lights.
+        var chamberPressure = MathF.Max(
+            nozzle.ChamberPressure * MathF.Max(throttle, 0.02f) * MathF.Max(chamberScale, 0.02f),
+            1.0f
+        );
 
         var exitMach = ExitMach(areaRatio, gamma);
         var machTerm = 1.0f + (((gamma - 1.0f) * 0.5f) * exitMach * exitMach);
@@ -569,6 +580,12 @@ public static class RocketPlume
 
         var referenceLength = MathF.Max(plume.Length, 0.2f);
         var plumeLength = Math.Clamp(mixingLength, 0.30f * referenceLength, 1.25f * referenceLength);
+
+        // A jet that has just lit has not filled its own plume yet: the starting shock runs down the box and the
+        // visible gas grows with it. Without this the flame pops to full length on the first lit frame.
+        var startup = Math.Clamp(plume.Ignition.ShockPhase, 0.0f, 1.0f);
+        plumeLength *= EngineIgnition.InitialLengthFraction
+            + ((1.0f - EngineIgnition.InitialLengthFraction) * startup);
 
         // --- Mach disk --------------------------------------------------------------------------------------
         // A normal shock can only stand in the jet once the expanded gas is cold/slow enough for the shock to
@@ -656,7 +673,7 @@ public static class RocketPlume
     public static float RadiantScale(in PlumeInstance plume)
     {
         var shape = ComputeShape(plume);
-        return (shape.MassFlow / ReferenceMassFlow) * Math.Clamp(plume.Throttle, 0.0f, 1.0f);
+        return (shape.MassFlow / ReferenceMassFlow) * plume.EffectiveThrottle;
     }
 
     /// <summary>
@@ -717,6 +734,63 @@ public static class RocketPlume
         return new PlumeTerrainInfo(height, groundHeight, radius, strength);
     }
 
+    /// <summary>
+    ///     Push constants for the solved path. The geometry comes from the solver box (which is the same space the
+    ///     compute field lives in), so the volume shader can address the three dimensional texture by position
+    ///     alone. <paramref name="convergence" /> fades a freshly started solve in instead of popping.
+    /// </summary>
+    public static PlumeConstants BuildSolvedConstants(
+        in PlumeInstance plume,
+        float softDistance,
+        float time,
+        in PlumeSimDomain domain,
+        in PlumeTerrainInfo terrain,
+        float convergence
+    )
+    {
+        var axis = float3.Normalize(plume.Direction);
+        var throttle = Math.Clamp(plume.Throttle, 0.0f, 1.0f);
+        var exitRadius = MathF.Max(plume.ExitRadius, 0.01f);
+
+        return new PlumeConstants
+        {
+            Apex = plume.Position,
+            Length = MathF.Max(domain.Length, 0.05f),
+            Axis = axis,
+            ExitRadius = exitRadius,
+            FieldDomain = new float4(
+                MathF.Max(domain.HalfWidth, 0.05f),
+                domain.AxialClustering,
+                PlumeSimDomain.LateralClustering,
+                domain.GridX
+            ),
+            FieldWindow = new float4(domain.GridZ, MathF.Max(domain.HalfWidth, 0.05f), convergence, 0),
+            BandColor = BandColor(plume.Fuel) * BandFraction(plume.Fuel),
+            // The solved field already carries how much gas is on the ray, so this is a display gain, not a shape
+            // knob. It used to be divided by the box length to keep a hundred-metre vacuum plume from blowing out;
+            // the box is now sized in exit diameters (at most 34), so the spread across the whole ambient range is
+            // less than two to one and the gain can stay a constant.
+            // Interim display gain for the solved field: the volume integrator multiplies the absolute exhaust mass
+            // the solver publishes, so the value is not comparable with the baked path's 0.62. It is calibrated
+            // against the sea-level bench at exposure 0.8 and will be replaced by the per-engine j/kappa split in
+            // ADR 0009 Phase 1 - do not tune it by eye without re-running the four-condition sweep.
+            Emission = 2.4f * MathF.Max(plume.EmissionScale, 0.0f) * Math.Clamp(convergence, 0.0f, 1.0f)
+                * MathF.Max(plume.Ignition.Combustion, 0.0f),
+            RadiantScale = RadiantScale(plume),
+            ExitTemperature = domain.InflowTemperature,
+            ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),
+            Throttle = throttle,
+            Time = time,
+            Distortion = Math.Clamp(plume.Distortion, 0.0f, 1.0f),
+            SoftDistance = MathF.Max(softDistance, 0.05f),
+            MarchRadius = MathF.Max(domain.HalfWidth, exitRadius * 1.2f),
+            ImpactDistance = terrain.HasImpact ? terrain.ImpactDistance : 0.0f,
+            WallJetRadius = terrain.WallJetRadius,
+            WallJetStrength = terrain.WallJetStrength,
+            GroundHeight = terrain.GroundHeight,
+        };
+    }
+
     /// <summary>Builds the push constants the volume shader needs from an engine instance.</summary>
     public static PlumeConstants BuildConstants(
         in PlumeInstance plume,
@@ -760,16 +834,15 @@ public static class RocketPlume
             Length = MathF.Max(length, 0.05f),
             Axis = axis,
             ExitRadius = exitRadius,
-            LayerA = layerA,
-            LayerBlend = blend,
-            LayerRows = fields.Height,
-            LayerCount = fields.LayerCount,
-            LengthScaleA = layerNear.LengthScale,
-            RadiusScaleA = layerNear.RadiusScale,
-            LengthScaleB = layerFar.LengthScale,
-            RadiusScaleB = layerFar.RadiusScale,
+            FieldDomain = new float4(layerA, blend, fields.Height, fields.LayerCount),
+            FieldWindow = new float4(
+                layerNear.LengthScale,
+                layerNear.RadiusScale,
+                layerFar.LengthScale,
+                layerFar.RadiusScale
+            ),
             BandColor = BandColor(plume.Fuel) * BandFraction(plume.Fuel),
-            Emission = 0.62f * MathF.Max(plume.EmissionScale, 0.0f),
+            Emission = 0.62f * MathF.Max(plume.EmissionScale, 0.0f) * MathF.Max(plume.Ignition.Combustion, 0.0f),
             RadiantScale = RadiantScale(plume),
             ExitTemperature = layerNear.ExitTemperature,
             ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),

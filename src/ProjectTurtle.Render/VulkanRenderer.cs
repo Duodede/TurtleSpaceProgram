@@ -123,8 +123,8 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly GpuTexture _plumeSpectrumTexture;
     private readonly GpuTexture _plumeNoiseTexture;
 
-    // Per-frame light list: the scene's own lights followed by the plume lights the flames contribute. Kept as a
-    // field so gathering costs no allocation on the hot path.
+    // Per-frame light list: the scene's own lights, nothing else. Kept as a field so gathering costs no allocation
+    // on the hot path.
     private readonly Light[] _lightsScratch = new Light[Scene.MaxLights];
     private int _sceneLightCount;
     private int _lightCountScratch;
@@ -210,9 +210,12 @@ public sealed partial class VulkanRenderer : IDisposable
         MeshData[] meshes,
         TextureSource[] textures,
         float3 keyLightDirection,
-        string plumeFieldDirectory
+        string plumeFieldDirectory,
+        bool solvePlumes = true
     )
     {
+        PlumeSolverEnabled = solvePlumes;
+
         // GLFW looks for a system Vulkan loader; Brutal ships its own (libVulkanEx), so touch it first.
         _ = Vulkan.GetInstanceProcAddr;
 
@@ -1150,6 +1153,10 @@ public sealed partial class VulkanRenderer : IDisposable
 
         _descriptorsReady = true;
 
+        // The plume solver owns its own layouts and compute pipelines, and the plume draw pipelines below need the
+        // per-engine volume set, so it has to exist before them.
+        CreatePlumeSolver();
+
         // Shaders.
         using var compiler = ShaderC.CreateCompiler();
         using var options = ShaderC.CreateCompilerOptions();
@@ -1484,7 +1491,7 @@ public sealed partial class VulkanRenderer : IDisposable
             [
                 Presets.ShaderStage.Vertex(Compile(ShaderSources.PlumeVolumeVertex, ShaderKind.VertexShader)),
                 Presets.ShaderStage.Fragment(
-                    Compile(ShaderSources.PlumeGlowFragment(multisampledDepth), ShaderKind.FragmentShader)
+                    Compile(ShaderSources.PlumeGlowFragment(multisampledDepth, solvePlumes), ShaderKind.FragmentShader)
                 ),
             ],
             null
@@ -1495,7 +1502,7 @@ public sealed partial class VulkanRenderer : IDisposable
             [
                 Presets.ShaderStage.Vertex(Compile(ShaderSources.PlumeVolumeVertex, ShaderKind.VertexShader)),
                 Presets.ShaderStage.Fragment(
-                    Compile(ShaderSources.PlumeDistortionFragment(multisampledDepth), ShaderKind.FragmentShader)
+                    Compile(ShaderSources.PlumeDistortionFragment(multisampledDepth, solvePlumes), ShaderKind.FragmentShader)
                 ),
             ],
             null
@@ -1763,7 +1770,7 @@ public sealed partial class VulkanRenderer : IDisposable
             MultisampleState = &multisampleState,
             DepthStencilState = &plumeDepthState,
             ColorBlendState = &plumeGlowBlend,
-            Layout = _pipelineLayout,
+            Layout = _plumePipelineLayout,
         };
         plumeGlowPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, plumeGlowInfo, null);
 
@@ -2460,6 +2467,9 @@ public sealed partial class VulkanRenderer : IDisposable
         var swapchainImage = _images[imageIndex];
         _commandBuffer.Reset();
         _commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+        // The solver runs first: the plume pass later in the frame samples the volumes it just published.
+        RecordPlumeSimulation(scene);
 
         RecordShadowPass(scene);
         RecordPointShadowPass(scene, pointLightIndex);

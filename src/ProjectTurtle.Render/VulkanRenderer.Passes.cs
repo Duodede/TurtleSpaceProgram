@@ -461,13 +461,9 @@ public sealed partial class VulkanRenderer
     ///     pressure, shock-cell spacing), the gas optics and the current time for the turbulence scroll.
     /// </summary>
     /// <summary>
-    ///     Builds this frame's light list: the scene's lights, then up to <see cref="Scene.PlumeLightBudget" /> plume
-    ///     lights. A flame is the brightest thing in a launch scene and it moves with the vehicle, so nobody can
-    ///     place a static light for it (Waterfall's <c>engineLight</c> makes the same point).
-    ///     <para>
-    ///         Plume lights go last on purpose: the first point light owns the cube shadow map, and that should stay
-    ///         the scene's own light. When the budget or the eight-light cap runs out, the dimmest plume is dropped.
-    ///     </para>
+    ///     Builds this frame's light list from the scene's own <see cref="Scene.Lights" />, clamped to
+    ///     <see cref="Scene.MaxLights" />. Nothing is synthesised here: the first point light among them owns the
+    ///     cube shadow map, and the plume only draws, it does not light.
     /// </summary>
     private int GatherLights(Scene scene)
     {
@@ -477,81 +473,31 @@ public sealed partial class VulkanRenderer
 
         _sceneLightCount = count;
 
-        var budget = Math.Min(scene.PlumeLightBudget, Scene.MaxLights - count);
-        if (budget <= 0 || scene.PlumeCount <= 0)
-            return count;
-
-        // The budget is a handful at most, so pick the strongest plumes without sorting the whole list.
-        Span<int> chosen = stackalloc int[Scene.MaxLights];
-        Span<float> strengths = stackalloc float[Scene.MaxLights];
-        var found = 0;
-
-        for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
-        {
-            var plume = scene.Plumes[i];
-            if (plume.Throttle <= 0.01f)
-                continue;
-
-            var strength = plume.Throttle * MathF.Max(plume.EmissionScale, 0.1f);
-            if (found < budget)
-            {
-                chosen[found] = i;
-                strengths[found] = strength;
-                found++;
-                continue;
-            }
-
-            var weakest = 0;
-            for (var j = 1; j < found; j++)
-            {
-                if (strengths[j] < strengths[weakest])
-                    weakest = j;
-            }
-
-            if (strength <= strengths[weakest])
-                continue;
-
-            chosen[weakest] = i;
-            strengths[weakest] = strength;
-        }
-
-        for (var i = 0; i < found && count < Scene.MaxLights; i++)
-        {
-            var plume = scene.Plumes[chosen[i]];
-            var shape = RocketPlume.ComputeShape(plume);
-            var axis = float3.Normalize(plume.Direction);
-
-            // Seat the light a little downstream of the exit plane, where the flame actually starts radiating.
-            var offset = MathF.Min(shape.PlumeLength * 0.2f, 4.0f * MathF.Max(plume.ExitRadius, 0.05f));
-            var position = plume.Position + (axis * offset);
-
-            var range = Math.Clamp(2.0f + (2.5f * shape.PlumeLength), 4.0f, 40.0f);
-            var intensity = 2.5f * strengths[i] * (1.0f + (0.2f * shape.PlumeLength));
-            _lightsScratch[count++] = Light.Point(position, PlumeLightColor(plume), intensity, range);
-        }
-
         return count;
     }
 
-    /// <summary>Chromaticity of the flame, normalised to unit peak so intensity stays the only scale.</summary>
-    private static float3 PlumeLightColor(in PlumeInstance plume)
-    {
-        var shape = RocketPlume.ComputeShape(plume);
-        var (red, green, blue) = PlumeSpectrum.LinearColor(shape.ExitTemperature * 1.15f);
-        var peak = MathF.Max(MathF.Max(red, green), MathF.Max(blue, 1.0e-3f));
-        return new float3(red / peak, green / peak, blue / peak);
-    }
-
-    private PlumeConstants BuildPlumeConstants(Scene scene, in PlumeInstance plume)
+    private PlumeConstants BuildPlumeConstants(Scene scene, in PlumeInstance plume, int plumeIndex)
     {
         var terrain = RocketPlume.ComputeTerrain(plume, scene.GroundPlaneHeight, scene.GroundPlaneEnabled);
-        return RocketPlume.BuildConstants(
-            plume,
-            MathF.Max(scene.ParticleSoftDistance, 0.05f),
-            scene.PlumeTime,
-            _plumeFields,
-            terrain
-        );
+        var soft = MathF.Max(scene.ParticleSoftDistance, 0.05f);
+
+        var slot = plumeIndex >= 0 && plumeIndex < _simSlots.Length ? _simSlots[plumeIndex] : null;
+        if (PlumeSolverEnabled && slot is not null)
+        {
+            // Fade a freshly seeded field in over a fraction of a second of wall time instead of popping: the seed is
+            // already shaped like a jet, so this is about not flashing the box on, not about waiting for a solve.
+            var progress = slot.Age / 0.35f;
+            return RocketPlume.BuildSolvedConstants(
+                plume,
+                soft,
+                scene.PlumeTime,
+                slot.Domain,
+                terrain,
+                Math.Clamp(progress, 0.0f, 1.0f)
+            );
+        }
+
+        return RocketPlume.BuildConstants(plume, soft, scene.PlumeTime, _plumeFields, terrain);
     }
     /// <summary>
     ///     Draws the plume emission additively into the scene target. The draw is a camera-facing quad per
@@ -564,18 +510,21 @@ public sealed partial class VulkanRenderer
             return;
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plumeGlowPipeline);
-        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _plumePipelineLayout, 0, _descriptorSet, []);
 
         for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
         {
             var plume = scene.Plumes[i];
-            if (plume.Throttle <= 0.001f)
+            if (plume.EffectiveThrottle <= 0.001f)
                 continue;
 
-            var constants = BuildPlumeConstants(scene, plume);
+            var constants = BuildPlumeConstants(scene, plume, i);
+
+            // Set 1 is the engine's own solved volume; the baked variant simply ignores it.
+            _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _plumePipelineLayout, 1, SimDisplaySet(i), []);
 
             _commandBuffer.PushConstants(
-                _pipelineLayout,
+                _plumePipelineLayout,
                 VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
                 new ByteSize(0),
                 constants
@@ -595,18 +544,20 @@ public sealed partial class VulkanRenderer
             return;
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plumeDistortionPipeline);
-        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _plumePipelineLayout, 0, _descriptorSet, []);
 
         for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
         {
             var plume = scene.Plumes[i];
-            if (plume.Throttle <= 0.001f || plume.Distortion <= 0.001f)
+            if (plume.EffectiveThrottle <= 0.001f || plume.Distortion <= 0.001f)
                 continue;
 
-            var constants = BuildPlumeConstants(scene, plume);
+            var constants = BuildPlumeConstants(scene, plume, i);
+
+            _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _plumePipelineLayout, 1, SimDisplaySet(i), []);
 
             _commandBuffer.PushConstants(
-                _pipelineLayout,
+                _plumePipelineLayout,
                 VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
                 new ByteSize(0),
                 constants

@@ -1,5 +1,6 @@
 using Brutal.Numerics;
 using ProjectTurtle.Render;
+using ProjectTurtle.Sim;
 
 namespace ProjectTurtle.App;
 
@@ -13,6 +14,12 @@ internal static class PlumeTestScene
 {
     /// <summary>Ambient pressure per engine, left to right: sea level to vacuum.</summary>
     private static readonly float[] Pressures = [1.0f, 0.1f, 0.01f, 0.0f];
+
+    /// <summary>
+    ///     Delay between one engine's start and the next, seconds. Short enough that all five are lit by half a
+    ///     second, long enough that a single run reads as a sequence rather than a simultaneous pop.
+    /// </summary>
+    private const float StaggerSeconds = 0.06f;
 
     private static readonly FuelType[] Fuels =
     [
@@ -95,8 +102,10 @@ internal static class PlumeTestScene
         {
             Meshes = meshes,
             Objects = objects.ToArray(),
-            // Three-quarter view from above: the row spreads across the screen and the plumes run away from it.
-            Camera = Camera.LookAt(new float3(7.0f, 7.0f, 5.0f), new float3(-9.5f, 3.8f, -3.5f), 1.0f),
+            // Three-quarter view from above and in front of the nozzle row: the flames run away across the frame
+            // instead of pointing at the camera, and the camera sits about a third closer than the first framing so
+            // the shock train is legible without a zoom.
+            Camera = Camera.LookAt(new float3(4.5f, 7.0f, 3.0f), new float3(-9.5f, 3.8f, -4.5f), 1.0f),
             Lights =
             [
                 Light.Sun(new float3(-0.35f, -0.72f, -0.6f), new float3(1.0f, 0.96f, 0.9f), 2.4f),
@@ -133,6 +142,12 @@ internal static class PlumeTestScene
             plume.EmissionScale = 0.9f;
 
             plume.Distortion = 0.8f;
+
+            // Staggered start, so one run shows the whole sequence: valves, light-up, thrust build-up, steady state.
+            // The times are in the program's clock, not in engine time.
+            plume.IgnitionTime = i * StaggerSeconds;
+            plume.Ignition = EngineIgnition.Evaluate(0.0);
+
             scene.Plumes[i] = plume;
         }
 
@@ -148,30 +163,36 @@ internal static class PlumeTestScene
 
         impingement.Distortion = 0.9f;
         impingement.EmissionScale = 0.9f;
+        impingement.IgnitionTime = Pressures.Length * StaggerSeconds;
+        impingement.Ignition = EngineIgnition.Evaluate(0.0);
         scene.Plumes[Pressures.Length] = impingement;
 
         scene.PlumeCount = Pressures.Length + 1;
 
-        // --plume-focus N: frame one engine from a three-quarter side view so a single flame can be judged
-        // without the others overlapping it.
+        // --plume-focus N: frame one engine from close beside it so a single flame can be judged on its own. The
+        // camera looks perpendicular to the axis (a jet seen end-on is a circle) and sits about one plume length
+        // away, aimed a third of the way down the jet so the supersonic core fills the frame instead of a speck in it.
         if (focus is { } focusIndex && focusIndex >= 0 && focusIndex < scene.PlumeCount)
         {
             var plume = scene.Plumes[focusIndex];
             var axis = float3.Normalize(plume.Direction);
             var physicalLength = RocketPlume.ComputeShape(plume).PlumeLength;
 
-            // Perpendicular side view, framed from the physical jet length so the whole flame fits the frame.
-            var target = plume.Position + (axis * (physicalLength * 0.45f));
+            var target = plume.Position + (axis * (physicalLength * 0.30f));
+
+            // A focused engine starts at zero so the whole transient can be captured by stepping one clock.
+            plume.IgnitionTime = 0.0f;
+            plume.Ignition = EngineIgnition.Evaluate(0.0);
 
             // A plume that points straight up or down is parallel to the fallback up vector, which makes the
             // cross product below degenerate (and Normalize of a zero vector divides by zero). Pick a
             // horizontal reference instead: the framing stays a side view for every axis.
             var reference = MathF.Abs(axis.Y) > 0.9f ? new float3(0, 0, 1) : new float3(0, 1, 0);
             var side = float3.Normalize(float3.Cross(reference, axis));
-            var distance = MathF.Max(physicalLength, 0.5f) * 1.35f;
+            var distance = MathF.Max(physicalLength * 0.85f, 16.0f * MathF.Max(plume.ExitRadius, 0.02f));
 
             scene.Camera = Camera.LookAt(
-                target + (side * distance) + new float3(0, distance * 0.30f, 0),
+                target + (side * distance) + new float3(0, distance * 0.20f, 0),
                 target,
                 1.0f
             );

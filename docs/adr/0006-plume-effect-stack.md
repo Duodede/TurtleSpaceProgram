@@ -112,7 +112,7 @@
 
 **D6 噪声用程序化可平铺贴图 + 柱面 UV 镜像。** 与 `IblMaps` 同风格，不引入二进制资产；`atan2` 柱面参数化 + 镜像消接缝。
 
-**D7 尾焰当光源。** 每台贡献 1 盏点光（颜色 = 尾焰色，强度 = 质量流 × 油门），复用现有 `Scene.Lights` 路径。这是"真实"里最便宜的一条。
+**D7 尾焰当光源。** ~~每台贡献 1 盏点光（颜色 = 尾焰色，强度 = 质量流 × 油门），复用现有 `Scene.Lights` 路径。这是"真实"里最便宜的一条。~~ **已撤销：用点光冒充尾焰照明是错的方案，已整体删除；尾焰只画，不照亮场景。**
 
 **D8 物理搬到 `ProjectTurtle.Sim`。** 喷管解算本来就不该在渲染层：`Sim` 是可 headless 的，而推力/Isp/质量流是飞控要用的量。渲染层只留"物理态 → effect 参数"的映射。
 
@@ -135,7 +135,7 @@
 | 7 | `innerGlow` | 喷管内部/出口泛光，遮住"矩形出口" | Billboard additive | `ExitTemperature` |
 | 8 | `endFlame` | 尾端残焰（视角相关淡出） | Dynamic，`_FadeOut` 大 | `MixingTangent` |
 | 9 | `distort` | 热扰动 | Distortion，解析求交一次 | `Distortion`、光学厚度 |
-| 10 | `light` | 照亮世界 | 点光（非几何） | 质量流 × 油门 |
+| 10 | ~~`light`~~ | ~~照亮世界~~ | **已移除**（点光冒充照明被判定为错误） | — |
 
 `smoke` / 接地溅射**不在本期**：那属于粒子系统（`ParticleSystem` 已有），单独排期。
 
@@ -210,7 +210,7 @@ src/ProjectTurtle.Render/Plumes/PlumeNoise.cs         // 程序化可平铺噪�
 src/ProjectTurtle.Render/Plumes/PlumeField.cs         // 烘焙场贴图：按环境压选切片 + 参数插值
 src/ProjectTurtle.Render/Plumes/PlumeSpectral.cs      // 光谱 LUT（Planck × CIE 配色函数 → 线性 sRGB）
 src/ProjectTurtle.Render/ShaderSources.Plume.cs       // partial：体积/网格/distortion 三套
-src/ProjectTurtle.Render/VulkanRenderer.Plumes.cs     // pass：SSBO 上传、合批绘制、点光注入
+src/ProjectTurtle.Render/VulkanRenderer.Plumes.cs     // pass：SSBO 上传、合批绘制
 ```
 
 ### 新增（tools）
@@ -237,9 +237,9 @@ assets/textures/plumes/plume_field_<fuel>.ktx2   // 2D array，每层一个工�
 | --- | --- |
 | `ShaderSources.cs` | 声明改 `internal static partial class`；删除 L1115–1790 旧尾焰段 |
 | `VulkanRenderer.cs` | 新管线：Dynamic（`Cull None`/`ZTest LEqual`/`One, OneMinusSrcColor`，Waterfall 默认软加性，可退化为 `One,One`）、Volumetric（`Cull Front`/`ZTest Always`/`One,One`）、Distortion、Billboard；SSBO 与噪声贴图绑定 |
-| `VulkanRenderer.Passes.cs` | 尾焰 pass 从"每台一个 quad"改为"合批 effect 列表"；点光注入在帧前处理 |
+| `VulkanRenderer.Passes.cs` | 尾焰 pass 从"每台一个 quad"改为"合批 effect 列表" |
 | `VulkanRenderer.Resources.cs` | SSBO/贴图销毁 |
-| `Scene.cs` | `Plumes` 保留；新增 `PlumeLightBudget`（默认 2）供点光池分配 |
+| `Scene.cs` | `Plumes` 保留 |
 | `src/ProjectTurtle/PlumeTestScene.cs` | 修 `:161` 除零（轴与 up 平行时换参考向量）；bench 扩到 6 台（加一台超扩张/一台离子蓝） |
 | `src/ProjectTurtle/LaunchOptions.cs` | `--plume-debug <layer>`（隔离单层）、`--plume-legacy`（A/B） |
 | `tests/ProjectTurtle.Smoke/Program.cs` | 尾焰检查拆到新文件 |
@@ -294,7 +294,7 @@ tests/ProjectTurtle.Smoke/PlumeChecks.cs   // ≥12 项
 
 - `PlumeImpact`：撞击点/法线/距离（优先 `Scene.GroundPlane`，否则场景深度）
 - `PlumeWallJet`：壁面射流经验式 + 水跃环；`q_imp → p_a_eff → Π_eff` 回灌求解器（T3）
-- 溅射粒子（大气尘卷 / 真空弹道溅射）+ 热斑点光（T4）
+- 溅射粒子（大气尘卷 / 真空弹道溅射）+ 热斑（T4）
 - 测试台改为 `h/d_e` 高度扫描六台并排
 - **验收**：§11.6 的六条
 
@@ -307,12 +307,12 @@ tests/ProjectTurtle.Smoke/PlumeChecks.cs   // ≥12 项
 
 ### Phase 5 — 照明、反射、调参工具、文档
 
-- 点光注入（`PlumeLightBudget`）
+- ~~点光注入~~ 已撤销：点光冒充照明是错的方案，不做
 - 可选：把尾焰加入探针/平面反射捕获（需要在该 pass 里换成捕获用的 frame UBO 绑定；做不动就退化为"反射图里放一枚同色发光片"）
 - `tools/PlumeTuner`（CLI：改参数 → 出截图 → 出对比，不做编辑器）
 - **三档光照工况验收**：10 lux（夜）/ 2 000 lux（黄昏）/ 130 000 lux（正午），对应他点出的那个动态范围，也验证我们的曝光与 bloom 阈值在这三档下都成立
 - `docs/adr` 转"已接受"、AGENTS 更新、`docs/plume-rendering.md` 调参手册
-- **验收**：地面上能看到尾焰投下的暖色亮区；冒烟 ≥16 项新检查；稳态每帧 0 分配
+- **验收**：冒烟 ≥16 项新检查；稳态每帧 0 分配
 
 ## 9. 风险与取舍
 
@@ -325,7 +325,7 @@ tests/ProjectTurtle.Smoke/PlumeChecks.cs   // ≥12 项
 | R-e | 88 个 effect 的 draw call / 填充率 | 按（网格, 管线）合批；远距离按距离降层（LOD 门限在 profile 里） |
 | R-f | 物理搬到 Sim 会大面积改测试与命名 | Phase 0 一次性搬完，改名集中在一个 commit；`NozzleSolver` 保持纯函数以便回归 |
 | R-g | 我们无法验证 Unity 侧的部分行为（渲染队列、`_CameraDepthTexture` 精度） | 只借算法与参数范围，不借实现细节；所有层在本引擎重新验收 |
-| R-h | 尾焰点光会占用 8 盏光源预算 | `PlumeLightBudget` 默认 2，超预算时按亮度淘汰；只有第一盏点光投影，照明不带阴影 |
+| R-h | ~~尾焰点光会占用 8 盏光源预算~~ | 已撤销：点光冒充照明的方案被判定为错误并删除，8 盏光源预算全归场景自有灯光 |
 | R-i | 尾焰进反射需要额外的 frame UBO 绑定，可能牵动 pass 结构 | 列为 Phase 4 可选项，做不动就退化为反射图里的发光片，不影响其余验收 |
 | R-j | 自己写二维 Euler 求解器有工作量，且稳态收敛可能很慢 | 先用"一维特征线 + 激波串近似"出 v0 场跑通管线，再换二维；求解只在离线，慢不是问题 |
 | R-k | 工况切片之间线性插值，会在"马赫盘出现/消失"的临界处闪烁 | 参数轴按 `log10(p_a)` 加密取样；临界面做时间平滑（与 `PlumeTime` 解耦的滞后项） |
@@ -359,7 +359,7 @@ tests/ProjectTurtle.Smoke/PlumeChecks.cs   // ≥12 项
 | T1 | **软接触裁剪** | 现在的硬横线 | 把 `leave = min(leave, sceneDistance)` 换成按距离淡出；MSAA 深度取 4 样本 min | 几乎为零 |
 | T2 | **壁面射流层** | 撞地后铺开的那层热气 | 解析模型，在表面点的切平面里求值（见 11.4） | 每像素几次算术 |
 | T3 | **有效背压** | 尾焰随接近地面**自动变短变粗**、马赫盘上抬 | `Π_eff = p_e / (p_a + q_imp)` 喂回**现有求解器**，不新增物理 | 零（复用） |
-| T4 | **溅射粒子 + 热斑** | 扬尘/溅射、地面被照亮 | 现有 `ParticleSystem` + 点光 + 局部 emissive | 粒子预算 |
+| T4 | **溅射粒子 + 热斑** | 扬尘/溅射、地面有热斑 | 现有 `ParticleSystem` + 局部 emissive | 粒子预算 |
 
 四层可以分别上线：只有 T1+T3 就已经"不像被切断"了；T2 给出撞地后的形态；T4 给出材质感。
 
@@ -404,7 +404,7 @@ p_a_eff = p_a + q_imp
 **T4 溅射与热斑**：
 - **大气**：径向尘卷（entrained dust）——粒子沿地面向外扩散，速度随 `q_imp` 上升，颜色取地面材质。
 - **真空**：没有气体夹带，只有**弹道溅射**——颗粒沿面法线以小角度抛出、走抛物线落回（月面着陆那种"贴地喷射"），密度服从 `cos^n` 分布。
-- **热斑**：撞击点附近一个局部 emissive 加亮 + 一盏短程点光（复用 `PlumeLightBudget`），让地面看起来"被烤着"。
+- **热斑**：撞击点附近一个局部 emissive 加亮，让地面看起来"被烤着"（不加点光：点光冒充照明已被判定为错误）。
 
 ### 11.5 文件级改动（追加到 §7）
 
@@ -427,7 +427,7 @@ src/ProjectTurtle.Render/Plumes/PlumeWallJet.cs     // T2 经验式参数 + 水�
 2. **无硬横线**：接地工况的截断处没有平直边界（对比现在的实拍）；
 3. **壁面射流可见**：贴地时有明确的外扩薄层与一道亮环；
 4. **真空 vs 大气**：真空工况没有尘卷、只有弹道溅射；大气工况有尘卷；
-5. **地面被照亮**：撞击点附近地面亮度显著高于背景，且随油门变化；
+5. **地面热斑**：撞击点附近地面亮度显著高于背景（emissive 热斑，不加点光），且随油门变化；
 6. 帧时间不高于基线；冒烟新增 ≥6 项。
 
 ### 11.7 风险

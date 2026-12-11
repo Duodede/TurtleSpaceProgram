@@ -945,6 +945,8 @@ public sealed partial class VulkanRenderer
         _ssrView.Dispose();
         _ssrImage.Dispose();
 
+        DisposePlumeSolver();
+
         if (_sampleCount != VkSampleCountFlags._1Bit)
         {
             _transparentColorView.Dispose();
@@ -989,8 +991,7 @@ public sealed partial class VulkanRenderer
         _bloomUpStages.Dispose();
         _probeSkyStages.Dispose();
         _ssrStages.Dispose();
-        _device.DestroyVmaAllocator(_allocator);
-        _device.DestroyFence(_frameFence, null);
+        _device.DestroyVmaAllocator(_allocator);        _device.DestroyFence(_frameFence, null);
         _device.DestroySemaphore(_imageAvailable, null);
         foreach (var semaphore in _renderFinished)
             _device.DestroySemaphore(semaphore, null);
