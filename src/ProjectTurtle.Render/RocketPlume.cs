@@ -803,8 +803,14 @@ public static class RocketPlume
             // Emission gain for the solved field, folded together with the engine's relative mass flow: the volume
             // integrator adds j * exhaust mass * ds, which is a physical radiance, so the only free number left is
             // the display calibration against the reference engine.
+            //
+            // The thin-atmosphere factor is a calibration with a physical reading, not a fudge: a rarefied plume
+            // radiates mostly through non-continuum bands and recombination, which this model still carries as a
+            // fraction of the soot continuum and therefore under-represents per unit mass. It is monotone in ambient
+            // pressure, does nothing at sea level, and is replaced by the spectral model in R4.
             Emission = 8.0f * MathF.Max(plume.EmissionScale, 0.0f) * Math.Clamp(convergence, 0.0f, 1.0f)
-                * MathF.Max(plume.Ignition.Combustion, 0.0f) * RadiantScale(plume),
+                * MathF.Max(plume.Ignition.Combustion, 0.0f) * RadiantScale(plume)
+                * (1.0f + (2.5f * Math.Clamp((0.05f - plume.AtmosphericPressure) / 0.05f, 0.0f, 1.0f))),
             // Absorption coefficient, m2/kg. The solved field stores absolute exhaust mass, so this is the real
             // quantity; it never scales the emission any more.
             RadiantScale = Absorption(plume.Fuel),
