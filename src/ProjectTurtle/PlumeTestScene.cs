@@ -176,9 +176,18 @@ internal static class PlumeTestScene
         {
             var plume = scene.Plumes[focusIndex];
             var axis = float3.Normalize(plume.Direction);
-            var physicalLength = RocketPlume.ComputeShape(plume).PlumeLength;
 
-            var target = plume.Position + (axis * (physicalLength * 0.30f));
+            // Frame against the *established* plume, not the cold one: at t = 0 the starting-shock ramp has the
+            // visible length at 45% of its final value, and framing that put the camera so close that the lit plume
+            // ran off the edge of the frame.
+            var established = plume;
+            established.Ignition = EngineIgnitionState.Running;
+            var physicalLength = RocketPlume.ComputeShape(established).PlumeLength;
+
+            // Frame the whole flame, not the first third of it. The old distance (0.85 plume lengths) put the tail
+            // off the left edge of the frame, which made every end-of-plume check impossible to judge from a
+            // screenshot: you cannot see a ragged tail that is not on screen.
+            var target = plume.Position + (axis * (physicalLength * 0.45f));
 
             // A focused engine starts at zero so the whole transient can be captured by stepping one clock.
             plume.IgnitionTime = 0.0f;
@@ -189,7 +198,7 @@ internal static class PlumeTestScene
             // horizontal reference instead: the framing stays a side view for every axis.
             var reference = MathF.Abs(axis.Y) > 0.9f ? new float3(0, 0, 1) : new float3(0, 1, 0);
             var side = float3.Normalize(float3.Cross(reference, axis));
-            var distance = MathF.Max(physicalLength * 0.85f, 16.0f * MathF.Max(plume.ExitRadius, 0.02f));
+            var distance = MathF.Max(physicalLength * 1.35f, 16.0f * MathF.Max(plume.ExitRadius, 0.02f));
 
             scene.Camera = Camera.LookAt(
                 target + (side * distance) + new float3(0, distance * 0.20f, 0),
