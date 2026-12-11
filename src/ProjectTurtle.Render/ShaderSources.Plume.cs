@@ -595,14 +595,20 @@ internal static partial class ShaderSources
                             if (develop > 0.0)
                             {
                                 float noise = PlumeTurbulence(position, along, field.z);
-                                float threshold = mix(0.02, 0.62, smoothstep(0.30, 1.00, along));
-                                float flame = smoothstep(threshold, min(threshold + 0.30, 1.0), noise);
+
+                                // The threshold ramp has to reach further and start earlier than it did: the
+                                // low-pressure plumes are long, thin and evenly lit, so a gate that only bites in the
+                                // last few percent - or that is faded out by the "interior" weight - leaves their tail
+                                // as smooth as the old global taper. M4 measured 0 turns on all three of them.
+                                float threshold = mix(0.05, 0.72, smoothstep(0.25, 1.00, along));
+                                float flame = smoothstep(threshold, min(threshold + 0.28, 1.0), noise);
 
                                 // Brightness still rides the same noise, but only *inside* what survives the burn
                                 // gate: the gate decides where there is flame, the modulation decides how bright.
                                 float interior = smoothstep(1000.0, 1800.0, PlumeDisplayTemperature(field.y, field.z, jet));
-                                burn = mix(1.0, flame, develop * max(interior, 0.35));
-                                texture = mix(1.0, 0.60 + (0.85 * noise), develop * max(interior, 0.35));
+                                float gateWeight = develop * max(interior, 0.60);
+                                burn = mix(1.0, flame, gateWeight);
+                                texture = mix(1.0, 0.60 + (0.85 * noise), gateWeight);
                             }
 
                             // Emission and absorption are separate quantities, and conflating them was the single
