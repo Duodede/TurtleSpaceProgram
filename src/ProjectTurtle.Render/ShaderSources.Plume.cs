@@ -301,12 +301,21 @@ internal static partial class ShaderSources
             float angle = atan(dot(relative, binormal), dot(relative, tangent)) * 0.15915494309 + 0.5;
             float mirror = 1.0 - abs((2.0 * angle) - 1.0);
             float scroll = pp.stateParams.x * PlumeConvectionRate(mach);
+            float alongAxis = dot(relative, axis);
+            float radius = length(relative - (axis * alongAxis));
+            float radial = radius / max(pp.stateParams.w, 1.0e-3);
 
             // The coarse octave scrolls with the flow and the fine one a little faster, which is what a shear layer
             // looks like: the small eddies are carried and strained by the large ones.
             float coarse = texture(plumeNoise, vec2(mirror * 2.0, (along * 1.2) - scroll)).r;
             float fine = texture(plumeNoise, vec2((mirror * 3.0) + 0.31, (along * 2.6) - (scroll * 1.4))).g;
-            return mix(coarse, fine, 0.45);
+
+            // A third projection that runs along the radius and counter-scrolls. One 2D tile looked like a surface
+            // of revolution because the pattern only ever varied with the azimuth; multiplying by this gives the
+            // product the look of a volume - the same trick the first implementation used, without a 3D texture.
+            float volumetric = texture(plumeNoise, vec2((radial * 2.2) + (along * 0.9), (along * 1.6) + (scroll * 0.7))).b;
+
+            return mix(coarse, fine, 0.45) * (0.30 + (0.70 * volumetric));
         }
         """;
 
@@ -572,21 +581,28 @@ internal static partial class ShaderSources
                             );
         #endif
 
-                            // Only the far end is tapered. There is deliberately no entrance taper: a plume really
-                            // does start abruptly at the exit plane.
-                            float taper = 1.0 - smoothstep(0.90, 1.0, along);
+                            // Only the very end is tapered, and only as a guard against the box boundary. The visible
+                            // end is decided per sample below: a plume does start abruptly at the exit plane, and it
+                            // ends wherever mixing puts the flame out, which is not a plane at all.
+                            float taper = 1.0 - smoothstep(0.96, 1.0, along);
 
-                            // Turbulence paints brightness only, inside the hot gas. Modulating the density instead
-                            // let the noise chew on the silhouette, which reads as a scalloped outline rather than a
-                            // flame. The absorption keeps using the solved field, so the boundary stays where the
-                            // flow puts it.
+                            // Local extinction. The threshold rises along the plume, so the tail breaks into tongues
+                            // that no longer agree from one ray to the next: this is what replaces the old uniform
+                            // fade, which ended every plume on a straight line across its own axis.
                             float develop = smoothstep(0.08, 0.40, along);
+                            float burn = 1.0;
                             float texture = 1.0;
                             if (develop > 0.0)
                             {
-                                float turbulence = PlumeTurbulence(position, along, field.z);
+                                float noise = PlumeTurbulence(position, along, field.z);
+                                float threshold = mix(0.02, 0.62, smoothstep(0.30, 1.00, along));
+                                float flame = smoothstep(threshold, min(threshold + 0.30, 1.0), noise);
+
+                                // Brightness still rides the same noise, but only *inside* what survives the burn
+                                // gate: the gate decides where there is flame, the modulation decides how bright.
                                 float interior = smoothstep(1000.0, 1800.0, PlumeDisplayTemperature(field.y, field.z, jet));
-                                texture = mix(1.0, 0.60 + (0.85 * turbulence), develop * max(interior, 0.35));
+                                burn = mix(1.0, flame, develop * max(interior, 0.35));
+                                texture = mix(1.0, 0.60 + (0.85 * noise), develop * max(interior, 0.35));
                             }
 
                             // Emission and absorption are separate quantities, and conflating them was the single
@@ -597,7 +613,7 @@ internal static partial class ShaderSources
                             // Now the radiance a sample adds is j(T) * exhaust mass * ds, which is the radiance of
                             // an optically thin emitter, and the optical depth only attenuates what is behind it.
                             float display = PlumeDisplayTemperature(field.y, field.z, jet);
-                            float taperAndTexture = taper * texture * jet;
+                            float taperAndTexture = taper * texture * jet * burn;
 
                             // Absorption: soot and water vapour, per unit exhaust mass, gated on the display
                             // temperature so cold gas does not dim the flame behind it.
