@@ -613,7 +613,18 @@ internal static partial class ShaderSources
                             // Now the radiance a sample adds is j(T) * exhaust mass * ds, which is the radiance of
                             // an optically thin emitter, and the optical depth only attenuates what is behind it.
                             float display = PlumeDisplayTemperature(field.y, field.z, jet);
-                            float taperAndTexture = taper * texture * jet * burn;
+
+                            // Lateral guard. The ray is clipped to a cylinder, so a plume that reaches the wall is
+                            // cut by a straight line. Fading the last 15% of that radius hides the cut the same way
+                            // the axial taper hides the end of the box; both live outside the gas the flow puts
+                            // there, so nothing physical is being shaped.
+                            vec3 lateral = (position - apex) - (axis * dot(position - apex, axis));
+                            float radialFade = 1.0 - smoothstep(
+                                0.85,
+                                1.0,
+                                length(lateral) / max(pp.stateParams.w, 1.0e-3)
+                            );
+                            float taperAndTexture = taper * texture * jet * burn * radialFade;
 
                             // Absorption: soot and water vapour, per unit exhaust mass, gated on the display
                             // temperature so cold gas does not dim the flame behind it.
