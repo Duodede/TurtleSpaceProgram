@@ -307,15 +307,22 @@ internal static partial class ShaderSources
 
             // The coarse octave scrolls with the flow and the fine one a little faster, which is what a shear layer
             // looks like: the small eddies are carried and strained by the large ones.
-            float coarse = texture(plumeNoise, vec2(mirror * 2.0, (along * 1.2) - scroll)).r;
-            float fine = texture(plumeNoise, vec2((mirror * 3.0) + 0.31, (along * 2.6) - (scroll * 1.4))).g;
+            // The axial frequency is high on purpose. A low-pressure plume is three times longer than a sea-level
+            // one while the box keeps the same number of cells, so the same feature count per box length turns into
+            // long, smooth streaks on screen - which is what kept every under-expanded tail reading as a smooth
+            // cone (M4: zero outline turns on all three of them). More features per box length costs nothing.
+            float coarse = texture(plumeNoise, vec2(mirror * 2.0, (along * 2.4) - scroll)).r;
+            float fine = texture(plumeNoise, vec2((mirror * 3.0) + 0.31, (along * 5.1) - (scroll * 1.4))).g;
 
             // A third projection that runs along the radius and counter-scrolls. One 2D tile looked like a surface
             // of revolution because the pattern only ever varied with the azimuth; multiplying by this gives the
             // product the look of a volume - the same trick the first implementation used, without a 3D texture.
             float volumetric = texture(plumeNoise, vec2((radial * 2.2) + (along * 0.9), (along * 1.6) + (scroll * 0.7))).b;
 
-            return mix(coarse, fine, 0.45) * (0.30 + (0.70 * volumetric));
+            // The product of three lookups is not centred on 0.5 any more: multiplying by the volumetric term drags
+            // the mean down to about a third, and a burn threshold of 0.7 then deletes the whole tail instead of
+            // tearing it. Renormalise to [0, 1] so the threshold means the same thing at every scale.
+            return clamp((mix(coarse, fine, 0.45) * (0.30 + (0.70 * volumetric)) - 0.12) / 0.55, 0.0, 1.0);
         }
         """;
 
