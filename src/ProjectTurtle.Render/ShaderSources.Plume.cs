@@ -44,13 +44,14 @@ internal static partial class ShaderSources
 
         // What counts as flame. The threshold is relative to the engine's own exit temperature, because that is the
         // only scale that means the same thing across propellants: hydrolox leaves the nozzle at 1190 K and kerosene
-        // at 1280 K, but both mix down to a few hundred kelvin within a few diameters. An absolute threshold either
-        // drops the hydrolox core or lets a kerosene mixing layer through, and the mixing layer is where a solved
-        // field puts most of its volume - which is what turned the whole solver box into a translucent fog.
+        // at 1280 K, but both mix down to a few hundred kelvin within a few diameters. The band is deliberately wide
+        // on the cold side: an under-expanded plume cools hard as it balloons, and a gate that starts at 70% of the
+        // exit temperature deletes the entire far field, which is what made the vacuum cases read as a small blob
+        // at the nozzle.
         float PlumeFlameGate(float kelvin)
         {
             float exitTemperature = max(pp.thermal.x, 400.0);
-            return smoothstep(0.70 * exitTemperature, 1.05 * exitTemperature, kelvin);
+            return smoothstep(0.30 * exitTemperature, 0.85 * exitTemperature, kelvin);
         }
 
         // Display radiance of a gas sample. A real T^4 law spans a factor of twenty inside one plume, which a fixed
@@ -70,14 +71,23 @@ internal static partial class ShaderSources
             return mix(continuum, pp.colorParams.xyz * PlumeIntensity(kelvin), clamp(0.15 * excitation, 0.0, 0.85));
         }
 
-        // The field carries static temperature. Soot and band radiators sit between the static and the stagnation
-        // state: the gas keeps moving at Mach 3 while the particles that radiate have partly decelerated. Blending
-        // part of the way towards the stagnation temperature is what turns a 1280 K exit into the 2000 K orange the
-        // eye expects from a kerosene plume. The coefficient corresponds to about a quarter of the stagnation rise
-        // for gamma 1.2.
+        // The field carries the static temperature of the flow. The things that actually radiate - soot particles
+        // and radical species - do not follow it all the way down: the expansion is fast enough that their internal
+        // energy lags behind the translational one, which is why a plume keeps glowing well past the point where the
+        // bulk gas has cooled to a few hundred kelvin. Two corrections, both monotone in temperature:
+        //
+        //  1. the shear layer runs a little hotter than the static state (the stagnation correction);
+        //  2. once the gas has cooled below its own exit state, the radiators are treated as frozen, with a floor
+        //     taken from the chamber temperature. The 0.35 factor is a display calibration with a physical anchor:
+        //     it sits between the static and the stagnation state, and it is what keeps a vacuum plume a visible
+        //     flame instead of a cold, transparent cone.
         float PlumeDisplayTemperature(float staticTemperature, float mach)
         {
-            return staticTemperature * (1.0 + (0.06 * mach * mach));
+            float equilibrium = staticTemperature * (1.0 + (0.06 * mach * mach));
+            float chamberTemperature = max(pp.thermal.y, 900.0);
+            float frozen = 0.35 * chamberTemperature;
+            float cooled = 1.0 - smoothstep(0.55, 0.95, staticTemperature / max(pp.thermal.x, 400.0));
+            return max(equilibrium, frozen * cooled);
         }
         """;
 
@@ -544,12 +554,22 @@ internal static partial class ShaderSources
                                 texture = mix(1.0, 0.60 + (0.85 * turbulence), develop * max(interior, 0.35));
                             }
 
-                            float hot = PlumeFlameGate(field.y);
-                            float sigma = field.x * PlumeAbsorption * hot;
-                            float absorbed = 1.0 - exp(-sigma * stepSize);
+                            // Emission and absorption are separate quantities, and conflating them was the single
+                            // reason an under-expanded plume looked transparent: emission was weighted by
+                            // (1 - exp(-sigma ds)), i.e. by its own opacity, so any optically thin sample - which
+                            // is most of a vacuum plume - radiated essentially nothing no matter how hot it was.
+                            //
+                            // Now the radiance a sample adds is j(T) * exhaust mass * ds, which is the radiance of
+                            // an optically thin emitter, and the optical depth only attenuates what is behind it.
                             float display = PlumeDisplayTemperature(field.y, field.z);
-                            emission += PlumeRadiance(display) * taper * absorbed * texture * transmittance;
-                            transmittance *= 1.0 - absorbed;
+                            float taperAndTexture = taper * texture;
+
+                            // Absorption: soot and water vapour, per unit exhaust mass, gated on the display
+                            // temperature so cold gas does not dim the flame behind it.
+                            float sigma = field.x * pp.thermal.w * PlumeFlameGate(display);
+
+                            emission += PlumeRadiance(display) * (field.x * stepSize) * taperAndTexture * transmittance;
+                            transmittance *= exp(-sigma * stepSize);
                         }
                     }
                 }
@@ -594,16 +614,18 @@ internal static partial class ShaderSources
                         float density = PlumeWallJetDensity(position, temperature);
                         if (density > 0.0005)
                         {
-                            // Same emission/absorption pairing as the free jet, so the sheet saturates instead of
-                            // adding up without bound where it is thickest.
-                            float absorbed = 1.0 - exp(-density * PlumeAbsorption * 0.35 * stepLength);
-                            emission += PlumeRadiance(temperature) * absorbed;
+                            // Same emission/absorption split as the free jet: the sheet radiates per unit mass,
+                            // so a thin film still contributes instead of being weighted by its own opacity.
+                            emission += PlumeRadiance(temperature) * density * stepLength
+                                * exp(-density * PlumeAbsorption * 0.35 * stepLength);
                         }
                     }
                 }
             }
 
-            emission *= pp.colorParams.w * pp.thermal.w * (0.35 + (0.65 * pp.thermal.z));
+            // The per-engine gains are folded into one number on the CPU (emission gain times the engine's mass
+            // flow), so nothing here needs to scale the radiance again.
+            emission *= pp.colorParams.w * (0.35 + (0.65 * pp.thermal.z));
 
             // Keep a gradient inside the hottest core instead of clipping everything to flat white. The knee has to
             // be soft enough that the tone mapper sees the difference between the shock-heated core and the mixing

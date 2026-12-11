@@ -260,14 +260,20 @@ public struct PlumeConstants
     /// <summary>Linear colour of the non-continuum emission bands (OH/H2O, CH/C2, NO2).</summary>
     public float3 BandColor;
 
-    /// <summary>Global gain on the integrated radiance.</summary>
+    /// <summary>
+    ///     Emission gain: display calibration times the engine's relative mass flow, i.e. everything between the
+    ///     shader's per-sample radiance and the frame's exposure.
+    /// </summary>
     public float Emission;
 
     public float ExitTemperature;
     public float ChamberTemperature;
     public float Throttle;
 
-    /// <summary>Extra gain that depends on how much gas the engine moves.</summary>
+    /// <summary>
+    ///     Mass absorption coefficient, m2/kg, used only for the transmittance term. Per propellant, because soot
+    ///     is what makes an exhaust optically thick.
+    /// </summary>
     public float RadiantScale;
 
     public float Time;
@@ -665,10 +671,26 @@ public static class RocketPlume
     }
 
     /// <summary>
-    ///     Relative mass flow of one engine, normalised to the reference engine. The absolute emission still
-    ///     follows Stefan-Boltzmann on the local gas temperature in the shader, so this factor only carries the
-    ///     amount of gas: a bigger/hotter engine is brighter because it has more emitting volume, not because a
-    ///     hand-tuned gain says so.
+    ///     Mass absorption coefficient of the exhaust, m2/kg. Soot dominates the visible optical depth; a clean
+    ///     hydrogen plume barely absorbs anything, which is why a hydrolox core stays readable behind its own
+    ///     sheath while a kerosene plume hides what is behind it. This only feeds the transmittance term - what a
+    ///     sample emits is set by <see cref="PlumeConstants.Emission" /> and the local temperature.
+    /// </summary>
+    public static float Absorption(FuelType fuel) =>
+        fuel switch
+        {
+            FuelType.Kerosene => 5.0f,
+            FuelType.Methalox => 3.0f,
+            FuelType.Hydrolox => 1.2f,
+            FuelType.Hypergolic => 3.6f,
+            FuelType.Solid => 7.0f,
+            _ => 4.0f,
+        };
+
+    /// <summary>
+    ///     Relative mass flow of one engine, normalised to the reference engine. This is the engine's display
+    ///     emission gain: a bigger or hotter engine is brighter because it moves more gas, not because a hand-tuned
+    ///     number says so. The local temperature law still decides the colour and the falloff inside the plume.
     /// </summary>
     public static float RadiantScale(in PlumeInstance plume)
     {
@@ -770,13 +792,14 @@ public static class RocketPlume
             // knob. It used to be divided by the box length to keep a hundred-metre vacuum plume from blowing out;
             // the box is now sized in exit diameters (at most 34), so the spread across the whole ambient range is
             // less than two to one and the gain can stay a constant.
-            // Interim display gain for the solved field: the volume integrator multiplies the absolute exhaust mass
-            // the solver publishes, so the value is not comparable with the baked path's 0.62. It is calibrated
-            // against the sea-level bench at exposure 0.8 and will be replaced by the per-engine j/kappa split in
-            // ADR 0009 Phase 1 - do not tune it by eye without re-running the four-condition sweep.
-            Emission = 2.4f * MathF.Max(plume.EmissionScale, 0.0f) * Math.Clamp(convergence, 0.0f, 1.0f)
-                * MathF.Max(plume.Ignition.Combustion, 0.0f),
-            RadiantScale = RadiantScale(plume),
+            // Emission gain for the solved field, folded together with the engine's relative mass flow: the volume
+            // integrator adds j * exhaust mass * ds, which is a physical radiance, so the only free number left is
+            // the display calibration against the reference engine.
+            Emission = 8.0f * MathF.Max(plume.EmissionScale, 0.0f) * Math.Clamp(convergence, 0.0f, 1.0f)
+                * MathF.Max(plume.Ignition.Combustion, 0.0f) * RadiantScale(plume),
+            // Absorption coefficient, m2/kg. The solved field stores absolute exhaust mass, so this is the real
+            // quantity; it never scales the emission any more.
+            RadiantScale = Absorption(plume.Fuel),
             ExitTemperature = domain.InflowTemperature,
             ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),
             Throttle = throttle,
@@ -842,8 +865,12 @@ public static class RocketPlume
                 layerFar.RadiusScale
             ),
             BandColor = BandColor(plume.Fuel) * BandFraction(plume.Fuel),
-            Emission = 0.62f * MathF.Max(plume.EmissionScale, 0.0f) * MathF.Max(plume.Ignition.Combustion, 0.0f),
-            RadiantScale = RadiantScale(plume),
+            // The baked field stores a density *ratio*, not kg/m3, so its radiance scale cannot be the physical one:
+            // the two numbers below are calibrated so the baked path stays the visual baseline it was. The absorption
+            // slot carries the display constant the baked integral used to apply inline.
+            Emission = 0.015f * MathF.Max(plume.EmissionScale, 0.0f) * MathF.Max(plume.Ignition.Combustion, 0.0f)
+                * RadiantScale(plume),
+            RadiantScale = 2.2f,
             ExitTemperature = layerNear.ExitTemperature,
             ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),
             Throttle = throttle,
