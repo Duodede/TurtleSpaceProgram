@@ -359,7 +359,14 @@ public readonly struct PlumeSimDomain
         // Padding it out to a fixed fraction of the length (the first attempt used a third) spends the whole cell
         // budget on cold gas that never glows, and the near field - where the expansion fan, the barrel shock and
         // the Mach disk live - pays for it with a jet a handful of cells wide.
-        var spread = MathF.Max(shape.MixingTangent, MinSpreadTangent);
+        //
+        // The spreading angle is capped rather than followed. A near-vacuum jet reports a Prandtl-Meyer turn of more
+        // than sixty degrees, and sizing the box from it made the vacuum case a twenty-metre box around a five-metre
+        // plume: the solve then fills that volume with supersonic exhaust, and the render integrates all of it into
+        // a uniform glowing cloud. The cap is a *display* decision with a physical reading - past about fourteen
+        // degrees of half-angle the gas has spread so thin that it stops contributing - and the emissive radius the
+        // renderer clips to uses the same number.
+        var spread = Math.Clamp(shape.MixingTangent, MinSpreadTangent, 0.25f);
         var narrowest = 3.5f * exitRadius;
         var widest = MathF.Max(0.30f * length, narrowest);
         var halfWidth = Math.Clamp(exitRadius + (length * spread), narrowest, widest);
@@ -383,7 +390,11 @@ public readonly struct PlumeSimDomain
             MathF.Max(shape.ExitTemperature, 100.0f),
             ambientDensity,
             ambient,
-            Math.Clamp(shape.ExpansionTangent, 0.0f, 1.6f)
+            // Seed cone. It used to be the physical lip turn, which in vacuum is nearly radial: the seed then filled
+            // the whole box with jet gas before the first step, and thousands of iterations later most of it is
+            // still there. Seeding the *display* envelope instead is both cheaper to converge and honest about what
+            // the field will contain.
+            Math.Clamp(spread, 0.10f, 0.45f)
         );
     }
 

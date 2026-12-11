@@ -603,21 +603,29 @@ internal static partial class ShaderSources
             // left alone the far field drifts to several hundred kelvin and the whole box starts to glow. A real
             // plume entrains an infinite atmosphere instead, so the outer cells are relaxed towards the surroundings.
             // Relaxing (rather than pinning) keeps the boundary transparent to pressure waves.
+            //
+            // The layer starts earlier than it used to (0.70 of the half width instead of 0.82). The old onset left
+            // a ring of fully developed jet between the plume and the boundary, and in the low-pressure cases that
+            // ring is most of the box: the solve fills it with supersonic exhaust, the renderer integrates it, and
+            // the plume reads as an even cloud with a hard rectangular edge.
             float acrossX = abs(((float(cell.x) + 0.5) / (0.5 * sp.grid.x)) - 1.0);
             float acrossY = abs(((float(cell.y) + 0.5) / (0.5 * sp.grid.y)) - 1.0);
             float acrossZ = (float(cell.z) + 0.5) / sp.grid.z;
             float sponge = max(
-                max(smoothstep(0.82, 1.0, acrossX), smoothstep(0.82, 1.0, acrossY)),
-                smoothstep(0.90, 1.0, acrossZ)
+                max(smoothstep(0.70, 1.0, acrossX), smoothstep(0.70, 1.0, acrossY)),
+                smoothstep(0.86, 1.0, acrossZ)
             );
 
             if (sponge > 0.0)
             {
-                float relax = sponge * 0.25;
+                float relax = sponge * 0.30;
+
+                // The exhaust species is relaxed harder than the bulk: it is the one channel that makes the far
+                // field radiate, and it has no business lingering in gas that has already mixed out.
                 density = mix(density, sp.ambient.x, relax);
                 velocity = mix(velocity, vec3(0.0), relax);
                 pressure = mix(pressure, sp.ambient.y, relax);
-                fuel = mix(fuel, 0.0, relax);
+                fuel = mix(fuel, 0.0, min(relax * 1.6, 1.0));
             }
 
             simCells[writeBase + ChRho] = density;
