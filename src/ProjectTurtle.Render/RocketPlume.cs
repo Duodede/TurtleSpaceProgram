@@ -784,7 +784,9 @@ public static class RocketPlume
                 MathF.Max(domain.HalfWidth, 0.05f),
                 domain.AxialClustering,
                 PlumeSimDomain.LateralClustering,
-                domain.GridX
+                // Exit density, so the shader can tell dense core gas from the rarefied cloud a low-pressure solve
+                // expands into. The lateral cell count used to live here and was never read.
+                MathF.Max(domain.InflowDensity, 1.0e-9f)
             ),
             FieldWindow = new float4(
                 domain.GridZ,

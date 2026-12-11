@@ -14,11 +14,10 @@ namespace ProjectTurtle.Render;
 ///         field.
 ///     </para>
 ///     <para>
-///         The solver runs on a <em>local</em> time step, i.e. it relaxes towards the steady jet instead of
-///         advancing physical time. A supersonic exhaust crosses its own plume in roughly a millisecond, so real
-///         time advancement is not affordable at any frame rate; the steady state is what a photograph of a
-///         running engine shows anyway. The unsteadiness that sells the flame is the noise modulation the volume
-///         shader already applies.
+///         The solver marches one global physical time step per dispatch. A supersonic exhaust crosses its own
+///         plume in roughly a millisecond, so real time advancement is slow motion on screen, but it is still
+///         time advancement: the jet streams, and the inlet perturbation below keeps the field from settling into a
+///         fixed point. The sub-grid boil that sells the flame is added by the volume shader.
 ///     </para>
 /// </summary>
 internal static partial class ShaderSources
@@ -150,9 +149,27 @@ internal static partial class ShaderSources
             return Prim(vec4(sp.ambient.x, 0.0, 0.0, 0.0), vec2(sp.ambient.y, 0.0));
         }
 
-        Prim SimInflowPrim()
+        // A real engine's exit flow is never perfectly axial: combustion instability and gimbal wander leave a
+        // transverse component. Feeding a small one at the inlet is what keeps the solve from settling into a fixed
+        // point; without it a steady inflow converges to a still photograph and only the shading moves.
+        //
+        // The phase comes from the solver's own clock (`iterations * dt`, i.e. simulated seconds since the box was
+        // seeded), not from the wall clock, so the field stays deterministic. 780 Hz is a plausible chamber mode;
+        // because the solve advances in slow motion, it reads on screen as the few-hertz wander the eye expects.
+        Prim SimInflowPrim(float lateralX, float lateralY)
         {
-            return Prim(vec4(sp.inflow.x, 0.0, 0.0, sp.inflow.y), vec2(sp.inflow.z, 1.0));
+            float time = sp.live.z * sp.live.y;
+            float phase = 6.28318530718 * 780.0 * time;
+            float amplitude = 0.025 * sp.inflow.y;
+
+            // Two incommensurate modes: a bulk gimbal tilt and a weak first azimuthal mode that seeds the shear
+            // layer so the jet does not simply translate.
+            float radius = max(sp.geometry.x, 1.0e-3);
+            float tilt = sin(phase) + (0.35 * sin((phase * 2.3) + 1.1));
+            float azimuth = 0.35 * sin((phase * 0.87) + (lateralX / radius * 2.0));
+            float u = amplitude * (tilt + azimuth);
+            float v = amplitude * 0.7 * cos((phase * 0.83) + (lateralY / radius * 1.5));
+            return Prim(vec4(sp.inflow.x, u, v, sp.inflow.y), vec2(sp.inflow.z, 1.0));
         }
 
         Prim SimPrimFromConserved(float rho, vec3 mom, float energy, float rhoY)
@@ -500,10 +517,10 @@ internal static partial class ShaderSources
                 float y = SimLateralCoord(cell.y, sp.grid.y);
                 if (sqrt((x * x) + (y * y)) <= sp.geometry.x)
                 {
-                    Prim inlet = SimInflowPrim();
+                    Prim inlet = SimInflowPrim(x, y);
                     simCells[writeBase + ChRho] = inlet.a.x;
-                    simCells[writeBase + ChMomX] = 0.0;
-                    simCells[writeBase + ChMomY] = 0.0;
+                    simCells[writeBase + ChMomX] = inlet.a.x * inlet.a.y;
+                    simCells[writeBase + ChMomY] = inlet.a.x * inlet.a.z;
                     simCells[writeBase + ChMomZ] = inlet.a.x * inlet.a.w;
                     simCells[writeBase + ChEnergy] = PrimEnergy(inlet);
                     simCells[writeBase + ChSpecies] = inlet.a.x;

@@ -264,15 +264,15 @@ static void RunWindowed(LaunchOptions options)
         if (options.StaticCamera && orbit is null && !options.PlumeTest)
             scene.Camera = Camera.LookAt(new float3(0, 3.2f, 7), new float3(0, 0.2f, 0), 1.0f);
 
-        // The plume's physical clock is the wall clock: the start sequence and the visible flow run at real speed,
-        // and nothing scales time down to make the solve cheaper. What costs too much is the solver's own margin in
-        // simulated seconds, and that is thrown away by the per-frame step budget (see PlumeSimulation) rather than
-        // by slowing the clock. `--plume-ignition` evaluates the same expression at a fixed instant so a screenshot
-        // lands on an exact moment of the transient.
+        // Two clocks, deliberately separate. The ignition clock is the start sequence: `--plume-ignition` freezes it
+        // at an exact instant so a screenshot lands on the same moment of the transient every run. The animation
+        // clock is the visible flow: it keeps running in an established engine, and `--plume-anim-time` is the only
+        // way to pin it. Pinning both together (which is what the old single option did) produced screenshots of a
+        // flame that was, correctly, completely still.
         ApplyPlumeIgnition(scene, now, options.PlumeIgnition, options.NoPlumeIgnition);
 
-        // Plume animation is driven by the same clock, so the noise and the transient never disagree.
-        scene.PlumeTime = options.PlumeIgnition ?? (float)now;
+        // Plume animation is driven by its own clock, so freezing the transient never freezes the boil.
+        scene.PlumeTime = options.PlumeAnimTime ?? (float)now;
 
         renderer.DrawFrame(scene);
 

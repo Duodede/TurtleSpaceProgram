@@ -75,9 +75,17 @@ internal sealed class LaunchOptions
     /// <summary>
     ///     Freezes every engine's light-up transient at this many seconds after its own ignition, so a screenshot
     ///     lands on an exact instant of the start sequence instead of wherever the wall clock happened to be. It
-    ///     also pins the plume animation clock, which makes the frame reproducible.
+    ///     does not touch the visible-flow clock: an established flame keeps boiling under this freeze, which is
+    ///     the point of <see cref="PlumeAnimTime" />.
     /// </summary>
     public float? PlumeIgnition { get; private init; }
+
+    /// <summary>
+    ///     Pins the visible-flow clock, seconds. The turbulence and the flame's meander are a function of this clock
+    ///     alone, so pinning it makes two screenshots comparable. Leaving it null keeps the flame animating on the
+    ///     wall clock, which is the default and what an interactive run sees.
+    /// </summary>
+    public float? PlumeAnimTime { get; private init; }
 
     /// <summary>
     ///     Runs the plume bench with every engine already lit, i.e. the pre-0009 behaviour. Kept as the A/B for
@@ -116,6 +124,7 @@ internal sealed class LaunchOptions
         string? plumeDumpPath = null;
         int? plumeFocus = null;
         float? plumeIgnition = null;
+        float? plumeAnimTime = null;
         var noPlumeIgnition = false;
         string? screenshotPath = null;
         float? exposure = null;
@@ -229,6 +238,14 @@ internal sealed class LaunchOptions
                     noPlumeIgnition = true;
                     break;
 
+                case "--plume-anim-time":
+                    if (i + 1 >= args.Length || !float.TryParse(args[++i], out var animSecond) ||
+                        animSecond < 0 || !float.IsFinite(animSecond))
+                        throw new ArgumentException("--plume-anim-time expects seconds >= 0", nameof(args));
+
+                    plumeAnimTime = animSecond;
+                    break;
+
                 case "--screenshot":
                     if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
                         throw new ArgumentException("--screenshot expects a file path", nameof(args));
@@ -293,6 +310,7 @@ internal sealed class LaunchOptions
             PlumeDumpPath = plumeDumpPath,
             PlumeFocus = plumeFocus,
             PlumeIgnition = plumeIgnition,
+            PlumeAnimTime = plumeAnimTime,
             NoPlumeIgnition = noPlumeIgnition,
             ScreenshotPath = screenshotPath,
             Exposure = exposure,
