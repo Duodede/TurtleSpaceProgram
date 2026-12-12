@@ -3,6 +3,7 @@ using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
 using TSP.Core.Parts;
+using TSP.Core.Physics;
 using TSP.Core.Terrain;
 using TSP.Core.World;
 
@@ -412,6 +413,12 @@ public sealed class Vessel
     /// <summary>姿态状态（朝向 + 体坐标系角速度）。</summary>
     public AttitudeState Attitude { get; private set; } = AttitudeState.Identity;
 
+    /// <summary>
+    /// 可选的 Bepu 接触求解器（实验分支）。不为 null 时地面物理交给它推进，
+    /// 轨道、点火、SOI 仍走自研逻辑。
+    /// </summary>
+    public BepuContactWorld? ContactSolver { get; set; }
+
     /// <summary>手动控制输入。可以由键盘、手柄或自动驾驶写入。</summary>
     public ControlInput Control = ControlInput.Neutral;
 
@@ -620,6 +627,74 @@ public sealed class Vessel
 
     /// <summary>点火期间物理状态的时刻。测试用。</summary>
     public double PhysicsClock => _clock;
+
+    // ─────────────────────────────────────────────────────────
+    // 接触求解器桥接（internal：只给 BepuContactWorld 用）
+    // ─────────────────────────────────────────────────────────
+
+    internal Double3 SolverPosition => _position;
+
+    internal Double3 SolverVelocity => _velocity;
+
+    internal AttitudeState SolverAttitude => Attitude;
+
+    internal double SolverMass => TotalMass;
+
+    internal InertiaTensor SolverInertia => Inertia;
+
+    /// <summary>最低接触点相对质心的纵向偏移（负值）。给求解器选碰撞盒高度用。</summary>
+    public double LowestContactOffset
+    {
+        get
+        {
+            double lowest = 0.0;
+
+            foreach (Double3 point in _contactPoints)
+                lowest = Math.Min(lowest, point.Y);
+
+            return lowest;
+        }
+    }
+
+    /// <summary>最高接触点相对质心的纵向偏移（正值）。</summary>
+    public double HighestContactOffset
+    {
+        get
+        {
+            double highest = 0.0;
+
+            foreach (Double3 point in _contactPoints)
+                highest = Math.Max(highest, point.Y);
+
+            return highest;
+        }
+    }
+
+    /// <summary>当前推力向量（世界坐标，N）。没在点火就是零。</summary>
+    internal Double3 SolverThrustForce
+    {
+        get
+        {
+            if (!IsBurning || Thrust <= 0.0) return Double3.Zero;
+
+            double throttle = _manualBurn ? Math.Clamp(Control.Throttle, 0.0, 1.0) : 1.0;
+
+            return ThrustDirection() * (Thrust * throttle);
+        }
+    }
+
+    /// <summary>求解器推进一步后回写状态，并重新探测净空与接触点。</summary>
+    internal void ApplySolverState(Double3 position, Double3 velocity, AttitudeState attitude)
+    {
+        _position = position;
+        _velocity = velocity;
+        Attitude = attitude;
+
+        ProbeSurface(position, attitude, out double clearance, out int contacts);
+
+        _surfaceAltitude = clearance;
+        _surfaceContactCount = contacts;
+    }
 
     // ─────────────────────────────────────────────────────────
     // 机动节点
@@ -1160,6 +1235,18 @@ public sealed class Vessel
     private void StepSurfacePhysics(double dt)
     {
         if (dt <= 0.0) return;
+
+        // 有 Bepu 求解器时，地面物理整段交给它：重力、接触、姿态演化都在那边。
+        // 这里直接返回，避免同一帧两套积分把位置推两次。
+        if (ContactSolver is not null)
+        {
+            ContactSolver.Step(this, dt, Gravity(_position, Body.GravitationalParameter));
+
+            // 时钟必须跟着走：AdvanceSurface 靠 _clock 判断退出条件，
+            // 忘了这一步会让它空转 20000 次，船被连续推 20000 个步长直接飞走。
+            _clock += dt;
+            return;
+        }
 
         double mass = TotalMass;
         if (mass <= 0.0) return;
