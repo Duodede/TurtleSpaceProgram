@@ -79,6 +79,68 @@ public sealed class BepuWorldFlightTests
         Assert.True(world.Velocity.Length < 0.5, $"落地后应当停住，实际速度 {world.Velocity.Length:F2} m/s");
     }
 
+    [Fact]
+    public void Ground_ShouldApplyTorque_ToTiltedVessel()
+    {
+        // 倾斜 12° 放下：盒子只有一条边先着地，接触冲量必然对质心产生力矩。
+        // 如果刚体的 InverseInertiaTensor 是 0（只平移），这里姿态一点都不会变。
+        (TerrainSurface surface, double gravity) = Setup();
+
+        using var world = new BepuContactWorld(surface, hullWidth: 2.4, hullHalfHeight: 2.0);
+        world.SetGravity(new Double3(0.0, -gravity, 0.0));
+
+        Quat tilted = Quat.FromAxisAngle(Double3.UnitX, 12.0 * Math.PI / 180.0);
+        world.Rebuild(Double3.UnitY, mass: 3500.0, altitude: 0.05, tilted);
+
+        double startTilt = TiltFromUp(world.Orientation);
+        double maxAngular = 0.0;
+
+        for (int i = 0; i < 120; i++)
+        {
+            world.Step(0.05);
+            maxAngular = Math.Max(maxAngular, world.AngularVelocityBody.Length);
+        }
+
+        double endTilt = TiltFromUp(world.Orientation);
+
+        Assert.True(maxAngular > 0.02,
+            $"地面应当产生力矩，实际最大角速度只有 {maxAngular:E2} rad/s");
+
+        Assert.True(Math.Abs(endTilt - startTilt) > 0.02,
+            $"姿态应当被接触改变，初始 {startTilt * 180 / Math.PI:F1}° → 结束 {endTilt * 180 / Math.PI:F1}°");
+    }
+
+    [Fact]
+    public void World_ShouldSlide_WhenInclineExceedsFrictionAngle()
+    {
+        // 摩擦系数 0.9 对应静止角 atan(0.9) ≈ 42°。给 50° 的等效坡度，
+        // 船必须往下滑——这条同时验证切向摩檫力与法向支撑都在起作用。
+        (TerrainSurface surface, double gravity) = Setup();
+
+        using var world = new BepuContactWorld(surface, hullWidth: 2.4, hullHalfHeight: 2.0);
+
+        double radians = 50.0 * Math.PI / 180.0;
+        world.SetGravity(new Double3(Math.Sin(radians) * gravity, -Math.Cos(radians) * gravity, 0.0));
+
+        world.Rebuild(Double3.UnitY, mass: 3500.0, altitude: 0.05);
+
+        Double3 start = world.Position;
+
+        for (int i = 0; i < 120; i++)
+            world.Step(0.05);
+
+        double slid = (world.Position - start).Length;
+
+        Assert.True(slid > 1.0, $"50° 坡上 6 秒应当下滑，实际只移动 {slid:F2} m");
+    }
+
+    private static double TiltFromUp(Quat orientation)
+    {
+        Double3 up = orientation.Rotate(Double3.UnitY);
+
+        return Math.Acos(Math.Clamp(up.Y, -1.0, 1.0));
+    }
+
     private static (TerrainSurface Surface, double Gravity) Setup()
     {
         CelestialBody tulth = TolarSystem.Create().Require("tulth");

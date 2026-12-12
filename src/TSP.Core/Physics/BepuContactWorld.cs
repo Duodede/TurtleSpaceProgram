@@ -141,16 +141,10 @@ public sealed class BepuContactWorld : IDisposable
         // altitude 是"盒底离地高度"，刚体中心要再抬高一个半高。
         Vector3 local = ToLocal(up * (_surface.RadiusAt(up) + altitude + HullHalfHeight));
 
-        var inertia = new BodyInertia
-        {
-            InverseMass = (float)(1.0 / mass),
-            InverseInertiaTensor = new Symmetric3x3
-            {
-                XX = (float)(1.0 / (mass * 2.0)),
-                YY = (float)(1.0 / (mass * 1.0)),
-                ZZ = (float)(1.0 / (mass * 2.0)),
-            },
-        };
+        // 惯量必须用盒子的真实值：手填 1/(m·2) 之类的近似会让船"太容易翻"。
+        // 盒惯量 I = m/12·(a²+b²)，细长体绕纵轴与绕横轴差 20 倍，不能拍脑袋。
+        Box hullBox = _simulation.Shapes.GetShape<Box>(_hullShape.Index);
+        BodyInertia inertia = hullBox.ComputeInertia((float)mass);
 
         if (_hasBody)
         {
