@@ -557,6 +557,36 @@ Check("blackbody radiance rises with temperature", () =>
     return null;
 });
 
+Check("plume bands carry the propellant composition", () =>
+{
+    // Bands() is premultiplied by BandFraction and normalised to unit luminance, which is how the shader
+    // recovers the band share from the colour it is given. If that invariant breaks, every propellant silently
+    // becomes soot-dominated and the whole colour change disappears.
+    static float Luminance(float3 value) => (0.2126f * value.X) + (0.7152f * value.Y) + (0.0722f * value.Z);
+
+    foreach (var fuel in new[] { FuelType.Kerosene, FuelType.Methalox, FuelType.Hydrolox, FuelType.Solid })
+    {
+        var share = Luminance(RocketPlume.Bands(fuel));
+        var expected = RocketPlume.BandFraction(fuel);
+        if (MathF.Abs(share - expected) > 0.02f)
+            return $"{fuel}: band share decodes to {share:F3}, expected {expected:F3}";
+    }
+
+    var hydro = RocketPlume.Bands(FuelType.Hydrolox);
+    if (!(hydro.Z > hydro.X * 2.0f))
+        return $"hydrolox bands should be blue-dominant, got ({hydro.X:F2}, {hydro.Y:F2}, {hydro.Z:F2})";
+
+    var kerosene = RocketPlume.Bands(FuelType.Kerosene);
+    if (!(Luminance(kerosene) < Luminance(hydro) * 0.3f))
+        return "kerosene should be soot-dominated with only a small band share";
+
+    var methalox = RocketPlume.Bands(FuelType.Methalox);
+    if (!(methalox.Z > methalox.X))
+        return $"methalox bands should lean blue-violet, got ({methalox.X:F2}, {methalox.Y:F2}, {methalox.Z:F2})";
+
+    return null;
+});
+
 Check("nozzle area ratio solves to a supersonic exit Mach", () =>
 {
     var gamma = 1.2f;

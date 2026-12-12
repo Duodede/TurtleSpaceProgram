@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using Brutal.Numerics;
 using ProjectTurtle.Sim;
 
@@ -366,33 +366,48 @@ public static class RocketPlume
         };
 
     /// <summary>
-    ///     Linear colour of the non-continuum emission. Hydrocarbon and solid exhaust is dominated by the soot
-    ///     continuum (small fractions), hydrolox by the OH/H2O bands (blue), hypergolic by NO2/MMH bands
-    ///     (pink-orange). This is composition, not an arbitrary tint: the same emission integral mixes the
-    ///     Planck continuum with these bands according to the local temperature.
+    ///     Hue of the non-continuum emission, normalised to unit luminance. These are the band systems that
+    ///     dominate a clean plume: OH(A-X, 306 nm) and H2O for hydrolox (blue-violet), CH(A-X, 431 nm) and
+    ///     C2 Swan(516 nm) for hydrocarbons (blue-green), NO2/MMH for hypergolics (pink-orange), and the
+    ///     Al2O3/Na continuum of a solid motor (yellow-white). <see cref="BandFraction" /> says how much of the
+    ///     visible light comes from these bands rather than from soot; <see cref="Bands" /> folds the two
+    ///     together, so the shader can recover the fraction from the colour's luminance without another slot.
     /// </summary>
     public static float3 BandColor(FuelType fuel) =>
         fuel switch
         {
-            FuelType.Kerosene => new float3(1.0f, 0.45f, 0.12f),
-            FuelType.Methalox => new float3(0.62f, 0.78f, 1.0f),
-            FuelType.Hydrolox => new float3(0.38f, 0.58f, 1.0f),
-            FuelType.Hypergolic => new float3(1.0f, 0.38f, 0.48f),
-            FuelType.Solid => new float3(1.0f, 0.55f, 0.15f),
+            FuelType.Kerosene => new float3(0.35f, 1.15f, 0.45f),   // C2 Swan(516) + CH(431), green-blue
+            FuelType.Methalox => new float3(0.35f, 0.62f, 1.65f),   // CH/C2/OH, blue-violet
+            FuelType.Hydrolox => new float3(0.30f, 0.52f, 1.80f),   // OH(306) + H2O, blue
+            FuelType.Hypergolic => new float3(1.78f, 0.75f, 0.93f), // NO2/MMH, pink-orange
+            FuelType.Solid => new float3(1.27f, 0.99f, 0.38f),      // Al2O3 + Na D, yellow
             _ => new float3(1.0f),
         };
 
-    /// <summary>Fraction of the emitted light that comes from non-continuum bands.</summary>
+    /// <summary>
+    ///     Fraction of the visible emission that comes from radical bands rather than the soot continuum. A
+    ///     kerolox plume is soot-dominated (orange with green diamonds), a methalox one is mostly bands (blue),
+    ///     and a hydrolox one has no soot at all, which is why it is nearly colourless in daylight and blue in
+    ///     vacuum. The shader reads the fraction back out of <see cref="Bands" />.
+    /// </summary>
     public static float BandFraction(FuelType fuel) =>
         fuel switch
         {
-            FuelType.Kerosene => 0.12f,
-            FuelType.Methalox => 0.32f,
-            FuelType.Hydrolox => 0.78f,
-            FuelType.Hypergolic => 0.22f,
-            FuelType.Solid => 0.10f,
-            _ => 0.15f,
+            FuelType.Kerosene => 0.16f,
+            FuelType.Methalox => 0.85f,
+            FuelType.Hydrolox => 0.96f,
+            FuelType.Hypergolic => 0.55f,
+            FuelType.Solid => 0.08f,
+            _ => 0.30f,
         };
+
+    /// <summary>Band colour premultiplied by its fraction, i.e. unit luminance times the band share.</summary>
+    public static float3 Bands(FuelType fuel)
+    {
+        var hue = BandColor(fuel);
+        var luminance = (0.2126f * hue.X) + (0.7152f * hue.Y) + (0.0722f * hue.Z);
+        return hue * (BandFraction(fuel) / MathF.Max(luminance, 1.0e-4f));
+    }
 
     /// <summary>
     ///     Solves the isentropic area-ratio relation for the exit Mach number (bisection: the relation is
@@ -797,7 +812,7 @@ public static class RocketPlume
                 // across the box.
                 1.0f / MathF.Max(domain.AmbientDensity, 1.0e-12f)
             ),
-            BandColor = BandColor(plume.Fuel) * BandFraction(plume.Fuel),
+            BandColor = Bands(plume.Fuel),
             // The solved field already carries how much gas is on the ray, so this is a display gain, not a shape
             // knob. It used to be divided by the box length to keep a hundred-metre vacuum plume from blowing out;
             // the box is now sized in exit diameters (at most 34), so the spread across the whole ambient range is
@@ -807,12 +822,14 @@ public static class RocketPlume
             // the display calibration against the reference engine.
             //
             // The thin-atmosphere factor is a calibration with a physical reading, not a fudge: a rarefied plume
-            // radiates mostly through non-continuum bands and recombination, which this model still carries as a
-            // fraction of the soot continuum and therefore under-represents per unit mass. It is monotone in ambient
-            // pressure, does nothing at sea level, and is replaced by the spectral model in R4.
+            // radiates mostly through non-continuum bands and recombination, which this model carries as a band
+            // colour scaled by exhaust mass and therefore under-represents per unit mass. It is monotone in ambient
+            // pressure, does nothing at sea level, and is replaced by the spectral model in R4. It used to be 3.5x
+            // at vacuum; with the radical-band emitter now carrying that part of the spectrum explicitly, the
+            // remaining correction is much smaller.
             Emission = 8.0f * MathF.Max(plume.EmissionScale, 0.0f) * Math.Clamp(convergence, 0.0f, 1.0f)
                 * MathF.Max(plume.Ignition.Combustion, 0.0f) * RadiantScale(plume)
-                * (1.0f + (2.5f * Math.Clamp((0.05f - plume.AtmosphericPressure) / 0.05f, 0.0f, 1.0f))),
+                * (1.0f + (0.75f * Math.Clamp((0.05f - plume.AtmosphericPressure) / 0.05f, 0.0f, 1.0f))),
             // Absorption coefficient, m2/kg. The solved field stores absolute exhaust mass, so this is the real
             // quantity; it never scales the emission any more.
             RadiantScale = Absorption(plume.Fuel),
@@ -893,7 +910,7 @@ public static class RocketPlume
                 layerFar.LengthScale,
                 layerFar.RadiusScale
             ),
-            BandColor = BandColor(plume.Fuel) * BandFraction(plume.Fuel),
+            BandColor = Bands(plume.Fuel),
             // The baked field stores a density *ratio*, not kg/m3, so its radiance scale cannot be the physical one:
             // the two numbers below are calibrated so the baked path stays the visual baseline it was. The absorption
             // slot carries the display constant the baked integral used to apply inline.

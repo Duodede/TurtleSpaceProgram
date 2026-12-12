@@ -64,11 +64,56 @@ internal static partial class ShaderSources
             return pow(normalized, 2.6) * PlumeFlameGate(kelvin);
         }
 
+        // Soot load, 0..1. The CPU premultiplies the band hue by the propellant's band share and normalises it to
+        // unit luminance, so the luminance of colorParams.xyz *is* that share and the remainder is continuum. That
+        // keeps the composition on one axis, works for both field paths, and avoids reading the baked path's
+        // display absorption as if it were a soot measurement.
+        float PlumeSootLoad()
+        {
+            float bandShare = clamp(dot(pp.colorParams.xyz, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            return 1.0 - bandShare;
+        }
+
+        // The two emitters are separated on purpose. The continuum is thermal: it needs a hot, dense sample and is
+        // what the display temperature decides. The radical bands - OH(A-X, 306 nm), CH(A-X, 431 nm), C2
+        // Swan(516 nm) - are chemiluminescence: they are produced where the exhaust reacts and then quench, so
+        // they persist into gas whose static temperature has already collapsed. That is exactly the large, faint
+        // blue cone a vacuum engine leaves behind, and gating the bands on the thermal flame gate (as a
+        // single-emitter model must) deletes it entirely. The layer is also what gives a real plume its two-tone
+        // structure: a blue-violet radical core inside an orange soot sheath.
         vec3 PlumeRadiance(float kelvin)
         {
-            vec3 continuum = PlumeChromaticity(kelvin) * PlumeIntensity(kelvin);
-            float excitation = smoothstep(600.0, 1300.0, kelvin);
-            return mix(continuum, pp.colorParams.xyz * PlumeIntensity(kelvin), clamp(0.15 * excitation, 0.0, 0.85));
+            float soot = PlumeSootLoad();
+            vec3 continuum = PlumeChromaticity(kelvin) * (0.10 + (0.90 * soot));
+            return continuum * PlumeIntensity(kelvin);
+        }
+
+        vec3 PlumeBands(float kelvin, float exhaustFraction, float along, float densityGate, float ambientPressure)
+        {
+            // Survival is in plume lengths. The radicals are made in the reaction zone and quench as the jet
+            // dilutes; how fast depends on how much ambient gas there is to mix with. A 1 kPa plume keeps its
+            // blue envelope for several diameters, a sea-level one is quenched almost at once - the first cut
+            // used one rate for both and either deleted the thin-atmosphere tail or filled the sea-level case
+            // with a blue haze.
+            float quench = mix(1.0, 2.2, smoothstep(3000.0, 80000.0, ambientPressure));
+            float survival = exp(-quench * along);
+            float presence = smoothstep(0.004, 0.10, exhaustFraction);
+            float excitation = 0.15 + (0.85 * smoothstep(600.0, 1400.0, kelvin));
+
+            // Vacuum display calibration. A rarefied plume radiates mostly through non-continuum bands and
+            // recombination, which this model still carries as a band colour scaled by exhaust mass; per unit
+            // mass that under-represents a vacuum plume by more than an order of magnitude, and the result is a
+            // cone too faint to read at any exposure that keeps the core visible. The boost is confined to the
+            // gas that has actually rarefied (densityGate) and to vacuum ambient conditions, so it cannot
+            // brighten a sea-level or 10 kPa plume, and it disappears as the gas is compressed again.
+            // The transition is deliberately narrow and sits below a few hundred pascals: at 1 kPa there is still
+            // enough ambient gas to quench the radicals, and letting the boost reach that case turned the whole
+            // 1 kPa cone into a white cloud (the first cut used 3 kPa as the top of the ramp).
+            float vacuum = 1.0 - smoothstep(100.0, 800.0, ambientPressure);
+            float rarefied = 1.0 - smoothstep(0.01, 0.25, densityGate);
+            float gain = 1.0 + (80.0 * vacuum * vacuum * rarefied);
+
+            return pp.colorParams.xyz * (0.85 * presence * survival * excitation * gain);
         }
 
         // The field carries the static temperature of the flow. The things that actually radiate - soot particles
@@ -106,6 +151,36 @@ internal static partial class ShaderSources
             float supersonic = smoothstep(0.8, 2.2, mach);
             float concentrated = smoothstep(0.08, 0.40, densityGate);
             return max(equilibrium, frozen * cooled * supersonic * clamp(frozenGate, 0.0, 1.0) * concentrated);
+        }
+
+        // Afterburning. A fuel-rich exhaust leaves the nozzle carrying CO and H2, which keep burning with the
+        // ambient oxygen in the mixing layer. It is the reason a sea-level kerosene plume grows a long, bright
+        // orange sheath well past the supersonic core, and the reason a vacuum plume does not: with no ambient
+        // gas there is nothing to burn. The strength therefore follows ambient pressure, acts only where
+        // exhaust and air meet (never on the dense core), and is weak for a propellant that has little soot
+        // or unburnt fuel left (hydrolox), which is the observed behaviour rather than a per-engine flag.
+        float PlumeAfterburn(float temperature, float exhaustFraction, float ambientPressure, float absorption)
+        {
+            float oxygen = smoothstep(300.0, 6000.0, ambientPressure);
+            float mixing = smoothstep(0.015, 0.14, exhaustFraction)
+                * (1.0 - smoothstep(0.55, 0.95, exhaustFraction));
+            // Soot is not the right axis here: a clean methalox plume still carries CO and H2 even with almost
+            // no soot. The mass absorption coefficient separates the propellants the way the chemistry does
+            // (hydrolox 1.2 leaves little unburnt fuel, kerosene 5.0 a lot).
+            float fuel = smoothstep(1.5, 4.0, absorption);
+            float peak = 0.62 * max(pp.thermal.y, 900.0);
+            return mix(temperature, max(temperature, peak), 0.55 * oxygen * mixing * fuel);
+        }
+
+        // Display mapping local to the plume. ACES runs per channel in the composite pass, which drives every
+        // bright core to white and is why the flame centre used to read as a flat (1,1,1) blob. Compressing the
+        // plume's own highlights along luminance keeps the hue through the tone curve; the sky and the ground
+        // keep the global curve, so this cannot change the rest of the frame.
+        vec3 PlumeHuePreserving(vec3 radiance)
+        {
+            float luminance = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
+            float mapped = luminance / (1.0 + (0.80 * luminance));
+            return radiance * (mapped / max(luminance, 1.0e-6));
         }
         """;
 
@@ -298,8 +373,11 @@ internal static partial class ShaderSources
         }
 
         // Two octaves from one tileable texture, scrolled along the axis. The azimuth is mirrored before lookup so
-        // the atan seam does not show up as a crease down one side of the plume; the axial coordinate is scaled by
-        // the field extent, so the pattern keeps its proportions from a 8 m sea-level plume to a 20 m one.
+        // the atan seam does not show up as a crease down one side of the plume. The radial coordinate is divided by
+        // the *local* envelope radius, not by the widest point of the box: a vacuum plume is several times wider at
+        // its tail than at its lip, and one radial scale for the whole jet either smears the near field or
+        // over-resolves the far field. The axial coordinate gains one feature per length/diameter, so a long, thin
+        // plume does not collapse into a handful of smooth streaks.
         float PlumeTurbulence(vec3 position, float along, float mach)
         {
             vec3 apex = pp.apexLength.xyz;
@@ -314,16 +392,18 @@ internal static partial class ShaderSources
             float scroll = pp.stateParams.x * PlumeConvectionRate(mach);
             float alongAxis = dot(relative, axis);
             float radius = length(relative - (axis * alongAxis));
-            float radial = radius / max(pp.stateParams.w, 1.0e-3);
+            float localRadius = mix(
+                max(pp.axisExitRadius.w, 0.01),
+                max(pp.stateParams.w, 0.01),
+                pow(clamp(along, 0.0, 1.0), 0.6)
+            );
+            float radial = radius / max(localRadius, 1.0e-3);
+            float axialFeatures = clamp(pp.apexLength.w / (18.0 * max(pp.axisExitRadius.w, 0.01)), 1.0, 3.5);
 
             // The coarse octave scrolls with the flow and the fine one a little faster, which is what a shear layer
             // looks like: the small eddies are carried and strained by the large ones.
-            // The axial frequency is high on purpose. A low-pressure plume is three times longer than a sea-level
-            // one while the box keeps the same number of cells, so the same feature count per box length turns into
-            // long, smooth streaks on screen - which is what kept every under-expanded tail reading as a smooth
-            // cone (M4: zero outline turns on all three of them). More features per box length costs nothing.
-            float coarse = texture(plumeNoise, vec2(mirror * 2.0, (along * 2.4) - scroll)).r;
-            float fine = texture(plumeNoise, vec2((mirror * 3.0) + 0.31, (along * 5.1) - (scroll * 1.4))).g;
+            float coarse = texture(plumeNoise, vec2(mirror * 2.0, (along * 2.4 * axialFeatures) - scroll)).r;
+            float fine = texture(plumeNoise, vec2((mirror * 3.0) + 0.31, (along * 5.1 * axialFeatures) - (scroll * 1.4))).g;
 
             // A third projection that runs along the radius and counter-scrolls. One 2D tile looked like a surface
             // of revolution because the pattern only ever varied with the azimuth; multiplying by this gives the
@@ -400,6 +480,41 @@ internal static partial class ShaderSources
                 (0.7 * PlumeOsc(1.7, seed * 2.1)) + (0.3 * PlumeOsc(4.3, (seed * 5.3) + (along * 3.0)))
             ));
         }
+
+        // Domain warp. The solve converges to the mean jet, and a mean shear layer is a smooth surface; a real
+        // one is a chain of eddies that folds the boundary in and out. Displacing the lookup radially by a
+        // noise-driven offset (never the ray) turns the smooth cone into filaments. The amplitude rides the
+        // local envelope radius, so the folds keep their proportion on a 30 m vacuum plume instead of vanishing.
+        vec3 PlumeTurbulentWarp(vec3 position, float along, float seed)
+        {
+            vec3 axis = normalize(pp.axisExitRadius.xyz);
+            vec3 tangent = normalize(cross(axis, abs(axis.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+            vec3 binormal = cross(axis, tangent);
+
+            vec3 relative = position - pp.apexLength.xyz;
+            vec3 lateral = relative - (axis * dot(relative, axis));
+            float radius = length(lateral);
+            if (radius < 1.0e-4)
+                return vec3(0.0);
+
+            float angle = atan(dot(lateral, binormal), dot(lateral, tangent)) * 0.15915494309 + 0.5;
+            float mirror = 1.0 - abs((2.0 * angle) - 1.0);
+            float scroll = pp.stateParams.x * 0.55;
+            float localRadius = mix(
+                max(pp.axisExitRadius.w, 0.01),
+                max(pp.stateParams.w, 0.01),
+                pow(clamp(along, 0.0, 1.0), 0.6)
+            );
+            float grow = smoothstep(0.02, 0.30, along);
+
+            // Two octaves, read at different scroll rates: the coarse one folds the whole sheath, the fine one
+            // roughens the lip of each fold.
+            float coarse = texture(plumeNoise, vec2((mirror * 2.0) + 0.13, (along * 3.1) - scroll)).r;
+            float fine = texture(plumeNoise, vec2((mirror * 3.4) + 0.57, (along * 6.3) - (scroll * 1.3))).g;
+            float offset = (((coarse - 0.5) * 0.90) + ((fine - 0.5) * 0.35)) * localRadius * 0.55 * grow;
+
+            return (lateral / radius) * offset;
+        }
         """;
 
     private const string PlumeSharedGlsl = """
@@ -466,6 +581,19 @@ internal static partial class ShaderSources
             return field.x / max(pp.fieldDomain.w, 1.0e-9);
         #else
             return 1.0;
+        #endif
+        }
+
+        // Ambient pressure, pascals, recovered from the solved field's geometry. fieldWindow.w carries
+        // 1 / rho_ambient (BuildSolvedConstants), so no extra push slot is needed; the reservoir is air at 250 K,
+        // which is what the solver uses. The baked path has no such channel and no afterburning term.
+        float PlumeAmbientPressure()
+        {
+        #if SOLVED_FIELD
+            float ambientDensity = 1.0 / max(pp.fieldWindow.w, 1.0e-12);
+            return ambientDensity * 287.05 * 250.0;
+        #else
+            return 0.0;
         #endif
         }
         """;
@@ -673,13 +801,31 @@ internal static partial class ShaderSources
         #endif
 
                         // Unresolved eddies: the lookup is displaced, never the ray, so the nozzle stays fixed while
-                        // the visible gas meanders. The same displacement reaches the turbulence lookup, so the
-                        // structure rides with the gas it belongs to.
+                        // the visible gas meanders. Two displacements with different jobs: the meander moves the
+                        // whole envelope, the turbulent warp folds the shear layer into filaments.
                         float seed = PlumeEngineSeed();
-                        vec3 samplePosition = position + PlumeMeander(position, along, seed);
+                        vec3 samplePosition = position
+                            + PlumeMeander(position, along, seed)
+                            + PlumeTurbulentWarp(position, along, seed);
                         vec4 field = PlumeFieldAt(samplePosition);
+        #if SOLVED_FIELD
+                        float exhaustFraction = PlumeExhaustFraction(field);
+        #else
+                        float exhaustFraction = 0.0;
+        #endif
                         float jet = PlumeJetGate(field);
                         float densityGate = PlumeDensityGate(field);
+                        float ambientPressure = PlumeAmbientPressure();
+
+                        // One display temperature for the whole sample: the burn gate, the emission and the
+                        // afterburn term must all agree, or a sample can be "hot enough to burn" and still radiate
+                        // as if it were not.
+                        float display = PlumeAfterburn(
+                            PlumeDisplayTemperature(field.y, field.z, jet, densityGate),
+                            exhaustFraction,
+                            ambientPressure,
+                            pp.thermal.w
+                        );
                         if (field.x * jet > 0.0005)
                         {
                             // Only the very end is tapered, and only as a guard against the box boundary. The visible
@@ -711,10 +857,13 @@ internal static partial class ShaderSources
 
                                 // Brightness still rides the same noise, but only *inside* what survives the burn
                                 // gate: the gate decides where there is flame, the modulation decides how bright.
-                                float interior = smoothstep(1000.0, 1800.0, PlumeDisplayTemperature(field.y, field.z, jet, densityGate));
+                                // The range now reaches well below one: the old 0.60 floor meant the noise could
+                                // dim the flame but never open a hole in it, and a volume with no holes integrates
+                                // into the smooth cone the M4 metric kept reporting.
+                                float interior = smoothstep(1000.0, 1800.0, display);
                                 float gateWeight = develop * max(interior, 0.60);
                                 burn = mix(1.0, flame, gateWeight);
-                                texture = mix(1.0, 0.52 + (1.05 * noise), gateWeight);
+                                texture = mix(1.0, 0.38 + (1.30 * noise), gateWeight);
                             }
 
                             // Emission and absorption are separate quantities, and conflating them was the single
@@ -724,17 +873,23 @@ internal static partial class ShaderSources
                             //
                             // Now the radiance a sample adds is j(T) * exhaust mass * ds, which is the radiance of
                             // an optically thin emitter, and the optical depth only attenuates what is behind it.
-                            float display = PlumeDisplayTemperature(field.y, field.z, jet, densityGate);
+                            // `display` is computed above, after the afterburn term, so all three uses agree.
 
                             // Lateral guard. The ray is clipped to a cylinder, so a plume that reaches the wall is
-                            // cut by a straight line. Fading the last 15% of that radius hides the cut the same way
-                            // the axial taper hides the end of the box; both live outside the gas the flow puts
-                            // there, so nothing physical is being shaped.
+                            // cut by a straight line - which is exactly what the 1 kPa case showed: a wedge with a
+                            // ruled top edge. Fading against the *local* envelope (the cone from the lip to the
+                            // widest point) instead of the global radius turns that cut into the plume's own
+                            // spreading boundary; the last 28% is the part no flow puts gas in anyway.
                             vec3 lateral = (position - apex) - (axis * dot(position - apex, axis));
+                            float localRadius = mix(
+                                exitRadius,
+                                max(pp.stateParams.w, exitRadius),
+                                pow(clamp(along, 0.0, 1.0), 0.6)
+                            );
                             float radialFade = 1.0 - smoothstep(
-                                0.85,
+                                0.72,
                                 1.0,
-                                length(lateral) / max(pp.stateParams.w, 1.0e-3)
+                                length(lateral) / max(localRadius, 1.0e-3)
                             );
                             float taperAndTexture = taper * texture * jet * burn * radialFade;
 
@@ -742,7 +897,9 @@ internal static partial class ShaderSources
                             // temperature so cold gas does not dim the flame behind it.
                             float sigma = field.x * pp.thermal.w * PlumeFlameGate(display);
 
-                            emission += PlumeRadiance(display) * (field.x * stepSize) * taperAndTexture * transmittance;
+                            vec3 radiance = PlumeRadiance(display)
+                                + PlumeBands(display, exhaustFraction, along, densityGate, ambientPressure);
+                            emission += radiance * (field.x * stepSize) * taperAndTexture * transmittance;
                             transmittance *= exp(-sigma * stepSize);
                         }
                     }
@@ -806,6 +963,7 @@ internal static partial class ShaderSources
             // sheath: at 0.18 the ratio between them collapsed to about 2:1 and the flame read as one flat blob.
             emission = min(emission, 800.0);
             emission = emission / (1.0 + (emission * 0.05));
+            emission = PlumeHuePreserving(emission);
 
             outColor = vec4(emission, 0.0);
         }
