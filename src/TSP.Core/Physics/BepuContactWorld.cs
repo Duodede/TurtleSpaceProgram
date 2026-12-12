@@ -41,9 +41,24 @@ public sealed class BepuContactWorld : IDisposable
     private Double3 _origin;
     private Double3 _centerDirection;
     private Vector3 _gravity;
+
+    /// <summary>本求解器的重力状态（见 <see cref="GravityState"/>：不能是静态）。</summary>
+    private readonly GravityState _gravityState = new();
     private Vector3 _thrust;
     private Vector3 _controlTorque;
     private double _mass = 1.0;
+
+    /// <summary>
+    /// <see cref="Step"/> 被调用的累计次数。
+    ///
+    /// 用来验证"物理模式是否真的在推进"：撞地弹起后 <c>Vessel.IsOnSurface</c> 会变成
+    /// false，若那时求解器停摆，船在空中的姿态就冻住了（曾经就是这样）。
+    /// 只有这个计数在涨，才说明求解器还在参与。
+    /// </summary>
+    public long StepCalls { get; private set; }
+
+    /// <summary><see cref="ApplyBounce"/> 被实际施加的次数（诊断用）。</summary>
+    public long BounceCalls { get; private set; }
 
     /// <summary>网格覆盖半径（米）。</summary>
     public double Extent { get; init; } = 3000.0;
@@ -69,7 +84,7 @@ public sealed class BepuContactWorld : IDisposable
         _simulation = Simulation.Create(
             _pool,
             new ContactCallbacks(),
-            new GravityIntegrator(),
+            new GravityIntegrator(_gravityState),
             new SolveDescription(velocityIterationCount: 12, substepCount: 1));
 
         var hull = new Box((float)hullWidth, (float)(hullHalfHeight * 2.0), (float)hullWidth);
@@ -189,12 +204,85 @@ public sealed class BepuContactWorld : IDisposable
     public void SetControlTorque(Double3 torque)
         => _controlTorque = new Vector3((float)torque.X, (float)torque.Y, (float)torque.Z);
 
+    /// <summary>
+    /// 把刚体的姿态对齐到外部姿态。
+    ///
+    /// ⚠️ 地面模式下**不要**每帧调用：姿态由求解器独占演化（SAS 只提供力矩，
+    /// 变成角冲量交给求解器施加）。每步把 Vessel 的旧姿态写回去会让刚转过的角度
+    /// 被覆盖，表现就是"一按转向键，船一帧内被摆正回原来的朝向"。
+    /// 只在"一次性重置"（如 Rebuild、清空旋转）时使用。
+    /// </summary>
+    public void AlignOrientation(Quat orientation)
+    {
+        if (!IsReady) return;
+
+        BodyReference body = _simulation.Bodies[_body];
+        RigidPose pose = body.Pose;
+        pose.Orientation = ToQuaternion(orientation.Normalized);
+        body.Pose = pose;
+    }
+
+    /// <summary>把外部角速度（体坐标）写入刚体。地面模式下每步同步，让求解器从正确状态出发。</summary>
+    public void AlignAngularVelocity(Double3 bodyAngularVelocity)
+    {
+        if (!IsReady) return;
+
+        BodyReference body = _simulation.Bodies[_body];
+
+        // 体 → 世界：Bepu 的 Angular 是世界坐标。
+        Double3 world = Orientation.Rotate(bodyAngularVelocity);
+
+        body.Velocity = new BodyVelocity
+        {
+            Linear = body.Velocity.Linear,
+            Angular = new Vector3((float)world.X, (float)world.Y, (float)world.Z),
+        };
+    }
+
+    /// <summary>
+    /// 施加一次撞地反弹。
+    ///
+    /// Bepu v2 的接触只有"不可穿透"约束，法向接近速度会被消成 0，
+    /// 没有恢复系数可用（`PairMaterialProperties` 里没有 restitution）。
+    /// 所以弹性必须自己给：把刚体线速度的径向分量按恢复系数反过来一次，
+    /// 之后的穿透交给接触求解照常处理。
+    ///
+    /// 只应在外层判定"刚从空中进入接触"的那一步调用一次；
+    /// 连续调用会把静置的船越弹越高。
+    /// </summary>
+    public void ApplyBounce(double restitution)
+    {
+        if (!IsReady || restitution <= 0.0) return;
+
+        BodyReference body = _simulation.Bodies[_body];
+        Double3 velocity = new(body.Velocity.Linear.X, body.Velocity.Linear.Y, body.Velocity.Linear.Z);
+
+        // 径向 = 指向天体中心的反方向（世界坐标里就是中心方向）。
+        Double3 up = _centerDirection;
+        double radialSpeed = Double3.Dot(velocity, up);
+
+        // 只在"还在往地里钻"时反向；已经分离就不该再给能量。
+        if (radialSpeed >= -0.5) return;
+
+        Double3 bounced = velocity - up * ((1.0 + restitution) * radialSpeed);
+
+        body.Velocity = new BodyVelocity
+        {
+            Linear = new Vector3((float)bounced.X, (float)bounced.Y, (float)bounced.Z),
+            Angular = body.Velocity.Angular,
+        };
+
+        BounceCalls++;
+    }
+
     /// <summary>推进若干固定子步（Bepu 对 dt 敏感，统一按 1/60 切）。</summary>
     public void Step(double dt)
     {
         if (!IsReady || dt <= 0.0) return;
 
-        GravityIntegrator.SetGravity(_gravity);
+        StepCalls++;
+
+        _gravityState.Value = _gravity;
 
         // ── 网格跟随 ──
         // 船驶出网格后，Bepu 脚下就没有地面了；而接触判定用的是真实球面，
@@ -364,6 +452,12 @@ public sealed class BepuContactWorld : IDisposable
             where TManifold : unmanaged, IContactManifold<TManifold>
         {
             pairMaterial.FrictionCoefficient = 0.9f;
+
+            // 注意：Bepu v2 的接触约束是"把法向接近速度消到 0"，**没有恢复系数**。
+            // SpringSettings 只决定接触的软硬（穿透多深），不会让船弹起来——
+            // 早先以为调低阻尼比就能弹，实测回弹高度始终是 0.00。
+            // 弹性只能自己加：见 ApplyBounce（首次触地时按恢复系数反过来一次）。
+            // 这里保持临界阻尼，让静置时不抖、不陷。
             pairMaterial.MaximumRecoveryVelocity = 10f;
             pairMaterial.SpringSettings = new SpringSettings(60f, 1f);
 
@@ -383,11 +477,27 @@ public sealed class BepuContactWorld : IDisposable
         }
     }
 
+    /// <summary>
+    /// 本求解器的重力（引用类型）。
+    ///
+    /// 为什么不能像早先那样用 <c>static</c> 字段：`Simulation.Create` 会把回调 struct
+    /// **复制**一份进仿真，实例字段改了副本也不会更新；当初于是写成静态共享。
+    /// 但静态意味着同进程里所有求解器共用一个重力——单元测试并行跑时，
+    /// 一个测试设了 Tunar 的重力，另一个测试的船就按错误的重力下落，
+    /// 表现为随机失败（实测：单跑必过、全量跑偶发）。
+    /// 用一个引用对象既能让副本看到最新值，又保证每个求解器互不干扰。
+    /// </summary>
+    private sealed class GravityState
+    {
+        public Vector3 Value = new(0f, -9.8f, 0f);
+    }
+
     private struct GravityIntegrator : IPoseIntegratorCallbacks
     {
-        private static Vector3 _gravity = new(0f, -9.8f, 0f);
+        /// <summary>指向本求解器的重力状态；struct 被复制，引用仍然唯一。</summary>
+        public GravityState State;
 
-        public static void SetGravity(Vector3 gravity) => _gravity = gravity;
+        public GravityIntegrator(GravityState state) => State = state;
 
         public readonly AngularIntegrationMode AngularIntegrationMode => AngularIntegrationMode.Nonconserving;
 
@@ -413,7 +523,7 @@ public sealed class BepuContactWorld : IDisposable
             Vector<float> dt,
             ref BodyVelocityWide velocity)
         {
-            velocity.Linear += Vector3Wide.Broadcast(_gravity) * dt;
+            velocity.Linear += Vector3Wide.Broadcast(State.Value) * dt;
         }
 
         public void Dispose()

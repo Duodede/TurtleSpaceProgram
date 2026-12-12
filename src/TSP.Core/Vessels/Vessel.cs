@@ -137,6 +137,29 @@ public sealed class Vessel
     private Double3 _solverControlTorque;
 
     /// <summary>
+    /// 恢复系数：撞地时保留下来的法向速度比例。
+    ///
+    /// Bepu v2 没有恢复系数，弹性靠 <see cref="BepuContactWorld.ApplyBounce"/> 手动施加。
+    /// 0.30 ≈ 撞 10 m/s 弹回 3 m/s（约 0.5 m 高）：肉眼看得见"弹了一下"，
+    /// 又不至于像橡皮球一样跳个不停。真实着陆器基本不弹（起落架吸能），
+    /// 这里保留一点弹性是为了让接触"有手感"，不是模拟碰碰球。
+    /// </summary>
+    private const double BounceRestitution = 0.30;
+
+    /// <summary>本次接触是否已经弹过（避免静置时被反复弹起）。</summary>
+    private bool _bounceArmed;
+
+    /// <summary>
+    /// 姿态被外部（放置 / 瞬移 / 测试）直接改过，需要在下一步同步给接触求解器。
+    ///
+    /// 为什么需要这个标记：地面模式下姿态由求解器独占演化，
+    /// 若每步都把 Vessel 的姿态写回求解器，求解器刚转过的角度会被旧值覆盖
+    /// （表现是"按转向键船不动"或"落地被摆正"）。
+    /// 但外部改姿态时又必须同步一次，否则两边姿态分叉、接触力矩算在错误的朝向上。
+    /// </summary>
+    private bool _attitudeDirty;
+
+    /// <summary>
     /// 接触刚度与阻尼按“每公斤”给：k = m·60 N/m，c = m·7 N·s/m。
     /// 8 个底环点合计刚度 ≈ 480·m，静置下沉约 1 cm；单点支撑时约 7 cm。
     /// 50 Hz 积分下 ω·dt ≈ 1，仍在稳定区。
@@ -413,8 +436,23 @@ public sealed class Vessel
     // 姿态与手动控制
     // ─────────────────────────────────────────────────────────
 
-    /// <summary>姿态状态（朝向 + 体坐标系角速度）。</summary>
-    public AttitudeState Attitude { get; private set; } = AttitudeState.Identity;
+    /// <summary>
+    /// 姿态状态（朝向 + 体坐标系角速度）。
+    ///
+    /// 写入时会置 <see cref="_attitudeDirty"/>：地面模式下姿态由接触求解器独占演化，
+    /// 只有"外部改了姿态"的那一步才需要同步给求解器，其余步骤以求解器为准。
+    /// </summary>
+    public AttitudeState Attitude
+    {
+        get => _attitude;
+        private set
+        {
+            _attitude = value;
+            _attitudeDirty = true;
+        }
+    }
+
+    private AttitudeState _attitude = AttitudeState.Identity;
 
     /// <summary>
     /// 可选的 Bepu 接触求解器（实验分支）。不为 null 时地面物理交给它推进，
@@ -485,13 +523,17 @@ public sealed class Vessel
     {
         if (!AttitudePhysicsEnabled || dt <= 0.0) return 0.0;
 
-        // 地面上没有求解器时，姿态由接触力矩支配（见 StepSurfacePhysics）；
-        // 这里再积分一次会让 RCS 绕过地面把船"凭空"拧转，等于拧进地里。
+        // 物理模式（挂着接触求解器）：姿态由求解器与接触一起解算，
+        // 这里只负责把输入变成力矩注入刚体。
         //
-        // 但有 Bepu 求解器时必须照常算力矩：SAS / 手动 / RCS 通过角冲量注入刚体，
-        // 由接触一起参与解算。不注入的话，"停在地上按什么键都不转"。
-        if (_onSurface)
-            return ContactSolver is null ? 0.0 : IntegrateAttitude(dt);
+        // 判据是"有没有求解器"而不是"是否贴地"：撞地弹起的瞬间 _onSurface 会变 false，
+        // 若此时就停止注入力矩，空中的船会完全失去姿控与接触力矩，姿态冻住。
+        if (ContactSolver is not null)
+            return IntegrateAttitude(dt);
+
+        // 没有求解器但贴着地：姿态由自研的接触力矩支配（见 StepSurfacePhysics），
+        // 这里再积分一次会让 RCS 绕过地面把船"凭空"拧转，等于拧进地里。
+        if (_onSurface) return 0.0;
 
         // 点火期间姿态由物理步内部推进（见 StepPhysics），这里直接退出。
         //
@@ -602,7 +644,10 @@ public sealed class Vessel
 
         // 有求解器时不在这里积分姿态：力矩交给刚体的角冲量，和接触一起解算。
         // 两边都积分一次 = 姿态被拧两遍，转速会翻倍。
-        if (ContactSolver is not null && _onSurface)
+        //
+        // 条件同样用"有没有求解器"：弹起后在空中的那一段仍属于物理模式，
+        // 力矩必须继续注入，否则空中姿态完全不受控。
+        if (ContactSolver is not null)
         {
             _solverControlTorque = totalTorque;
             return LastAttitudeTorque;
@@ -652,6 +697,30 @@ public sealed class Vessel
     internal Double3 SolverVelocity => _velocity;
 
     internal AttitudeState SolverAttitude => Attitude;
+
+    /// <summary>
+    /// 直接把船摆到某个空中状态（位置 + 姿态 + 角速度 + 线速度），用于测试
+    /// "倾斜／翻滚落地"这类只能靠人为构造初值才复现的场景。不进地面模式、不改轨道。
+    /// </summary>
+    public void SetStateForTest(Double3 position, Double3 velocity, Quat orientation, Double3? angularVelocity = null)
+    {
+        _position = position;
+        _velocity = velocity;
+        Attitude = new AttitudeState
+        {
+            Orientation = orientation.Normalized,
+            AngularVelocity = angularVelocity ?? Double3.Zero,
+        };
+        _onSurface = false;
+        _stateAuthoritative = true;
+    }
+
+    /// <summary>测试用：把船重新标成"在地面上"，不改变位置与姿态。</summary>
+    public void ReenterSurfaceForTest()
+    {
+        _onSurface = true;
+        _airborneSteps = 0;
+    }
 
     internal double SolverMass => TotalMass;
 
@@ -716,7 +785,10 @@ public sealed class Vessel
     {
         _position = position;
         _velocity = velocity;
-        Attitude = attitude;
+
+        // 这个姿态**来自求解器**，不是外部改动，不能标脏：
+        // 否则下一步会把同一个值再写回求解器，等于把刚算出的姿态覆盖成上一帧的。
+        _attitude = attitude;
 
         ProbeSurface(position, attitude, out double clearance, out int contacts);
 
@@ -836,17 +908,23 @@ public sealed class Vessel
     {
         ArgumentNullException.ThrowIfNull(system);
 
-        // 地面模式：不走解析轨道、不切 SOI。接触求解器是唯一的时间推进者。
-        // 发动机仍然可用——起飞就是“推力把接触力压到零，然后自然脱离”。
-        if (_onSurface)
+        // 物理模式：不走解析轨道、不切 SOI，接触求解器是唯一的时间推进者。
+        //
+        // 判据是"有没有求解器"而不是"是否贴着地面"，但两者都要覆盖：
+        //   · 有求解器：弹起、翻滚、二次落地都在同一套物理里连续演化。
+        //     用 _onSurface 当开关会留下致命空档——弹起瞬间接触消失、标志变 false，
+        //     求解器随即停摆，船在空中翻滚时不再受任何力矩，姿态冻在离地那一帧。
+        //   · 没有求解器（--no-bepu）：仍然按老的"贴地"判据走自研弹簧-阻尼路径。
+        if (ContactSolver is not null || _onSurface)
         {
             if (!IsBurning)
                 TryBeginManualThrust(time);
 
             AdvanceSurface(time);
 
-            // 起飞离地后，本帧剩余时间若还在点火，交回轨道积分。
-            if (!_onSurface && IsBurning)
+            // 没有求解器时：起飞离地后本帧剩余时间若还在点火，交回点火积分
+            // （有求解器时物理模式会继续用求解器推进，不需要这一手）。
+            if (ContactSolver is null && !_onSurface && IsBurning)
                 AdvanceBurn(time);
 
             return;
@@ -1221,7 +1299,11 @@ public sealed class Vessel
     {
         int guard = 0;
 
-        while (_onSurface && _clock < target - 1e-12)
+        // 循环条件是"求解器还在，或者还贴着地"：
+        // 弹起瞬间 _onSurface 会变 false，但船仍在物理气泡内，必须继续由求解器推进，
+        // 否则空中翻滚的那一段没有力矩，姿态会冻住（见 SyncTo 的注释）。
+        // 没有求解器时退回老判据，保证 --no-bepu 路径不受影响。
+        while ((ContactSolver is not null || _onSurface) && _clock < target - 1e-12)
         {
             // 时间加速下 target 可能跳很远；地面模式在 Viewer 里已被压到 1x，
             // 这里再兜一道，防止异常输入把主循环卡死。
@@ -1363,12 +1445,46 @@ public sealed class Vessel
             if (AttitudePhysicsEnabled)
                 IntegrateAttitude(dt);
 
+            // ── 撞地反弹 ──
+            // 必须在 Step **之前**给：Bepu 的接触只把法向速度消到 0，一旦解算完，
+            // 速度里已经没有"往下钻"的分量，再反弹就无从下手。
+            //
+            // 判据是"这一步会穿过地面"（当前净空 + 径向速度×步长 <= 0），
+            // 不能用"净空很小"：快撞时一步能跨过一两米，用固定阈值会漏；
+            // 也不能用"净空 < 3 m"，那会在离地三米时就弹回去，变成悬空反弹。
+            double radialSpeedNow = Double3.Dot(_velocity, _position.Normalized);
+            double predictedClearance = _surfaceAltitude + radialSpeedNow * dt;
+
+            if (!_bounceArmed && _surfaceAltitude > 0.0 && predictedClearance <= 0.0 && radialSpeedNow < -1.0)
+            {
+                ContactSolver.ApplyBounce(BounceRestitution);
+                _bounceArmed = true;
+            }
+            else if (_surfaceAltitude > 3.0)
+            {
+                _bounceArmed = false;
+            }
+
             ContactSolver.SetGravity(Gravity(_position, Body.GravitationalParameter));
             ContactSolver.SetThrust(solverThrust);
             // _solverControlTorque 是**体坐标**（反作用轮/RCS 都按体轴算），
             // 而 Bepu 的 ApplyAngularImpulse 要世界坐标。不转换的话，
             // "绕体 X 抬头"会被当成"绕世界 X 转"——W/S 看起来像滚转，别的轴全乱。
             ContactSolver.SetControlTorque(Attitude.ToWorld(_solverControlTorque));
+
+            // 姿态**由求解器独占**：IntegrateAttitude 只负责把输入变成 _solverControlTorque，
+            // 真正的角速度与姿态演化在接触求解里完成（这样才能和接触力矩互相拉扯）。
+            //
+            // 但有一个例外必须处理：外部（放置、测试、瞬移）直接改过 Vessel 姿态时，
+            // 求解器里的刚体还停在旧姿态上，两边会打架。用 _attitudeDirty 标记，
+            // 只在"Vessel 被外部改过"的那一步同步一次，之后完全以求解器为准。
+            if (_attitudeDirty)
+            {
+                ContactSolver.AlignOrientation(Attitude.Orientation);
+                ContactSolver.AlignAngularVelocity(Attitude.AngularVelocity);
+                _attitudeDirty = false;
+            }
+
             ContactSolver.Step(dt);
 
             var attitude = new AttitudeState

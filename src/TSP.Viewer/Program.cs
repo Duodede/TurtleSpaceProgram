@@ -226,12 +226,22 @@ static unsafe void Run()
     // 飞行视图里执行完 Tunar 转移变轨后，warp 拉到 1e4 继续滑行。
     bool coast = Environment.GetCommandLineArgs().Contains("--coast");
 
-    // --ground：开局直接把船放在母星地表（船轴朝天顶、静止）。
-    // 这是“放置”而不是降落，用于目检接触物理；运行中按 G 也可以随时放置。
-    bool startOnGround = Environment.GetCommandLineArgs().Contains("--ground");
+    // 开局是否直接把船放在母星地表（船轴朝天顶、静止）。
+    //
+    // 默认**是**：地面接触（Bepu）是当前开发的主战场，直接开窗就该看到飞船坐在地上，
+    // 而不是先给一段轨道、再让玩家按 G。
+    //   --orbit     回到"轨道起步"（合并前的主分支行为）
+    //   --ground    显式指定（保留，脚本里写惯了）
+    // 运行中按 G 仍然可以随时重新放置。
+    bool startOnGround = !Environment.GetCommandLineArgs().Contains("--orbit");
 
-    // 地面模式的接触求解器（--ground 且未加 --no-bepu 时创建）。
+    // 地面模式的接触求解器。
+    // 不只在 --ground 时创建：飞船从空中撞地时也必须挂上，否则走的是旧弹簧模型
+    // （姿势会被弹簧"顶正"，与分支里的手感不一致）。创建时机见主循环的 groundState 跳变检测。
     BepuContactWorld? bepuWorld = null;
+
+    // 是否允许用 Bepu（--no-bepu 回退到自研弹簧-阻尼，两条路径都有测试守着）。
+    bool useBepu = !Environment.GetCommandLineArgs().Contains("--no-bepu");
 
     // --stress：相机与视图压力测试，用于逼出崩溃
     bool stress = Environment.GetCommandLineArgs().Contains("--stress");
@@ -754,8 +764,6 @@ static unsafe void Run()
         // ── 地面物理交给 Bepu ──
         // 碰撞盒半高取"质心到最低接触点"的距离，盒底才与真实船底对齐；
         // 用 CenterOfMassHeight 会把船垫高一米多（踩过）。
-        bool useBepu = !Environment.GetCommandLineArgs().Contains("--no-bepu");
-
         if (useBepu)
         {
             bepuWorld = new BepuContactWorld(
@@ -985,9 +993,15 @@ static unsafe void Run()
     //
     // 用灰度而不是彩色：地表颜色分带由顶点色决定，贴图只做亮度调制。
     // 彩色贴图铺到另一种底色上会立刻显脏（岩石图落到雪地上就是一片脏斑）。
-    const int detailTextureSize = 512;
-    const int detailLayerCount = 4;
-    byte[] detailPixels = LoadDetailLayers(Path.Combine("data", "terrain", "detail"), detailTextureSize, detailLayerCount);
+    const int detailTextureSize = TerrainDetailAssets.TextureSize;
+    const int detailLayerCount = TerrainDetailAssets.LayerCount;
+
+    // 缺图或指纹不符时现生成并写盘，所以新 clone 下来的仓库第一次运行也不会崩。
+    byte[] detailPixels = TerrainDetailAssets.LoadOrCreate(
+        Path.Combine("data", "terrain", "detail"), out bool detailCreated);
+
+    if (detailCreated)
+        Log.Info($"[terrain] 细节贴图缺失或版本不符，已重新生成到 data/terrain/detail（{detailLayerCount} 层）。");
 
     var detailImage = allocator.CreateImage(
         new ImageEx.CreateInfo
@@ -1967,9 +1981,13 @@ static unsafe void Run()
             if (vessel.IsManualThrusting)
                 effectiveScale = 1.0;
 
-            // 贴地时锁 1x：接触求解是固定步长的，高 warp 下一帧跨过几十秒
+            // 物理模式锁 1x：接触求解是固定步长的，高 warp 下一帧跨过几十秒
             // 会让“落地/弹起”直接跳过整个接触过程。
-            if (vessel.IsOnSurface)
+            //
+            // 判据是"求解器还挂着"而不只是"贴着地"：撞地弹起后 IsOnSurface 会变 false，
+            // 但船仍在物理气泡里（求解器继续推进），这时也必须锁 1x，
+            // 否则一帧几百步会把弹起过程整段糊掉。
+            if (vessel.IsOnSurface || vessel.ContactSolver is not null)
                 effectiveScale = Math.Min(effectiveScale, 1.0);
 
             // ── 不越过节点 ──
@@ -2085,7 +2103,56 @@ static unsafe void Run()
                          $"vel={vessel.StateAt(simTime).Velocity.Length:F2}m/s " +
                          $"validOrbit={vessel.HasValidOrbit}");
 
+                // ── 撞地时把接触求解器挂上 ──
+                // 之前这里只有 --ground 启动时创建的求解器，空中落地的船永远拿不到它，
+                // 一路走旧弹簧-阻尼模型。那条路径下姿态积分会被 StepAttitude 分流掉
+                // （"贴地且无求解器"时直接返回 0），倾斜的船冻在原地不动，
+                // 看起来就像落地那一下被摆正了。Bepu 按真实接触点解力与力矩，
+                // 60° 该翻就翻、10° 该站就站。
+                //
+                // 只在"刚落地"这一刻创建：此时姿态是撞击瞬间的真实姿态，
+                // 必须原样传给刚体，不能让它用默认单位四元数重新摆正。
+                if (groundState == 1 && useBepu && vessel.ContactSolver is null)
+                {
+                    // 地形在本次运行内不变，求解器建一次就复用；只有还没建过才创建。
+                    bepuWorld ??= new BepuContactWorld(
+                        terrainSurface,
+                        hullWidth: 2.4,
+                        hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
+
+                    Double3 contactUp = vessel.PositionAt(simTime).Normalized;
+
+                    bepuWorld.Rebuild(
+                        contactUp,
+                        vessel.TotalMass,
+                        vessel.PositionAt(simTime),
+                        vessel.Attitude.Orientation,
+                        vessel.StateAt(simTime).Velocity);
+
+                    vessel.ContactSolver = bepuWorld;
+
+                    double tiltDegrees = Math.Acos(Math.Clamp(
+                        Double3.Dot(vessel.Attitude.ThrustAxisWorld, contactUp), -1.0, 1.0)) * 180.0 / Math.PI;
+
+                    Log.Info($"[ground] 撞地接管：Bepu 求解器已挂上（姿态倾斜 {tiltDegrees:F1}°）");
+                }
+
                 lastGroundState = groundState;
+            }
+
+            // ── 飞离地面后释放求解器 ──
+            // 物理模式由"有没有求解器"决定（见 Vessel.SyncTo），所以只要还挂着，
+            // 弹起、翻滚、再落地都在同一套物理里连续演化——这正是需要的。
+            // 但求解器是固定步长的，真飞远了必须交回解析轨道，否则 warp 下会白算。
+            //
+            // 阈值 2000 m：碰撞网格是 6000 m 见方（±3000），2 km 仍在物理气泡内，
+            // 也远超任何着陆弹跳（撞 30 m/s 才弹 1 m 量级）。
+            // 换句话说：只要还可能碰到地面，就交给 Bepu 算。
+            if (vessel.ContactSolver is not null && !vessel.IsOnSurface && vessel.SurfaceAltitude > 2000.0)
+            {
+                vessel.ContactSolver = null;
+
+                Log.Info($"[ground] 已离地 {vessel.SurfaceAltitude / 1000.0:F1} km，交回轨道积分");
             }
 
             // 状态变化立刻落盘。崩溃前最后一条状态记录就是最有力的线索：
@@ -3680,42 +3747,6 @@ static Double3 FindSunlitLandingSpot(TerrainSurface surface, Double3 towardSun)
     }
 
     return direction;
-}
-
-/// <summary>
-/// 读四张细节贴图，拼成 2D array 的连续像素块
-/// （layer 0 草 / 1 岩 / 2 沙 / 3 雪）。
-///
-/// 缺文件直接抛异常：静默退化成纯色会让人以为"贴图没生效"，
-/// 而真正的原因只是忘了跑生成器。
-/// </summary>
-static byte[] LoadDetailLayers(string directory, int size, int layerCount)
-{
-    string[] names = ["detail-grass", "detail-rock", "detail-sand", "detail-snow"];
-
-    if (names.Length != layerCount)
-        throw new InvalidOperationException($"细节贴图层数不匹配：{names.Length} 与 {layerCount}。");
-
-    var pixels = new byte[size * size * 4 * layerCount];
-
-    for (int layer = 0; layer < layerCount; layer++)
-    {
-        string path = Path.Combine(directory, names[layer] + ".png");
-
-        if (!File.Exists(path))
-            throw new FileNotFoundException(
-                $"缺少细节贴图 {path}；先运行 tools/TSP.TerrainGen --detail {directory} 生成。",
-                path);
-
-        PngImage image = PngImage.Load(path);
-
-        if (image.Width != size || image.Height != size)
-            throw new InvalidOperationException($"{path} 尺寸是 {image.Width}×{image.Height}，期望 {size}×{size}。");
-
-        image.Rgba.CopyTo(pixels, layer * size * size * 4);
-    }
-
-    return pixels;
 }
 
 static bool IsMouseInside(in float2 min, in float2 max)
