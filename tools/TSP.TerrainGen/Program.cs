@@ -25,6 +25,7 @@ using TSP.Core.Terrain;
 string bodyId = "tulth";
 string output = "data/terrain/tulth";
 string? previewDirectory = null;
+string? detailDirectory = null;
 double radius = 6_371_000.0;
 int seed = 20261208;
 int width = 2048;
@@ -49,6 +50,7 @@ for (int i = 0; i < args.Length; i++)
         case "--sea-depth": seaDepth = double.Parse(args[++i]); break;
         case "--preview": previewDirectory = args[++i]; break;
         case "--preview-size": previewSize = int.Parse(args[++i]); break;
+        case "--detail": detailDirectory = args[++i]; break;
         default:
             Console.Error.WriteLine($"未知参数：{args[i]}");
             return 1;
@@ -56,6 +58,13 @@ for (int i = 0; i < args.Length; i++)
 }
 
 var settings = new TerrainSettings(bodyId, radius, seed, width, height, seaLevel, maxElevation, seaDepth);
+
+// 只生成细节贴图时提前返回：这些图与天体无关，一次生成四张就够。
+if (detailDirectory is not null)
+{
+    GenerateDetailTextures(detailDirectory);
+    return 0;
+}
 
 Console.WriteLine($"生成地表 {bodyId}: {width}×{height}  半径 {radius / 1000.0:N0} km  种子 {seed}");
 
@@ -217,9 +226,185 @@ static void RenderSphere(TerrainSurface surface, string path, Double3 toward, Do
 
 static byte ToByte(double value) => (byte)Math.Clamp(Math.Round(value * 255.0), 0, 255);
 
+// ─────────────────────────────────────────────────────────────
+// 细节贴图：近地面时替代"顶点色 + 程序噪声"的纹理层
+//
+// 为什么用灰度而不是彩色：地表的颜色分带（草/沙/岩/雪）由顶点色和高度决定，
+// 贴图只负责"近距离时那种颗粒感"。灰度调制可以乘到任意底色上，
+// 不会与调色板打架；换成彩色贴图后，同一张图铺在草地和雪地上都会显得脏。
+//
+// 为什么必须 tileable：贴图会在几米到几十米尺度上重复几万次。
+// 只要有接缝，近地面就是一张规则网格。所有噪声都按**整数周期**取哈希，
+// 频率逐层翻倍（8→16→32→64→128），每一层在 1.0 处都正好接上自己。
+// ─────────────────────────────────────────────────────────────
+
+static void GenerateDetailTextures(string directory)
+{
+    Directory.CreateDirectory(directory);
+
+    const int size = 512;
+
+    Write("detail-grass.png", DetailKind.Grass);
+    Write("detail-rock.png", DetailKind.Rock);
+    Write("detail-sand.png", DetailKind.Sand);
+    Write("detail-snow.png", DetailKind.Snow);
+
+    Console.WriteLine($"细节贴图已写入 {directory}（grass / rock / sand / snow，{size}×{size}）");
+
+    void Write(string fileName, DetailKind kind)
+    {
+        string path = Path.Combine(directory, fileName);
+        GenerateDetailTexture(path, kind, size);
+        Console.WriteLine($"  {fileName}");
+    }
+}
+
+static void GenerateDetailTexture(string path, DetailKind kind, int size)
+{
+    var pixels = new byte[size * size * 4];
+
+    for (int y = 0; y < size; y++)
+    {
+        for (int x = 0; x < size; x++)
+        {
+            double u = (x + 0.5) / size;
+            double v = (y + 0.5) / size;
+
+            double value = kind switch
+            {
+                DetailKind.Grass => Grass(u, v),
+                DetailKind.Rock => Rock(u, v),
+                DetailKind.Sand => Sand(u, v),
+                _ => Snow(u, v),
+            };
+
+            byte level = ToByte(value);
+            int o = (y * size + x) * 4;
+
+            pixels[o] = level;
+            pixels[o + 1] = level;
+            pixels[o + 2] = level;
+            pixels[o + 3] = 255;
+        }
+    }
+
+    new PngImage(size, size, pixels).Save(path);
+}
+
+// 草地：中频斑块 + 高频草簇。
+// 不做"横向拉长"的条纹——那会变成全局拉丝（像木纹），
+// 真实的草是无数簇细碎的叶片，方向随机。
+static double Grass(double u, double v)
+{
+    double patch = Fbm2(u, v, baseFrequency: 8, octaves: 5, seed: 1101) - 0.5;
+    double tufts = Fbm2(u, v, baseFrequency: 64, octaves: 3, seed: 2202) - 0.5;
+    double stubble = Fbm2(u, v, baseFrequency: 128, octaves: 2, seed: 2203) - 0.5;
+
+    return Math.Clamp(0.76 + patch * 0.50 + tufts * 0.34 + stubble * 0.14, 0.0, 1.0);
+}
+
+// 岩石：块面靠中低频，裂缝用"到 0.5 的距离"取脊线。
+// 裂缝必须细（×14），否则会糊成一片云状斑块，看着像细胞而不是岩面。
+static double Rock(double u, double v)
+{
+    double blocks = Fbm2(u, v, baseFrequency: 6, octaves: 5, seed: 3303);
+    double vein = Math.Abs(Fbm2(u, v, baseFrequency: 12, octaves: 4, seed: 4404) - 0.5);
+    double crack = 1.0 - Math.Clamp(vein * 14.0, 0.0, 1.0);
+    double grain = Fbm2(u * 2.0, v * 2.0, baseFrequency: 64, octaves: 3, seed: 5505) - 0.5;
+
+    return Math.Clamp(0.50 + (blocks - 0.5) * 0.80 - crack * 0.42 + grain * 0.14, 0.0, 1.0);
+}
+
+// 沙：高频细颗粒主导，对比很小——沙漠在低空看就是一片均匀的浅色。
+static double Sand(double u, double v)
+{
+    double ripple = Fbm2(u * 2.0, v * 6.0, baseFrequency: 24, octaves: 3, seed: 6606) - 0.5;
+    double grain = Fbm2(u, v, baseFrequency: 128, octaves: 2, seed: 7707) - 0.5;
+
+    return Math.Clamp(0.86 + ripple * 0.22 + grain * 0.18, 0.0, 1.0);
+}
+
+// 雪：低频起伏加轻颗粒。对比要低，但不能是纯白——
+// 纯白等于没有纹理，近地面会像一张没贴图的白纸。
+static double Snow(double u, double v)
+{
+    double drift = Fbm2(u, v, baseFrequency: 6, octaves: 4, seed: 8808) - 0.5;
+    double grain = Fbm2(u, v, baseFrequency: 96, octaves: 2, seed: 9909) - 0.5;
+
+    return Math.Clamp(0.92 + drift * 0.16 + grain * 0.08, 0.0, 1.0);
+}
+
+/// <summary>多层周期值噪声，返回 0..1。每一层的周期都是整数且整除纹理尺寸。</summary>
+static double Fbm2(double u, double v, int baseFrequency, int octaves, int seed)
+{
+    double sum = 0.0;
+    double amplitude = 1.0;
+    double total = 0.0;
+    int frequency = baseFrequency;
+
+    for (int octave = 0; octave < octaves; octave++)
+    {
+        sum += amplitude * PeriodicValueNoise(u * frequency, v * frequency, frequency, seed + octave * 131);
+        total += amplitude;
+        amplitude *= 0.5;
+        frequency *= 2;
+    }
+
+    return sum / total;
+}
+
+static double PeriodicValueNoise(double x, double y, int period, int seed)
+{
+    int x0 = (int)Math.Floor(x);
+    int y0 = (int)Math.Floor(y);
+
+    double fx = x - x0;
+    double fy = y - y0;
+
+    // smoothstep 插值：线性插值会把网格线暴露成直角折痕。
+    fx = fx * fx * (3.0 - 2.0 * fx);
+    fy = fy * fy * (3.0 - 2.0 * fy);
+
+    double n00 = Hash2(x0, y0, period, seed);
+    double n10 = Hash2(x0 + 1, y0, period, seed);
+    double n01 = Hash2(x0, y0 + 1, period, seed);
+    double n11 = Hash2(x0 + 1, y0 + 1, period, seed);
+
+    double top = n00 + (n10 - n00) * fx;
+    double bottom = n01 + (n11 - n01) * fx;
+
+    return top + (bottom - top) * fy;
+}
+
+/// <summary>整数哈希。先对周期取模，保证 u=1 与 u=0 采到同一个格点。</summary>
+static double Hash2(int x, int y, int period, int seed)
+{
+    int wrappedX = ((x % period) + period) % period;
+    int wrappedY = ((y % period) + period) % period;
+
+    unchecked
+    {
+        uint h = (uint)(wrappedX * 374761393 + wrappedY * 668265263 + seed * 1442695041);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h ^= h >> 16;
+
+        return (h & 0xFFFFFF) / (double)0xFFFFFF;
+    }
+}
+
 enum PreviewMode
 {
     Natural,
     AlbedoOnly,
     HeightOnly,
+}
+
+
+// 细节贴图的种类。放在文件末尾：顶级语句要求所有类型声明排在语句之后。
+enum DetailKind
+{
+    Grass,
+    Rock,
+    Sand,
+    Snow,
 }

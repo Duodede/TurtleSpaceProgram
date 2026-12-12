@@ -48,7 +48,10 @@ const int MaxMeshVertices = 1 << 17;
 /// 一个 8 段 patch 展开后 576 个顶点（主体 384 + 裙边 192），
 /// 1M 顶点（36 MB）能放下约 1800 个 patch——实际每帧通常只有几百个。
 /// </summary>
-const int MaxTerrainVertices = 1 << 20;
+// 地形顶点预算（索引数）。每个 patch 是 1920 个索引，1<<21 可容纳约 1090 块。
+// 原来 1<<20 只够 546 块——低空贴地时 leaves 会到 570+，每帧都截断并刷警告。
+// 缓冲是映射式顶点缓冲，2M × 36 B ≈ 75 MB，对 8 GB 显存无压力。
+const int MaxTerrainVertices = 1 << 21;
 
 const double TwoPi = Math.PI * 2.0;
 const double SecondsPerDay = 86_400.0;
@@ -182,6 +185,10 @@ static unsafe void Run()
     double pitch = 0.45;
     double distance = SuggestedViewDistance(focus, system);
 
+    // HUD 显示口径。跨帧保留：总师点一下切换，之后一直用这个口径。
+    bool altitudeAgl = true;   // true = AGL（离地净空），false = ASL（离平均半径）
+    int speedFrame = 0;        // 0 = SURFACE（相对地表），1 = INERTIAL（世界惯性）
+
     // 真实视图（KSP 里叫 Flight View，轨道视图是 Map View）。
     // 两套相机状态分开存，切换视图时各自的取景不会被对方覆盖。
     // --flight 让程序直接从真实视图启动，用于无人值守截图检查。
@@ -219,6 +226,21 @@ static unsafe void Run()
     double flightYaw = 0.65;
     double flightPitch = 0.18;
     double flightDistance = 24.0;
+
+    // --spin <度/秒>：飞行视图绕焦点匀速转。
+    // 静止截图只能证明"不动时缓存有效"，真实使用一直在动——
+    // 这个开关用来实测"镜头移动时"的命中率与单帧耗时。
+    double flightSpinRate = 0.0;
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int spinIndex = Array.IndexOf(argv, "--spin");
+
+        if (spinIndex >= 0 && spinIndex + 1 < argv.Length)
+            flightSpinRate = double.Parse(argv[spinIndex + 1], CultureInfo.InvariantCulture);
+    }
+
+    double flightSpinStart = flightYaw;
+    double flightSpinStartTime = -1.0;
 
     // --pitch <弧度>：把相机压向地面，目检地形起伏用。
     {
@@ -695,14 +717,17 @@ static unsafe void Run()
 
     if (startOnGround)
     {
-        // 用初始轨道的星下点方向放置，--ma 仍然有效。
-        vessel.PlaceOnSurface(
-            terrainSurface,
-            vessel.PositionAt(simTime).Normalized,
-            simTime);
+        // 放到"阳面"：从 Tulth 指向太阳的方向就是当地正午点。
+        // 再从正午点向外螺旋搜索陆地——正午点可能正好是海面，
+        // 那样飞船会停在水下地形上，看起来像穿模。
+        Double3 towardSun = (system.Root.AbsolutePositionAt(simTime) - terrainBody.AbsolutePositionAt(simTime)).Normalized;
+        Double3 landingDirection = FindSunlitLandingSpot(terrainSurface, towardSun);
 
-        Log.Info($"[ground] 已放置：alt={vessel.SurfaceAltitude:F2} m " +
-                 $"body={vessel.Body.Id} landed={vessel.IsOnSurface}");
+        vessel.PlaceOnSurface(terrainSurface, landingDirection, simTime);
+
+        Log.Info($"[ground] 已放置（阳面）：alt={vessel.SurfaceAltitude:F2} m " +
+                 $"body={vessel.Body.Id} landed={vessel.IsOnSurface} " +
+                 $"sunAngle={Math.Acos(Math.Clamp(Double3.Dot(landingDirection, towardSun), -1.0, 1.0)) * 180.0 / Math.PI:F1}°");
     }
 
     var terrainLodSettings = new TerrainLodSettings
@@ -739,6 +764,29 @@ static unsafe void Run()
     var terrainPatchDistances = new double[MaxTerrainPatches];
     var terrainPatchFirsts = new int[MaxTerrainPatches];
     var terrainPatchOrder = new int[MaxTerrainPatches];
+
+    // patch 网格缓存：镜头缓慢移动时绝大多数叶子两帧间没变，直接复用上一帧的采样结果。
+    // 200 km 下 355 patch、68 万顶点，全量重算是 80–100 ms；命中后只剩一次数组拷贝。
+    // 容量按 4096 给：贴地快速转视角时旧叶子会短暂堆积（实测撞过 3072 上限，
+    // 命中率掉到 71%）。4096 × 357 顶点 × 36 B ≈ 52 MB。
+    var terrainPatchCache = new TerrainPatchCache(
+        terrainLodSettings.PatchResolution,
+        capacity: 4096,
+        staleFrames: 120);
+
+    // 地形准备段（LOD 选择 + 缓存判定 + 顶点转换）的耗时统计。
+    // 缓存有没有用，只看帧率会被垂直同步与别的阶段掩盖，必须单独计时。
+    var terrainPrepareWatch = System.Diagnostics.Stopwatch.StartNew();
+    double terrainPrepareTotalMs = 0.0;
+    int terrainPrepareFrames = 0;
+
+    // 把 LOD 选择单独计时：缓存的收益只覆盖"网格生成"，
+    // 若准备段仍然慢，下一步该优化的是四叉树选择（Balance 里的邻居查找）。
+    var terrainSelectWatch = System.Diagnostics.Stopwatch.StartNew();
+    double terrainSelectTotalMs = 0.0;
+
+    // --no-terrain-cache：关掉缓存，用于 A/B 对比"每帧全量重建"的基线。
+    bool terrainCacheEnabled = !Environment.GetCommandLineArgs().Contains("--no-terrain-cache");
 
     // 天体：单位球，半径靠 scale。颜色写进顶点，所以每个天体单独占一段。
     var bodySpans = new Dictionary<string, GpuMesh>(StringComparer.Ordinal);
@@ -878,6 +926,57 @@ static unsafe void Run()
         },
         null
     );
+
+    // ── 地表细节贴图 ────────────────────────────────────────
+    //
+    // 近地面时顶点色只能说明"这一片是草地"，给不出草丛的颗粒。
+    // 四张可平铺灰度图（草/岩/沙/雪）拼成一个 2D array：片元按海拔与坡度选层，
+    // 用 triplanar 采样——不需要顶点 UV，陡坡上也不会拉伸。
+    //
+    // 用灰度而不是彩色：地表颜色分带由顶点色决定，贴图只做亮度调制。
+    // 彩色贴图铺到另一种底色上会立刻显脏（岩石图落到雪地上就是一片脏斑）。
+    const int detailTextureSize = 512;
+    const int detailLayerCount = 4;
+    byte[] detailPixels = LoadDetailLayers(Path.Combine("data", "terrain", "detail"), detailTextureSize, detailLayerCount);
+
+    var detailImage = allocator.CreateImage(
+        new ImageEx.CreateInfo
+        {
+            Name = "terrain-detail",
+            ImageType = VkImageType._2D,
+            ImageFormat = VkFormat.R8G8B8A8UNorm,
+            ImageExtent = new VkExtent3D { Width = detailTextureSize, Height = detailTextureSize, Depth = 1 },
+            ImageMipLevels = 1,
+            ImageArrayLayers = detailLayerCount,
+            ImageSamples = VkSampleCountFlags._1Bit,
+            ImageTiling = VkImageTiling.Optimal,
+            ImageUsage = VkImageUsageFlags.TransferDstBit | VkImageUsageFlags.SampledBit,
+            ImageSharingMode = VkSharingMode.Exclusive,
+            ImageInitialLayout = VkImageLayout.Undefined,
+        }
+    );
+
+    // Optimal tiling 的图像不能直接映射写，必须过 staging buffer。
+    allocator.CreateBuffer(
+        new VkBufferCreateInfo
+        {
+            Size = new ByteSize64((ulong)detailPixels.Length),
+            Usage = VkBufferUsageFlags.TransferSrcBit,
+        },
+        new VmaAllocationCreateInfo
+        {
+            Usage = VmaMemoryUsage.Auto,
+            Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+        },
+        out var detailStaging,
+        out var detailStagingAllocation,
+        out var detailStagingInfo
+    );
+
+    fixed (byte* detailSource = detailPixels)
+    {
+        Buffer.MemoryCopy(detailSource, detailStagingInfo.PMappedData, detailPixels.Length, detailPixels.Length);
+    }
 
     // ── Render pass 与 framebuffer ──────────────────────────
     // 不用 dynamic rendering 的原因：BRUTAL 的 ImGui Vulkan 后端只接受传统 render pass。
@@ -1095,6 +1194,7 @@ static unsafe void Run()
         layout(location = 1) out vec3 vColor;
         layout(location = 2) out vec3 vLight;
         layout(location = 3) out vec3 vWorld;
+        layout(location = 4) out float vRadius;
 
         void main()
         {
@@ -1117,6 +1217,7 @@ static unsafe void Run()
             // 后者随相机移动，噪声图案会跟着镜头滑，看起来就是画面在闪。
             float modelScale = length(model[0].xyz);
             vWorld = position * modelScale;
+
         }
         """;
 
@@ -1139,7 +1240,11 @@ static unsafe void Run()
                     layout(location = 1) in vec3 vColor;
                     layout(location = 2) in vec3 vLight;
                     layout(location = 3) in vec3 vWorld;
+                    layout(location = 4) in float vRadius;
                     layout(location = 0) out vec4 outColor;
+
+                    // 四层灰度细节：0 草 / 1 岩 / 2 沙 / 3 雪。
+                    layout(set = 0, binding = 0) uniform sampler2DArray detailTextures;
 
                     // 像素级细节噪声。贴图在 200 km 高空会放大到 4–5 km/texel，
                     // 再怎么加分辨率也糊；细节必须由着色器按世界坐标现算。
@@ -1164,6 +1269,23 @@ static unsafe void Run()
                             f.z);
                     }
 
+                    // 三平面采样：按法线加权三个轴向投影。
+                    // 不用 UV 属性——那要改顶点格式，而且球面 UV 在极点会挤成一团；
+                    // triplanar 在任何朝向下密度都均匀，陡坡也不会被拉成条纹。
+                    float sampleDetailTriplanar(vec3 p, vec3 n, float layer)
+                    {
+                        vec3 blend = pow(abs(normalize(n)), vec3(8.0));
+                        blend /= max(blend.x + blend.y + blend.z, 1e-4);
+
+                        vec3 q = p * 0.10;   // 约 10 m 一张图，近地面看上去是细碎颗粒
+
+                        float x = texture(detailTextures, vec3(q.yz, layer)).r;
+                        float y = texture(detailTextures, vec3(q.xz, layer)).r;
+                        float z = texture(detailTextures, vec3(q.xy, layer)).r;
+
+                        return x * blend.x + y * blend.y + z * blend.z;
+                    }
+
                     void main()
                     {
                         // 标准兰伯特 + 环境光。半兰伯特会把缓坡的明暗压成一条平线，
@@ -1172,7 +1294,7 @@ static unsafe void Run()
                         float diffuse = max(n, 0.0);
                         // 交换链是 UNORM，颜色不做 sRGB 转换；直射系数大于 1，
                         // 被太阳照到的那一侧才真正亮得起来（超出 1 会被钳位）。
-                        float shade = 0.34 + 1.20 * diffuse;
+                        float shade = 0.30 + 1.00 * diffuse;
 
                         // 三个尺度的细节：8 km / 2.5 km / 1.2 km。
                         // 最细的一层按距离淡出，否则 200 km 高空会因采样不足而闪烁。
@@ -1187,10 +1309,44 @@ static unsafe void Run()
 
                         float textureShade = 0.84 + 0.32 * detail;
 
+                        // ── 近地面：换成贴图颗粒 ──
+                        // 4 km 内逐渐从程序噪声过渡到贴图。远处必须淡出：
+                        // 一个像素跨几十个 tile 时，贴图会变成高频闪烁的噪点。
+                        float nearFade = clamp(1.0 - distanceMeters / 4000.0, 0.0, 1.0);
+
+                        if (nearFade > 0.002)
+                        {
+                            float slope = 1.0 - clamp(dot(normalize(vNormal), normalize(vWorld)), 0.0, 1.0);
+
+                            // 分带直接读顶点色：颜色本来就按海拔与湿度分好了（草/沙/岩/雪），
+                            // 再传一次海拔进来只会多一条可能出错的链路。
+                            //   · 雪：三通道都很亮；
+                            //   · 沙：红显著高于蓝，且整体偏亮；
+                            //   · 岩：坡度陡。
+                            float whiteness = min(vColor.r, min(vColor.g, vColor.b));
+                            float snowMask = smoothstep(0.72, 0.88, whiteness);
+                            float warmth = clamp((vColor.r - vColor.b) * 3.2, 0.0, 1.0);
+                            float sandMask = warmth * smoothstep(0.45, 0.66, vColor.r);
+                            float rockMask = smoothstep(0.30, 0.55, slope);
+
+                            float texel = sampleDetailTriplanar(vWorld, vNormal, 0.0);
+                            texel = mix(texel, sampleDetailTriplanar(vWorld, vNormal, 1.0), rockMask);
+                            texel = mix(texel, sampleDetailTriplanar(vWorld, vNormal, 2.0), sandMask);
+                            texel = mix(texel, sampleDetailTriplanar(vWorld, vNormal, 3.0), snowMask);
+
+                            // 0.50 + 0.90 × 灰度：贴图均值 0.75 时乘数≈1.18，
+                            // 岩石（暗）压下去、雪（亮）提上来，对比足够看得出来。
+                            textureShade = mix(textureShade, 0.30 + 1.25 * texel, nearFade);
+                        }
+
                         // UNORM 交换链没有 sRGB 转换，线性直出会整体偏暗。
-                        // 0.86 的 gamma 是轻度提亮：中间调抬起来，高光基本不动。
-                        vec3 lit = clamp(vColor * shade * textureShade, 0.0, 1.0);
-                        outColor = vec4(pow(lit, vec3(0.86)), 1.0);
+                        //
+                        // 先做软钳位再做 0.86 的 gamma：直射面（vColor 0.8 × 光照 1.5）
+                        // 线性值会到 1.3，硬钳位后是一片纯白，贴图颗粒和坡面明暗全被吃掉。
+                        // Reinhard 把高光压回来，再乘 1.55 把中间调拉回原来的亮度。
+                        vec3 lit = max(vColor * shade * textureShade, 0.0);
+                        lit = lit / (1.0 + lit);
+                        outColor = vec4(pow(clamp(lit * 1.55, 0.0, 1.0), vec3(0.86)), 1.0);
                     }
                     """u8,
                     ShaderKind.FragmentShader
@@ -1242,7 +1398,102 @@ static unsafe void Run()
         Size = ByteSize.Of<float>(32),   // 两个 mat4 = 128 字节
     };
 
+    var detailView = device.CreateImageView(
+        new VkImageViewCreateInfo
+        {
+            Image = detailImage.VkImage,
+            ViewType = VkImageViewType._2DArray,
+            Format = VkFormat.R8G8B8A8UNorm,
+            SubresourceRange = new VkImageSubresourceRange
+            {
+                AspectMask = VkImageAspectFlags.ColorBit,
+                LevelCount = 1,
+                LayerCount = detailLayerCount,
+            },
+        },
+        null
+    );
+
+    var detailSampler = device.CreateSampler(
+        new VkSamplerCreateInfo
+        {
+            MagFilter = VkFilter.Linear,
+            MinFilter = VkFilter.Linear,
+            MipmapMode = VkSamplerMipmapMode.Nearest,
+            AddressModeU = VkSamplerAddressMode.Repeat,
+            AddressModeV = VkSamplerAddressMode.Repeat,
+            AddressModeW = VkSamplerAddressMode.Repeat,
+            MaxLod = 0f,
+        },
+        null
+    );
+
+    var detailBinding = new VkDescriptorSetLayoutBinding
+    {
+        Binding = 0,
+        DescriptorType = VkDescriptorType.CombinedImageSampler,
+        DescriptorCount = 1,
+        StageFlags = VkShaderStageFlags.FragmentBit,
+    };
+
+    var detailSetLayout = device.CreateDescriptorSetLayout(
+        new VkDescriptorSetLayoutCreateInfo { BindingCount = 1, Bindings = &detailBinding },
+        null
+    );
+
+    var detailPoolSize = new VkDescriptorPoolSize
+    {
+        Type = VkDescriptorType.CombinedImageSampler,
+        DescriptorCount = 1,
+    };
+
+    var detailPool = device.CreateDescriptorPool(
+        new VkDescriptorPoolCreateInfo
+        {
+            MaxSets = 1,
+            PoolSizeCount = 1,
+            PoolSizes = &detailPoolSize,
+        },
+        null
+    );
+
+    // 初始化阶段的一次性分配，不在主循环里，stackalloc 安全。
+    Span<VkDescriptorSet> detailSets = stackalloc VkDescriptorSet[1];
+
+    device.AllocateDescriptorSets(
+        new VkDescriptorSetAllocateInfo
+        {
+            DescriptorPool = detailPool,
+            DescriptorSetCount = 1,
+            SetLayouts = &detailSetLayout,
+        },
+        detailSets
+    );
+
+    var detailSet = detailSets[0];
+
+    var detailImageInfo = new VkDescriptorImageInfo
+    {
+        Sampler = detailSampler,
+        ImageView = detailView,
+        ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+    };
+
+    var detailWrite = new VkWriteDescriptorSet
+    {
+        DstSet = detailSet,
+        DstBinding = 0,
+        DescriptorCount = 1,
+        DescriptorType = VkDescriptorType.CombinedImageSampler,
+        ImageInfo = &detailImageInfo,
+    };
+
+    device.UpdateDescriptorSets([detailWrite], []);
+
     var meshPipelineLayout = device.CreatePipelineLayout([], [meshPushRange], null);
+
+    // 只有地形管线需要描述符集；其余管线继续用空布局。
+    var terrainPipelineLayout = device.CreatePipelineLayout([detailSetLayout], [meshPushRange], null);
 
     var meshDepthState = new VkPipelineDepthStencilStateCreateInfo
     {
@@ -1326,7 +1577,7 @@ static unsafe void Run()
             MultisampleState = Presets.Multisample.None,
             DepthStencilState = &planetDepthState,
             ColorBlendState = Presets.BlendState.BlendNone,
-            Layout = meshPipelineLayout,
+            Layout = terrainPipelineLayout,
             RenderPass = renderPass,
             Subpass = 0,
         },
@@ -1375,6 +1626,88 @@ static unsafe void Run()
     var imageAvailable = device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
     var renderFinished = images.Select(_ => device.CreateSemaphore(new VkSemaphoreCreateInfo(), null)).ToArray();
     var frameFence = device.CreateFence(VkFenceCreateFlags.SignaledBit, null);
+
+    // ── 上传细节贴图（一次性命令）──────────────────────────
+    // 四层共用一段 barrier：undefined → TransferDst → ShaderReadOnly。
+    // 图像创建时声明为 Undefined 布局，所以这里必须显式转换，否则采样结果是黑的。
+    {
+        commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+        var detailRange = new VkImageSubresourceRange
+        {
+            AspectMask = VkImageAspectFlags.ColorBit,
+            LevelCount = 1,
+            LayerCount = detailLayerCount,
+        };
+
+        var toTransfer = new VkImageMemoryBarrier
+        {
+            SrcAccessMask = 0,
+            DstAccessMask = VkAccessFlags.TransferWriteBit,
+            OldLayout = VkImageLayout.Undefined,
+            NewLayout = VkImageLayout.TransferDstOptimal,
+            SrcQueueFamilyIndex = -1,
+            DstQueueFamilyIndex = -1,
+            Image = detailImage.VkImage,
+            SubresourceRange = detailRange,
+        };
+
+        commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.TopOfPipeBit,
+            VkPipelineStageFlags.TransferBit,
+            0,
+            [],
+            [],
+            [toTransfer]);
+
+        for (int layer = 0; layer < detailLayerCount; layer++)
+        {
+            commandBuffer.CopyBufferToImage(
+                detailStaging,
+                detailImage.VkImage,
+                VkImageLayout.TransferDstOptimal,
+                [
+                    new VkBufferImageCopy
+                    {
+                        BufferOffset = new ByteSize64((ulong)(layer * detailTextureSize * detailTextureSize * 4)),
+                        ImageSubresource = new VkImageSubresourceLayers
+                        {
+                            AspectMask = VkImageAspectFlags.ColorBit,
+                            MipLevel = 0,
+                            BaseArrayLayer = layer,
+                            LayerCount = 1,
+                        },
+                        ImageExtent = new VkExtent3D
+                        {
+                            Width = detailTextureSize,
+                            Height = detailTextureSize,
+                            Depth = 1,
+                        },
+                    },
+                ]);
+        }
+
+        var toShaderRead = toTransfer;
+        toShaderRead.SrcAccessMask = VkAccessFlags.TransferWriteBit;
+        toShaderRead.DstAccessMask = VkAccessFlags.ShaderReadBit;
+        toShaderRead.OldLayout = VkImageLayout.TransferDstOptimal;
+        toShaderRead.NewLayout = VkImageLayout.ShaderReadOnlyOptimal;
+
+        commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.TransferBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            0,
+            [],
+            [],
+            [toShaderRead]);
+
+        commandBuffer.End();
+
+        var uploadFence = device.CreateFence(default, null);
+        queue.Submit([], [], [commandBuffer], [], uploadFence);
+        device.WaitForFence(uploadFence, -1);
+        device.DestroyFence(uploadFence, null);
+    }
 
     // ── ImGui ──────────────────────────────────────────────
     var imguiContext = ImGui.CreateContext();
@@ -1538,6 +1871,14 @@ static unsafe void Run()
 
                 flightView = ((int)(now * 2.0) & 1) == 0;
                 chaseCamera = ((int)(now * 3.0) & 1) == 0;
+            }
+            else if (flightSpinRate != 0.0)
+            {
+                // 匀速绕行。用"首次生效的时刻"做零点：启动加载的几秒不算进角度里。
+                if (flightSpinStartTime < 0.0) flightSpinStartTime = now;
+
+                flightYaw = flightSpinStart +
+                    (now - flightSpinStartTime) * flightSpinRate * (Math.PI / 180.0);
             }
 
             // 点火期间把时间加速压到 60x。
@@ -2160,29 +2501,45 @@ static unsafe void Run()
                 int terrainPatchCount = 0;
                 {
                     Double3 observerRelative = camera.Eye - terrainCenterNow;
+                    terrainSelectWatch.Restart();
                     terrainLodState.Select(terrainSurface, observerRelative, terrainLodSettings, terrainLeaves);
+                    terrainSelectWatch.Stop();
+                    terrainSelectTotalMs += terrainSelectWatch.Elapsed.TotalMilliseconds;
 
                     double inverseRadius = 1.0 / terrainSurface.MeanRadius;
                     int terrainCursor = 0;
+                    int terrainDroppedPatches = 0;
+
+                    terrainPatchCache.BeginFrame();
+                    terrainPrepareWatch.Restart();
 
                     foreach (TerrainQuad leaf in terrainLeaves)
                     {
-                        if (terrainPatchCount >= MaxTerrainPatches) break;
-
-                        if (terrainCursor + terrainPatchIndices.Length > MaxTerrainVertices)
+                        // 预算不够时整帧只记一次"少画多少块"，由循环后按 120 帧限流提示。
+                        // 在循环里逐帧 Warn 会在贴地时每秒刷几十条，把真正有用的日志淹掉。
+                        if (terrainPatchCount >= MaxTerrainPatches ||
+                            terrainCursor + terrainPatchIndices.Length > MaxTerrainVertices)
                         {
-                            Log.Warn($"[terrain] 顶点预算用尽，本帧少画 {terrainLeaves.Count - terrainPatchCount} 个 patch");
+                            terrainDroppedPatches = terrainLeaves.Count - terrainPatchCount;
                             break;
                         }
 
-                        TerrainPatchMesh.WriteVertices(
-                            terrainSurface,
-                            leaf,
-                            terrainLodSettings.PatchResolution,
-                            terrainLodSettings.SkirtFraction,
-                            terrainScratch,
-                            terrainLeaves);
+                        // 命中就直接用缓存里的顶点；未命中才真正采样地形并重建。
+                        // 失效条件由 cache 自己判定（方块换了，或四条边的粗邻居深度变了）。
+                        if (!terrainCacheEnabled ||
+                            !terrainPatchCache.TryCopy(terrainSurface, leaf, terrainLeaves, terrainScratch))
+                        {
+                            TerrainPatchMesh.WriteVertices(
+                                terrainSurface,
+                                leaf,
+                                terrainLodSettings.PatchResolution,
+                                terrainLodSettings.SkirtFraction,
+                                terrainScratch,
+                                terrainLeaves);
 
+                            if (terrainCacheEnabled)
+                                terrainPatchCache.Store(terrainSurface, leaf, terrainLeaves, terrainScratch);
+                        }
 
                         int first = terrainCursor;
 
@@ -2210,6 +2567,15 @@ static unsafe void Run()
                         terrainPatchCount++;
                     }
 
+                    terrainPatchCache.Trim();
+                    terrainPrepareWatch.Stop();
+
+                    if (terrainDroppedPatches > 0 && Log.Frame % 120 == 0)
+                        Log.Warn($"[terrain] 预算不足：{terrainLeaves.Count} 块里少画 {terrainDroppedPatches} 块" +
+                                 $"（上限 patches={MaxTerrainPatches} indices={MaxTerrainVertices}）");
+                    terrainPrepareTotalMs += terrainPrepareWatch.Elapsed.TotalMilliseconds;
+                    terrainPrepareFrames++;
+
                     // ── 一次性诊断：按下方的 uv / 高度 / 颜色 ──
                     // 画面上"地表是纯色"时，这三个数能立刻分清是采样错了
                     // （uv 落在雪区）、高度映射错了（elev 为 0）、还是颜色贴图没加载。
@@ -2228,16 +2594,34 @@ static unsafe void Run()
 
                     // LOD 体检：patch 数与写入顶点数是"有没有真的细分"的唯一硬证据。
                     // 只看画面会被骗——平坦的球面在低 LOD 和高 LOD 下几乎一样。
-                    // 间隔取 20 帧而不是 60：截图在第 40 帧就退出了，60 帧一次都打不到。
-                    if (Log.Frame % 20 == 0)
+                    // 每 120 帧一条：贴地时帧时间长，20 帧一条会变成每秒数条噪声。
+                    // 开头 60 帧仍按 20 帧间隔打——截图模式（第 20/40 帧）要能看到。
+                    if (Log.Frame <= 60 ? Log.Frame % 20 == 0 : Log.Frame % 120 == 0)
                     {
                         int deepest = 0;
                         foreach (TerrainQuad leaf in terrainLeaves)
                             if (leaf.Depth > deepest) deepest = leaf.Depth;
 
+                        int total = terrainPatchCache.Hits + terrainPatchCache.Misses;
+                        double hitRate = total > 0 ? 100.0 * terrainPatchCache.Hits / total : 0.0;
+                        double prepareMs = terrainPrepareFrames > 0
+                            ? terrainPrepareTotalMs / terrainPrepareFrames
+                            : 0.0;
+                        double selectMs = terrainPrepareFrames > 0
+                            ? terrainSelectTotalMs / terrainPrepareFrames
+                            : 0.0;
+
                         Log.Info($"[terrain] leaves={terrainLeaves.Count} patches={terrainPatchCount} " +
                                  $"verts={terrainCursor} deepest={deepest} " +
-                                 $"alt={(observerRelative.Length - terrainSurface.MeanRadius) / 1000.0:F1}km");
+                                 $"alt={(observerRelative.Length - terrainSurface.MeanRadius) / 1000.0:F1}km " +
+                                 $"cache={hitRate:F0}% ({terrainPatchCache.Hits}/{total}) " +
+                                 $"prep={prepareMs:F1}ms select={selectMs:F1}ms entries={terrainPatchCache.Count}");
+
+                        // 命中率与耗时按区间看：累计值跑久了会被历史稀释，看不出"现在省了多少"。
+                        terrainPatchCache.ResetStats();
+                        terrainPrepareTotalMs = 0.0;
+                        terrainSelectTotalMs = 0.0;
+                        terrainPrepareFrames = 0;
                     }
                 }
 
@@ -2306,6 +2690,9 @@ static unsafe void Run()
                     : vessel.IsBurning
                         ? vessel.ActiveThrustDirection
                         : null;
+
+                Log.Stage("hud");
+                DrawHud(vessel, simTime, ref altitudeAgl, ref speedFrame, extent);
 
                 Log.Stage("navball");
                 DrawNavBall(shipAxis, shipRollAxis, radialNow, velocityNow, nodeDirection, extent);
@@ -2406,6 +2793,17 @@ static unsafe void Run()
                                 _ => meshPipeline,
                             });
 
+                        // 地形管线带一个贴图描述符；其余管线没有描述符集。
+                        if (wanted == 1)
+                        {
+                            commandBuffer.BindDescriptorSets(
+                                VkPipelineBindPoint.Graphics,
+                                terrainPipelineLayout,
+                                0,
+                                [detailSet],
+                                Span<ByteSize32>.Empty);
+                        }
+
                         boundPipeline = wanted;
                     }
 
@@ -2422,8 +2820,10 @@ static unsafe void Run()
                     MemoryMarshal.Write(pushBytes, in viewProjection);
                     MemoryMarshal.Write(pushBytes[64..], in model);
 
+                    // push constant 的范围与布局必须与当前管线绑定的一致：
+                    // 地形管线用自己的布局（多一个描述符集），其余用 meshPipelineLayout。
                     commandBuffer.PushConstants(
-                        meshPipelineLayout,
+                        wanted == 1 ? terrainPipelineLayout : meshPipelineLayout,
                         VkShaderStageFlags.VertexBit,
                         0,
                         pushBytes);
@@ -3060,6 +3460,223 @@ static bool ProjectToNavBall(
     double scale = radius / planar;
     offset = new float2((float)(x * scale), (float)(-y * scale));
     return false;
+}
+
+// ─────────────────────────────────────────────────────────
+// HUD：高度与速度
+// ─────────────────────────────────────────────────────────
+
+/// <summary>
+/// 顶部中心的高度读数，以及导航球上方的速度读数。两者都可点击切换口径。
+///
+/// 为什么用 draw list 自绘而不是 ImGui 窗口：需要 40~50 px 的大字，
+/// 而 ImGui 默认字体只有 13 px。用 <c>CalcTextSizeA</c> 按目标字号直接排版，
+/// 既不用再加载一套大字体，也不会被窗口布局的自动换行挤歪。
+/// </summary>
+static void DrawHud(
+    Vessel vessel,
+    double simTime,
+    ref bool altitudeAgl,
+    ref int speedFrame,
+    VkExtent2D extent)
+{
+    ImDrawListPtr list = ImGui.GetForegroundDrawList();
+    ImFontPtr font = ImGui.GetFont();
+
+    var valueColor = new ImColor8(240, 246, 255, 255);
+    var modeColor = new ImColor8(130, 165, 210, 255);
+    var hoverColor = new ImColor8(255, 210, 90, 255);
+
+    Double3 position = vessel.PositionAt(simTime);
+    Double3 velocity = vessel.VelocityAt(simTime);
+
+    float centerX = extent.Width * 0.5f;
+    const float modeFontSize = 15f;
+
+    // ── 高度（顶部中心）──
+    double altitude = altitudeAgl
+        ? vessel.SurfaceAltitude
+        : position.Length - vessel.Body.Radius;
+
+    string altitudeText = FormatDistance(altitude);
+    string altitudeMode = altitudeAgl ? "AGL" : "ASL";
+
+    const float altitudeFontSize = 52f;
+    const float altitudeY = 8f;
+
+    float2 altitudeExtent = font.CalcTextSizeA(altitudeFontSize, float.MaxValue, 0f, altitudeText);
+    float2 altitudeModeExtent = font.CalcTextSizeA(modeFontSize, float.MaxValue, 0f, altitudeMode);
+
+    float altitudeX = centerX - altitudeExtent.X * 0.5f;
+    var altitudeRectMin = new float2(altitudeX - 16f, altitudeY - 4f);
+    var altitudeRectMax = new float2(
+        altitudeX + altitudeExtent.X + 16f,
+        altitudeY + altitudeExtent.Y + altitudeModeExtent.Y + 8f);
+
+    bool altitudeHovered = IsMouseInside(altitudeRectMin, altitudeRectMax);
+
+    list.AddText(font, altitudeFontSize, new float2(altitudeX, altitudeY),
+        altitudeHovered ? hoverColor : valueColor, altitudeText);
+    list.AddText(font, modeFontSize,
+        new float2(centerX - altitudeModeExtent.X * 0.5f, altitudeY + altitudeExtent.Y + 2f),
+        altitudeHovered ? hoverColor : modeColor, altitudeMode);
+
+    if (altitudeHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        altitudeAgl = !altitudeAgl;
+
+    // ── 速度（导航球正上方）──
+    // 与 DrawNavBall 用同一组常量；改一处必须改另一处。
+    const float navRadius = 84f;
+    var navCenter = new float2(extent.Width - navRadius - 40f, extent.Height - navRadius - 40f);
+
+    // 两种口径：
+    //   SURFACE  = 相对地表（地形坐标系）。地形当前不自转，所以它就等于相对天体中心；
+    //              等天体自转进物理后，这里会自然变成 v − ω×r，落地静止才是 0。
+    //   INERTIAL = 世界惯性系，含 Tulth 绕 Tolar 的公转（约 30 km/s）。
+    // 把 INERTIAL 而不是"Orbit"放进来：没有自转时 Orbit 与 SURFACE 完全相等，
+    // 切换会看起来像没生效；这两个则是真实存在差异的两个参考系。
+    double speed = speedFrame == 0
+        ? velocity.Length
+        : vessel.WorldVelocityAt(simTime).Length;
+
+    string speedText = FormatSpeed(speed);
+    string speedMode = speedFrame == 0 ? "SURFACE" : "INERTIAL";
+
+    const float speedFontSize = 32f;
+    float speedY = navCenter.Y - navRadius - 50f;
+
+    float2 speedExtent = font.CalcTextSizeA(speedFontSize, float.MaxValue, 0f, speedText);
+    float2 speedModeExtent = font.CalcTextSizeA(modeFontSize, float.MaxValue, 0f, speedMode);
+
+    var speedRectMin = new float2(navCenter.X - speedExtent.X * 0.5f - 16f, speedY - 4f);
+    var speedRectMax = new float2(
+        navCenter.X + speedExtent.X * 0.5f + 16f,
+        speedY + speedExtent.Y + speedModeExtent.Y + 6f);
+
+    bool speedHovered = IsMouseInside(speedRectMin, speedRectMax);
+
+    list.AddText(font, speedFontSize,
+        new float2(navCenter.X - speedExtent.X * 0.5f, speedY),
+        speedHovered ? hoverColor : valueColor, speedText);
+    list.AddText(font, modeFontSize,
+        new float2(navCenter.X - speedModeExtent.X * 0.5f, speedY + speedExtent.Y + 1f),
+        speedHovered ? hoverColor : modeColor, speedMode);
+
+    if (speedHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        speedFrame = 1 - speedFrame;
+}
+
+/// <summary>
+/// 在向阳半球里找一个陆地落点：先看正午点，不是陆地就螺旋向外找。
+///
+/// 为什么不能直接放在正午点：那颗星球 58% 是海，正午点很可能在水下。
+/// 飞船落到海底地形上会显得像穿模，而这不是渲染 bug。
+/// </summary>
+static Double3 FindSunlitLandingSpot(TerrainSurface surface, Double3 towardSun)
+{
+    Double3 direction = towardSun.Normalized;
+
+    if (surface.RawHeightAt(direction) > surface.SeaLevel)
+        return direction;
+
+    // 在垂直于阳光方向的平面里建一组基，用来做螺旋偏移。
+    Double3 basisA = Double3.Cross(direction, Double3.UnitY);
+
+    if (basisA.LengthSquared < 1e-8)
+        basisA = Double3.Cross(direction, Double3.UnitZ);
+
+    basisA = basisA.Normalized;
+    Double3 basisB = Double3.Cross(direction, basisA);
+
+    for (double offset = 0.05; offset < 1.4; offset += 0.05)
+    {
+        for (int step = 0; step < 24; step++)
+        {
+            double angle = step * Math.PI / 12.0;
+
+            Double3 candidate = (direction
+                + basisA * (Math.Cos(angle) * offset)
+                + basisB * (Math.Sin(angle) * offset)).Normalized;
+
+            // 仍在向阳半球内，否则太阳角超过 90°，画面会是夜景。
+            if (Double3.Dot(candidate, direction) <= 0.15) continue;
+
+            if (surface.RawHeightAt(candidate) > surface.SeaLevel)
+                return candidate;
+        }
+    }
+
+    return direction;
+}
+
+/// <summary>
+/// 读四张细节贴图，拼成 2D array 的连续像素块
+/// （layer 0 草 / 1 岩 / 2 沙 / 3 雪）。
+///
+/// 缺文件直接抛异常：静默退化成纯色会让人以为"贴图没生效"，
+/// 而真正的原因只是忘了跑生成器。
+/// </summary>
+static byte[] LoadDetailLayers(string directory, int size, int layerCount)
+{
+    string[] names = ["detail-grass", "detail-rock", "detail-sand", "detail-snow"];
+
+    if (names.Length != layerCount)
+        throw new InvalidOperationException($"细节贴图层数不匹配：{names.Length} 与 {layerCount}。");
+
+    var pixels = new byte[size * size * 4 * layerCount];
+
+    for (int layer = 0; layer < layerCount; layer++)
+    {
+        string path = Path.Combine(directory, names[layer] + ".png");
+
+        if (!File.Exists(path))
+            throw new FileNotFoundException(
+                $"缺少细节贴图 {path}；先运行 tools/TSP.TerrainGen --detail {directory} 生成。",
+                path);
+
+        PngImage image = PngImage.Load(path);
+
+        if (image.Width != size || image.Height != size)
+            throw new InvalidOperationException($"{path} 尺寸是 {image.Width}×{image.Height}，期望 {size}×{size}。");
+
+        image.Rgba.CopyTo(pixels, layer * size * size * 4);
+    }
+
+    return pixels;
+}
+
+static bool IsMouseInside(in float2 min, in float2 max)
+{
+    float2 mouse = ImGui.GetIO().MousePos;
+
+    return mouse.X >= min.X && mouse.X <= max.X && mouse.Y >= min.Y && mouse.Y <= max.Y;
+}
+
+/// <summary>距离读数：100 km 以上不带小数，1 km 以上一位小数，其余按米。</summary>
+static string FormatDistance(double meters)
+{
+    double magnitude = Math.Abs(meters);
+
+    // 净空在地面接触时会在 ±0.005 m 附近抖，直接格式化会显示成 "-0 m"。
+    if (magnitude < 0.5)
+        return "0 m";
+
+    if (magnitude >= 1_000_000.0)
+        return (meters / 1000.0).ToString("N0", CultureInfo.InvariantCulture) + " km";
+
+    if (magnitude >= 1000.0)
+        return (meters / 1000.0).ToString("F1", CultureInfo.InvariantCulture) + " km";
+
+    return meters.ToString("F0", CultureInfo.InvariantCulture) + " m";
+}
+
+/// <summary>速度读数：10 km/s 以上换单位，否则按 m/s 取整。</summary>
+static string FormatSpeed(double metersPerSecond)
+{
+    if (Math.Abs(metersPerSecond) >= 10_000.0)
+        return (metersPerSecond / 1000.0).ToString("F1", CultureInfo.InvariantCulture) + " km/s";
+
+    return metersPerSecond.ToString("F0", CultureInfo.InvariantCulture) + " m/s";
 }
 
 /// <summary>

@@ -197,6 +197,35 @@ public static class TerrainPatchMesh
     // ─────────────────────────────────────────────────────────
 
     /// <summary>
+    /// 四条边上"更粗邻居"的深度签名：每条边 4 bit，没有更粗邻居记 15。
+    ///
+    /// <see cref="WriteVertices"/> 的边吸附结果只取决于这四条边的邻居深度——
+    /// 邻居变粗/变细/变成同深度，吸附折线就会不同。缓存用这个签名判断旧网格能否复用。
+    /// （最大深度 9，15 不会与真实深度冲突。）
+    /// </summary>
+    public static int CoarseNeighborSignature(
+        TerrainSurface surface,
+        in TerrainQuad quad,
+        IReadOnlyList<TerrainQuad> leaves)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(leaves);
+
+        int signature = 0;
+
+        for (int edge = 0; edge < 4; edge++)
+        {
+            int depth = TryFindCoarserNeighbor(surface, quad, edge, leaves, out TerrainQuad neighbor)
+                ? neighbor.Depth
+                : 15;
+
+            signature |= (depth & 0xF) << (edge * 4);
+        }
+
+        return signature;
+    }
+
+    /// <summary>
     /// 把本块四条边中"邻居更粗"的那些边，吸附到邻居边的折线上。
     ///
     /// 为什么不做受限四叉树 + 三角扇：那需要邻居深度、公共边重排索引，
