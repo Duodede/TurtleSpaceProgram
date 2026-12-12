@@ -643,6 +643,9 @@ public sealed class Vessel
     internal InertiaTensor SolverInertia => Inertia;
 
     /// <summary>最低接触点相对质心的纵向偏移（负值）。给求解器选碰撞盒高度用。</summary>
+    /// <summary>调试用：最近一次交给求解器的推力大小（N）。</summary>
+    public double LastSolverThrust { get; private set; }
+
     public double LowestContactOffset
     {
         get
@@ -1240,7 +1243,20 @@ public sealed class Vessel
         // 这里直接返回，避免同一帧两套积分把位置推两次。
         if (ContactSolver is not null)
         {
-            ContactSolver.Step(this, dt, Gravity(_position, Body.GravitationalParameter));
+            Double3 solverThrust = SolverThrustForce;
+            LastSolverThrust = solverThrust.Length;
+
+            ContactSolver.SetGravity(Gravity(_position, Body.GravitationalParameter));
+            ContactSolver.SetThrust(solverThrust);
+            ContactSolver.Step(dt);
+
+            var attitude = new AttitudeState
+            {
+                Orientation = ContactSolver.Orientation,
+                AngularVelocity = ContactSolver.AngularVelocityBody,
+            };
+
+            ApplySolverState(ContactSolver.Position, ContactSolver.Velocity, attitude);
 
             // 时钟必须跟着走：AdvanceSurface 靠 _clock 判断退出条件，
             // 忘了这一步会让它空转 20000 次，船被连续推 20000 个步长直接飞走。

@@ -16,7 +16,7 @@ namespace TSP.Core.Tests;
 /// </summary>
 public sealed class BepuContactTests
 {
-    [Fact(Skip = "接入层未通过：接触状态下刚体接受不到速度写入（Bepu 隔离测试正常），待查 Bodies/Awakener 语义")]
+    [Fact]
     public void BepuSolver_ShouldRestAboveTerrain_WithoutSinking()
     {
         (StarSystem system, CelestialBody tulth) = World();
@@ -25,20 +25,18 @@ public sealed class BepuContactTests
 
         vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
 
-        using var solver = new BepuContactWorld(surface, HullWidth(vessel), HullHeight(vessel), HullWidth(vessel));
-        solver.Rebuild(vessel, Double3.UnitY, vessel.TotalMass);
+        using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
         vessel.ContactSolver = solver;
 
         vessel.SyncTo(system, 2.0);
 
         Assert.True(vessel.IsOnSurface, "Bepu 求解后仍应判定在地面上");
-        // 放置逻辑把质心抬到 CenterOfMassHeight，而接触几何最低点在质心下 3.88 m，
-        // 两者不一致会让船初始悬空约 1.8 m——这是既有问题，不是求解器造成的。
-        // 这里只要求"稳定停住、没有继续下沉"。
-        Assert.InRange(vessel.SurfaceAltitude, 1.2, 2.2);
+        // 盒底与真实船底对齐后，落地净空应当贴着 0（允许接触弹簧的几厘米沉降）。
+        Assert.InRange(vessel.SurfaceAltitude, -0.2, 0.4);
     }
 
-    [Fact(Skip = "接入层未通过：接触状态下刚体接受不到速度写入（Bepu 隔离测试正常），待查 Bodies/Awakener 语义")]
+    [Fact]
     public void BepuSolver_ShouldNotDrift_WhenResting()
     {
         (StarSystem system, CelestialBody tulth) = World();
@@ -47,8 +45,8 @@ public sealed class BepuContactTests
 
         vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
 
-        using var solver = new BepuContactWorld(surface, HullWidth(vessel), HullHeight(vessel), HullWidth(vessel));
-        solver.Rebuild(vessel, Double3.UnitY, vessel.TotalMass);
+        using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
         vessel.ContactSolver = solver;
 
         vessel.SyncTo(system, 10.0);
@@ -64,7 +62,7 @@ public sealed class BepuContactTests
             $"静置后速度应该接近 0，实际 {vessel.StateAt(10.0).Velocity.Length:F4} m/s");
     }
 
-    [Fact(Skip = "接入层未通过：接触状态下刚体接受不到速度写入（Bepu 隔离测试正常），待查 Bodies/Awakener 语义")]
+    [Fact]
     public void BepuSolver_ShouldLiftOff_WhenThrottleOpens()
     {
         (StarSystem system, CelestialBody tulth) = World();
@@ -73,23 +71,20 @@ public sealed class BepuContactTests
 
         vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
 
-        using var solver = new BepuContactWorld(surface, HullWidth(vessel), HullHeight(vessel), HullWidth(vessel));
-        solver.Rebuild(vessel, Double3.UnitY, vessel.TotalMass);
+        using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
         vessel.ContactSolver = solver;
 
         vessel.Control.Throttle = 1.0;
 
         vessel.SyncTo(system, 1.5);
 
-        Assert.True(false,
-            $"thrust={solver.LastThrustForce:F1} burning={vessel.IsBurning} " +
-            $"bodyLocal={solver.BodyLocalPosition} calls={solver.StepCalls} " +
-            $"grav={solver.LastGravity} before={solver.SpeedBeforeStep:F3} after={solver.SpeedAfterStep:F3}");
-
         double startRadius = surface.RadiusAt(Double3.UnitY) + vessel.Assembly!.CenterOfMassHeight;
         double radius = vessel.PositionAt(1.5).Length;
 
-        Assert.True(radius > startRadius + 0.5, $"满油门 1.5 秒后应该离地，实际只高出 {radius - startRadius:F3} m");
+        Assert.True(radius > startRadius + 0.5,
+            $"满油门 1.5 秒后应该离地，实际只高出 {radius - startRadius:F3} m；" +
+            $"求解器推力 {vessel.LastSolverThrust:F1} N，烧了吗={vessel.IsBurning}，姿态={vessel.Attitude.ThrustAxisWorld}");
     }
 
     // ─────────────────────────────────────────────────────────

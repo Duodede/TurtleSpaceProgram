@@ -18,6 +18,7 @@ using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
 using TSP.Core.Parts;
+using TSP.Core.Physics;
 using TSP.Core.Rendering;
 using TSP.Core.Terrain;
 using TSP.Core.Vessels;
@@ -220,6 +221,9 @@ static unsafe void Run()
     // --ground：开局直接把船放在母星地表（船轴朝天顶、静止）。
     // 这是“放置”而不是降落，用于目检接触物理；运行中按 G 也可以随时放置。
     bool startOnGround = Environment.GetCommandLineArgs().Contains("--ground");
+
+    // 地面模式的接触求解器（--ground 且未加 --no-bepu 时创建）。
+    BepuContactWorld? bepuWorld = null;
 
     // --stress：相机与视图压力测试，用于逼出崩溃
     bool stress = Environment.GetCommandLineArgs().Contains("--stress");
@@ -728,6 +732,29 @@ static unsafe void Run()
         Log.Info($"[ground] 已放置（阳面）：alt={vessel.SurfaceAltitude:F2} m " +
                  $"body={vessel.Body.Id} landed={vessel.IsOnSurface} " +
                  $"sunAngle={Math.Acos(Math.Clamp(Double3.Dot(landingDirection, towardSun), -1.0, 1.0)) * 180.0 / Math.PI:F1}°");
+
+        // ── 地面物理交给 Bepu ──
+        // 碰撞盒半高取"质心到最低接触点"的距离，盒底才与真实船底对齐；
+        // 用 CenterOfMassHeight 会把船垫高一米多（踩过）。
+        bool useBepu = !Environment.GetCommandLineArgs().Contains("--no-bepu");
+
+        if (useBepu)
+        {
+            bepuWorld = new BepuContactWorld(
+                terrainSurface,
+                hullWidth: 2.4,
+                hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
+
+            bepuWorld.Rebuild(landingDirection, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
+            vessel.ContactSolver = bepuWorld;
+
+            Log.Info($"[ground] 接触求解器：Bepu（半高 {-vessel.LowestContactOffset:F2} m，" +
+                     $"网格 {(int)bepuWorld.Extent * 2} m / {bepuWorld.Cells}² 格）");
+        }
+        else
+        {
+            Log.Info("[ground] 接触求解器：自研弹簧-阻尼（--no-bepu）");
+        }
     }
 
     var terrainLodSettings = new TerrainLodSettings
