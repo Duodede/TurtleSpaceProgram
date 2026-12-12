@@ -20,7 +20,7 @@ public sealed class BepuWorldFlightTests
 
         using var world = new BepuContactWorld(surface, hullWidth: 2.4, hullHalfHeight: 2.0);
         world.SetGravity(new Double3(0.0, -gravity, 0.0));
-        world.Rebuild(Double3.UnitY, mass: 3500.0, altitude: 0.05);
+        world.Rebuild(Double3.UnitY, 3500.0, Double3.UnitY * (surface.RadiusAt(Double3.UnitY) + 0.05 + 2.0));
 
         double groundRadius = surface.RadiusAt(Double3.UnitY);
 
@@ -41,7 +41,7 @@ public sealed class BepuWorldFlightTests
 
         using var world = new BepuContactWorld(surface, hullWidth: 2.4, hullHalfHeight: 2.0);
         world.SetGravity(new Double3(0.0, -gravity, 0.0));
-        world.Rebuild(Double3.UnitY, mass: 3500.0, altitude: 0.05);
+        world.Rebuild(Double3.UnitY, 3500.0, Double3.UnitY * (surface.RadiusAt(Double3.UnitY) + 0.05 + 2.0));
 
         double startRadius = world.Position.Length;
 
@@ -66,7 +66,7 @@ public sealed class BepuWorldFlightTests
 
         using var world = new BepuContactWorld(surface, hullWidth: 2.4, hullHalfHeight: 2.0);
         world.SetGravity(new Double3(0.0, -gravity, 0.0));
-        world.Rebuild(Double3.UnitY, mass: 3500.0, altitude: 10.0);
+        world.Rebuild(Double3.UnitY, 3500.0, Double3.UnitY * (surface.RadiusAt(Double3.UnitY) + 10.0 + 2.0));
 
         double groundRadius = surface.RadiusAt(Double3.UnitY);
 
@@ -90,7 +90,7 @@ public sealed class BepuWorldFlightTests
         world.SetGravity(new Double3(0.0, -gravity, 0.0));
 
         Quat tilted = Quat.FromAxisAngle(Double3.UnitX, 12.0 * Math.PI / 180.0);
-        world.Rebuild(Double3.UnitY, mass: 3500.0, altitude: 0.05, tilted);
+        world.Rebuild(Double3.UnitY, 3500.0, Double3.UnitY * (surface.RadiusAt(Double3.UnitY) + 0.05 + 2.0), tilted);
 
         double startTilt = TiltFromUp(world.Orientation);
         double maxAngular = 0.0;
@@ -122,7 +122,7 @@ public sealed class BepuWorldFlightTests
         double radians = 50.0 * Math.PI / 180.0;
         world.SetGravity(new Double3(Math.Sin(radians) * gravity, -Math.Cos(radians) * gravity, 0.0));
 
-        world.Rebuild(Double3.UnitY, mass: 3500.0, altitude: 0.05);
+        world.Rebuild(Double3.UnitY, 3500.0, Double3.UnitY * (surface.RadiusAt(Double3.UnitY) + 0.05 + 2.0));
 
         Double3 start = world.Position;
 

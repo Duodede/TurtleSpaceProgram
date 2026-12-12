@@ -163,12 +163,20 @@ static unsafe void Run()
     double burnSeconds = -1.0;
     int shotFrame = 40;
 
+    double sideVelocity = double.NaN;
+
     {
         string[] argv = Environment.GetCommandLineArgs();
 
         int burnIndex = Array.IndexOf(argv, "--burn");
         if (burnIndex >= 0 && burnIndex + 1 < argv.Length)
             burnSeconds = double.Parse(argv[burnIndex + 1], CultureInfo.InvariantCulture);
+
+        // --side-velocity <m/s>：落地后给一个横向初速。
+        // 用来复现"贴地横飞"和检查地图上的弹道线，正常玩法不需要。
+        int sideIndex = Array.IndexOf(argv, "--side-velocity");
+        if (sideIndex >= 0 && sideIndex + 1 < argv.Length)
+            sideVelocity = double.Parse(argv[sideIndex + 1], CultureInfo.InvariantCulture);
 
         int frameIndex = Array.IndexOf(argv, "--shot-frame");
         if (frameIndex >= 0 && frameIndex + 1 < argv.Length)
@@ -729,6 +737,16 @@ static unsafe void Run()
 
         vessel.PlaceOnSurface(terrainSurface, landingDirection, simTime);
 
+        if (double.IsFinite(sideVelocity) && Math.Abs(sideVelocity) > 0.0)
+        {
+            // 沿地表切向给初速。方向取"径向 × +Y"，极点处退化时换 +Z。
+            Double3 tangent = Double3.Cross(landingDirection, Double3.UnitY);
+            if (tangent.LengthSquared < 1e-8)
+                tangent = Double3.Cross(landingDirection, Double3.UnitZ);
+
+            vessel.SetSurfaceVelocity(tangent.Normalized * sideVelocity);
+        }
+
         Log.Info($"[ground] 已放置（阳面）：alt={vessel.SurfaceAltitude:F2} m " +
                  $"body={vessel.Body.Id} landed={vessel.IsOnSurface} " +
                  $"sunAngle={Math.Acos(Math.Clamp(Double3.Dot(landingDirection, towardSun), -1.0, 1.0)) * 180.0 / Math.PI:F1}°");
@@ -745,7 +763,12 @@ static unsafe void Run()
                 hullWidth: 2.4,
                 hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
 
-            bepuWorld.Rebuild(landingDirection, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
+            bepuWorld.Rebuild(
+                landingDirection,
+                vessel.TotalMass,
+                vessel.PositionAt(simTime),
+                vessel.Attitude.Orientation,
+                vessel.StateAt(simTime).Velocity);
             vessel.ContactSolver = bepuWorld;
 
             Log.Info($"[ground] 接触求解器：Bepu（半高 {-vessel.LowestContactOffset:F2} m，" +

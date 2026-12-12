@@ -26,7 +26,7 @@ public sealed class BepuContactTests
         vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
 
         using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
-        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.PositionAt(0.0), vessel.Attitude.Orientation);
         vessel.ContactSolver = solver;
 
         vessel.SyncTo(system, 2.0);
@@ -46,7 +46,7 @@ public sealed class BepuContactTests
         vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
 
         using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
-        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.PositionAt(0.0), vessel.Attitude.Orientation);
         vessel.ContactSolver = solver;
 
         vessel.SyncTo(system, 10.0);
@@ -72,7 +72,7 @@ public sealed class BepuContactTests
         vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
 
         using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
-        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.PositionAt(0.0), vessel.Attitude.Orientation);
         vessel.ContactSolver = solver;
 
         vessel.Control.Throttle = 1.0;
@@ -81,6 +81,9 @@ public sealed class BepuContactTests
 
         double startRadius = surface.RadiusAt(Double3.UnitY) + vessel.Assembly!.CenterOfMassHeight;
         double radius = vessel.PositionAt(1.5).Length;
+
+        // 关键：离地后必须真的退出地面模式，否则轨道不更新、地图不画线。
+        Assert.False(vessel.IsOnSurface, "离地后 IsOnSurface 应当为 false");
 
         Assert.True(radius > startRadius + 0.5,
             $"满油门 1.5 秒后应该离地，实际只高出 {radius - startRadius:F3} m；" +
@@ -99,7 +102,7 @@ public sealed class BepuContactTests
         vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
 
         using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
-        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.PositionAt(0.0), vessel.Attitude.Orientation);
         vessel.ContactSolver = solver;
 
         // 姿态物理默认是关的（Viewer 会显式打开），测试里必须自己开。

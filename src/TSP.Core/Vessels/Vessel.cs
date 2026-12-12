@@ -661,6 +661,13 @@ public sealed class Vessel
     /// <summary>本步控制力矩（体坐标，N·m），供求解器施加角冲量。</summary>
     internal Double3 SolverControlTorque => _solverControlTorque;
 
+    /// <summary>
+    /// 调试/测试用：给已落地的飞船一个相对天体的速度。
+    /// 用来复现"贴地滑行/横向加速"这类场景——正常玩法里速度由接触解算产生，
+    /// 不需要手动设。
+    /// </summary>
+    public void SetSurfaceVelocity(Double3 velocity) => _velocity = velocity;
+
     /// <summary>调试用：最近一次交给求解器的推力大小（N）。</summary>
     public double LastSolverThrust { get; private set; }
 
@@ -715,6 +722,38 @@ public sealed class Vessel
 
         _surfaceAltitude = clearance;
         _surfaceContactCount = contacts;
+
+        // ── 起飞脱离 ──
+        // 判据：连续 6 步无接触 + 净空 > 0.4 m + 径向速度 > 0.4 m/s。
+        // 少了这段，Bepu 把船推上天之后 _onSurface 永远是 true：
+        // 轨道不更新、地图不画线、面板一直显示 landed——而船其实已经飞走了。
+        //
+        // 注意接触数不能直接用 ProbeSurface 的结果：Bepu 的盒子允许几厘米的
+        // 接触压缩，而零件接触点一穿地就算"接触"，于是船明明已离地几十厘米，
+        // 计数仍被清零 → landed 在 true/false 之间反复横跳。
+        // 脱离只看净空，接触判定给一个 20 cm 的容差。
+        int solverContacts = clearance > 0.20 ? 0 : Math.Max(1, contacts);
+
+        if (solverContacts == 0)
+        {
+            _airborneSteps++;
+
+            double radialSpeed = Double3.Dot(velocity, position.Normalized);
+
+            if (_airborneSteps >= 6 && clearance > 0.40 && radialSpeed > 0.40)
+            {
+                _onSurface = false;
+                _airborneSteps = 0;
+
+                // 先标记"物理状态权威"，再拟合；拟合成功会把它翻回 false。
+                _stateAuthoritative = true;
+                RefitOrbit();
+            }
+        }
+        else
+        {
+            _airborneSteps = 0;
+        }
     }
 
     // ─────────────────────────────────────────────────────────

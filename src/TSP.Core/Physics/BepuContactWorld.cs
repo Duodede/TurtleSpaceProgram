@@ -46,10 +46,10 @@ public sealed class BepuContactWorld : IDisposable
     private double _mass = 1.0;
 
     /// <summary>网格覆盖半径（米）。</summary>
-    public double Extent { get; init; } = 1200.0;
+    public double Extent { get; init; } = 3000.0;
 
     /// <summary>网格每边格子数。</summary>
-    public int Cells { get; init; } = 64;
+    public int Cells { get; init; } = 96;
 
     /// <summary>船体盒半高（米）。</summary>
     public double HullHalfHeight { get; }
@@ -77,7 +77,7 @@ public sealed class BepuContactWorld : IDisposable
     }
 
     /// <summary>重建地形网格，并把刚体放到 <paramref name="altitude"/> 高度（相对地表）。</summary>
-    public void Rebuild(Double3 centerDirection, double mass, double altitude, Quat? orientation = null)
+    public void Rebuild(Double3 centerDirection, double mass, Double3 worldPosition, Quat? orientation = null, Double3? velocity = null)
     {
         if (mass <= 0.0 || !double.IsFinite(mass))
             throw new ArgumentOutOfRangeException(nameof(mass));
@@ -139,8 +139,9 @@ public sealed class BepuContactWorld : IDisposable
         _hasGround = true;
 
         // 刚体：局部坐标里沿 up 抬高。up 不一定是世界 +Y，位移必须用 up 算。
-        // altitude 是"盒底离地高度"，刚体中心要再抬高一个半高。
-        Vector3 local = ToLocal(up * (_surface.RadiusAt(up) + altitude + HullHalfHeight));
+        // 用**精确位置**而不是"半径 + 净空"：网格跟随重建时，船可能偏离径向，
+        // 按径向放会把船横向吸回去，看起来就是一次跳变。
+        Vector3 local = ToLocal(worldPosition);
 
         // 惯量必须用盒子的真实值：手填 1/(m·2) 之类的近似会让船"太容易翻"。
         // 盒惯量 I = m/12·(a²+b²)，细长体绕纵轴与绕横轴差 20 倍，不能拍脑袋。
@@ -162,6 +163,18 @@ public sealed class BepuContactWorld : IDisposable
             BodyDescription.CreateDynamic(pose, inertia, _hullShape, new BodyActivityDescription(0f)));
 
         _hasBody = true;
+
+        // 初速必须带过来：撞地那一刻的速度、或者放置时给的水平初速，
+        // 丢掉的话船会"凭空静止"，接触解算也就跟着失真。
+        if (velocity is { } v)
+        {
+            BodyReference created = _simulation.Bodies[_body];
+            created.Velocity = new BodyVelocity
+            {
+                Linear = new Vector3((float)v.X, (float)v.Y, (float)v.Z),
+                Angular = created.Velocity.Angular,
+            };
+        }
     }
 
     /// <summary>设置本步的重力加速度（世界坐标，指向天体中心）。</summary>
@@ -182,6 +195,23 @@ public sealed class BepuContactWorld : IDisposable
         if (!IsReady || dt <= 0.0) return;
 
         GravityIntegrator.SetGravity(_gravity);
+
+        // ── 网格跟随 ──
+        // 船驶出网格后，Bepu 脚下就没有地面了；而接触判定用的是真实球面，
+        // 于是 landed 会在 true/false 之间反复横跳、轨道永远不更新。
+        // 离中心超过 60% 就按当前径向重建。
+        if (_hasBody && _hasGround)
+        {
+            Double3 here = Position;
+            Double3 offset = here - _origin;
+
+            if (offset.Length > Extent * 0.6)
+            {
+                Double3 direction = here.Normalized;
+
+                Rebuild(direction, _mass, here, Orientation, Velocity);
+            }
+        }
 
         const double fixedStep = 1.0 / 60.0;
         int steps = Math.Clamp((int)Math.Round(dt / fixedStep), 1, 16);
