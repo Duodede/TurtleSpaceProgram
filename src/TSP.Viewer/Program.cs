@@ -2368,15 +2368,28 @@ static unsafe void Run()
             // 轨道每帧重算：点火期间密切轨道一直在变，节点预览也会随编辑立刻更新。
             Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
 
-            // 落地后 Orbit 还是落地前的那条解析轨道，画出来会穿过地表——
-            // 看起来像"飞船停在地上却有一条轨道线"。地面模式不画。
-            if (!vessel.IsOnSurface && vessel.HasValidOrbit)
+            // 地面：Orbit 还停在落地前那条解析轨道上，画出来会穿过地表，不画。
+            // 空中：优先画解析轨道；垂直起飞/下落时 e≈1、根数无定义（HasValidOrbit
+            // 为 false），退化成弹道外推——否则"离地反而没线"，看着像坏了。
+            if (!vessel.IsOnSurface)
             {
-                var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
                 var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
 
-                for (int i = 0; i < vesselLine.Points.Length - 1; i++)
-                    EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
+                if (vessel.HasValidOrbit)
+                {
+                    var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
+
+                    for (int i = 0; i < vesselLine.Points.Length - 1; i++)
+                        EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
+                }
+                else
+                {
+                    Double3[] ballistic = vessel.PredictBallistic(seconds: 900.0, segments: 160);
+
+                    for (int i = 0; i < ballistic.Length - 1; i++)
+                        EmitSegment(vesselParent + ballistic[i], vesselParent + ballistic[i + 1],
+                            new float3(0.95f, 0.80f, 0.45f));
+                }
             }
 
             // 机动节点：预测轨道 + 节点标记 + Δv 箭头

@@ -118,6 +118,13 @@ public sealed class BepuContactTests
 
         Assert.True(maxTorque > 1.0, $"地面手动输入应当算出控制力矩，实际 {maxTorque:F2} N·m");
         Assert.True(maxAngular > 1e-4, $"应当真的被转动，实际最大角速度 {maxAngular:E2} rad/s");
+
+        // Pitch 应当绕**体 X 轴**。力矩用错坐标系时，转的是别的轴——
+        // 表现就是"按 W/S 船在滚转"。
+        Double3 angular = vessel.Attitude.AngularVelocity;
+
+        Assert.True(Math.Abs(angular.X) > Math.Abs(angular.Y) * 3.0,
+            $"Pitch 应当主要绕体 X 转，实际角速度 (x={angular.X:E2}, y={angular.Y:E2}, z={angular.Z:E2})");
     }
 
     // ─────────────────────────────────────────────────────────

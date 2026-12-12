@@ -1216,6 +1216,62 @@ public sealed class Vessel
         RefitOrbit();
     }
 
+    /// <summary>
+    /// 从当前状态做纯二体外推，返回相对天体中心的轨迹点。
+    ///
+    /// 用在**没有有效轨道**的时候：垂直起飞/下落时角动量≈0，开普勒根数无定义，
+    /// 但我们仍然要有一条能看出"船往哪飞"的线，而不是地图上一片空白。
+    /// 积分器和 <see cref="StepBallistic"/> 完全一致，所以预览不会和实际分叉。
+    /// 地面模式下返回空——贴着地面没有弹道可言。
+    /// </summary>
+    public Double3[] PredictBallistic(double seconds, int segments)
+    {
+        if (_onSurface || seconds <= 0.0 || segments < 2)
+            return [];
+
+        int count = segments;
+        var points = new Double3[count];
+
+        OrbitState state = _stateAuthoritative
+            ? new OrbitState(_position, _velocity)
+            : Orbit.StateAt(_clock);
+
+        double mu = Body.GravitationalParameter;
+        double dt = seconds / (count - 1);
+
+        Double3 r = state.Position;
+        Double3 v = state.Velocity;
+
+        for (int i = 0; i < count; i++)
+        {
+            points[i] = r;
+
+            double half = dt * 0.5;
+            Double3 a1 = Gravity(r, mu);
+            Double3 v1 = v;
+            Double3 a2 = Gravity(r + v1 * half, mu);
+            Double3 v2 = v + a1 * half;
+            Double3 a3 = Gravity(r + v2 * half, mu);
+            Double3 v3 = v + a2 * half;
+            Double3 a4 = Gravity(r + v3 * dt, mu);
+            Double3 v4 = v + a3 * dt;
+
+            r += (v1 + (v2 + v3) * 2.0 + v4) * (dt / 6.0);
+            v += (a1 + (a2 + a3) * 2.0 + a4) * (dt / 6.0);
+
+            // 冲出 SOI 之后就不再是"本地弹道"，继续画会飞出画面。
+            if (r.Length > Body.SphereOfInfluence)
+            {
+                for (int rest = i + 1; rest < count; rest++)
+                    points[rest] = r;
+
+                break;
+            }
+        }
+
+        return points;
+    }
+
     private void StepBallistic(double dt)
     {
         if (dt <= 0.0) return;
@@ -1270,7 +1326,10 @@ public sealed class Vessel
 
             ContactSolver.SetGravity(Gravity(_position, Body.GravitationalParameter));
             ContactSolver.SetThrust(solverThrust);
-            ContactSolver.SetControlTorque(_solverControlTorque);
+            // _solverControlTorque 是**体坐标**（反作用轮/RCS 都按体轴算），
+            // 而 Bepu 的 ApplyAngularImpulse 要世界坐标。不转换的话，
+            // "绕体 X 抬头"会被当成"绕世界 X 转"——W/S 看起来像滚转，别的轴全乱。
+            ContactSolver.SetControlTorque(Attitude.ToWorld(_solverControlTorque));
             ContactSolver.Step(dt);
 
             var attitude = new AttitudeState
