@@ -3,6 +3,7 @@ using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
 using TSP.Core.Parts;
+using TSP.Core.Physics;
 using TSP.Core.Terrain;
 using TSP.Core.World;
 
@@ -131,6 +132,9 @@ public sealed class Vessel
     private int _airborneSteps;
     private double _surfaceAltitude = double.PositiveInfinity;
     private int _surfaceContactCount;
+
+    /// <summary>本步算出的控制力矩（体坐标），交给 Bepu 求解器施加。</summary>
+    private Double3 _solverControlTorque;
 
     /// <summary>
     /// 接触刚度与阻尼按“每公斤”给：k = m·60 N/m，c = m·7 N·s/m。
@@ -412,6 +416,12 @@ public sealed class Vessel
     /// <summary>姿态状态（朝向 + 体坐标系角速度）。</summary>
     public AttitudeState Attitude { get; private set; } = AttitudeState.Identity;
 
+    /// <summary>
+    /// 可选的 Bepu 接触求解器（实验分支）。不为 null 时地面物理交给它推进，
+    /// 轨道、点火、SOI 仍走自研逻辑。
+    /// </summary>
+    public BepuContactWorld? ContactSolver { get; set; }
+
     /// <summary>手动控制输入。可以由键盘、手柄或自动驾驶写入。</summary>
     public ControlInput Control = ControlInput.Neutral;
 
@@ -475,9 +485,13 @@ public sealed class Vessel
     {
         if (!AttitudePhysicsEnabled || dt <= 0.0) return 0.0;
 
-        // 地面上姿态由接触力矩支配（见 StepSurfacePhysics）。这里再推一次会
-        // 让 RCS 绕过地面对船体“凭空”旋转，等于把船拧进地里。
-        if (_onSurface) return 0.0;
+        // 地面上没有求解器时，姿态由接触力矩支配（见 StepSurfacePhysics）；
+        // 这里再积分一次会让 RCS 绕过地面把船"凭空"拧转，等于拧进地里。
+        //
+        // 但有 Bepu 求解器时必须照常算力矩：SAS / 手动 / RCS 通过角冲量注入刚体，
+        // 由接触一起参与解算。不注入的话，"停在地上按什么键都不转"。
+        if (_onSurface)
+            return ContactSolver is null ? 0.0 : IntegrateAttitude(dt);
 
         // 点火期间姿态由物理步内部推进（见 StepPhysics），这里直接退出。
         //
@@ -584,12 +598,20 @@ public sealed class Vessel
         }
 
         Double3 totalTorque = wheelTorque + rcsTorque + gimbalTorque;
+        LastAttitudeTorque = totalTorque.Length;
+
+        // 有求解器时不在这里积分姿态：力矩交给刚体的角冲量，和接触一起解算。
+        // 两边都积分一次 = 姿态被拧两遍，转速会翻倍。
+        if (ContactSolver is not null && _onSurface)
+        {
+            _solverControlTorque = totalTorque;
+            return LastAttitudeTorque;
+        }
 
         AttitudeState attitude = Attitude;
         attitude.Integrate(totalTorque, inertia, dt);
         Attitude = attitude;
 
-        LastAttitudeTorque = totalTorque.Length;
         return LastAttitudeTorque;
     }
 
@@ -620,6 +642,119 @@ public sealed class Vessel
 
     /// <summary>点火期间物理状态的时刻。测试用。</summary>
     public double PhysicsClock => _clock;
+
+    // ─────────────────────────────────────────────────────────
+    // 接触求解器桥接（internal：只给 BepuContactWorld 用）
+    // ─────────────────────────────────────────────────────────
+
+    internal Double3 SolverPosition => _position;
+
+    internal Double3 SolverVelocity => _velocity;
+
+    internal AttitudeState SolverAttitude => Attitude;
+
+    internal double SolverMass => TotalMass;
+
+    internal InertiaTensor SolverInertia => Inertia;
+
+    /// <summary>最低接触点相对质心的纵向偏移（负值）。给求解器选碰撞盒高度用。</summary>
+    /// <summary>本步控制力矩（体坐标，N·m），供求解器施加角冲量。</summary>
+    internal Double3 SolverControlTorque => _solverControlTorque;
+
+    /// <summary>
+    /// 调试/测试用：给已落地的飞船一个相对天体的速度。
+    /// 用来复现"贴地滑行/横向加速"这类场景——正常玩法里速度由接触解算产生，
+    /// 不需要手动设。
+    /// </summary>
+    public void SetSurfaceVelocity(Double3 velocity) => _velocity = velocity;
+
+    /// <summary>调试用：最近一次交给求解器的推力大小（N）。</summary>
+    public double LastSolverThrust { get; private set; }
+
+    public double LowestContactOffset
+    {
+        get
+        {
+            double lowest = 0.0;
+
+            foreach (Double3 point in _contactPoints)
+                lowest = Math.Min(lowest, point.Y);
+
+            return lowest;
+        }
+    }
+
+    /// <summary>最高接触点相对质心的纵向偏移（正值）。</summary>
+    public double HighestContactOffset
+    {
+        get
+        {
+            double highest = 0.0;
+
+            foreach (Double3 point in _contactPoints)
+                highest = Math.Max(highest, point.Y);
+
+            return highest;
+        }
+    }
+
+    /// <summary>当前推力向量（世界坐标，N）。没在点火就是零。</summary>
+    internal Double3 SolverThrustForce
+    {
+        get
+        {
+            if (!IsBurning || Thrust <= 0.0) return Double3.Zero;
+
+            double throttle = _manualBurn ? Math.Clamp(Control.Throttle, 0.0, 1.0) : 1.0;
+
+            return ThrustDirection() * (Thrust * throttle);
+        }
+    }
+
+    /// <summary>求解器推进一步后回写状态，并重新探测净空与接触点。</summary>
+    internal void ApplySolverState(Double3 position, Double3 velocity, AttitudeState attitude)
+    {
+        _position = position;
+        _velocity = velocity;
+        Attitude = attitude;
+
+        ProbeSurface(position, attitude, out double clearance, out int contacts);
+
+        _surfaceAltitude = clearance;
+        _surfaceContactCount = contacts;
+
+        // ── 起飞脱离 ──
+        // 判据：连续 6 步无接触 + 净空 > 0.4 m + 径向速度 > 0.4 m/s。
+        // 少了这段，Bepu 把船推上天之后 _onSurface 永远是 true：
+        // 轨道不更新、地图不画线、面板一直显示 landed——而船其实已经飞走了。
+        //
+        // 注意接触数不能直接用 ProbeSurface 的结果：Bepu 的盒子允许几厘米的
+        // 接触压缩，而零件接触点一穿地就算"接触"，于是船明明已离地几十厘米，
+        // 计数仍被清零 → landed 在 true/false 之间反复横跳。
+        // 脱离只看净空，接触判定给一个 20 cm 的容差。
+        int solverContacts = clearance > 0.20 ? 0 : Math.Max(1, contacts);
+
+        if (solverContacts == 0)
+        {
+            _airborneSteps++;
+
+            double radialSpeed = Double3.Dot(velocity, position.Normalized);
+
+            if (_airborneSteps >= 6 && clearance > 0.40 && radialSpeed > 0.40)
+            {
+                _onSurface = false;
+                _airborneSteps = 0;
+
+                // 先标记"物理状态权威"，再拟合；拟合成功会把它翻回 false。
+                _stateAuthoritative = true;
+                RefitOrbit();
+            }
+        }
+        else
+        {
+            _airborneSteps = 0;
+        }
+    }
 
     // ─────────────────────────────────────────────────────────
     // 机动节点
@@ -1120,6 +1255,62 @@ public sealed class Vessel
         RefitOrbit();
     }
 
+    /// <summary>
+    /// 从当前状态做纯二体外推，返回相对天体中心的轨迹点。
+    ///
+    /// 用在**没有有效轨道**的时候：垂直起飞/下落时角动量≈0，开普勒根数无定义，
+    /// 但我们仍然要有一条能看出"船往哪飞"的线，而不是地图上一片空白。
+    /// 积分器和 <see cref="StepBallistic"/> 完全一致，所以预览不会和实际分叉。
+    /// 地面模式下返回空——贴着地面没有弹道可言。
+    /// </summary>
+    public Double3[] PredictBallistic(double seconds, int segments)
+    {
+        if (_onSurface || seconds <= 0.0 || segments < 2)
+            return [];
+
+        int count = segments;
+        var points = new Double3[count];
+
+        OrbitState state = _stateAuthoritative
+            ? new OrbitState(_position, _velocity)
+            : Orbit.StateAt(_clock);
+
+        double mu = Body.GravitationalParameter;
+        double dt = seconds / (count - 1);
+
+        Double3 r = state.Position;
+        Double3 v = state.Velocity;
+
+        for (int i = 0; i < count; i++)
+        {
+            points[i] = r;
+
+            double half = dt * 0.5;
+            Double3 a1 = Gravity(r, mu);
+            Double3 v1 = v;
+            Double3 a2 = Gravity(r + v1 * half, mu);
+            Double3 v2 = v + a1 * half;
+            Double3 a3 = Gravity(r + v2 * half, mu);
+            Double3 v3 = v + a2 * half;
+            Double3 a4 = Gravity(r + v3 * dt, mu);
+            Double3 v4 = v + a3 * dt;
+
+            r += (v1 + (v2 + v3) * 2.0 + v4) * (dt / 6.0);
+            v += (a1 + (a2 + a3) * 2.0 + a4) * (dt / 6.0);
+
+            // 冲出 SOI 之后就不再是"本地弹道"，继续画会飞出画面。
+            if (r.Length > Body.SphereOfInfluence)
+            {
+                for (int rest = i + 1; rest < count; rest++)
+                    points[rest] = r;
+
+                break;
+            }
+        }
+
+        return points;
+    }
+
     private void StepBallistic(double dt)
     {
         if (dt <= 0.0) return;
@@ -1160,6 +1351,39 @@ public sealed class Vessel
     private void StepSurfacePhysics(double dt)
     {
         if (dt <= 0.0) return;
+
+        // 有 Bepu 求解器时，地面物理整段交给它：重力、接触、姿态演化都在那边。
+        // 这里直接返回，避免同一帧两套积分把位置推两次。
+        if (ContactSolver is not null)
+        {
+            Double3 solverThrust = SolverThrustForce;
+            LastSolverThrust = solverThrust.Length;
+
+            // 每物理步重算一次控制力矩：SAS 的目标随姿态变化，不能只按帧算。
+            if (AttitudePhysicsEnabled)
+                IntegrateAttitude(dt);
+
+            ContactSolver.SetGravity(Gravity(_position, Body.GravitationalParameter));
+            ContactSolver.SetThrust(solverThrust);
+            // _solverControlTorque 是**体坐标**（反作用轮/RCS 都按体轴算），
+            // 而 Bepu 的 ApplyAngularImpulse 要世界坐标。不转换的话，
+            // "绕体 X 抬头"会被当成"绕世界 X 转"——W/S 看起来像滚转，别的轴全乱。
+            ContactSolver.SetControlTorque(Attitude.ToWorld(_solverControlTorque));
+            ContactSolver.Step(dt);
+
+            var attitude = new AttitudeState
+            {
+                Orientation = ContactSolver.Orientation,
+                AngularVelocity = ContactSolver.AngularVelocityBody,
+            };
+
+            ApplySolverState(ContactSolver.Position, ContactSolver.Velocity, attitude);
+
+            // 时钟必须跟着走：AdvanceSurface 靠 _clock 判断退出条件，
+            // 忘了这一步会让它空转 20000 次，船被连续推 20000 个步长直接飞走。
+            _clock += dt;
+            return;
+        }
 
         double mass = TotalMass;
         if (mass <= 0.0) return;

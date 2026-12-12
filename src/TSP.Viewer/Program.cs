@@ -18,6 +18,7 @@ using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
 using TSP.Core.Parts;
+using TSP.Core.Physics;
 using TSP.Core.Rendering;
 using TSP.Core.Terrain;
 using TSP.Core.Vessels;
@@ -162,12 +163,20 @@ static unsafe void Run()
     double burnSeconds = -1.0;
     int shotFrame = 40;
 
+    double sideVelocity = double.NaN;
+
     {
         string[] argv = Environment.GetCommandLineArgs();
 
         int burnIndex = Array.IndexOf(argv, "--burn");
         if (burnIndex >= 0 && burnIndex + 1 < argv.Length)
             burnSeconds = double.Parse(argv[burnIndex + 1], CultureInfo.InvariantCulture);
+
+        // --side-velocity <m/s>：落地后给一个横向初速。
+        // 用来复现"贴地横飞"和检查地图上的弹道线，正常玩法不需要。
+        int sideIndex = Array.IndexOf(argv, "--side-velocity");
+        if (sideIndex >= 0 && sideIndex + 1 < argv.Length)
+            sideVelocity = double.Parse(argv[sideIndex + 1], CultureInfo.InvariantCulture);
 
         int frameIndex = Array.IndexOf(argv, "--shot-frame");
         if (frameIndex >= 0 && frameIndex + 1 < argv.Length)
@@ -220,6 +229,9 @@ static unsafe void Run()
     // --ground：开局直接把船放在母星地表（船轴朝天顶、静止）。
     // 这是“放置”而不是降落，用于目检接触物理；运行中按 G 也可以随时放置。
     bool startOnGround = Environment.GetCommandLineArgs().Contains("--ground");
+
+    // 地面模式的接触求解器（--ground 且未加 --no-bepu 时创建）。
+    BepuContactWorld? bepuWorld = null;
 
     // --stress：相机与视图压力测试，用于逼出崩溃
     bool stress = Environment.GetCommandLineArgs().Contains("--stress");
@@ -725,9 +737,47 @@ static unsafe void Run()
 
         vessel.PlaceOnSurface(terrainSurface, landingDirection, simTime);
 
+        if (double.IsFinite(sideVelocity) && Math.Abs(sideVelocity) > 0.0)
+        {
+            // 沿地表切向给初速。方向取"径向 × +Y"，极点处退化时换 +Z。
+            Double3 tangent = Double3.Cross(landingDirection, Double3.UnitY);
+            if (tangent.LengthSquared < 1e-8)
+                tangent = Double3.Cross(landingDirection, Double3.UnitZ);
+
+            vessel.SetSurfaceVelocity(tangent.Normalized * sideVelocity);
+        }
+
         Log.Info($"[ground] 已放置（阳面）：alt={vessel.SurfaceAltitude:F2} m " +
                  $"body={vessel.Body.Id} landed={vessel.IsOnSurface} " +
                  $"sunAngle={Math.Acos(Math.Clamp(Double3.Dot(landingDirection, towardSun), -1.0, 1.0)) * 180.0 / Math.PI:F1}°");
+
+        // ── 地面物理交给 Bepu ──
+        // 碰撞盒半高取"质心到最低接触点"的距离，盒底才与真实船底对齐；
+        // 用 CenterOfMassHeight 会把船垫高一米多（踩过）。
+        bool useBepu = !Environment.GetCommandLineArgs().Contains("--no-bepu");
+
+        if (useBepu)
+        {
+            bepuWorld = new BepuContactWorld(
+                terrainSurface,
+                hullWidth: 2.4,
+                hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
+
+            bepuWorld.Rebuild(
+                landingDirection,
+                vessel.TotalMass,
+                vessel.PositionAt(simTime),
+                vessel.Attitude.Orientation,
+                vessel.StateAt(simTime).Velocity);
+            vessel.ContactSolver = bepuWorld;
+
+            Log.Info($"[ground] 接触求解器：Bepu（半高 {-vessel.LowestContactOffset:F2} m，" +
+                     $"网格 {(int)bepuWorld.Extent * 2} m / {bepuWorld.Cells}² 格）");
+        }
+        else
+        {
+            Log.Info("[ground] 接触求解器：自研弹簧-阻尼（--no-bepu）");
+        }
     }
 
     var terrainLodSettings = new TerrainLodSettings
@@ -2340,11 +2390,30 @@ static unsafe void Run()
             // 飞船与它的计划轨道。
             // 轨道每帧重算：点火期间密切轨道一直在变，节点预览也会随编辑立刻更新。
             Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
-            var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
-            var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
 
-            for (int i = 0; i < vesselLine.Points.Length - 1; i++)
-                EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
+            // 地面：Orbit 还停在落地前那条解析轨道上，画出来会穿过地表，不画。
+            // 空中：优先画解析轨道；垂直起飞/下落时 e≈1、根数无定义（HasValidOrbit
+            // 为 false），退化成弹道外推——否则"离地反而没线"，看着像坏了。
+            if (!vessel.IsOnSurface)
+            {
+                var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
+
+                if (vessel.HasValidOrbit)
+                {
+                    var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
+
+                    for (int i = 0; i < vesselLine.Points.Length - 1; i++)
+                        EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
+                }
+                else
+                {
+                    Double3[] ballistic = vessel.PredictBallistic(seconds: 900.0, segments: 160);
+
+                    for (int i = 0; i < ballistic.Length - 1; i++)
+                        EmitSegment(vesselParent + ballistic[i], vesselParent + ballistic[i + 1],
+                            new float3(0.95f, 0.80f, 0.45f));
+                }
+            }
 
             // 机动节点：预测轨道 + 节点标记 + Δv 箭头
             if (vessel.Node is { } node && !vessel.IsBurning)
@@ -2954,6 +3023,10 @@ static unsafe void Run()
 
     if (captureBufferReady)
         allocator.DestroyBuffer(captureBuffer, captureAllocation);
+
+    // 求解器持有 VMA、BufferPool 与 Simulation，必须在销毁 allocator 之前释放。
+    vessel.ContactSolver = null;
+    bepuWorld?.Dispose();
 
     device.DestroyPipeline(meshPipeline, null);
     device.DestroyPipelineLayout(meshPipelineLayout, null);
