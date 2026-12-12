@@ -42,6 +42,7 @@ public sealed class BepuContactWorld : IDisposable
     private Double3 _centerDirection;
     private Vector3 _gravity;
     private Vector3 _thrust;
+    private Vector3 _controlTorque;
     private double _mass = 1.0;
 
     /// <summary>网格覆盖半径（米）。</summary>
@@ -171,6 +172,10 @@ public sealed class BepuContactWorld : IDisposable
     public void SetThrust(Double3 thrust)
         => _thrust = new Vector3((float)thrust.X, (float)thrust.Y, (float)thrust.Z);
 
+    /// <summary>设置本步的控制力矩（世界坐标，N·m）。SAS/手动/RCS 都走这条。</summary>
+    public void SetControlTorque(Double3 torque)
+        => _controlTorque = new Vector3((float)torque.X, (float)torque.Y, (float)torque.Z);
+
     /// <summary>推进若干固定子步（Bepu 对 dt 敏感，统一按 1/60 切）。</summary>
     public void Step(double dt)
     {
@@ -184,6 +189,14 @@ public sealed class BepuContactWorld : IDisposable
 
         for (int i = 0; i < steps; i++)
         {
+            if (_controlTorque.LengthSquared() > 0f)
+            {
+                // 角冲量 = 力矩 × 时长。刚体的 InverseInertiaTensor 负责把它变成角速度，
+                // 接触力矩在同一求解器里，两者会互相拉扯——这正是想要的。
+                BodyReference torqueBody = _simulation.Bodies[_body];
+                torqueBody.ApplyAngularImpulse(_controlTorque * step);
+            }
+
             if (_thrust.LengthSquared() > 0f)
             {
                 BodyReference body = _simulation.Bodies[_body];

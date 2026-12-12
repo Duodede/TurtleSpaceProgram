@@ -133,6 +133,9 @@ public sealed class Vessel
     private double _surfaceAltitude = double.PositiveInfinity;
     private int _surfaceContactCount;
 
+    /// <summary>本步算出的控制力矩（体坐标），交给 Bepu 求解器施加。</summary>
+    private Double3 _solverControlTorque;
+
     /// <summary>
     /// 接触刚度与阻尼按“每公斤”给：k = m·60 N/m，c = m·7 N·s/m。
     /// 8 个底环点合计刚度 ≈ 480·m，静置下沉约 1 cm；单点支撑时约 7 cm。
@@ -482,9 +485,13 @@ public sealed class Vessel
     {
         if (!AttitudePhysicsEnabled || dt <= 0.0) return 0.0;
 
-        // 地面上姿态由接触力矩支配（见 StepSurfacePhysics）。这里再推一次会
-        // 让 RCS 绕过地面对船体“凭空”旋转，等于把船拧进地里。
-        if (_onSurface) return 0.0;
+        // 地面上没有求解器时，姿态由接触力矩支配（见 StepSurfacePhysics）；
+        // 这里再积分一次会让 RCS 绕过地面把船"凭空"拧转，等于拧进地里。
+        //
+        // 但有 Bepu 求解器时必须照常算力矩：SAS / 手动 / RCS 通过角冲量注入刚体，
+        // 由接触一起参与解算。不注入的话，"停在地上按什么键都不转"。
+        if (_onSurface)
+            return ContactSolver is null ? 0.0 : IntegrateAttitude(dt);
 
         // 点火期间姿态由物理步内部推进（见 StepPhysics），这里直接退出。
         //
@@ -591,12 +598,20 @@ public sealed class Vessel
         }
 
         Double3 totalTorque = wheelTorque + rcsTorque + gimbalTorque;
+        LastAttitudeTorque = totalTorque.Length;
+
+        // 有求解器时不在这里积分姿态：力矩交给刚体的角冲量，和接触一起解算。
+        // 两边都积分一次 = 姿态被拧两遍，转速会翻倍。
+        if (ContactSolver is not null && _onSurface)
+        {
+            _solverControlTorque = totalTorque;
+            return LastAttitudeTorque;
+        }
 
         AttitudeState attitude = Attitude;
         attitude.Integrate(totalTorque, inertia, dt);
         Attitude = attitude;
 
-        LastAttitudeTorque = totalTorque.Length;
         return LastAttitudeTorque;
     }
 
@@ -643,6 +658,9 @@ public sealed class Vessel
     internal InertiaTensor SolverInertia => Inertia;
 
     /// <summary>最低接触点相对质心的纵向偏移（负值）。给求解器选碰撞盒高度用。</summary>
+    /// <summary>本步控制力矩（体坐标，N·m），供求解器施加角冲量。</summary>
+    internal Double3 SolverControlTorque => _solverControlTorque;
+
     /// <summary>调试用：最近一次交给求解器的推力大小（N）。</summary>
     public double LastSolverThrust { get; private set; }
 
@@ -1246,8 +1264,13 @@ public sealed class Vessel
             Double3 solverThrust = SolverThrustForce;
             LastSolverThrust = solverThrust.Length;
 
+            // 每物理步重算一次控制力矩：SAS 的目标随姿态变化，不能只按帧算。
+            if (AttitudePhysicsEnabled)
+                IntegrateAttitude(dt);
+
             ContactSolver.SetGravity(Gravity(_position, Body.GravitationalParameter));
             ContactSolver.SetThrust(solverThrust);
+            ContactSolver.SetControlTorque(_solverControlTorque);
             ContactSolver.Step(dt);
 
             var attitude = new AttitudeState

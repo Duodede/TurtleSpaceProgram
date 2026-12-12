@@ -87,6 +87,39 @@ public sealed class BepuContactTests
             $"求解器推力 {vessel.LastSolverThrust:F1} N，烧了吗={vessel.IsBurning}，姿态={vessel.Attitude.ThrustAxisWorld}");
     }
 
+    [Fact]
+    public void BepuSolver_ShouldAcceptPilotTorque_WhileOnGround()
+    {
+        // 地面模式以前直接 `if (_onSurface) return 0`，姿态控制完全失效。
+        // 接到 Bepu 之后，SAS/手动的力矩必须以角冲量注入刚体。
+        (StarSystem system, CelestialBody tulth) = World();
+        TerrainSurface surface = FlatSurface(tulth.Radius);
+        Vessel vessel = NewVessel(tulth);
+
+        vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
+
+        using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.SurfaceAltitude, vessel.Attitude.Orientation);
+        vessel.ContactSolver = solver;
+
+        // 姿态物理默认是关的（Viewer 会显式打开），测试里必须自己开。
+        vessel.AttitudePhysicsEnabled = true;
+        vessel.Control.Pitch = 1.0;
+
+        double maxAngular = 0.0;
+        double maxTorque = 0.0;
+
+        for (int i = 0; i < 20; i++)
+        {
+            vessel.SyncTo(system, (i + 1) * 0.05);
+            maxAngular = Math.Max(maxAngular, vessel.Attitude.AngularVelocity.Length);
+            maxTorque = Math.Max(maxTorque, vessel.LastAttitudeTorque);
+        }
+
+        Assert.True(maxTorque > 1.0, $"地面手动输入应当算出控制力矩，实际 {maxTorque:F2} N·m");
+        Assert.True(maxAngular > 1e-4, $"应当真的被转动，实际最大角速度 {maxAngular:E2} rad/s");
+    }
+
     // ─────────────────────────────────────────────────────────
 
     private static double HullWidth(Vessel vessel) => 2.4;

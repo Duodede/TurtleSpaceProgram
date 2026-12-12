@@ -2367,11 +2367,17 @@ static unsafe void Run()
             // 飞船与它的计划轨道。
             // 轨道每帧重算：点火期间密切轨道一直在变，节点预览也会随编辑立刻更新。
             Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
-            var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
-            var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
 
-            for (int i = 0; i < vesselLine.Points.Length - 1; i++)
-                EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
+            // 落地后 Orbit 还是落地前的那条解析轨道，画出来会穿过地表——
+            // 看起来像"飞船停在地上却有一条轨道线"。地面模式不画。
+            if (!vessel.IsOnSurface && vessel.HasValidOrbit)
+            {
+                var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
+                var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
+
+                for (int i = 0; i < vesselLine.Points.Length - 1; i++)
+                    EmitSegment(vesselParent + vesselLine.Points[i], vesselParent + vesselLine.Points[i + 1], vesselOrbitColor);
+            }
 
             // 机动节点：预测轨道 + 节点标记 + Δv 箭头
             if (vessel.Node is { } node && !vessel.IsBurning)
