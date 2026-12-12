@@ -21,3 +21,7 @@
 *.ktx2    binary
 *.wav     binary
 *.ogg     binary
+
+# 入库的地表细节贴图。强制 binary 是为了让 git 不去猜编码，
+# 也避免有人把它们当文本 diff（那会生成一堆无意义的行）。
+data/terrain/detail/*.png binary

@@ -39,6 +39,10 @@ Desktop.ini
 # 仓库只放"能生成资产的脚本"和"资产清单"，成品走网盘或对象存储。
 # 理由：这些文件单个就可能几十 MB，进 git 历史后无法删除（只能重写历史），
 # 而且二进制的 diff 对协作毫无意义。
+#
+# 例外：地表细节贴图（data/terrain/detail/*.png，四张 512×512 灰度图，合计不到 1 MB）。
+# 它们是"跑起来就需要"的占位素材，入库后新 clone 才能直接开窗口。
+# 由 TerrainDetailAssets 生成，带 detail.meta 指纹；改了算法 bump GeneratorVersion 即可。
 *.blend
 *.blend1
 *.fbx
@@ -56,15 +60,28 @@ Desktop.ini
 *.tga
 *.exr
 *.hdr
-*.png
 *.jpg
 *.jpeg
 *.wav
 *.ogg
 *.mp3
 
-# 程序生成的地形素材（高度图/彩色图/指纹）不入库，换机器会按种子重建
-/data/terrain/
+# 程序生成的地形素材（高度图/彩色图/指纹）不入库，换机器会按种子重建。
+#
+# 注意这里**不能**写 /data/terrain/：git 一旦忽略某个目录，就根本不会进入它，
+# 目录内任何 ! 否定规则都不再生效（实测：整目录忽略时，detail/*.png 照样被挡）。
+# 所以按"忽略具体文件"来写，detail 子目录才有机会被否定规则放行。
+/data/terrain/*/
+/data/terrain/*/*.png
+/data/terrain/*/*.meta
+
+# 例外：地表细节贴图（四张 512×512 灰度图，合计约 0.9 MB）。
+# 它们是"跑起来就需要"的占位素材，入库后新 clone 才能直接开窗口。
+# 由 TerrainDetailAssets 生成，带 detail.meta 指纹；改了算法 bump GeneratorVersion 即可。
+# 否定规则必须排在上述忽略规则**之后**。
+!data/terrain/detail/
+!data/terrain/detail/*.png
+!data/terrain/detail/detail.meta
 
 # ---- 第三方源码：只读参考，不入库（需要时重新 clone） ----
 /vendor/
