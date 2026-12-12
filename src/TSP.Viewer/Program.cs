@@ -3024,6 +3024,10 @@ static unsafe void Run()
     if (captureBufferReady)
         allocator.DestroyBuffer(captureBuffer, captureAllocation);
 
+    // 求解器持有 VMA、BufferPool 与 Simulation，必须在销毁 allocator 之前释放。
+    vessel.ContactSolver = null;
+    bepuWorld?.Dispose();
+
     device.DestroyPipeline(meshPipeline, null);
     device.DestroyPipelineLayout(meshPipelineLayout, null);
     device.DestroyImageView(depthView, null);
