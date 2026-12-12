@@ -57,6 +57,28 @@ public sealed class BepuWorldFlightTests
             $"满推力 1.5 秒应该明显离地，实际只升了 {climbed:F2} m（速度 {world.Velocity.Length:F2} m/s）");
     }
 
+    [Fact]
+    public void World_ShouldSettle_AfterDropFromTenMeters()
+    {
+        // 落地冲击：从 10 m 自由落体，不能弹起来，也不能穿进地里。
+        // 这条是"物理比自研弹簧好"的直接证据——旧模型的弹簧会回弹。
+        (TerrainSurface surface, double gravity) = Setup();
+
+        using var world = new BepuContactWorld(surface, hullWidth: 2.4, hullHalfHeight: 2.0);
+        world.SetGravity(new Double3(0.0, -gravity, 0.0));
+        world.Rebuild(Double3.UnitY, mass: 3500.0, altitude: 10.0);
+
+        double groundRadius = surface.RadiusAt(Double3.UnitY);
+
+        for (int i = 0; i < 120; i++)
+            world.Step(0.05);
+
+        double bottom = world.Position.Length - world.HullHalfHeight;
+
+        Assert.InRange(bottom, groundRadius - 0.1, groundRadius + 0.3);
+        Assert.True(world.Velocity.Length < 0.5, $"落地后应当停住，实际速度 {world.Velocity.Length:F2} m/s");
+    }
+
     private static (TerrainSurface Surface, double Gravity) Setup()
     {
         CelestialBody tulth = TolarSystem.Create().Require("tulth");
