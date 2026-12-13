@@ -1,10 +1,10 @@
 # 0007. 尾焰场资产格式（`.plumefield`）
 
-- 状态：已定（P1/P2 的接口契约）
+- 状态：**已废弃（历史记录，2026-12-13）**。烘焙场分支已随求解器成为唯一路径而删除，`tools/PlumeBake` 与 `assets/textures/plumes/*.plumefield` 均不再存在，本文只描述曾经用过的格式，不是任何一侧的契约。
 - 日期：2026-12-10
-- 关联：ADR-0006（尾焰重构）
+- 关联：ADR-0006（尾焰重构）、ADR-0009 §11.10（删除记录）
 
-`tools/PlumeBake` 写、`ProjectTurtle.Render` 读。**任何一侧改动都要同步改本文件**。
+历史上由 `tools/PlumeBake` 写、`ProjectTurtle.Render` 读，两侧改动需同步改本文件；该管线已删除，以下内容仅供追溯。
 
 ## 1. 用途
 

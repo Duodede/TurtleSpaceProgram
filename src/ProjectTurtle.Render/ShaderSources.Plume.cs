@@ -6,11 +6,9 @@ namespace ProjectTurtle.Render;
 ///     Rocket plume shader sources: the camera-facing volume integration, its heat-haze sibling and the shared field
 ///     sampling.
 ///     <para>
-///         Two field sources live here behind one push block. With <c>SOLVED_FIELD</c> the volume comes from the
-///         runtime solver (see <see cref="ShaderSources.PlumeSim" />): a single three dimensional texture in the
-///         jet's own box, sampled trilinearly, with the exhaust mass fraction deciding what glows. Without it the
-///         volume is the baked axisymmetric field blended between two ambient-pressure slices, which is kept as the
-///         A/B baseline and as the fallback when the solver is switched off.
+///         The volume comes from the runtime solver (see <see cref="ShaderSources.PlumeSim" />): a single three
+///         dimensional texture in the jet's own box, sampled trilinearly, with the exhaust mass fraction deciding
+///         what glows.
 ///     </para>
 /// </summary>
 internal static partial class ShaderSources
@@ -21,10 +19,8 @@ internal static partial class ShaderSources
         {
             vec4 apexLength;        // xyz = exit plane centre, w = visible length
             vec4 axisExitRadius;    // xyz = exhaust direction, w = nozzle exit radius
-            vec4 fieldDomain;       // baked: layer index, blend, rows per layer, layer count
-                                    // solved: half width, axial clustering, lateral clustering, exit density
-            vec4 fieldWindow;       // baked: length/radius of layer A, length/radius of layer B
-                                    // solved: axial cells, march radius, warm-up progress, spare
+            vec4 fieldDomain;       // half width, axial clustering, lateral clustering, exit density
+            vec4 fieldWindow;       // axial cells, march radius, warm-up progress, 1 / ambient density
             vec4 colorParams;       // rgb = band emission colour, w = emission gain
             vec4 thermal;           // x = exit temperature, y = chamber temperature, z = throttle, w = radiant scale
             vec4 stateParams;       // x = time, y = distortion, z = soft distance, w = march radius
@@ -181,68 +177,6 @@ internal static partial class ShaderSources
             float luminance = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
             float mapped = luminance / (1.0 + (0.80 * luminance));
             return radiance * (mapped / max(luminance, 1.0e-6));
-        }
-        """;
-
-    /// <summary>
-    ///     Baked axisymmetric field: one texel lookup in two adjacent ambient-pressure layers. Only compiled into
-    ///     the fallback variant.
-    /// </summary>
-    private const string PlumeFieldGlsl = """
-        // The layers are stacked vertically in one 2D texture. Clamping the row inside the band matters: without
-        // it, bilinear filtering pulls texels from the neighbouring layer and the plume shimmers at every cut.
-        vec4 PlumeFieldTexel(float layer, vec2 uv)
-        {
-            float totalRows = float(textureSize(plumeField, 0).y);
-            float rows = max(pp.fieldDomain.z, 1.0);
-            float row = clamp(uv.y * rows, 0.5, rows - 0.5);
-            return texture(plumeField, vec2(uv.x, ((layer * rows) + row) / totalRows));
-        }
-
-        // The sampled window ends somewhere, and a hard cut there is a hard line across the plume. Fade the
-        // contribution out over the last fourteen percent instead; only the density is faded, because scaling the
-        // temperature would fake a cooling that is not in the field.
-        float PlumeWindowFade(vec2 uv)
-        {
-            return (1.0 - smoothstep(0.86, 1.0, uv.x)) * (1.0 - smoothstep(0.86, 1.0, uv.y));
-        }
-
-        // Returns (density ratio, temperature kelvin, mach, unused) at a render-space point, or zero outside the
-        // sampled window.
-        vec4 PlumeFieldAt(vec3 position)
-        {
-            vec3 apex = pp.apexLength.xyz;
-            vec3 axis = normalize(pp.axisExitRadius.xyz);
-            vec3 relative = position - apex;
-            float x = dot(relative, axis);
-            if (x < 0.0)
-                return vec4(0.0);
-
-            float r = length(relative - (axis * x));
-
-            // Each baked layer carries its own sampling window (a sea-level plume spans metres, a vacuum plume a
-            // hundred), so the point is normalised per layer before the two values are blended. Sharing a single
-            // normalisation stretched one layer into the other's window and tore the plume where they disagreed.
-            float layerA = pp.fieldDomain.x;
-            float layerB = min(layerA + 1.0, pp.fieldDomain.w - 1.0);
-
-            vec4 a = vec4(0.0);
-            if (x <= pp.fieldWindow.x && r <= pp.fieldWindow.y)
-            {
-                vec2 uv = vec2(x / max(pp.fieldWindow.x, 1.0e-4), r / max(pp.fieldWindow.y, 1.0e-4));
-                a = PlumeFieldTexel(layerA, uv);
-                a.x *= PlumeWindowFade(uv);
-            }
-
-            vec4 b = vec4(0.0);
-            if (x <= pp.fieldWindow.z && r <= pp.fieldWindow.w)
-            {
-                vec2 uv = vec2(x / max(pp.fieldWindow.z, 1.0e-4), r / max(pp.fieldWindow.w, 1.0e-4));
-                b = PlumeFieldTexel(layerB, uv);
-                b.x *= PlumeWindowFade(uv);
-            }
-
-            return mix(a, b, pp.fieldDomain.y);
         }
         """;
 
@@ -561,40 +495,25 @@ internal static partial class ShaderSources
             return clamp((field.x / max(field.a, 1.0e-6)) * pp.fieldWindow.w, 0.0, 1.0);
         }
 
-        // 1 for the baked field (its density channel is jet-only by construction), the exhaust gate for the solved
-        // one, where it is the only thing that keeps the far field from glowing.
+        // The exhaust gate is the only thing that keeps the far field from glowing: see PlumeExhaustFraction.
         float PlumeJetGate(vec4 field)
         {
-        #if SOLVED_FIELD
             return smoothstep(0.02, 0.12, PlumeExhaustFraction(field));
-        #else
-            return 1.0;
-        #endif
         }
 
         // Exhaust density relative to the nozzle exit: 1 inside the core, small in gas that has expanded away.
-        // The solved path carries the exit density in fieldDomain.w; the baked field is axisymmetric and does not
-        // need the gate (its density channel is already jet-only).
         float PlumeDensityGate(vec4 field)
         {
-        #if SOLVED_FIELD
             return field.x / max(pp.fieldDomain.w, 1.0e-9);
-        #else
-            return 1.0;
-        #endif
         }
 
         // Ambient pressure, pascals, recovered from the solved field's geometry. fieldWindow.w carries
         // 1 / rho_ambient (BuildSolvedConstants), so no extra push slot is needed; the reservoir is air at 250 K,
-        // which is what the solver uses. The baked path has no such channel and no afterburning term.
+        // which is what the solver uses.
         float PlumeAmbientPressure()
         {
-        #if SOLVED_FIELD
             float ambientDensity = 1.0 / max(pp.fieldWindow.w, 1.0e-12);
             return ambientDensity * 287.05 * 250.0;
-        #else
-            return 0.0;
-        #endif
         }
         """;
 
@@ -728,13 +647,12 @@ internal static partial class ShaderSources
         layout(location = 0) in vec3 vWorldPosition;
 
         layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
-        layout(set = 0, binding = 15) uniform sampler2D plumeField;
-        layout(set = 0, binding = 16) uniform sampler2D plumeSpectrum;
-        layout(set = 0, binding = 17) uniform sampler2D plumeNoise;
+        layout(set = 0, binding = 15) uniform sampler2D plumeSpectrum;
+        layout(set = 0, binding = 16) uniform sampler2D plumeNoise;
         layout(location = 0) out vec4 outColor;
         """;
 
-    /// <summary>Emission/absorption integral along the view ray, shared by both field sources.</summary>
+    /// <summary>Emission/absorption integral along the view ray.</summary>
     private const string PlumeGlowFragmentBody = """
         void main()
         {
@@ -754,14 +672,10 @@ internal static partial class ShaderSources
             // --- Free jet ------------------------------------------------------------------------------------
             // Clip the ray to the volume the gas occupies. Using a generous bound here instead is a trap: it spreads
             // the samples over metres of empty space and the flame aliases into bands.
-        #if SOLVED_FIELD
             // The box is deliberately wider than the visible plume (a vacuum jet balloons, then mixes out), so the
             // clip radius is the *emissive* envelope handed over from the CPU, not the box: marching 96 samples
             // across the box spends most of them on gas that is not part of the jet.
             float radiusBound = max(pp.stateParams.w, exitRadius) + 0.02;
-        #else
-            float radiusBound = max(pp.stateParams.w, exitRadius) + 0.02;
-        #endif
             float enter;
             float leave;
             if (PlumeRayCylinder(origin, direction, apex, axis, jetLength, radiusBound, enter, leave))
@@ -790,15 +704,7 @@ internal static partial class ShaderSources
                         }
 
                         vec3 position = origin + (direction * (enter + (span * t)));
-        #if SOLVED_FIELD
                         float along = clamp(dot(position - apex, axis) / max(jetLength, 1.0e-4), 0.0, 1.0);
-        #else
-                        float along = clamp(
-                            dot(position - apex, axis) / max(max(pp.fieldWindow.x, pp.fieldWindow.z), 1.0e-4),
-                            0.0,
-                            1.0
-                        );
-        #endif
 
                         // Unresolved eddies: the lookup is displaced, never the ray, so the nozzle stays fixed while
                         // the visible gas meanders. Two displacements with different jobs: the meander moves the
@@ -808,11 +714,7 @@ internal static partial class ShaderSources
                             + PlumeMeander(position, along, seed)
                             + PlumeTurbulentWarp(position, along, seed);
                         vec4 field = PlumeFieldAt(samplePosition);
-        #if SOLVED_FIELD
                         float exhaustFraction = PlumeExhaustFraction(field);
-        #else
-                        float exhaustFraction = 0.0;
-        #endif
                         float jet = PlumeJetGate(field);
                         float densityGate = PlumeDensityGate(field);
                         float ambientPressure = PlumeAmbientPressure();
@@ -970,7 +872,7 @@ internal static partial class ShaderSources
         """;
 
     /// <summary>Plume glow: the field integrated along the view ray, drawn additively.</summary>
-    public static string PlumeGlowFragment(bool multisampledDepth, bool solvedField)
+    public static string PlumeGlowFragment(bool multisampledDepth)
     {
         var head = PlumeGlowFragmentHead.Replace(
             "#version 450",
@@ -978,8 +880,6 @@ internal static partial class ShaderSources
                 ? "#version 450\n#define MSAA_DEPTH 1"
                 : "#version 450\n#define MSAA_DEPTH 0"
         );
-
-        head = head.Replace("#version 450", "#version 450\n" + (solvedField ? "#define SOLVED_FIELD 1" : "#define SOLVED_FIELD 0"));
 
         if (multisampledDepth)
             head = head.Replace("uniform sampler2D sceneDepth;", "uniform sampler2DMS sceneDepth;");
@@ -990,7 +890,7 @@ internal static partial class ShaderSources
             FrameBlock,
             PlumePushBlock,
             PlumeSpectrumGlsl,
-            solvedField ? PlumeVolumeGlsl : PlumeFieldGlsl,
+            PlumeVolumeGlsl,
             PlumeTurbulenceGlsl,
             PlumeMotionGlsl,
             PlumeWallJetGlsl,
@@ -1007,8 +907,7 @@ internal static partial class ShaderSources
 
         layout(set = 0, binding = 8) uniform sampler2D sceneColor;
         layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
-        layout(set = 0, binding = 15) uniform sampler2D plumeField;
-        layout(set = 0, binding = 16) uniform sampler2D plumeSpectrum;
+        layout(set = 0, binding = 15) uniform sampler2D plumeSpectrum;
         layout(location = 0) out vec4 outColor;
         """;
 
@@ -1026,11 +925,7 @@ internal static partial class ShaderSources
             vec3 axis = normalize(pp.axisExitRadius.xyz);
 
             float jetLength = max(pp.apexLength.w, 0.05);
-        #if SOLVED_FIELD
             float radiusBound = max(max(pp.stateParams.w, pp.axisExitRadius.w), pp.fieldDomain.x) + 0.02;
-        #else
-            float radiusBound = max(pp.stateParams.w, pp.axisExitRadius.w) + 0.02;
-        #endif
 
             float enter;
             float leave;
@@ -1079,7 +974,7 @@ internal static partial class ShaderSources
         """;
 
     /// <summary>Plume heat haze: volumetric shimmer of the resolved scene, drawn with the transparent layer.</summary>
-    public static string PlumeDistortionFragment(bool multisampledDepth, bool solvedField)
+    public static string PlumeDistortionFragment(bool multisampledDepth)
     {
         var head = PlumeDistortionFragmentHead.Replace(
             "#version 450",
@@ -1087,8 +982,6 @@ internal static partial class ShaderSources
                 ? "#version 450\n#define MSAA_DEPTH 1"
                 : "#version 450\n#define MSAA_DEPTH 0"
         );
-
-        head = head.Replace("#version 450", "#version 450\n" + (solvedField ? "#define SOLVED_FIELD 1" : "#define SOLVED_FIELD 0"));
 
         if (multisampledDepth)
             head = head.Replace("uniform sampler2D sceneDepth;", "uniform sampler2DMS sceneDepth;");
@@ -1099,7 +992,7 @@ internal static partial class ShaderSources
             FrameBlock,
             PlumePushBlock,
             PlumeSpectrumGlsl,
-            solvedField ? PlumeVolumeGlsl : PlumeFieldGlsl,
+            PlumeVolumeGlsl,
             PlumeSharedGlsl,
             PlumeQuadratureGlsl,
             PlumeDistortionFragmentBody

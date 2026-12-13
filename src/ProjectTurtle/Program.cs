@@ -153,16 +153,7 @@ static void RunWindowed(LaunchOptions options)
     }
 
     var keyLight = scene.ShadowCaster ?? Light.Sun(new float3(0, -1, 0), new float3(1, 1, 1), 1);
-    using var renderer = new VulkanRenderer(
-        window,
-        scene.Meshes,
-        textures,
-        keyLight.Direction,
-        AssetPaths.Resolve(Path.Combine("textures", "plumes")),
-        // The runtime solver is the authority on the plume's shape (ADR 0009 D1): the baked field is the A/B
-        // baseline and the fallback, reached with --plume-baked.
-        !options.PlumeBaked
-    );
+    using var renderer = new VulkanRenderer(window, scene.Meshes, textures, keyLight.Direction);
     renderer.PlumeSolverStepsOverride = options.PlumeSolverSteps;
     renderer.PlumeSimDebug = options.PlumeSimDebug;
     Console.WriteLine($"vulkan: {renderer.Summary}");

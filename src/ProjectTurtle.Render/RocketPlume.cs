@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using Brutal.Numerics;
 using ProjectTurtle.Sim;
 
@@ -232,9 +232,9 @@ public struct PlumeInstance
 }
 
 /// <summary>
-///     Per-plume push constants: exactly 8 float4, matching the shader's push block. The field itself is baked
-///     (see <see cref="PlumeField" />); these constants only carry where to march, which two layers to blend and
-///     the scaling that turns texel values into radiance.
+///     Per-plume push constants: exactly 8 float4, matching the shader's push block. The field itself is the solved
+///     volume; these constants carry where to march, how to address that volume and the scaling that turns its
+///     texel values into radiance.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct PlumeConstants
@@ -245,16 +245,10 @@ public struct PlumeConstants
     public float3 Axis;
     public float ExitRadius;
 
-    /// <summary>
-    ///     Baked path: lower layer index, blend towards the next layer, rows per layer, layer count.
-    ///     Solved path: lateral half width (m), axial clustering, lateral clustering, lateral cells.
-    /// </summary>
+    /// <summary>Lateral half width (m), axial clustering, lateral clustering, exit density.</summary>
     public float4 FieldDomain;
 
-    /// <summary>
-    ///     Baked path: axial and radial sampling window of layer A, then of layer B.
-    ///     Solved path: axial cells, march radius, warm-up progress (0..1), spare.
-    /// </summary>
+    /// <summary>Axial cells, march radius, warm-up progress (0..1), 1 / ambient density.</summary>
     public float4 FieldWindow;
 
     /// <summary>Linear colour of the non-continuum emission bands (OH/H2O, CH/C2, NO2).</summary>
@@ -858,77 +852,6 @@ public static class RocketPlume
         var spread = Math.Clamp(shape.MixingTangent, 0.10f, 0.22f);
         var radius = domain.ExitRadius + (domain.Length * spread);
         return Math.Clamp(radius * 1.35f, domain.ExitRadius * 1.5f, domain.HalfWidth);
-    }
-
-    /// <summary>Builds the push constants the volume shader needs from an engine instance.</summary>
-    public static PlumeConstants BuildConstants(
-        in PlumeInstance plume,
-        float softDistance,
-        float time,
-        PlumeFieldSet fields,
-        in PlumeTerrainInfo terrain
-    )
-    {
-        var shape = ComputeShape(plume);
-        var axis = float3.Normalize(plume.Direction);
-        var throttle = Math.Clamp(plume.Throttle, 0.0f, 1.0f);
-        var exitRadius = MathF.Max(plume.ExitRadius, 0.01f);
-
-        // A surface close underneath the engine raises the effective back pressure: the jet has nowhere to expand
-        // into, so it behaves like a jet in a denser atmosphere (shorter, wider, earlier shock cells). The factor
-        // is bounded to 4x because this is a proxy, not a solution of the impinging flow.
-        var ambient = MathF.Max(plume.AtmosphericPressure, 0.0f) * SeaLevelPressure;
-        var ambientEffective = ambient;
-        if (terrain.ImpactDistance > 0.0f)
-        {
-            var ratio = exitRadius / MathF.Max(terrain.ImpactDistance, exitRadius);
-            ambientEffective *= Math.Clamp(1.0f + (3.0f * MathF.Pow(ratio, 1.6f)), 1.0f, 4.0f);
-        }
-
-        var layerPressure = MathF.Max(ambientEffective, 1.0f);
-        fields.SelectLayer(plume.Fuel, layerPressure, out var layerA, out var layerB, out var blend);
-        var layerNear = fields.LayerByIndex(plume.Fuel, layerA);
-        var layerFar = fields.LayerByIndex(plume.Fuel, layerB);
-
-        // The baked layers do not share a sampling window: the sea-level slice spans metres, the vacuum slice a
-        // hundred. The march covers whichever is longer and the shader normalises each sample per layer before
-        // blending the values; sharing one window tore the plume wherever the two disagreed.
-        var length = MathF.Max(layerNear.LengthScale, layerFar.LengthScale);
-        if (terrain.ImpactDistance > 0.0f)
-            length = MathF.Min(length, terrain.ImpactDistance + (0.6f * exitRadius));
-
-        return new PlumeConstants
-        {
-            Apex = plume.Position,
-            Length = MathF.Max(length, 0.05f),
-            Axis = axis,
-            ExitRadius = exitRadius,
-            FieldDomain = new float4(layerA, blend, fields.Height, fields.LayerCount),
-            FieldWindow = new float4(
-                layerNear.LengthScale,
-                layerNear.RadiusScale,
-                layerFar.LengthScale,
-                layerFar.RadiusScale
-            ),
-            BandColor = Bands(plume.Fuel),
-            // The baked field stores a density *ratio*, not kg/m3, so its radiance scale cannot be the physical one:
-            // the two numbers below are calibrated so the baked path stays the visual baseline it was. The absorption
-            // slot carries the display constant the baked integral used to apply inline.
-            Emission = 0.015f * MathF.Max(plume.EmissionScale, 0.0f) * MathF.Max(plume.Ignition.Combustion, 0.0f)
-                * RadiantScale(plume),
-            RadiantScale = 2.2f,
-            ExitTemperature = layerNear.ExitTemperature,
-            ChamberTemperature = MathF.Max(plume.Nozzle.ChamberTemperature, 300.0f),
-            Throttle = throttle,
-            Time = time,
-            Distortion = Math.Clamp(plume.Distortion, 0.0f, 1.0f),
-            SoftDistance = MathF.Max(softDistance, 0.05f),
-            MarchRadius = MathF.Max(MathF.Max(layerNear.RadiusScale, layerFar.RadiusScale), exitRadius * 1.2f),
-            ImpactDistance = terrain.HasImpact ? terrain.ImpactDistance : 0.0f,
-            WallJetRadius = terrain.WallJetRadius,
-            WallJetStrength = terrain.WallJetStrength,
-            GroundHeight = terrain.GroundHeight,
-        };
     }
 
     /// <summary>

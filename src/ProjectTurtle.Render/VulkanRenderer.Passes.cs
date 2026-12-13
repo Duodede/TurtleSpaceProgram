@@ -476,28 +476,30 @@ public sealed partial class VulkanRenderer
         return count;
     }
 
-    private PlumeConstants BuildPlumeConstants(Scene scene, in PlumeInstance plume, int plumeIndex)
+    private PlumeConstants? BuildPlumeConstants(Scene scene, in PlumeInstance plume, int plumeIndex)
     {
+        var slot = plumeIndex >= 0 && plumeIndex < _simSlots.Length ? _simSlots[plumeIndex] : null;
+        if (slot is null)
+        {
+            // The solver seeds a slot for every live engine at the top of the frame; without one there is no field to
+            // integrate, so the draw would only sample the fallback texel. Skipping it is the honest answer.
+            return null;
+        }
+
         var terrain = RocketPlume.ComputeTerrain(plume, scene.GroundPlaneHeight, scene.GroundPlaneEnabled);
         var soft = MathF.Max(scene.ParticleSoftDistance, 0.05f);
 
-        var slot = plumeIndex >= 0 && plumeIndex < _simSlots.Length ? _simSlots[plumeIndex] : null;
-        if (PlumeSolverEnabled && slot is not null)
-        {
-            // Fade a freshly seeded field in over a fraction of a second of wall time instead of popping: the seed is
-            // already shaped like a jet, so this is about not flashing the box on, not about waiting for a solve.
-            var progress = slot.Age / 0.35f;
-            return RocketPlume.BuildSolvedConstants(
-                plume,
-                soft,
-                scene.PlumeTime,
-                slot.Domain,
-                terrain,
-                Math.Clamp(progress, 0.0f, 1.0f)
-            );
-        }
-
-        return RocketPlume.BuildConstants(plume, soft, scene.PlumeTime, _plumeFields, terrain);
+        // Fade a freshly seeded field in over a fraction of a second of wall time instead of popping: the seed is
+        // already shaped like a jet, so this is about not flashing the box on, not about waiting for a solve.
+        var progress = slot.Age / 0.35f;
+        return RocketPlume.BuildSolvedConstants(
+            plume,
+            soft,
+            scene.PlumeTime,
+            slot.Domain,
+            terrain,
+            Math.Clamp(progress, 0.0f, 1.0f)
+        );
     }
     /// <summary>
     ///     Draws the plume emission additively into the scene target. The draw is a camera-facing quad per
@@ -519,15 +521,17 @@ public sealed partial class VulkanRenderer
                 continue;
 
             var constants = BuildPlumeConstants(scene, plume, i);
+            if (constants is not { } push)
+                continue;
 
-            // Set 1 is the engine's own solved volume; the baked variant simply ignores it.
+            // Set 1 is this engine's own solved volume.
             _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _plumePipelineLayout, 1, SimDisplaySet(i), []);
 
             _commandBuffer.PushConstants(
                 _plumePipelineLayout,
                 VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
                 new ByteSize(0),
-                constants
+                push
             );
 
             _commandBuffer.Draw(6, 1, 0, 0);
@@ -553,6 +557,8 @@ public sealed partial class VulkanRenderer
                 continue;
 
             var constants = BuildPlumeConstants(scene, plume, i);
+            if (constants is not { } push)
+                continue;
 
             _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _plumePipelineLayout, 1, SimDisplaySet(i), []);
 
@@ -560,7 +566,7 @@ public sealed partial class VulkanRenderer
                 _plumePipelineLayout,
                 VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
                 new ByteSize(0),
-                constants
+                push
             );
 
             _commandBuffer.Draw(6, 1, 0, 0);

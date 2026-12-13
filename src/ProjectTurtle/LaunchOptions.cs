@@ -42,12 +42,6 @@ internal sealed class LaunchOptions
     /// <summary>Opens the dedicated plume test bench instead of the asset showcase.</summary>
     public bool PlumeTest { get; private init; }
 
-    /// <summary>
-    ///     Renders the plume from the offline baked field instead of the runtime solver. The two paths are the A/B
-    ///     baseline for every look decision, so both stay reachable from the command line.
-    /// </summary>
-    public bool PlumeBaked { get; private init; }
-
     /// <summary>Overrides the solver's per-frame step count, for profiling a fixed cost per frame.</summary>
     public int? PlumeSolverSteps { get; private init; }
 
@@ -59,12 +53,6 @@ internal sealed class LaunchOptions
 
     /// <summary>Turns the plume heat haze off, so the glow can be judged on its own.</summary>
     public bool NoPlumeHaze { get; private init; }
-
-    /// <summary>
-    ///     Renders the plume from the runtime GPU solver instead of the baked field. Off by default while the
-    ///     solved path is still being calibrated; the baked one stays the visual baseline.
-    /// </summary>
-    public bool PlumeSim { get; private init; }
 
     /// <summary>Writes the solved volume to a raw RGBA16F file after the last frame, for offline inspection.</summary>
     public string? PlumeDumpPath { get; private init; }
@@ -115,8 +103,6 @@ internal sealed class LaunchOptions
         var noReflection = false;
         var noProbe = false;
         var plumeTest = false;
-        var plumeBaked = false;
-        var plumeSim = false;
         int? plumeSolverSteps = null;
         var plumeSimDebug = false;
         float? plumeEmission = null;
@@ -186,14 +172,6 @@ internal sealed class LaunchOptions
                         throw new ArgumentException("--plume-dump expects a file path", nameof(args));
 
                     plumeDumpPath = args[++i];
-                    break;
-
-                case "--plume-sim":
-                    plumeSim = true;
-                    break;
-
-                case "--plume-baked":
-                    plumeBaked = true;
                     break;
 
                 case "--plume-sim-steps":
@@ -301,8 +279,6 @@ internal sealed class LaunchOptions
             NoReflection = noReflection,
             NoProbe = noProbe,
             PlumeTest = plumeTest,
-            PlumeBaked = plumeBaked,
-            PlumeSim = plumeSim,
             PlumeSolverSteps = plumeSolverSteps,
             PlumeSimDebug = plumeSimDebug,
             PlumeEmission = plumeEmission,

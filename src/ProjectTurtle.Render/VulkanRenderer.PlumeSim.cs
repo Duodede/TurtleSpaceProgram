@@ -56,9 +56,6 @@ public sealed partial class VulkanRenderer
     private VkPipeline _simStepPipeline;
     private VkPipeline _simResolvePipeline;
     private VkSampler _simSampler;
-    private ImageEx _simFallbackImage;
-    private ImageViewEx _simFallbackView;
-    private VkDescriptorSet _simFallbackSet;
     private VkFormat _simVolumeFormat;
     private readonly PlumeSimSlot?[] _simSlots = new PlumeSimSlot?[Scene.MaxPlumes];
 
@@ -74,12 +71,6 @@ public sealed partial class VulkanRenderer
 
     /// <summary>Prints the solver box once per boundary-condition change; a one line answer to 'why is it shaped like that'.</summary>
     public bool PlumeSimDebug { get; set; }
-
-    /// <summary>
-    ///     Turns the solved field off in favour of the baked one. Kept as a switch because the two paths are the A/B
-    ///     baseline for every look decision, and because a machine that trips over the solver still renders.
-    /// </summary>
-    public bool PlumeSolverEnabled { get; set; } = true;
 
     /// <summary>Steps the solver runs per frame, for profiling; null uses the automatic budget.</summary>
     public int? PlumeSolverStepsOverride { get; set; }
@@ -151,13 +142,13 @@ public sealed partial class VulkanRenderer
 
         Span<VkDescriptorPoolSize> poolSizes =
         [
-            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = Scene.MaxPlumes + 1 },
-            new() { Type = VkDescriptorType.StorageImage, DescriptorCount = Scene.MaxPlumes + 1 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = Scene.MaxPlumes + 1 },
+            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = Scene.MaxPlumes },
+            new() { Type = VkDescriptorType.StorageImage, DescriptorCount = Scene.MaxPlumes },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = Scene.MaxPlumes },
         ];
 
         _simDescriptorPool = _device.CreateDescriptorPool(
-            new DescriptorPoolEx.CreateInfo { MaxSets = (Scene.MaxPlumes + 1) * 2, PoolSizes = poolSizes },
+            new DescriptorPoolEx.CreateInfo { MaxSets = Scene.MaxPlumes * 2, PoolSizes = poolSizes },
             null
         );
 
@@ -235,54 +226,6 @@ public sealed partial class VulkanRenderer
             null
         );
 
-        // A two-cell cube stands in for the solved volume whenever the baked path is selected or an engine has no
-        // slot yet: the plume pipeline layout expects set 1, and binding a null field costs one cached texel.
-        _simFallbackImage = _device.CreateImage(
-            new ImageEx.CreateInfo
-            {
-                Name = "plume-sim-fallback",
-                ImageType = VkImageType._3D,
-                ImageFormat = _simVolumeFormat,
-                ImageExtent = new VkExtent3D(2, 2, 2),
-                ImageMipLevels = 1,
-                ImageArrayLayers = 1,
-                ImageSamples = VkSampleCountFlags._1Bit,
-                ImageTiling = VkImageTiling.Optimal,
-                ImageUsage = VkImageUsageFlags.StorageBit | VkImageUsageFlags.SampledBit,
-                ImageSharingMode = VkSharingMode.Exclusive,
-                ImageInitialLayout = VkImageLayout.Undefined,
-            }
-        );
-
-        _simFallbackView = _simFallbackImage.CreateImageView(
-            VkImageViewType._3D,
-            _simFallbackImage.GetFullRange(VkImageAspectFlags.ColorBit),
-            null
-        );
-
-        TransitionVolume(_simFallbackImage, VkAccessFlags.ShaderReadBit);
-
-        _simFallbackSet = _device.AllocateDescriptorSet(_simDescriptorPool, _simDisplaySetLayout);
-        var fallbackInfo = new VkDescriptorImageInfo
-        {
-            Sampler = _simSampler,
-            ImageView = _simFallbackView.VkImageView,
-            ImageLayout = VkImageLayout.General,
-        };
-
-        Span<VkWriteDescriptorSet> fallbackWrites =
-        [
-            new()
-            {
-                DstSet = _simFallbackSet,
-                DstBinding = 0,
-                DescriptorCount = 1,
-                DescriptorType = VkDescriptorType.CombinedImageSampler,
-                ImageInfo = &fallbackInfo,
-            },
-        ];
-
-        _device.UpdateDescriptorSets(fallbackWrites, []);
     }
 
     private static string SimVolumeFormatName(VkFormat format) =>
@@ -294,7 +237,7 @@ public sealed partial class VulkanRenderer
     /// </summary>
     private unsafe void RecordPlumeSimulation(Scene scene)
     {
-        if (!PlumeSolverEnabled || scene.PlumeCount <= 0)
+        if (scene.PlumeCount <= 0)
             return;
 
         var limit = Math.Min(scene.PlumeCount, Scene.MaxPlumes);
@@ -457,11 +400,9 @@ public sealed partial class VulkanRenderer
         );
     }
 
-    /// <summary>Descriptor set of the solved volume for one engine, or the zero field when it has none.</summary>
+    /// <summary>Descriptor set holding one engine's solved volume.</summary>
     private VkDescriptorSet SimDisplaySet(int plumeIndex) =>
-        plumeIndex >= 0 && plumeIndex < _simSlots.Length && _simSlots[plumeIndex] is { } slot
-            ? slot.DisplaySet
-            : _simFallbackSet;
+        _simSlots[plumeIndex]?.DisplaySet ?? throw new InvalidOperationException($"plume {plumeIndex} has no solver slot");
 
     private unsafe PlumeSimSlot CreateSimSlot(in PlumeSimDomain domain)
     {
@@ -719,8 +660,6 @@ public sealed partial class VulkanRenderer
         foreach (var slot in _simSlots)
             slot?.Dispose(_allocator);
 
-        _simFallbackView.Dispose();
-        _simFallbackImage.Dispose();
         _device.DestroySampler(_simSampler, null);
         _device.DestroyPipeline(_simClearPipeline, null);
         _device.DestroyPipeline(_simStepPipeline, null);
