@@ -5,15 +5,21 @@ using ProjectTurtle.Sim;
 namespace ProjectTurtle.App;
 
 /// <summary>
-///     Dedicated plume test bench. Four engines in a row fire away from the camera with different propellants
-///     and ambient pressures (sea level on the left, vacuum on the right), plus one engine firing straight down
-///     into the floor for the terrain interaction. Nothing else is in the scene, so the plume is the subject:
-///     blackbody colour, pressure-dependent expansion, Mach diamonds, turbulence and heat haze.
+///     Dedicated plume test bench: a place to stand in. Four engines in a row fire away from the camera with
+///     different propellants, plus one engine firing straight down into the floor for the terrain interaction.
+///     Nothing else is in the scene, so the plume is the subject: blackbody colour, pressure-dependent expansion,
+///     Mach diamonds, turbulence and heat haze.
+///     <para>
+///         All five engines share one ambient pressure, because a bench is a room and a room has one atmosphere.
+///         <see cref="PlumeBench" /> is what moves that pressure: sweeping it is the whole point of the bench, since
+///         the ratio of nozzle exit pressure to ambient pressure is what decides whether a plume pinches into a
+///         shock train at sea level or balloons into a vacuum shell.
+///     </para>
 /// </summary>
 internal static class PlumeTestScene
 {
-    /// <summary>Ambient pressure per engine, left to right: sea level to vacuum.</summary>
-    private static readonly float[] Pressures = [1.0f, 0.1f, 0.01f, 0.0f];
+    /// <summary>Number of engines on the bench: four in the row plus the down-firing one.</summary>
+    public const int EngineCount = 5;
 
     /// <summary>
     ///     Delay between one engine's start and the next, seconds. Short enough that all five are lit by half a
@@ -29,7 +35,11 @@ internal static class PlumeTestScene
         FuelType.Hydrolox,
     ];
 
-    public static Scene Create(int? focus = null)
+    /// <summary>
+    ///     Builds the bench. <paramref name="ambientPressure" /> is in atmospheres (1 = sea level) and is what the
+    ///     arrow keys sweep at run time; every engine reads it from its own <c>PlumeInstance</c> field.
+    /// </summary>
+    public static Scene Create(float ambientPressure, int? focus = null)
     {
         const int groundMesh = 0;
         const int bodyMesh = 1;
@@ -57,7 +67,7 @@ internal static class PlumeTestScene
         const float spacing = 2.4f;
         const float rowHeight = 4.2f;
 
-        for (var i = 0; i < Pressures.Length; i++)
+        for (var i = 0; i < Fuels.Length; i++)
         {
             var x = benchStart + (i * spacing);
 
@@ -127,7 +137,7 @@ internal static class PlumeTestScene
             ReflectionProbeStrength = 0.8f,
         };
 
-        for (var i = 0; i < Pressures.Length; i++)
+        for (var i = 0; i < Fuels.Length; i++)
         {
             var plume = PlumeInstance.Create(
                 Fuels[i],
@@ -136,7 +146,9 @@ internal static class PlumeTestScene
                 5.0f,
                 0.26f
             );
-            plume.AtmosphericPressure = Pressures[i];
+            // One atmosphere for the whole bench. The bench controller sweeps this value per frame; the solver
+            // reads it back out of the instance when it rebuilds the box, so the shape follows the arrow keys.
+            plume.AtmosphericPressure = ambientPressure;
             // The physical radiance already falls off with ambient density; this only keeps the whole bench
             // inside a comparable display range.
             plume.EmissionScale = 0.9f;
@@ -159,15 +171,15 @@ internal static class PlumeTestScene
             2.2f,
             0.24f
         );
-        impingement.AtmosphericPressure = 0.9f;
+        impingement.AtmosphericPressure = ambientPressure;
 
         impingement.Distortion = 0.9f;
         impingement.EmissionScale = 0.9f;
-        impingement.IgnitionTime = Pressures.Length * StaggerSeconds;
+        impingement.IgnitionTime = Fuels.Length * StaggerSeconds;
         impingement.Ignition = EngineIgnition.Evaluate(0.0);
-        scene.Plumes[Pressures.Length] = impingement;
+        scene.Plumes[Fuels.Length] = impingement;
 
-        scene.PlumeCount = Pressures.Length + 1;
+        scene.PlumeCount = Fuels.Length + 1;
 
         // --plume-focus N: frame one engine from close beside it so a single flame can be judged on its own. The
         // camera looks perpendicular to the axis (a jet seen end-on is a circle) and sits about one plume length
@@ -177,17 +189,17 @@ internal static class PlumeTestScene
             var plume = scene.Plumes[focusIndex];
             var axis = float3.Normalize(plume.Direction);
 
-            // Frame against the *established* plume, not the cold one: at t = 0 the starting-shock ramp has the
-            // visible length at 45% of its final value, and framing that put the camera so close that the lit plume
-            // ran off the edge of the frame.
+            // Frame against the *established* plume, and against the solver's own box rather than the analytic
+            // mixing length: the solved plume is longer than the mixing-length estimate (the box exists to hold the
+            // whole tail), so the old framing put the second half of every flame off the edge of the frame.
             var established = plume;
             established.Ignition = EngineIgnitionState.Running;
-            var physicalLength = RocketPlume.ComputeShape(established).PlumeLength;
+            var physicalLength = PlumeSimDomain.Create(established, default).Length;
 
             // Frame the whole flame, not the first third of it. The old distance (0.85 plume lengths) put the tail
             // off the left edge of the frame, which made every end-of-plume check impossible to judge from a
             // screenshot: you cannot see a ragged tail that is not on screen.
-            var target = plume.Position + (axis * (physicalLength * 0.45f));
+            var target = plume.Position + (axis * (physicalLength * 0.42f));
 
             // A focused engine starts at zero so the whole transient can be captured by stepping one clock.
             plume.IgnitionTime = 0.0f;
@@ -198,7 +210,7 @@ internal static class PlumeTestScene
             // horizontal reference instead: the framing stays a side view for every axis.
             var reference = MathF.Abs(axis.Y) > 0.9f ? new float3(0, 0, 1) : new float3(0, 1, 0);
             var side = float3.Normalize(float3.Cross(reference, axis));
-            var distance = MathF.Max(physicalLength * 1.35f, 16.0f * MathF.Max(plume.ExitRadius, 0.02f));
+            var distance = MathF.Max(physicalLength * 0.85f, 16.0f * MathF.Max(plume.ExitRadius, 0.02f));
 
             scene.Camera = Camera.LookAt(
                 target + (side * distance) + new float3(0, distance * 0.20f, 0),

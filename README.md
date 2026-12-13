@@ -32,6 +32,20 @@ git clone https://github.com/ahwootech/BRUTAL.git Engine/BRUTAL
 powershell -NoProfile -ExecutionPolicy Bypass -File build\verify.ps1
 ```
 
+尾焰试验台有一个独立的启动脚本（编译 + 直接进交互场景），双击或用命令行跑都行：
+
+```bat
+build\run-plume-bench.cmd
+rem 钉住气压 / 自动截图：build\run-plume-bench.cmd --bench-pressure 1.0 --frames 240 --screenshot _scratch\bench.png
+```
+
+同一件事的 PowerShell 版（执行策略允许 `Bypass` 时用）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build\run-plume-bench.ps1
+# 钉住气压 / 自动截图：-Pressure 1.0 -Frames 240 -Screenshot _scratch\bench.png
+```
+
 分步做：
 
 ```powershell
@@ -45,7 +59,8 @@ dotnet run --project src/ProjectTurtle -- --orbit     # 轨道演示：行星 + 
 # 粒子 A/B：--no-particles 关掉示例场景的余烬发射器；--no-soft-particles 关掉深度淡出
 # 调画面：--bloom <0..n> 改 bloom 强度、--no-bloom 关掉、--exposure <n> 改曝光
 # 反射 A/B：--no-reflection 关掉地面平面反射，--no-probe 关掉反射探针（金属球）
-# 尾焰测试台：--plume-test（四台不同燃料/大气压的发动机并排 + 一台对地，WASD 可飞）
+# 尾焰测试台：--plume-test（四台不同燃料的发动机并排 + 一台对地；鼠标自由看、WASD 飞、
+#   1-5 开关单台发动机、←→ 扫环境气压，M 释放鼠标；--bench-pressure <atm> 钉住气压便于截图）
 # 验收截图：--screenshot out.png（回读最后一帧写 PNG，不依赖窗口状态）
 dotnet run --project src/ProjectTurtle -- --headless   # 不开窗，纯模拟
 dotnet run --project tests/ProjectTurtle.Smoke         # 冒烟检查，退出码 0 = 全过

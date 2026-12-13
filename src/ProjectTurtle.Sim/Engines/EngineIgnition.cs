@@ -85,11 +85,27 @@ public static class EngineIgnition
     /// <summary>Extra emission at the moment of ignition, as a fraction of the steady value.</summary>
     public const float FlashStrength = 0.9f;
 
-    /// <summary>Time the starting shock takes to sweep the whole plume, seconds.</summary>
+    /// <summary>
+    ///     Time the starting shock takes to sweep the whole plume, seconds. The transient is short on purpose: a
+    ///     viewer has to see the flame reach its established length inside a second, and the display uses this same
+    ///     number as the length ramp, so it is a budget rather than a suggestion.
+    /// </summary>
     public const float StartupShockSeconds = 0.12f;
 
     /// <summary>Visible length at the instant of ignition, as a fraction of the established length.</summary>
     public const float InitialLengthFraction = 0.45f;
+
+    /// <summary>
+    ///     Visible length as a fraction of the established length, given how far the starting shock has travelled.
+    ///     The solver path and the analytic shape both use this, so the two cannot disagree about how fast a flame
+    ///     extends; <c>FillSeconds + StartupShockSeconds</c> is the time it takes to reach one, which is asserted
+    ///     against the one second the design allows.
+    /// </summary>
+    public static float LengthFraction(float shockPhase)
+    {
+        var phase = Math.Clamp(shockPhase, 0.0f, 1.0f);
+        return InitialLengthFraction + ((1.0f - InitialLengthFraction) * phase);
+    }
 
     /// <summary>When the overshoot peaks after the valves open, seconds.</summary>
     private const float OvershootPeakSeconds = 0.10f;

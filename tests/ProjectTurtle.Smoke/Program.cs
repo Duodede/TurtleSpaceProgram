@@ -864,6 +864,52 @@ Check("plume solver box resolves the nozzle at every ambient pressure", () =>
     return null;
 });
 
+// The bench's arrow keys sweep ambient pressure from 3e-4 atm to 3 atm (PlumeBench.Min/MaxPressureAtm). Neither end
+// existed when the scene was authored, so nothing had checked that the shape and the solver box stay physical there:
+// at 3 atm the jet is deeply over-expanded and its mixing length collapses onto the floor, at 3e-4 the ambient
+// density is under a thousandth of a kilo per cubic metre and the density ratio runs to five figures.
+Check("the bench pressure sweep stays physical at both ends", () =>
+{
+    var pressures = new[] { 3.0f, 1.0f, 3.0e-4f };
+    var lengths = new float[pressures.Length];
+
+    for (var i = 0; i < pressures.Length; i++)
+    {
+        var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 4.2f, 0), new float3(0, 0, -1));
+        plume.AtmosphericPressure = pressures[i];
+        plume.Ignition = EngineIgnitionState.Running;
+
+        var shape = RocketPlume.ComputeShape(plume);
+        if (!float.IsFinite(shape.PlumeLength) || shape.PlumeLength <= 0.0f)
+            return $"at {pressures[i]:E1} atm the plume length is {shape.PlumeLength}";
+
+        if (!float.IsFinite(shape.ExpansionTangent) || !float.IsFinite(shape.ShockStrength) ||
+            !float.IsFinite(shape.MachDiskPosition))
+            return $"at {pressures[i]:E1} atm the shape carries a non-finite term";
+
+        var terrain = RocketPlume.ComputeTerrain(plume, 0.0f, false);
+        var domain = PlumeSimDomain.Create(plume, terrain);
+        if (!float.IsFinite(domain.TimeStep) || domain.TimeStep <= 0.0f)
+            return $"at {pressures[i]:E1} atm the solver step is {domain.TimeStep}";
+
+        if (domain.Length <= 0.0f || domain.HalfWidth <= 0.0f)
+            return $"at {pressures[i]:E1} atm the solver box is degenerate ({domain.Length} x {domain.HalfWidth})";
+
+        var minimum = PlumeSimDomain.MinLengthInDiameters * 2.0f * plume.ExitRadius * 0.999f;
+        if (domain.Length < minimum)
+            return $"at {pressures[i]:E1} atm the box is {domain.Length / (2.0f * plume.ExitRadius):F1} diameters long";
+
+        lengths[i] = shape.PlumeLength;
+    }
+
+    // Thinning the air must never shorten the visible plume - that monotonicity is the whole reason the arrows are
+    // worth pressing. The dense end may sit on the mixing-length floor, so it is allowed to tie with 1 atm.
+    if (!(lengths[2] > lengths[1]) || lengths[1] < lengths[0])
+        return $"plume length does not grow towards vacuum ({lengths[0]:F3} / {lengths[1]:F3} / {lengths[2]:F3} m)";
+
+    return null;
+});
+
 // The display side inverts the same quadratic stretch the solver uses. If the two disagree the field is sampled at
 // the wrong place, which looks like a plume that is the wrong size rather than a plume that is broken.
 Check("plume solver grid mapping round trips", () =>
@@ -1037,8 +1083,150 @@ Check("the start transient drives the plume it is wired to", () =>
     return null;
 });
 
+Check("the plume reaches its established length inside one second", () =>
+{
+    // The user-facing promise: a lit engine's flame is at its normal length well inside a second. The limit used
+    // to be missed because the start ramp was only applied to the analytic shape, which the solved path ignores;
+    // the push block now carries the same fraction and the shader gates the flame with it.
+    var lit = EngineIgnition.Evaluate(1.0);
+    if (lit.ShockPhase < 1.0f)
+        return $"the starting shock is only {lit.ShockPhase:F3} down the plume a second after the valves open";
+
+    if (MathF.Abs(EngineIgnition.LengthFraction(1.0f) - 1.0f) > 1e-6f)
+        return "a fully swept shock must put the visible length at 100%";
+
+    if (MathF.Abs(EngineIgnition.LengthFraction(0.0f) - EngineIgnition.InitialLengthFraction) > 1e-6f)
+        return "an unlit plume must start at the authored fraction of its length";
+
+    // Monotone by construction: the flame must never shrink while the shock is travelling.
+    var previous = EngineIgnition.LengthFraction(0.0f);
+    for (var step = 0; step <= 40; step++)
+    {
+        var fraction = EngineIgnition.LengthFraction(step / 40.0f);
+        if (fraction + 1e-6f < previous)
+            return $"the visible length fell from {previous:F3} to {fraction:F3} while the shock swept";
+
+        if (fraction < EngineIgnition.InitialLengthFraction - 1e-6f || fraction > 1.0f + 1e-6f)
+            return $"the visible length fraction left 0.45..1 at {fraction:F3}";
+
+        previous = fraction;
+    }
+
+    var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1));
+    var domain = MakeSolverDomain();
+    var terrain = RocketPlume.ComputeTerrain(plume, 0.0f, false);
+
+    // The push block is the only channel the solved path has, so assert on it rather than on the shape.
+    var running = plume;
+    running.Ignition = EngineIgnitionState.Running;
+    var runningConstants = RocketPlume.BuildSolvedConstants(running, 0.2f, 0.0f, domain, terrain, 1.0f);
+    if (MathF.Abs(runningConstants.FieldWindow.Z - 1.0f) > 1e-6f)
+        return $"an established plume hands the shader a length gate of {runningConstants.FieldWindow.Z:F3}, expected 1";
+
+    var starting = plume;
+    starting.Ignition = EngineIgnition.Evaluate(EngineIgnition.FillSeconds);
+    var startingConstants = RocketPlume.BuildSolvedConstants(starting, 0.2f, 0.0f, domain, terrain, 1.0f);
+    if (MathF.Abs(startingConstants.FieldWindow.Z - EngineIgnition.InitialLengthFraction) > 1e-5f)
+        return $"the first lit frame gates the flame at {startingConstants.FieldWindow.Z:F3}, expected 0.45";
+
+    return null;
+});
+
+Check("the sea-level plume has room for its tail and a shock-cell phase", () =>
+{
+    // Sea level is where the old box drew the line: 16 diameters with the axial sponge at 0.86 of it cut the flame at
+    // 13.5 diameters while it was still 1 700 K. The box has to hold the whole tail now.
+    var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1));
+    plume.AtmosphericPressure = 1.0f;
+    var terrain = RocketPlume.ComputeTerrain(plume, 0.0f, false);
+    var domain = PlumeSimDomain.Create(plume, terrain);
+    var diameters = domain.Length / (2.0f * plume.ExitRadius);
+
+    if (diameters < 21.5f)
+        return $"the sea-level box is {diameters:F1} diameters, expected at least 22 so the sponge stays behind the tail";
+
+    var constants = RocketPlume.BuildSolvedConstants(plume, 0.2f, 0.0f, domain, terrain, 1.0f);
+
+    // fieldWindow.x is the cell length as a fraction of the box, fieldWindow.y the mismatch strength.
+    if (constants.FieldWindow.X <= 0.02f || constants.FieldWindow.X >= 0.5f)
+        return $"the shock-cell fraction is {constants.FieldWindow.X:F3}, outside a usable 0.02..0.5";
+
+    if (constants.FieldWindow.Y < 0.5f)
+        return $"a 2:1 over-expanded sea-level jet reports a shock strength of {constants.FieldWindow.Y:F2}, expected a strong train";
+
+    // The first crossing has to land in the near field, where the diamonds are actually visible.
+    var firstCrossing = constants.FieldWindow.X * 0.55f * domain.Length;
+    if (firstCrossing < 0.3f || firstCrossing > 2.0f)
+        return $"the first shock crossing is at {firstCrossing:F2} m, expected inside the first two metres";
+
+    return null;
+});
+
+Check("the plume boil is subtle, fast and a brightness-only modulation", () =>
+{
+    // The shader multiplies the integrated radiance by one scalar (PlumeBoil in ShaderSources.Plume), which is what
+    // keeps the hue fixed: only the depth of the pixel changes. What is checkable here is the calibration, which
+    // lives in RocketPlume so the shader cannot drift from it. It goes through a method so the compiler does not
+    // fold the constants and report the returns as unreachable code.
+    return BoilCalibrationProblem(
+        RocketPlume.FlickerDepth,
+        RocketPlume.FlickerScrollRate,
+        RocketPlume.FlickerStepRate,
+        RocketPlume.FlickerCoherentWeight
+    );
+});
+
+Check("the plume's visible motion is shear-layer turbulence, not a whole-body meander", () =>
+{
+    // The failure this guards against is a displacement of the whole field lookup: the first implementation moved
+    // the flame up to a full exit radius sideways at 2-4 Hz, which read as the plume swaying on its nozzle. The
+    // replacement moves the lookup only across a band around the visible boundary, so its amplitude has to stay a
+    // fraction of the local envelope radius, and the eddy terms have to be present at all (a zero contrast would
+    // leave the smooth cone the effect exists to break up).
+    return EddyCalibrationProblem(
+        RocketPlume.EddyDisplacement,
+        RocketPlume.EddyContrast,
+        RocketPlume.EddyScrollRate,
+        RocketPlume.EdgeNibble
+    );
+});
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
+
+static string? EddyCalibrationProblem(float displacement, float contrast, float scroll, float nibble)
+{
+    if (displacement <= 0.0f || displacement > 0.5f)
+        return $"the shear displacement is {displacement:F2} x the local radius; above 0.5 it reads as the whole plume moving";
+
+    if (contrast <= 0.0f || contrast > 1.0f)
+        return $"the eddy contrast is {contrast:F2}; it is a multiplier around one, so it has to stay in 0..1";
+
+    if (scroll <= 0.0f || scroll > 20.0f)
+        return $"the eddy field scrolls at {scroll:F1} tiles/s, outside a rate the eye can follow";
+
+    if (nibble <= 0.0f || nibble > 0.5f)
+        return $"the edge nibble is {nibble:F2}; it shifts the radial fade start, so it has to stay below the 0.72 boundary";
+
+    return null;
+}
+
+static string? BoilCalibrationProblem(float depth, float scroll, float step, float coherent)
+{
+    if (depth <= 0.0f || depth > 0.25f)
+        return $"the boil depth is {depth:F3}; expected a subtle 0..0.25 (a saturated flame compresses it further)";
+
+    if (scroll < 8.0f)
+        return $"the coherent boil streams at {scroll:F1} Hz, which reads as a drift";
+
+    if (step < 10.0f)
+        return $"the per-pixel boil steps at {step:F1} Hz, which reads as slow";
+
+    if (coherent <= 0.0f || coherent >= 1.0f)
+        return $"the coherent weight is {coherent:F2}; it has to leave room for the grain";
+
+    return null;
+}
 
 static PlumeSimDomain MakeSolverDomain(int axial = 96, float? ambientDensity = null) =>
     new(

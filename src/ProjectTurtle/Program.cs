@@ -80,11 +80,21 @@ static void RunWindowed(LaunchOptions options)
     TextureSource[] textures;
     OrbitScene? orbit = null;
     DemoScene? demo = null;
+    PlumeBench? bench = null;
 
     if (options.PlumeTest)
     {
-        scene = PlumeTestScene.Create(options.PlumeFocus);
+        // The bench's ambient pressure is a run-time value, not a scene constant: --bench-pressure pins it for a
+        // screenshot, otherwise the arrow keys own it from the starting value.
+        var benchPressure = Math.Clamp(
+            options.BenchPressure ?? PlumeBench.DefaultPressureAtm,
+            PlumeBench.MinPressureAtm,
+            PlumeBench.MaxPressureAtm
+        );
+
+        scene = PlumeTestScene.Create(benchPressure, options.PlumeFocus);
         textures = [];
+        bench = new PlumeBench(scene, benchPressure, !options.NoPlumeIgnition);
     }
     else if (options.Orbit)
     {
@@ -119,6 +129,20 @@ static void RunWindowed(LaunchOptions options)
     if (options.NoSoftParticles)
         scene.ParticleSoftDistance = 0;
 
+    // --no-plume-ignition is meant to be the "already at rated" A/B for the start sequence. The scene authors every
+    // engine at t = 0 of its own start, so without settling them here the flag only stopped the clock and left the
+    // bench dark - the opposite of the A/B it promises.
+    if (options.NoPlumeIgnition)
+    {
+        for (var i = 0; i < scene.PlumeCount && i < Scene.MaxPlumes; i++)
+        {
+            var plume = scene.Plumes[i];
+            plume.IgnitionTime = -1.0f;
+            plume.Ignition = EngineIgnitionState.Running;
+            scene.Plumes[i] = plume;
+        }
+    }
+
     // Tuning knobs for the plume: one gain on every engine's radiance, and a switch for the heat haze, so the two
     // halves of the plume look can be judged apart.
     if (options.PlumeEmission is { } plumeEmission)
@@ -145,10 +169,14 @@ static void RunWindowed(LaunchOptions options)
     if (orbit is null)
     {
         var forward = float3.Normalize(scene.Camera.Target - scene.Camera.Position);
+
+        // The bench takes the pointer for free look. A timed run (--frames, --screenshot) is not interactive and
+        // must not steal the cursor from the desktop, so capture is reserved for a run that ends when the user does.
         flyCamera = new FlyCamera(
             scene.Camera.Position,
             MathF.Atan2(forward.X, forward.Z),
-            MathF.Asin(Math.Clamp(forward.Y, -1.0f, 1.0f))
+            MathF.Asin(Math.Clamp(forward.Y, -1.0f, 1.0f)),
+            capturePointer: bench is not null && options.MaxFrames is null
         );
     }
 
@@ -159,7 +187,17 @@ static void RunWindowed(LaunchOptions options)
     Console.WriteLine($"vulkan: {renderer.Summary}");
 
     if (flyCamera is not null)
-        Console.WriteLine("controls: WASD move, Space/Ctrl up-down, right mouse look, Shift fast, R reset, Esc quit");
+    {
+        if (bench is null)
+        {
+            Console.WriteLine("controls: WASD move, Space/Ctrl up-down, right mouse look, Shift fast, R reset, Esc quit");
+        }
+        else
+        {
+            Console.WriteLine("controls: WASD move, Space/Ctrl up-down, mouse look (M releases), Shift fast, R reset, Esc quit");
+            Console.WriteLine("          1-5 toggle engines, left/right arrows sweep ambient pressure");
+        }
+    }
 
     var turtle = CreateWorld(out var world);
     var clock = new FixedStepClock(options.FixedStepSeconds);
@@ -194,6 +232,10 @@ static void RunWindowed(LaunchOptions options)
         // The plume solver marches simulated time, so it needs to know how much wall time this frame covers: that is
         // what keeps the flow advancing at the same rate at 30 fps and at 144 fps.
         renderer.FrameDeltaSeconds = deltaSeconds;
+
+        // Bench input writes straight into the scene the solver is about to read: pressure, engine on/off, and the
+        // numbers the title bar shows. It runs before the physics so a key press is visible in the same frame.
+        bench?.Update(window, now, deltaSeconds);
 
         var steps = clock.Advance(timer.Elapsed.TotalSeconds);
         for (var i = 0; i < steps; i++)
@@ -282,12 +324,18 @@ static void RunWindowed(LaunchOptions options)
             Console.WriteLine($"plume dump: {dumpPath}");
         }
 
-        // Frame pacing in the title bar: cheap and always visible while flying around.
+        // Frame pacing in the title bar: cheap and always visible while flying around. On the bench the same line
+        // carries the state the user is changing, because there is no text renderer and this is the only HUD there is.
         titleTimer += deltaSeconds;
         if (titleTimer >= 0.5)
         {
             var frameRate = frames == 0 ? 0 : 1.0 / Math.Max(deltaSeconds, 1e-6);
-            Glfw.PInvoke.SetWindowTitle(window, $"ProjectTurtle - {frameRate:F0} fps");
+            Glfw.PInvoke.SetWindowTitle(
+                window,
+                bench is null
+                    ? $"ProjectTurtle - {frameRate:F0} fps"
+                    : $"Plume bench - {frameRate:F0} fps - {bench.StatusLine()}"
+            );
             titleTimer = 0;
         }
 

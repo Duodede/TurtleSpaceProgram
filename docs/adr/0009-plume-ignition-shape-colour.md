@@ -672,3 +672,104 @@ R1 把求解器定为形态权威后，烘焙场只剩"A/B 基线 + 兜底"这�
 - **删除**：`--plume-baked` 与从未被读取的 `--plume-sim` 开关；`Plumes/PlumeField.cs`、`Plumes/PlumeFieldSet.cs`；`tools/PlumeBake`；`assets/textures/plumes/*.plumefield`（12.6 MB）；着色器里的 `SOLVED_FIELD` 编译分支与烘焙场采样（set 0 binding 15，光谱表/噪声表随之从 16/17 前移到 15/16）；`RocketPlume.BuildConstants` 与烘焙推常量里的两处标定常数。
 - **保留**：`docs/0007-plume-field-format.md` 只作为历史格式记录（顶部已标废弃），不再是任何一侧的契约；ADR-0006/0008 里的相关描述同样按历史记录保留。
 - **验证**：默认（求解器）路径在 `--plume-sim-steps 0 --plume-ignition 1 --plume-anim-time 2` 下渲染 60 帧，截图与删除前的 HEAD **逐字节相同**（SHA256 一致），说明删掉的只是分支而不是行为；`dotnet build` 0 警告 0 错误，`SMOKE PASS`。
+
+### 11.16 起机长度 1 秒内到位 + 像素级明度沸腾（2026-12-13）
+
+**用户要求两条**：① 起机时火焰延伸到正常长度的用时缩短到 1 秒以内；② 火焰像素要有轻微、快速、只改深浅不改色调的明度波动，才像真实流体。
+
+#### 起机为什么慢：三个原因叠在一起
+
+1. **种子用了起机中的边界状态。** `PlumeSimDomain.Create` 原先按 `plume.Ignition.ChamberScale` 建盒子，而 `IgnitionTime` 场景在第一帧的 `elapsed` 只有几十毫秒，室压只有额定的几个百分点。于是网格里播下的是一个"几乎静止的近环境锥"，真正的射流随后要用慢放解算把它重新填满——按 16 步/帧的预算是**秒级**。周围还有入口扰动与海绵层在稀释它。
+2. **预热淡入被每一帧重置。** 起机后室压的 18 Hz 振铃让 `PlumeSimDomain.Key` 每帧都变，旧代码在 key 变化时把 `slot.Age` 清零；`Age` 正是 `convergence`（`Age / 0.35 s`）的来源。振铃衰减到 float 分辨率以下要约 1.5 s，所以火焰在 1.5 s 内一直被压在接近全黑，然后才开始 0.35 s 的淡入。
+3. **起机长度斜坡没有接到求解路径。** `StartupShockSeconds` / `InitialLengthFraction` 只乘在 `ComputeShape.PlumeLength` 上，而求解渲染读的是 `PlumeSimDomain.Length` 与场本身，所以那段代码对画面没有任何作用，火焰形态完全由解算场决定。
+
+#### 改动
+
+- `Plumes/PlumeSim.cs`：`Create` 用 `Ignition = EngineIgnitionState.Running` 的副本求 `ComputeShape`，即盒子与入口按**额定状态**建，不随 0.25 s 的起机斜坡从 2% 长到 100%。起机由参数时间轴表达（`Combustion` + 长度门），不由慢放解算表达。顺带把起机期间的 key 抖动去掉。
+- `VulkanRenderer.PlumeSim.cs` / `Passes.cs`：key 变化时不再清零 `Age`（也不重置 `Iterations`）；淡入改为 `SimWarmupSeconds = 0.20 s`，从槽位创建起算。
+- `EngineIgnition`：新增 `LengthFraction(shockPhase)`，`ComputeShape` 与渲染常量共用；`FillSeconds + StartupShockSeconds = 0.18 s` 就是到满长度的时间。
+- `RocketPlume.BuildSolvedConstants`：把该分数塞进原先未使用的 `fieldWindow.z`；`ShaderSources.Plume` 的可见长度门用它把火焰截在该分数处，宽度随分数逼近 1 收窄到原来的 0.96..1.0 盒边界 taper（稳态画面不变）。
+- 冒烟新增：`the plume reaches its established length inside one second`（时间轴 + 推常量双重断言）。
+
+#### 明度沸腾（boil）
+
+- 位置：`PlumeGlowFragmentBody` 在 hue-preserving knee 之后，对整条 `emission` 乘**一个标量** `1 + boil · depth · weight`；线性色度因此在构造上不变，剩下的只有 ACES 逐通道曲线带来的极小偏移。
+- 结构：`PlumeBoil` 取像素视线离轴最近点，在羽流自身的柱坐标里查两段 `plumeNoise`（轴向 17 / 31 周期），以 16 单位/秒向下游滚动 → 图案跟着气走；再叠一个按 23 Hz 步进的像素哈希（约 2.2 px 一格）→ 亚像素的随机快抖。权重 0.70/0.30。
+- 门控：`smoothstep(0.0005, 0.01, luminance(emission))`，空四边形、天空和地面不会冒噪点；该门为 0 时整段跳过，不付纹理采样。
+- 标定：`RocketPlume.FlickerDepth = 0.20`（线性 ±20%，被饱和焰心的 ACES 压成约 ±1.5% 显示亮度）、`FlickerScrollRate = 16`、`FlickerStepRate = 23`、`FlickerCoherentWeight = 0.70`；这些常数由 `GlslFloat` 注入着色器字面量，冒烟检查其边界。
+
+#### 实测（1280×720，`--plume-focus 0`）
+
+- 起机：默认起机在 0.64 s 的截图已展开到与 1.15 s 相同的长度、亮度接近（此前 0.64 s 只有喷嘴附近一团）；`--plume-ignition 0.10`（门 0.63）与 `0.18`（门 1.0）两张对照能直接看到门扫过。
+- 沸腾：同一动画相位、`--plume-sim-steps 0` 冻结场，depth 0.20 与 depth 0 两张的焰区差：显示亮度 p1/p99 = 0.976 / 1.016，25.4% 的焰区像素变化 >1%、3.5% >2%；色度漂移 p99 = 0.0035（0.35%，且全部来自 ACES 非线性，着色器本身只乘标量）；比值图在 1 px / 3 px 的相关系数为 0.69 / 0.58，说明是成片的流体结构而不是逐像素白噪声。
+- 单帧只能证明幅度与空间尺度；23 Hz 的实际观感需要在交互运行里看（默认不钉时钟）。`dotnet build` 0 警告 0 错误，`SMOKE PASS`，`build/verify.ps1` VERIFY PASS。
+
+### 11.17 海平面：更长的尾焰、更晚的扩散、更亮的激波交叉点（2026-12-13）
+
+**用户反馈**：海平面尾焰"发散得有一点早"，应该更长，马赫盘应该更明显；随后澄清"不是去加强那一段的颜色，而是让斜激波交叉处更明亮"。
+
+#### 为什么会显得早而短
+
+- **盒子把尾巴切了。** 海平面 `p_e/p_a = 0.509`，旧公式 `12 + 5.5√pr` 得到 15.9 → 被钳到 16 直径的**下限**；轴向海绵从盒子的 0.86 开始，于是在 13.5 直径处把还保持 1 700 K、`ρY = 0.25` 的尾焰直接收紧到 250 K。长度是盒子定的，不是混合定的。
+- **种子和显示包络从唇口就以 0.18 张开。** `PlumeSimDomain.MinSpreadTangent` 原为 0.18（不可压射流的远场锥），而海平面解析包络只有 0.12；种子锥与 `pow(along, 0.6)` 的径向包络都从喷嘴起就快速张角，所以近场看起来立刻发散。
+- **激波胞在解算器里有，但在显示里被压平。** 300 帧 dump 的轴线：`T 1279 → 1687 K`、`ρY 0.116 → 0.415`（0.65–0.87 m），第二、三胞在 2.06–2.32 m 与 3.14–3.72 m，对比是 3–4 倍。但外壳的余燃层与 `PlumeHuePreserving` + ACES 把核心压到显示曲线的平台段：沿轴积分的光强 2.2 倍只落成约 7% 的屏幕亮度差，所以看不见。
+
+#### 改动
+
+1. **盒子（`Plumes/PlumeSim.cs`）**：`pr < 2` 的海平面工况抬到 22 直径（11.4 m），海绵起点 9.8 m；稀薄大气仍走原公式（10 kPa 24 直径、1 kPa/真空 34 直径），不改变它们的形体。
+2. **扩散（`Plumes/PlumeSim.cs` + `ShaderSources.Plume.cs`）**：`MinSpreadTangent` 0.18 → 0.10，海平面盒宽与种子锥改用解析包络 0.12；三处 `pow(along, 0.6)` 改为线性 `along`，可见包络从"立刻张角"变成"从唇口按混合层张角线性展开"。
+3. **取景（`PlumeTestScene.cs`）**：`--plume-focus` 改用求解盒长度（0.85 倍距离、目标 0.42 倍长度），整个尾焰进画面；原来的解析混合长度（3.4 m）只框住前三分之一。
+4. **激波交叉点（`RocketPlume` + `ShaderSources.Plume`）**：新增 `PlumeShockNode`，只在**轴线附近、每一胞的交汇处**给一个窄峰：
+   - 相位来自 `shape.CellLength × ShockCellDisplayScale / 盒长`，首个交叉在 0.55 胞；`ShockCellDisplayScale = 0.72` 是对解算器的标定（解析胞长 1.87 m，实测密度峰间距 1.34 m，于是峰位 0.74 / 2.09 / 3.44 m 与 dump 的 0.76 / 2.19 / 3.43 m 对齐）。
+   - 幅值乘 `smoothstep(0.12, 0.40, 密度门)`，只有解算器真的压紧的地方才亮；再乘环境气压门（2–20 kPa 渐入），真空与 1 kPa 不出现。
+   - **应用在 hue-preserving 之后**：核心已经在显示曲线平台，之前"在 radiance 上加亮"实测只改变约 4% 屏幕亮度；现在累加 `shockMass / flameMass`，在曲线之后做 `× (1 + 0.8·shock)` 与 35% 去饱和（更热 → 更白），只改交点像素的深浅，不改周围气体的色相。
+   - `PlumeConstants.FieldWindow.x/.y` 原本是着色器从未读取的 `gridZ` / `halfWidth`，改为胞长分数与错配强度；冒烟检查海平面盒 ≥22 直径、强度 >0.5、首个交叉在 0–2 m。
+   - 中途试过"整段轴向亮度调制"（暗谷/亮带），被用户判定为错误方向，已删除；现在的实现只作用于交叉点。
+
+#### 实测
+
+- 海平面轴线（`--plume-dump`，300 帧）：胞位 0.65–0.87 / 2.06–2.32 / 3.14–3.72 m，`T` 峰 1 687–1 706 K，`ρY` 峰 0.36–0.42；盒长 11.44 m，海绵 9.8 m 在可见尾焰之后。
+- `--plume-focus 0` 300 帧：四个白热的交叉点在 0.74 / 2.09 / 3.44 / 4.79 m；近场是细长柱体，尾焰延伸到画面左侧的混合末端。
+- `build/verify.ps1` VERIFY PASS；`SMOKE PASS`（含新检查 "the sea-level plume has room for its tail and a shock-cell phase"）。
+
+### 11.18 抖动改成剪切层涡流，删掉整条焰的摆动（2026-12-13）
+
+**用户反馈**：原来的尾焰抖动"不符合标准"——它是**整体移动和抖动**的；真实尾焰的抖动来自**尾部的湍流与涡流火焰边缘不断变化**。
+
+#### 诊断：确实是整条焰在动
+
+11.15 引入的 `PlumeMeander` 对**场查找位置**做下游渐增的横向摆动：`0.70·slowA + 0.30·slowB + 0.16·fastA + 0.08·fastB`，幅值可达 **1.24 倍出口半径**，频率 2.3–17 Hz，再叠 `PlumeTurbulentWarp` 的整锥径向折叠（±0.31 局部半径，从 `along=0.02` 就生效）和 `PlumeBreathing` 的全局熄灭阈值呼吸（1.7 Hz）。三者合起来，屏幕上看到的是**整条锥体像插在杆子上一样晃，外加整段尾巴一起伸缩**——真实超声速射流恰恰不这样：它是一个稳定的锥，动的是剪切层里的涡和火焰边界。
+
+另一处放大器是像素级沸腾：它只按亮度门控，所以整片焰（包括稳定的焰芯与近场）都在 ±20% 地闪，读起来像"整个东西在抖"。
+
+#### 改动（`ShaderSources.Plume.cs`、`RocketPlume.cs`）
+
+1. **删除** `PlumeMeander`、`PlumeBreathing`、`PlumeTurbulentWarp`（以及只服务于它们的 `PlumeOsc`）。屏幕上不再有任何"整条焰"的低频运动。
+2. **一个涡流场驱动全部可见脉动**：`PlumeEddyField` 仍是同一张 `plumeNoise` 的三次投影（粗涡 / 细应变 / 径向褶皱），在羽流柱坐标里以 `EddyScrollRate = 5.5` 贴图/秒向下游滚动。它同时供给：
+   - `PlumeShearDisplacement`：**只在边界带**（`smoothstep(0.30,0.85,r) · (1−smoothstep(1.00,1.40,r))`）内位移场查找，轴线上恒为 0，幅值 `EddyDisplacement = 0.34 × 局部包络半径`；
+   - `PlumeEddyContrast`：调制发射与吸收（映射到 0.30–1.70 倍），剪切带内随 `along` 增强，焰芯不动；
+   - 熄灭阈值按 `eddy.z` 在边界处**局部**撕开（`EdgeNibble = 0.22`，不再是全局呼吸）；
+   - `PlumeEdgeNibble`：只移动径向淡出的外边界（`fadeStart = 0.72 + nibble`），这是唯一让**轮廓本身**变化的几何项。
+3. **沸腾改成边界与尾段加权**：`PlumeBoil` 现在返回 `vec2(boil, gate)`，`gate = (0.18 + 0.82·edge) · tail`，其中 `edge` 由视线到轴线的最近距离除以局部包络半径（即命中参数）得到，`tail = smoothstep(0.06,0.40,along)`。焰芯与近场因此保持稳定；`FlickerDepth` 0.20 → 0.22、`FlickerCoherentWeight` 0.70 → 0.78（少一点逐像素颗粒）。
+4. **涡流场用隐式 mip 采样**（`texture`，不是 `textureLod(...,0)`）。这一条是实测出来的：LOD 0 让最细的 texel 噪声直接穿过 0.72 的熄灭阈值，尾部出现一片孤立亮点，**尾部亮度是之前的 3.4 倍**（warm 亮度积分 807 → 2 787）。隐式 mip 与 11.15 的实现一致，也是这类"每帧重采样的流场量"应有的滤波。
+5. `EddyScrollRate` 取**沿程常数**而不是当地 Mach：用当地 Mach 会让噪声相位在每个激波两侧跳变，并且相位剪切随时间无界增长，最后变成颗粒。这条与 `docs/0011-plume-motion-plan.md` 的 D3「对流速度取当地求解速度」相反，记录在案：在 96 步体积积分 + 2D 噪声近似下，常速比"物理正确但会撕裂图案"更接近观测；真正的对流应当由求解场自己携带。
+
+#### 实测（1280×720，`--plume-focus 0`，120 帧，48 步/帧，`--plume-ignition 0.6`）
+
+固定两个动画相位（2.00 / 2.20 s）比较，用焰色掩码取每列上下边缘：
+
+| 指标 | 改前（整条摆动） | 改后（边界涡流） |
+| --- | --- | --- |
+| 上下边缘同相位移 rms | 4.41 px | 3.30 px |
+| 边缘"厚度变化" rms | 8.30 px | 8.96 px |
+| 上/下边缘位移相关系数 | +0.06 | **−0.30**（两边各自进出） |
+| 尾半段同相位移 rms | 6.67 px | **4.65 px** |
+
+差值图更直接：改前的帧差**铺满整个焰体**（横向从轴线到边界每处都在变），改后的帧差集中在**上下边界带**与尾段，中段焰体几乎不动。相邻 20 ms 的帧间相关系数为 0.97（平滑演化，不是逐帧重掷），帧差能量在 20–100 ms 之间稳定。
+
+海平面（`--bench-pressure 1.0`）与 0.35 atm 两张单帧里，尾段都出现沿边界的火舌与孔洞；近场马赫环区域不受涡流项影响，仍由 11.17 的 `PlumeShockNode` 负责。
+
+#### 验收
+
+- `dotnet build` 0 警告 0 错误；`SMOKE PASS`（新增 "the plume's visible motion is shear-layer turbulence, not a whole-body meander"：位移 ≤ 0.5 局部半径、对比度 0–1、滚动速率 0–20 贴图/秒、边缘咬合 < 0.5）。
+- 回归口径不变：`--plume-anim-time` 仍钉住可见流动相位，`--plume-sim-steps` 仍冻结求解场；两张单帧的差别只来自涡流场。

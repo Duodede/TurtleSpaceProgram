@@ -490,8 +490,10 @@ public sealed partial class VulkanRenderer
         var soft = MathF.Max(scene.ParticleSoftDistance, 0.05f);
 
         // Fade a freshly seeded field in over a fraction of a second of wall time instead of popping: the seed is
-        // already shaped like a jet, so this is about not flashing the box on, not about waiting for a solve.
-        var progress = slot.Age / 0.35f;
+        // already shaped like a jet, so this is about not flashing the box on, not about waiting for a solve. It
+        // runs from the slot's age and is never restarted by a boundary-condition change (see RecordPlumeSimulation),
+        // which is what used to stretch the start of a flame to several seconds.
+        var progress = slot.Age / SimWarmupSeconds;
         return RocketPlume.BuildSolvedConstants(
             plume,
             soft,

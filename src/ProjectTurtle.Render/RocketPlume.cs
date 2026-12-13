@@ -248,7 +248,11 @@ public struct PlumeConstants
     /// <summary>Lateral half width (m), axial clustering, lateral clustering, exit density.</summary>
     public float4 FieldDomain;
 
-    /// <summary>Axial cells, march radius, warm-up progress (0..1), 1 / ambient density.</summary>
+    /// <summary>
+    ///     Shock cell length as a fraction of the box, shock strength (0..1), startup length fraction (0..1),
+    ///     1 / ambient density. The first two drive the display diamonds (see PlumeShockCells), the third the
+    ///     starting-shock gate that lets the flame extend instead of popping to full length on the first lit frame.
+    /// </summary>
     public float4 FieldWindow;
 
     /// <summary>Linear colour of the non-continuum emission bands (OH/H2O, CH/C2, NO2).</summary>
@@ -597,10 +601,10 @@ public static class RocketPlume
         var plumeLength = Math.Clamp(mixingLength, 0.30f * referenceLength, 1.25f * referenceLength);
 
         // A jet that has just lit has not filled its own plume yet: the starting shock runs down the box and the
-        // visible gas grows with it. Without this the flame pops to full length on the first lit frame.
-        var startup = Math.Clamp(plume.Ignition.ShockPhase, 0.0f, 1.0f);
-        plumeLength *= EngineIgnition.InitialLengthFraction
-            + ((1.0f - EngineIgnition.InitialLengthFraction) * startup);
+        // visible gas grows with it. Without this the flame pops to full length on the first lit frame. The solver
+        // push block carries the same fraction (see BuildSolvedConstants), so the analytic and solved paths extend
+        // a plume on the same clock.
+        plumeLength *= EngineIgnition.LengthFraction(plume.Ignition.ShockPhase);
 
         // --- Mach disk --------------------------------------------------------------------------------------
         // A normal shock can only stand in the jet once the expanded gas is cold/slow enough for the shock to
@@ -708,6 +712,62 @@ public static class RocketPlume
     }
 
     /// <summary>
+    ///     Depth of the per-pixel lightness boil, as a fraction of the pixel's radiance. A real plume never holds a
+    ///     pixel value still: unresolved eddies change the optical depth fast enough to read as shimmer, and a
+    ///     perfectly stable render reads as a painted cone. The modulation is a scalar, so it changes how deep a
+    ///     pixel is without touching its hue. Keep it small - this is a boil, not a strobe.
+    /// </summary>
+    public const float FlickerDepth = 0.22f;
+
+    /// <summary>
+    ///     How fast the coherent part of the boil streams down the jet, in noise-texture units per second. The
+    ///     pattern is looked up in the plume's own frame, so this is what makes the shimmer travel with the gas
+    ///     instead of sitting on the screen.
+    /// </summary>
+    public const float FlickerScrollRate = 16.0f;
+
+    /// <summary>
+    ///     How often the per-pixel part of the boil re-rolls, hertz. It is stepped, not scrolled: a fixed-rate
+    ///     re-roll is what reads as random, and anything much slower reads as a pattern moving across the flame.
+    /// </summary>
+    public const float FlickerStepRate = 23.0f;
+
+    /// <summary>
+    ///     Relative weight of the coherent octaves against the per-pixel grain. The coherent part carries the fluid
+    ///     look; the grain adds the sub-pixel randomness that a volume integral cannot resolve.
+    /// </summary>
+    public const float FlickerCoherentWeight = 0.78f;
+
+    /// <summary>
+    ///     How fast the sub-grid eddies stream downstream, in noise tiles per second. This is the visible flow rate,
+    ///     not the gas velocity (a real plume crosses itself in about a third of a millisecond, which no frame rate
+    ///     can show); it is uniform along the jet, because a rate taken from the local Mach number would shear the
+    ///     noise phase across every shock.
+    /// </summary>
+    public const float EddyScrollRate = 5.5f;
+
+    /// <summary>
+    ///     Amplitude of the shear-layer displacement, as a fraction of the local envelope radius. It applies only in
+    ///     a band around the visible boundary and is zero on the axis, so the flame edge folds while the body of the
+    ///     jet stays put. A value near or above one would move the whole plume, which is the failure this constant
+    ///     exists to prevent.
+    /// </summary>
+    public const float EddyDisplacement = 0.34f;
+
+    /// <summary>
+    ///     Strength of the eddy contrast on emission and absorption, as a multiplier around one. Zero would give the
+    ///     smooth cone the effect exists to break up; values above one invert the emission of the gaps.
+    /// </summary>
+    public const float EddyContrast = 0.45f;
+
+    /// <summary>
+    ///     How far the flame edge moves in and out, in units of the smoke-fade parameter (the same units as the
+    ///     0.72 radial fade start). It is the only geometric motion of the silhouette, and it is applied at the
+    ///     boundary only.
+    /// </summary>
+    public const float EdgeNibble = 0.22f;
+
+    /// <summary>
     ///     Peak temperature of the afterburning shear layer. The exhaust leaves the nozzle cold (about 1 300 K);
     ///     the bright part of the plume is residual fuel burning with ambient oxygen, so the peak falls as the
     ///     ambient density (and therefore the oxygen supply) falls.
@@ -766,6 +826,14 @@ public static class RocketPlume
     }
 
     /// <summary>
+    ///     Display calibration on the analytic shock-cell length. The solver's over-expanded cells come out about
+    ///     28% shorter than the Mach-angle estimate: at sea level the solved exhaust-density peaks sit at 0.76, 2.19
+    ///     and 3.43 m, while the analytic cell is 1.87 m. The crossing accents are placed on the observed train so
+    ///     they land on the compressions instead of halfway between them.
+    /// </summary>
+    public const float ShockCellDisplayScale = 0.72f;
+
+    /// <summary>
     ///     Push constants for the solved path. The geometry comes from the solver box (which is the same space the
     ///     compute field lives in), so the volume shader can address the three dimensional texture by position
     ///     alone. <paramref name="convergence" /> fades a freshly started solve in instead of popping.
@@ -783,6 +851,12 @@ public static class RocketPlume
         var throttle = Math.Clamp(plume.Throttle, 0.0f, 1.0f);
         var exitRadius = MathF.Max(plume.ExitRadius, 0.01f);
 
+        // The shock-cell phase the display draws is the settled-geometry one: during light-up the chamber pressure
+        // ramps, and a cell length that moved with it would make the diamonds breathe for a quarter of a second.
+        var settled = plume;
+        settled.Ignition = EngineIgnitionState.Running;
+        var shape = ComputeShape(settled);
+
         return new PlumeConstants
         {
             Apex = plume.Position,
@@ -798,9 +872,17 @@ public static class RocketPlume
                 MathF.Max(domain.InflowDensity, 1.0e-9f)
             ),
             FieldWindow = new float4(
-                domain.GridZ,
-                MathF.Max(domain.HalfWidth, 0.05f),
-                convergence,
+                // Shock cell length as a fraction of the box: the display draws the crossings on this phase.
+                Math.Clamp(
+                    (shape.CellLength * ShockCellDisplayScale) / MathF.Max(domain.Length, 0.1f),
+                    0.005f,
+                    0.5f
+                ),
+                // How hard the pressure mismatch drives the cells, 0 for a matched jet.
+                Math.Clamp(shape.ShockStrength / 0.6f, 0.0f, 1.0f),
+                // Starting shock progress: the visible flame is gated to this fraction of the box and sweeps to one
+                // in about a tenth of a second, so the establishment is a start sequence rather than a slow fill.
+                EngineIgnition.LengthFraction(plume.Ignition.ShockPhase),
                 // 1 / ambient density: the shader divides the solved density ratio by it to recover the exhaust mass
                 // fraction, which is what decides whether a sample is part of the jet or a trace the solve smeared
                 // across the box.

@@ -5,8 +5,9 @@ using ProjectTurtle.Render;
 namespace ProjectTurtle.App;
 
 /// <summary>
-///     Mouse-look fly camera: WASD moves, Space/Control raises and lowers, Shift goes fast, right mouse button
-///     looks around. Keeps the pitch clamped so the camera cannot flip over.
+///     Mouse-look fly camera: WASD moves, Space/Control raises and lowers, Shift goes fast, R resets. The view is
+///     driven either by holding the right mouse button or, when pointer capture is on, by the bare mouse, which is
+///     what a bench you are meant to walk around wants. Keeps the pitch clamped so the camera cannot flip over.
 /// </summary>
 internal sealed class FlyCamera
 {
@@ -19,18 +20,25 @@ internal sealed class FlyCamera
     private readonly float _homeYaw;
     private readonly float _homePitch;
 
+    /// <summary>Whether the camera takes the pointer for free look instead of waiting for the right button.</summary>
+    private readonly bool _captureAllowed;
+
+    private bool _captureInitialized;
+    private bool _captured;
     private bool _looking;
+    private bool _toggleKeyWasDown;
     private double _lastCursorX;
     private double _lastCursorY;
     private float _pitch;
     private float3 _position;
     private float _yaw;
 
-    public FlyCamera(float3 position, float yaw, float pitch)
+    public FlyCamera(float3 position, float yaw, float pitch, bool capturePointer = false)
     {
         _homePosition = position;
         _homeYaw = yaw;
         _homePitch = pitch;
+        _captureAllowed = capturePointer;
         Reset();
     }
 
@@ -47,9 +55,18 @@ internal sealed class FlyCamera
 
     public void Update(GlfwWindow window, float deltaSeconds)
     {
-        var looking = Glfw.PInvoke.GetMouseButton(window, (int)GlfwMouseButton.Right) == (int)GlfwKeyAction.Press;
+        if (_captureAllowed)
+            UpdatePointerCapture(window);
+        else if (_captured)
+            SetCapture(window, false);
+
+        var holdingLook = Glfw.PInvoke.GetMouseButton(window, (int)GlfwMouseButton.Right) == (int)GlfwKeyAction.Press;
+        var looking = _captured || holdingLook;
+
         Glfw.PInvoke.GetCursorPos(window, out var cursorX, out var cursorY);
 
+        // Only the frame after a look frame contributes: the first frame of a capture would otherwise fold in
+        // whatever the cursor did while it was free, which reads as the view snapping.
         if (looking && _looking)
         {
             _yaw -= (float)(cursorX - _lastCursorX) * LookSpeed;
@@ -88,6 +105,40 @@ internal sealed class FlyCamera
         }
 
         Camera = Build();
+    }
+
+    /// <summary>
+    ///     Toggles the pointer capture, so the cursor can be handed back to the desktop without closing the window.
+    ///     Released, the camera falls back to the right-button drag every other scene uses.
+    /// </summary>
+    private void UpdatePointerCapture(GlfwWindow window)
+    {
+        if (!_captureInitialized)
+        {
+            // Start captured: this camera exists to be walked around, and asking for a click first only makes the
+            // first mouse movement do nothing (which reads as the camera being broken).
+            _captureInitialized = true;
+            SetCapture(window, true);
+        }
+
+        var down = Glfw.PInvoke.GetKey(window, (int)GlfwKey.M) == (int)GlfwKeyAction.Press;
+        if (down && !_toggleKeyWasDown)
+            SetCapture(window, !_captured);
+
+        _toggleKeyWasDown = down;
+    }
+
+    private void SetCapture(GlfwWindow window, bool captured)
+    {
+        _captured = captured;
+        window.SetInputMode(
+            GlfwInputMode.Cursor,
+            (int)(captured ? GlfwCursorMode.Disabled : GlfwCursorMode.Normal)
+        );
+
+        // The look state has to be cleared with the mode: the next look frame must not compare a virtual capture
+        // position against a desktop one, or the view jumps by half the screen the moment the pointer comes back.
+        _looking = false;
     }
 
     private float3 Forward()

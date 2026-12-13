@@ -61,6 +61,12 @@ internal sealed class LaunchOptions
     public int? PlumeFocus { get; private init; }
 
     /// <summary>
+    ///     Ambient pressure for the plume bench, atmospheres (1 = sea level). Pins the value for a reproducible
+    ///     screenshot; left null the bench starts at its authored pressure and the arrow keys sweep it live.
+    /// </summary>
+    public float? BenchPressure { get; private init; }
+
+    /// <summary>
     ///     Freezes every engine's light-up transient at this many seconds after its own ignition, so a screenshot
     ///     lands on an exact instant of the start sequence instead of wherever the wall clock happened to be. It
     ///     does not touch the visible-flow clock: an established flame keeps boiling under this freeze, which is
@@ -69,9 +75,9 @@ internal sealed class LaunchOptions
     public float? PlumeIgnition { get; private init; }
 
     /// <summary>
-    ///     Pins the visible-flow clock, seconds. The turbulence and the flame's meander are a function of this clock
-    ///     alone, so pinning it makes two screenshots comparable. Leaving it null keeps the flame animating on the
-    ///     wall clock, which is the default and what an interactive run sees.
+    ///     Pins the visible-flow clock, seconds. The turbulence and the flame-edge motion are a function of this
+    ///     clock alone, so pinning it makes two screenshots comparable. Leaving it null keeps the flame animating
+    ///     on the wall clock, which is the default and what an interactive run sees.
     /// </summary>
     public float? PlumeAnimTime { get; private init; }
 
@@ -109,6 +115,7 @@ internal sealed class LaunchOptions
         var noPlumeHaze = false;
         string? plumeDumpPath = null;
         int? plumeFocus = null;
+        float? benchPressure = null;
         float? plumeIgnition = null;
         float? plumeAnimTime = null;
         var noPlumeIgnition = false;
@@ -204,6 +211,14 @@ internal sealed class LaunchOptions
                     plumeFocus = focusIndex;
                     break;
 
+                case "--bench-pressure":
+                    if (i + 1 >= args.Length || !float.TryParse(args[++i], out var pressureAtm) ||
+                        pressureAtm <= 0 || !float.IsFinite(pressureAtm))
+                        throw new ArgumentException("--bench-pressure expects atmospheres > 0", nameof(args));
+
+                    benchPressure = pressureAtm;
+                    break;
+
                 case "--plume-ignition":
                     if (i + 1 >= args.Length || !float.TryParse(args[++i], out var ignitionSecond) ||
                         ignitionSecond < 0 || !float.IsFinite(ignitionSecond))
@@ -285,6 +300,7 @@ internal sealed class LaunchOptions
             NoPlumeHaze = noPlumeHaze,
             PlumeDumpPath = plumeDumpPath,
             PlumeFocus = plumeFocus,
+            BenchPressure = benchPressure,
             PlumeIgnition = plumeIgnition,
             PlumeAnimTime = plumeAnimTime,
             NoPlumeIgnition = noPlumeIgnition,

@@ -47,6 +47,13 @@ public sealed partial class VulkanRenderer
     /// <summary>Fewest steps an engine gets when the scene has more engines than the budget can feed.</summary>
     private const int SimMinSubsteps = 2;
 
+    /// <summary>
+    ///     How long a freshly seeded field takes to fade its emission in, seconds. The seed is already shaped like a
+    ///     jet, so this exists to keep the box from flashing on, not to wait for the solve; it is deliberately well
+    ///     inside the one second a start sequence is allowed to take.
+    /// </summary>
+    private const float SimWarmupSeconds = 0.20f;
+
     private DescriptorSetLayoutEx _simComputeSetLayout = null!;
     private DescriptorSetLayoutEx _simDisplaySetLayout = null!;
     private VkPipelineLayout _simPipelineLayout;
@@ -272,14 +279,15 @@ public sealed partial class VulkanRenderer
                 slot.Age = 0.0f;
             }
 
-            // Boundary conditions moved: keep the field (a throttle sweep should look continuous) but hand the
-            // solver its warm-up budget back so it catches up over the next frames.
+            // Boundary conditions moved: keep the field, because a throttle sweep should look continuous and the
+            // gas that is already there does not go away. Critically, do not restart the warm-up clock here: the
+            // chamber-pressure ring after light-up changes the key every frame for a while, and resetting the clock
+            // on each change kept the emission faded to nearly zero for seconds after the engine had lit. The fade
+            // is tied to the slot's age, not to how recently the boundary conditions were last touched.
             if (slot.Key != domain.Key)
             {
                 slot.Domain = domain;
                 slot.Key = domain.Key;
-                slot.Iterations = 0;
-                slot.Age = 0.0f;
                 fresh = true;
 
                 if (PlumeSimDebug)

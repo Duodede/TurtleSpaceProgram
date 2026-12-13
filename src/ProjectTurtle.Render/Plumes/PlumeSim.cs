@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using Brutal.Numerics;
+using ProjectTurtle.Sim;
 
 namespace ProjectTurtle.Render;
 
@@ -87,11 +88,13 @@ public readonly struct PlumeSimDomain
     public const float MaxLengthInDiameters = 34.0f;
 
     /// <summary>
-    ///     Narrowest spreading angle the box is widened for. A turbulent jet spreads at roughly 0.2 even when the
-    ///     inviscid envelope says less, and a box that ends inside the mixing layer would confine the jet against
-    ///     its own sponge.
+    ///     Narrowest spreading angle the box is widened for. It used to be 0.18 on the reasoning that a turbulent jet
+    ///     spreads at roughly 0.2; that is the *far-field* cone of an incompressible jet. A sea-level rocket plume is
+    ///     a supersonic column for several diameters first, and sizing its seed at 0.18 from the lip fanned the gas
+    ///     out immediately - which is exactly what "the plume spreads too early" looks like. At sea level the analytic
+    ///     envelope is 0.12, so let the box follow it and keep the width margin for the mixing layer itself.
     /// </summary>
-    public const float MinSpreadTangent = 0.18f;
+    public const float MinSpreadTangent = 0.10f;
 
     /// <summary>Axial cells per side of the exit plane the clustering is tuned for.</summary>
     private const float AxialCellsPerRadius = 4.0f;
@@ -326,7 +329,13 @@ public readonly struct PlumeSimDomain
         int gridAxial = DefaultGridAxial
     )
     {
-        var shape = RocketPlume.ComputeShape(plume);
+        // Size the box and its inlet from the engine's settled state, never from the start transient. The chamber
+        // pressure of a just-lit engine is a few percent of rated, and a box seeded from that state is a box the
+        // real jet then has to refill - at the solver's slow-motion march, which took seconds. The transient is
+        // authored (EngineIgnition) and shown by the emission and the length gate, not by shrinking the engine.
+        var settled = plume;
+        settled.Ignition = EngineIgnitionState.Running;
+        var shape = RocketPlume.ComputeShape(settled);
         var exitRadius = MathF.Max(plume.ExitRadius, 0.01f);
         var exitDiameter = 2.0f * exitRadius;
         var gasConstant = MathF.Max(plume.Nozzle.GasConstant, 1.0f);
@@ -345,11 +354,20 @@ public readonly struct PlumeSimDomain
         // Under-expanded jets are longer (the gas has more expanding to do before it has mixed out), and the
         // pressure ratio is the only knob the physics needs: below a matched jet the box stops shrinking.
         var pressureRatio = MathF.Max(shape.ExitPressure / ambient, 0.05f);
+
+        // The sea-level case used to sit exactly on the 16-diameter floor, and the axial sponge starts at 0.86 of
+        // the box: the visible flame was cut at about 13.5 diameters while it was still 1 700 K and 0.25 rho_e, so
+        // the box, not the mixing, decided the length. Give the dense-atmosphere end 22 diameters - enough for the
+        // sponge to sit behind the tail - and leave the thin-atmosphere cases on the existing formula, which already
+        // gives them 24 to 34 diameters and which their own mixing fills.
         var diameters = Math.Clamp(
             12.0f + (5.5f * MathF.Sqrt(pressureRatio)),
             MinLengthInDiameters,
             MaxLengthInDiameters
         );
+
+        if (pressureRatio < 2.0f)
+            diameters = MathF.Max(diameters, 22.0f);
         var length = diameters * exitDiameter;
 
         if (terrain.ImpactDistance > 0.0f && terrain.ImpactDistance + (2.0f * exitRadius) < length)
