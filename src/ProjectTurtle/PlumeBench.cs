@@ -20,21 +20,28 @@ namespace ProjectTurtle.App;
 internal sealed class PlumeBench
 {
     /// <summary>
-    ///     Starting ambient pressure, atmospheres. 0.35 is the bench's authored default: about 35 kPa, where the jet is
-    ///     still over-expanded at the lip, but the air is thin enough that the flame spreads instead of being hammered
-    ///     flat against it.
+    ///     Starting ambient pressure, atmospheres. The bench starts at sea level: that is the reference every other
+    ///     pressure is judged against, and it is the condition the arrows sweep away from.
     /// </summary>
-    public const float DefaultPressureAtm = 0.35f;
+    public const float DefaultPressureAtm = 1.0f;
 
-    /// <summary>Lowest pressure the arrows reach, atmospheres: ~30 Pa, effectively vacuum.</summary>
-    public const float MinPressureAtm = 3.0e-4f;
+    /// <summary>Lowest pressure the arrows reach, atmospheres. Zero is true vacuum, not a thin-air stand-in.</summary>
+    public const float MinPressureAtm = 0.0f;
 
-    /// <summary>Highest pressure the arrows reach, atmospheres: ~3 atm, denser than the bench was designed for.</summary>
-    public const float MaxPressureAtm = 3.0f;
+    /// <summary>Highest pressure the arrows reach, atmospheres: sea level.</summary>
+    public const float MaxPressureAtm = 1.0f;
 
     /// <summary>
-    ///     How fast holding an arrow sweeps, in decades (factors of ten) per second. 0.8 crosses the bench's four
-    ///     decades of pressure in about five seconds, which is slow enough to stop on a shape and fast enough not to
+    ///     Pressure at which the logarithmic ramp meets the vacuum endpoint, atmospheres (~1 Pa). The plume model
+    ///     already floors the ambient at a pascal, so below this every value is the same physical state; the ramp
+    ///     snaps to exactly zero there, which is what lets the arrows and <c>--bench-pressure 0</c> reach vacuum
+    ///     instead of stopping one displayed-zero above it.
+    /// </summary>
+    private const float VacuumPressureAtm = 1.0e-5f;
+
+    /// <summary>
+    ///     How fast holding an arrow sweeps, in decades (factors of ten) per second. 0.8 crosses the bench's five
+    ///     decades of pressure in about six seconds, which is slow enough to stop on a shape and fast enough not to
     ///     feel like a chore.
     /// </summary>
     private const float DecadesPerSecond = 0.8f;
@@ -58,7 +65,7 @@ internal sealed class PlumeBench
         GlfwKey.Number5,
     ];
 
-    private static readonly float LogMinPressure = MathF.Log(MinPressureAtm);
+    private static readonly float LogMinPressure = MathF.Log(VacuumPressureAtm);
     private static readonly float LogMaxPressure = MathF.Log(MaxPressureAtm);
     private static readonly float Ln10 = MathF.Log(10.0f);
 
@@ -91,9 +98,19 @@ internal sealed class PlumeBench
         for (var i = 0; i < _engines; i++)
             _on[i] = true;
 
-        _logPressure = MathF.Log(Math.Clamp(pressureAtm, MinPressureAtm, MaxPressureAtm));
-        PressureAtm = MathF.Exp(_logPressure);
+        _logPressure = MathF.Log(
+            MathF.Max(Math.Clamp(pressureAtm, MinPressureAtm, MaxPressureAtm), VacuumPressureAtm)
+        );
+        PressureAtm = PressureFromLog(_logPressure);
     }
+
+    /// <summary>
+    ///     Maps the logarithmic ramp position to the pressure the plumes actually receive. The bottom of the ramp
+    ///     snaps to zero: the model floors the ambient at a pascal, so keeping the ramp above that would leave the
+    ///     last decade as a thin-air case that merely displays as "0".
+    /// </summary>
+    private static float PressureFromLog(float logPressure) =>
+        logPressure <= LogMinPressure + 1.0e-5f ? 0.0f : MathF.Exp(logPressure);
 
     /// <summary>Ambient pressure the bench is at, atmospheres. The scene's plumes carry this value.</summary>
     public float PressureAtm { get; private set; }
@@ -187,8 +204,15 @@ internal sealed class PlumeBench
     public string StatusLine()
     {
         _status.Clear();
+
+        // Vacuum is exactly 0, not "0.000". The last decades of the ramp need more digits than a sea-level reading,
+        // otherwise the HUD would report every thin-atmosphere step as zero.
+        var pressure = PressureAtm <= 0.0f
+            ? "0"
+            : PressureAtm.ToString(PressureAtm < 0.01f ? "0.#####" : "0.###", CultureInfo.InvariantCulture);
+
         _status.Append("p ")
-            .Append(PressureAtm.ToString("0.###", CultureInfo.InvariantCulture))
+            .Append(pressure)
             .Append(" atm / ")
             .Append((PressureAtm * RocketPlume.SeaLevelPressure / 1000.0f).ToString("F1", CultureInfo.InvariantCulture))
             .Append(" kPa");
@@ -226,7 +250,7 @@ internal sealed class PlumeBench
 
     private void ApplyPressure()
     {
-        PressureAtm = MathF.Exp(_logPressure);
+        PressureAtm = PressureFromLog(_logPressure);
 
         // The solver rebuilds each engine's box and boundary conditions from this field every frame, so writing it
         // is all that is needed for the shape (and the Mach disk, and the shock spacing) to follow the arrows.

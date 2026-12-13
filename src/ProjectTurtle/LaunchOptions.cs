@@ -213,8 +213,8 @@ internal sealed class LaunchOptions
 
                 case "--bench-pressure":
                     if (i + 1 >= args.Length || !float.TryParse(args[++i], out var pressureAtm) ||
-                        pressureAtm <= 0 || !float.IsFinite(pressureAtm))
-                        throw new ArgumentException("--bench-pressure expects atmospheres > 0", nameof(args));
+                        pressureAtm < 0 || !float.IsFinite(pressureAtm))
+                        throw new ArgumentException("--bench-pressure expects atmospheres in 0..1", nameof(args));
 
                     benchPressure = pressureAtm;
                     break;

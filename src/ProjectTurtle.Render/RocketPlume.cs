@@ -834,6 +834,43 @@ public static class RocketPlume
     public const float ShockCellDisplayScale = 0.72f;
 
     /// <summary>
+    ///     Mass absorption coefficient where the Mach-disk contrast starts to fall, m2/kg. A clean exhaust (hydrolox,
+    ///     1.2) is below it; sooty kerosene (5.0) is above it. The shader reads the same numbers.
+    /// </summary>
+    public const float MachDiskSootLow = 1.0f;
+
+    /// <summary>Mass absorption coefficient where the Mach-disk contrast has fully collapsed, m2/kg.</summary>
+    public const float MachDiskSootHigh = 5.5f;
+
+    /// <summary>Mach-disk contrast multiplier for a clean propellant (hydrolox).</summary>
+    public const float MachDiskContrastClean = 1.60f;
+
+    /// <summary>Mach-disk contrast multiplier for a soot-dominated propellant (kerosene, solid).</summary>
+    public const float MachDiskContrastSoot = 0.30f;
+
+    /// <summary>
+    ///     Per-cell decay of the shock-crossing accent, in nepers per cell. The first Mach disk is the strongest;
+    ///     each downstream crossing has given more of its compression to the mixing layer, so the chain fades
+    ///     instead of reading as a row of equal beads.
+    /// </summary>
+    public const float MachDiskCellDecay = 0.45f;
+
+    /// <summary>
+    ///     How strongly the shock crossings stand out for a propellant. The crossing is a compression, so it is
+    ///     brighter and whiter than the gas around it; whether it is visible is contrast against that gas. A clean
+    ///     hydrolox plume is nearly transparent and shows bright knots, while a sooty kerosene column swallows them.
+    ///     The shader mirrors this mapping from the absorption coefficient it already receives.
+    /// </summary>
+    public static float MachDiskContrast(FuelType fuel) => MachDiskContrast(Absorption(fuel));
+
+    /// <summary>Mach-disk contrast for a mass absorption coefficient, m2/kg.</summary>
+    public static float MachDiskContrast(float absorption)
+    {
+        var soot = SmoothStep(MachDiskSootLow, MachDiskSootHigh, absorption);
+        return MachDiskContrastClean + ((MachDiskContrastSoot - MachDiskContrastClean) * soot);
+    }
+
+    /// <summary>
     ///     Push constants for the solved path. The geometry comes from the solver box (which is the same space the
     ///     compute field lives in), so the volume shader can address the three dimensional texture by position
     ///     alone. <paramref name="convergence" /> fades a freshly started solve in instead of popping.

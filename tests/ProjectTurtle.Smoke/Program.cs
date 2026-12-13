@@ -864,13 +864,12 @@ Check("plume solver box resolves the nozzle at every ambient pressure", () =>
     return null;
 });
 
-// The bench's arrow keys sweep ambient pressure from 3e-4 atm to 3 atm (PlumeBench.Min/MaxPressureAtm). Neither end
-// existed when the scene was authored, so nothing had checked that the shape and the solver box stay physical there:
-// at 3 atm the jet is deeply over-expanded and its mixing length collapses onto the floor, at 3e-4 the ambient
-// density is under a thousandth of a kilo per cubic metre and the density ratio runs to five figures.
+// The bench's arrow keys sweep ambient pressure from 1 atm down to hard vacuum (PlumeBench.Min/MaxPressureAtm).
+// Neither end may produce a non-finite shape, a degenerate solver box or a plume that shrinks as the air thins:
+// sea level is over-expanded and the mixing length is short, vacuum is a free expansion with no back pressure.
 Check("the bench pressure sweep stays physical at both ends", () =>
 {
-    var pressures = new[] { 3.0f, 1.0f, 3.0e-4f };
+    var pressures = new[] { 1.0f, 0.1f, 0.0f };
     var lengths = new float[pressures.Length];
 
     for (var i = 0; i < pressures.Length; i++)
@@ -903,9 +902,9 @@ Check("the bench pressure sweep stays physical at both ends", () =>
     }
 
     // Thinning the air must never shorten the visible plume - that monotonicity is the whole reason the arrows are
-    // worth pressing. The dense end may sit on the mixing-length floor, so it is allowed to tie with 1 atm.
-    if (!(lengths[2] > lengths[1]) || lengths[1] < lengths[0])
-        return $"plume length does not grow towards vacuum ({lengths[0]:F3} / {lengths[1]:F3} / {lengths[2]:F3} m)";
+    // worth pressing. Both the dense end and vacuum may sit on the mixing-length clamp, so a tie is allowed.
+    if (lengths[2] < lengths[1] || lengths[1] < lengths[0])
+        return $"plume length falls as the air thins ({lengths[0]:F3} / {lengths[1]:F3} / {lengths[2]:F3} m)";
 
     return null;
 });
@@ -1158,6 +1157,60 @@ Check("the sea-level plume has room for its tail and a shock-cell phase", () =>
     var firstCrossing = constants.FieldWindow.X * 0.55f * domain.Length;
     if (firstCrossing < 0.3f || firstCrossing > 2.0f)
         return $"the first shock crossing is at {firstCrossing:F2} m, expected inside the first two metres";
+
+    return null;
+});
+
+Check("a pressure sweep invalidates the solver field before it can distort", () =>
+{
+    // The renderer keeps a solved field across small boundary changes, but a 1 atm -> 0 sweep changes the box by
+    // more than half and the ambient density by four decades. If the thresholds in PlumeSimDomain do not flag that
+    // as a re-seed, the sea-level field is stretched into the vacuum box and the next sweep squeezes it back: that
+    // is exactly the "thin, then more distorted every time" failure this check guards.
+    var sea = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1));
+    sea.AtmosphericPressure = 1.0f;
+    var vacuum = sea;
+    vacuum.AtmosphericPressure = 0.0f;
+
+    var seaDomain = PlumeSimDomain.Create(sea, default);
+    var vacuumDomain = PlumeSimDomain.Create(vacuum, default);
+
+    var lengthChange = MathF.Abs(vacuumDomain.Length - seaDomain.Length)
+        / MathF.Max(MathF.Max(vacuumDomain.Length, seaDomain.Length), 1.0e-3f);
+    var ambientDecades = MathF.Abs(
+        MathF.Log(vacuumDomain.AmbientPressure / MathF.Max(seaDomain.AmbientPressure, 1.0e-9f))
+    );
+
+    if (lengthChange <= PlumeSimDomain.ReseedGeometryFraction
+        && ambientDecades <= PlumeSimDomain.ReseedAmbientDecades)
+        return $"a 1 -> 0 atm sweep is not flagged for a re-seed "
+            + $"(length {lengthChange:P0}, ambient {ambientDecades:F2} decades)";
+
+    return null;
+});
+
+Check("the Mach disk contrast follows the propellant and fades downstream", () =>
+{
+    // The crossing accent is a contrast effect: a clean hydrolox plume shows bright knots, a sooty kerosene one
+    // swallows them in its continuum. This is the CPU half of the shader mapping (see PlumeMachDiskContrast); the
+    // ordering is the requirement, not the absolute numbers.
+    var hydrolox = RocketPlume.MachDiskContrast(FuelType.Hydrolox);
+    var methalox = RocketPlume.MachDiskContrast(FuelType.Methalox);
+    var kerosene = RocketPlume.MachDiskContrast(FuelType.Kerosene);
+
+    if (!(hydrolox > methalox && methalox > kerosene))
+        return $"Mach-disk contrast must rank hydrolox > methalox > kerosene "
+            + $"({hydrolox:F2} / {methalox:F2} / {kerosene:F2})";
+
+    if (kerosene <= 0.0f || hydrolox > 2.0f)
+        return $"Mach-disk contrast leaves the usable range ({kerosene:F2} / {hydrolox:F2})";
+
+    // Each downstream crossing has given up more compression to the mixing layer, so the fifth cell has to be
+    // clearly dimmer than the first. The shader multiplies by exp(-decay * cell index).
+    var first = MathF.Exp(-RocketPlume.MachDiskCellDecay * 0.55f);
+    var fifth = MathF.Exp(-RocketPlume.MachDiskCellDecay * 4.55f);
+    if (!(fifth < 0.5f * first))
+        return $"the shock train does not decay downstream (first {first:F2}, fifth {fifth:F2})";
 
     return null;
 });

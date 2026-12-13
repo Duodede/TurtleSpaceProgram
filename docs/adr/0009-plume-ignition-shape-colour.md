@@ -804,3 +804,77 @@ R1 把求解器定为形态权威后，烘焙场只剩"A/B 基线 + 兜底"这�
 - `front` 基准（0.86）与宽度（0.26）是**尾部长度 ↔ 渐隐长度**的唯一旋钮；嫌短就抬基准，嫌断就加宽。
 - 低气压（≤0.01 atm）仍然是求解器给的"烟云"，与参考图的真空细羽流不是同一条路径；本条只解决"尾部像被抠像素"。
 - 冒烟检查不变（常数仍在原范围内）；`dotnet build` 0 警告 0 错误、`SMOKE PASS`、`build/verify.ps1` VERIFY PASS。
+
+### 11.20 气压范围 1→0、真空端点与马赫盘燃料依赖（2026-12-13）
+
+**用户反馈**：① 尾焰试验台的气压应能从 1 atm 调到 0，默认 1 atm；② 调到 0 后的真空尾焰与之前做的真空效果不一致；③ 马赫盘亮度应与燃料有关（氢氧明显、甲烷次之、煤油最不明显），且越远离喷口越暗。
+
+#### 为什么 0 与"之前的真空"不一致
+
+两件事叠在一起，都不是着色器里的真空模型：
+
+1. **试验台的下限停在 3e-4 atm，而标题按 `0.###` 显示成"0"。** 3e-4 atm 约 30 Pa，模型随后把环境压夹到 1 Pa，但入口的 `AtmosphericPressure` 仍是 30 Pa，求解盒与温度场的具体数值和真 0 不是同一个状态。斜坡底端现在吸附到 `0`：`VacuumPressureAtm = 1e-5`（约 1 Pa）以下是同一个物理状态，`PressureFromLog` 直接返回 0，`--bench-pressure 0` 也合法。
+2. **`--plume-focus` 的取景长度从解析焰长改成了求解盒长度（8b8b229）。** 真空盒要装下自由膨胀，被撑到 34 个出口直径（17.7 m），而可见气体仍接近解析混合长度；相机因此比旧真空截图远约一倍，同一团蓝焰在画面里缩成一半。现在仅在 `p_a ≤ 0.02 atm` 时回到**解析焰长 + 旧取景系数**（目标 0.45 L、距离 1.35 L），与旧真空参考同机位；海平面仍用盒长与 0.42 L / 0.85 L（那里的解算尾焰确实比混合长度估计长）。
+
+#### 马赫盘
+
+- **燃料依赖**：`RocketPlume.MachDiskContrast` 用质量吸收系数（`Absorption`）作轴：`smoothstep(1.0, 5.5, κ)` 把氢氧（1.2）留在 1.6、甲烷（3.0）约 1.1、煤油（5.0）压到 0.30。物理读法是"交点亮度是压缩相对周围气体的对比度"：干净氢氧焰几乎透明，交点像亮结；煤油连续谱很亮，把交点吞掉。
+- **沿程衰减**：`PlumeShockNode` 的幅值乘 `exp(-0.45 × 胞序)`，第一道马赫盘最亮，后续交叉点逐胞变暗，不再是一串等亮珠子。
+- 这些常数通过 `GlslFloat` 注入着色器，`RocketPlume` 里保留 CPU 副本供冒烟断言；膨胀/吸收/去饱和仍走原来的 hue-preserving 之后路径，不改变周围气体的色相。
+
+#### 实测
+
+- **真空取景**：`--plume-test --plume-focus 3 --bench-pressure 0 --frames 300 --plume-sim-steps 48 --plume-ignition 0.6 --plume-anim-time 2` 与 12/12 22:29 的旧真空截图（`_scratch/plume-now/shots/vac-f3-222912.png`）同机位、同口径：蓝锥尺寸与位置一致，焰区平均亮度 140 vs 160（约 12%，全部来自 11.19 的尾部渐隐；旧图的平口白块不再复刻）。`p=3e-4 atm` 与 `p=0` 两张图逐像素几乎相同（平均差 0.0016/255），说明两者本来就是同一物理状态，不是着色器在 0 处分叉。
+- **马赫盘**（1 atm，`--plume-focus 0/2/3` 并排裁切）：煤油只剩两条很淡的亮斑，甲烷第一道交点清晰、后续迅速变暗，氢氧第一道盘明显发白，第二道起按 `exp(-0.45·cell)` 衰减。三者顺序与用户要求一致。
+- **验证**：`dotnet build` 0 警告 0 错误；`SMOKE PASS`。新增 "the Mach disk contrast follows the propellant and fades downstream"，并把气压扫程两端改为 `1.0 / 0.1 / 0.0 atm`（1 atm 的解析焰长 3.1 m，0.1 atm 与真空都落在 5.0 m 的上限，所以允许端点相等）。
+
+#### 改动文件
+
+- `src/ProjectTurtle/PlumeBench.cs`：`DefaultPressureAtm = 1`、`MinPressureAtm = 0`、`MaxPressureAtm = 1`；`VacuumPressureAtm`、`PressureFromLog`；HUD 在真 0 时显示 `0`。
+- `src/ProjectTurtle/LaunchOptions.cs`、`Program.cs`：`--bench-pressure` 接受 0。
+- `src/ProjectTurtle/PlumeTestScene.cs`：低气压下的 `--plume-focus` 取景长度。
+- `src/ProjectTurtle.Render/RocketPlume.cs`、`ShaderSources.Plume.cs`：`MachDiskContrast*`、`MachDiskCellDecay` 与 `PlumeMachDiskContrast`。
+- `tests/ProjectTurtle.Smoke/Program.cs`：扫程端点与新检查。
+
+### 11.21 动态扫气压：盒变了就要重播种子（2026-12-13）
+
+**用户反馈**：发动机一直开着，把气压从 1 atm 拉到 0 时尾焰只扩散一点点，变不成上面那个真空锥；再拉回 1 atm 时尾焰比开始时细很多；反复拉几次，形状越来越扭曲。
+
+#### 根因：盒子换了，场没换
+
+`PlumeSimDomain` 的网格是固定的 96×96×112，气压改变时会重新计算盒长/半宽/轴向加密：
+
+- 1 atm 煤油：`L = 11.44 m, R = 1.63 m`；
+- 0 atm 同一台机：`L = 17.68 m, R = 4.68 m`。
+
+`RecordPlumeSimulation` 原来只在 `Key` 改变时更新 `slot.Domain`，**保留** 缓冲区里的守恒量。细胞数没变，于是同一份场被直接解释进新盒：去程是把海平面场拉伸进 17.7 m 的盒（看起来只扩散一点，因为场本身还是海平面射流），回程是把它压回 11.4 m 的盒（尾焰变细）；反复扫就是反复拉伸/压缩，数值扩散与剪切层不匹配逐次累积，形状越来越扭曲。
+
+#### 改动
+
+1. **失效判据**（`PlumeSimDomain.ReseedGeometryFraction = 0.10`、`ReseedAmbientDecades = 0.60`）：盒长或半宽相对变化 >10%，或环境压变化 >0.6 decade（约 4×），就认为当前场不再是新盒的合法初值。
+2. **等扫程停下再重播**（`SimReseedSettleSeconds = 0.12 s`）：按住箭头时域每帧都在动，立即重播会让火焰频闪；域停止变化 0.12 s 后才执行。扫程中仍按新边界条件推进旧场，松手后再换成新域的种子。
+3. **重播**（`VulkanRenderer.PlumeSim.ReseedSimSlot`）：用 `_simClearPipeline` 按新域把**乒乓两半**都写成种子锥（`SimSeedPrim` 已经按新 `Length`、`HalfWidth`、`ExpansionTangent` 和出口/环境状态生成），再 `SimBarrier()`，重置 `ReadBase/WriteBase/Iterations`；`Age = 0` 让 0.2 s 的淡入盖住交换。之后正常推进、解析、显示。
+4. **不做的事**：不逐帧重播（会频闪），也不把旧场做三线性重采样（只能保住旧形状，仍然变不成新气压的真空锥）。
+
+#### 实测（`--plume-focus 3`，同一台氢氧机，300 帧口径）
+
+用临时 QA 钩子（已删除）自动按键，避免窗口焦点问题：
+
+| 工况 | 结果 |
+| --- | --- |
+| 1 atm → 0（持续 6–8 s） | 得到与直接 `--bench-pressure 0` 启动相同的蓝色大锥；全图平均亮度 163.98 vs 163.58，p99 都是 220.08 |
+| 0 → 1 atm | 回到细的海平面射流+马赫环，尺寸与直接 1 atm 启动一致（相机因场景起始气压不同而略远，不是尾焰变细） |
+| 1→0→1→0…（每 7 s 换向，35 s） | 第二次到 0 时仍是完整真空锥，没有累积扭曲 |
+| 直接 p=0 与 p=3e-4 | 平均差 0.0016/255，确认端点本身就是同一物理状态 |
+
+#### 验证
+
+- 新增冒烟检查 "a pressure sweep invalidates the solver field before it can distort"：1 atm 与 0 atm 的盒长/环境压差必须越过上述阈值。
+- `dotnet build` 0 警告 0 错误；`SMOKE PASS`。
+
+#### 取舍
+
+- **重播会丢掉已发展的涡结构**：屏幕上的可见湍流主要来自着色器的 `PlumeEddyField`，所以视觉上仍是流动的火焰；求解器里的激波串会从种子重新建立，需要几百帧回到最锐利的状态。这是"正确形状优先于历史场"的显式交易。
+- **0.12 s 的延迟**：松手后尾焰先保持旧场一瞬，再切到新气压的形状；比按住时每帧闪烁好接受。
+- **不在扫程中重播**：如果以后要求"按住箭头时形状连续跟随"，正确路线是逐帧做**几何重采样 + 新环境种子混合**，不是把阈值调小。
+- 重播只由盒/环境压触发；油门、点火、地形这些不改变盒尺寸的边界条件仍然走原来的"保留场、连续过渡"路径。

@@ -82,6 +82,20 @@ public readonly struct PlumeSimDomain
     /// <summary>Lowest ambient pressure the model resolves; keeps vacuum from producing infinities.</summary>
     private const float VacuumPressure = 0.5f;
 
+    /// <summary>
+    ///     Relative change in box length or half width at which the field in a slot is no longer a valid initial
+    ///     condition and has to be re-seeded, 0..1. The vacuum box is 34 exit diameters against the sea-level 22,
+    ///     so a pressure sweep crosses this several times; small changes relax without a reset.
+    /// </summary>
+    public const float ReseedGeometryFraction = 0.10f;
+
+    /// <summary>
+    ///     Ambient-pressure change, in decades, that by itself invalidates the field. At low pressure the box
+    ///     saturates at 34 diameters while the density keeps falling, so length alone stops triggering exactly
+    ///     where the vacuum plume differs most from the sea-level one.
+    /// </summary>
+    public const float ReseedAmbientDecades = 0.60f;
+
     /// <summary>Shortest and longest box, in exit diameters.</summary>
     public const float MinLengthInDiameters = 16.0f;
 

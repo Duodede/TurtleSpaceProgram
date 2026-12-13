@@ -559,6 +559,18 @@ internal static partial class ShaderSources
             return field.x / max(pp.fieldDomain.w, 1.0e-9);
         }
 
+        // How visible a shock crossing is, per propellant. The crossing is a compression, so it is brighter and
+        // whiter than the gas around it; what decides whether the eye can see it is the contrast against that gas.
+        // A clean hydrolox plume is almost transparent (mass absorption 1.2 m2/kg) and its diamonds read as bright
+        // knots in a blue cone, while a sooty kerosene plume (5.0 m2/kg) is an opaque orange column that swallows
+        // them. The absorption coefficient is the propellant axis the shader already carries, so this needs no
+        // extra push slot. Hydrolox > methalox > kerosene, as observed.
+        float PlumeMachDiskContrast()
+        {
+            float soot = smoothstep(__MACH_SOOT_LOW__, __MACH_SOOT_HIGH__, pp.thermal.w);
+            return mix(__MACH_CONTRAST_CLEAN__, __MACH_CONTRAST_SOOT__, soot);
+        }
+
         // Shock crossings. The solver resolves the compression cells - a dump measured 1 279 -> 1 660 K and a
         // fourfold exhaust density on the axis in the first 1.5 m - but the volume integral and the display curve
         // average them into a few per cent of screen brightness: at 96 steps a cell is a handful of samples against
@@ -568,17 +580,24 @@ internal static partial class ShaderSources
         // axial peak on the axis, where the oblique shocks meet and the compression is strongest, fading with radius
         // and over the three or four cells that survive before mixing takes over. Brightness only - the crossing is
         // hotter, so it is also a little whiter.
+        //
+        // The train decays cell by cell: each crossing loses compression to the mixing layer, so the first disk is
+        // the brightest and the ones downstream fade instead of reading as a row of equal beads. The propellant
+        // contrast is applied here so the whole accent scales together.
         float PlumeShockNode(float along, float radial)
         {
             float fraction = max(pp.fieldWindow.x, 0.005);
             float strength = clamp(pp.fieldWindow.y, 0.0, 1.0);
-            float phase = (along / fraction) - 0.55;
+            float cell = along / fraction;
+            float phase = cell - 0.55;
             float distance = phase - floor(phase + 0.5);
             float axialNode = exp(-(distance * distance) / 0.010);
             float core = exp(-(radial * radial) / 0.05);
             float axialFade = 1.0 - smoothstep(0.55, 0.95, along);
+            float decay = exp(-__MACH_CELL_DECAY__ * cell);
             float ambient = (1.0 / max(pp.fieldWindow.w, 1.0e-12)) * 287.05 * 250.0;
-            return axialNode * core * axialFade * smoothstep(2000.0, 20000.0, ambient) * strength;
+            return axialNode * core * axialFade * decay * smoothstep(2000.0, 20000.0, ambient) * strength
+                * PlumeMachDiskContrast();
         }
 
         // Ambient pressure, pascals, recovered from the solved field's geometry. fieldWindow.w carries
@@ -1038,7 +1057,7 @@ internal static partial class ShaderSources
             PlumeGlowFragmentBody
         );
 
-        return source
+        return ReplaceMachDiskConstants(source)
             .Replace("__FLICKER_DEPTH__", GlslFloat(RocketPlume.FlickerDepth))
             .Replace("__FLICKER_SCROLL__", GlslFloat(RocketPlume.FlickerScrollRate))
             .Replace("__FLICKER_STEP__", GlslFloat(RocketPlume.FlickerStepRate))
@@ -1047,6 +1066,20 @@ internal static partial class ShaderSources
             .Replace("__EDDY_DISPLACEMENT__", GlslFloat(RocketPlume.EddyDisplacement))
             .Replace("__EDDY_CONTRAST__", GlslFloat(RocketPlume.EddyContrast))
             .Replace("__EDGE_NIBBLE__", GlslFloat(RocketPlume.EdgeNibble));
+    }
+
+    /// <summary>
+    ///     The shock-crossing calibration lives in <see cref="RocketPlume" /> so the smoke test can assert the
+    ///     propellant ordering and the downstream decay; the shader reads the same numbers as literals.
+    /// </summary>
+    private static string ReplaceMachDiskConstants(string source)
+    {
+        return source
+            .Replace("__MACH_SOOT_LOW__", GlslFloat(RocketPlume.MachDiskSootLow))
+            .Replace("__MACH_SOOT_HIGH__", GlslFloat(RocketPlume.MachDiskSootHigh))
+            .Replace("__MACH_CONTRAST_CLEAN__", GlslFloat(RocketPlume.MachDiskContrastClean))
+            .Replace("__MACH_CONTRAST_SOOT__", GlslFloat(RocketPlume.MachDiskContrastSoot))
+            .Replace("__MACH_CELL_DECAY__", GlslFloat(RocketPlume.MachDiskCellDecay));
     }
 
     /// <summary>
@@ -1142,16 +1175,18 @@ internal static partial class ShaderSources
         if (multisampledDepth)
             head = head.Replace("uniform sampler2D sceneDepth;", "uniform sampler2DMS sceneDepth;");
 
-        return string.Join(
-            Environment.NewLine + Environment.NewLine,
-            head,
-            FrameBlock,
-            PlumePushBlock,
-            PlumeSpectrumGlsl,
-            PlumeVolumeGlsl,
-            PlumeSharedGlsl,
-            PlumeQuadratureGlsl,
-            PlumeDistortionFragmentBody
+        return ReplaceMachDiskConstants(
+            string.Join(
+                Environment.NewLine + Environment.NewLine,
+                head,
+                FrameBlock,
+                PlumePushBlock,
+                PlumeSpectrumGlsl,
+                PlumeVolumeGlsl,
+                PlumeSharedGlsl,
+                PlumeQuadratureGlsl,
+                PlumeDistortionFragmentBody
+            )
         );
     }
 }

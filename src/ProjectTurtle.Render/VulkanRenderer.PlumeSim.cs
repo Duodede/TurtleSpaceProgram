@@ -54,6 +54,14 @@ public sealed partial class VulkanRenderer
     /// </summary>
     private const float SimWarmupSeconds = 0.20f;
 
+    /// <summary>
+    ///     How long the boundary conditions have to stop moving after a pressure sweep before the field is re-seeded,
+    ///     seconds. Holding the arrows changes the box every frame; re-seeding mid-sweep would strobe the flame. The
+    ///     field keeps marching with the new boundary conditions during the sweep, then snaps to the seed that
+    ///     matches the settled pressure.
+    /// </summary>
+    private const float SimReseedSettleSeconds = 0.12f;
+
     private DescriptorSetLayoutEx _simComputeSetLayout = null!;
     private DescriptorSetLayoutEx _simDisplaySetLayout = null!;
     private VkPipelineLayout _simPipelineLayout;
@@ -279,6 +287,10 @@ public sealed partial class VulkanRenderer
                 slot.Age = 0.0f;
             }
 
+            // Did the box move since the previous frame? A pressure sweep changes the length and the ambient state
+            // every frame; this is the trigger for the per-frame re-seed below.
+            var domainMoved = SimDomainMoved(slot.Domain, domain);
+
             // Boundary conditions moved: keep the field, because a throttle sweep should look continuous and the
             // gas that is already there does not go away. Critically, do not restart the warm-up clock here: the
             // chamber-pressure ring after light-up changes the key every frame for a while, and resetting the clock
@@ -299,6 +311,26 @@ public sealed partial class VulkanRenderer
                         + $"gamma={domain.Gamma:F2}"
                     );
                 }
+            }
+
+            // A field is only a valid initial condition for a box of roughly its own size. Stretching a sea-level
+            // field into the 34-diameter vacuum box (or squeezing a vacuum field back into the sea-level one)
+            // conserves cell counts but not the flow: the jet gets thinner on the way back and repeated sweeps
+            // accumulate the mismatch. Mark the field for a fresh seed once the geometry or the ambient state has
+            // moved far enough, then wait for the sweep to settle so a held arrow does not strobe the flame.
+            if (SimFieldNeedsReseed(slot, domain))
+                slot.PendingReseed = true;
+
+            if (domainMoved)
+                slot.SettleSeconds = 0.0f;
+            else
+                slot.SettleSeconds += FrameDeltaSeconds;
+
+            if (slot.PendingReseed && slot.SettleSeconds >= SimReseedSettleSeconds)
+            {
+                ReseedSimSlot(slot, domain);
+                _simOwed[i] = 0.0;
+                fresh = true;
             }
 
             // The solver marches physical time, so the number of steps this frame follows from the wall clock: the
@@ -529,6 +561,12 @@ public sealed partial class VulkanRenderer
             ReadBase = 0,
             WriteBase = domain.StateFloats,
             Iterations = 0,
+            FieldLength = domain.Length,
+            FieldHalfWidth = domain.HalfWidth,
+            FieldAxialClustering = domain.AxialClustering,
+            FieldAmbientPressure = domain.AmbientPressure,
+            SettleSeconds = 0.0f,
+            PendingReseed = false,
         };
 
         // Seed both halves with the ambient state so the very first step is well defined.
@@ -540,6 +578,78 @@ public sealed partial class VulkanRenderer
         SimBarrier();
 
         return slot;
+    }
+
+    /// <summary>
+    ///     True when the box moved since the previous frame. It gates the per-frame re-seed that keeps a held sweep
+    ///     showing the cone belonging to the pressure currently on screen.
+    /// </summary>
+    private static bool SimDomainMoved(in PlumeSimDomain previous, in PlumeSimDomain current) =>
+        !SimRelativelyEqual(previous.Length, current.Length)
+        || !SimRelativelyEqual(previous.HalfWidth, current.HalfWidth)
+        || !SimRelativelyEqual(previous.AxialClustering, current.AxialClustering)
+        || !SimRelativelyEqual(previous.AmbientPressure, current.AmbientPressure);
+
+    /// <summary>
+    ///     True when the field currently in the slot was seeded for a materially different box or ambient state. The
+    ///     geometry terms are the large change (16 vs 34 exit diameters); the ambient term catches the part of the
+    ///     vacuum sweep where the box has already saturated but the density keeps falling.
+    /// </summary>
+    private static bool SimFieldNeedsReseed(in PlumeSimSlot slot, in PlumeSimDomain domain)
+    {
+        var length = MathF.Max(MathF.Max(slot.FieldLength, domain.Length), 1.0e-3f);
+        if (MathF.Abs(domain.Length - slot.FieldLength) > PlumeSimDomain.ReseedGeometryFraction * length)
+            return true;
+
+        var halfWidth = MathF.Max(MathF.Max(slot.FieldHalfWidth, domain.HalfWidth), 1.0e-3f);
+        if (MathF.Abs(domain.HalfWidth - slot.FieldHalfWidth) > PlumeSimDomain.ReseedGeometryFraction * halfWidth)
+            return true;
+
+        if (MathF.Abs(domain.AxialClustering - slot.FieldAxialClustering) > 0.05f)
+            return true;
+
+        var ambient = MathF.Abs(
+            MathF.Log(
+                MathF.Max(domain.AmbientPressure, 1.0e-6f)
+                / MathF.Max(slot.FieldAmbientPressure, 1.0e-6f)
+            )
+        );
+
+        return ambient > PlumeSimDomain.ReseedAmbientDecades;
+    }
+
+    private static bool SimRelativelyEqual(float a, float b)
+    {
+        var scale = MathF.Max(MathF.Max(MathF.Abs(a), MathF.Abs(b)), 1.0e-6f);
+        return MathF.Abs(a - b) <= 1.0e-4f * scale;
+    }
+
+    /// <summary>
+    ///     Rewrites both halves of the ping-pong state from the current domain's seed. This is what makes a pressure
+    ///     sweep end in the shape that pressure actually has instead of the previous box stretched onto a new grid:
+    ///     the seed cone, the exit state and the ambient reservoir all belong to the new domain.
+    /// </summary>
+    private unsafe void ReseedSimSlot(PlumeSimSlot slot, in PlumeSimDomain domain)
+    {
+        var clear = domain.Constants(0, domain.StateFloats, domain.TimeStep, 0);
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Compute, _simClearPipeline);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Compute, _simPipelineLayout, 0, slot.ComputeSet, []);
+        _commandBuffer.PushConstants(_simPipelineLayout, VkShaderStageFlags.ComputeBit, new ByteSize(0), clear);
+        DispatchSim(domain);
+        SimBarrier();
+
+        slot.ReadBase = 0;
+        slot.WriteBase = domain.StateFloats;
+        slot.Iterations = 0;
+
+        // The seed is already shaped like the new plume, so the fade is only there to keep the swap from flashing.
+        slot.Age = 0.0f;
+        slot.SettleSeconds = 0.0f;
+        slot.PendingReseed = false;
+        slot.FieldLength = domain.Length;
+        slot.FieldHalfWidth = domain.HalfWidth;
+        slot.FieldAxialClustering = domain.AxialClustering;
+        slot.FieldAmbientPressure = domain.AmbientPressure;
     }
 
     /// <summary>Moves a freshly created volume from <c>Undefined</c> to <c>General</c>, where it stays.</summary>
@@ -692,6 +802,17 @@ public sealed partial class VulkanRenderer
         public int WriteBase;
         public int Iterations;
         public float Age;
+
+        /// <summary>Geometry the current field was seeded for; used to decide when a pressure sweep invalidates it.</summary>
+        public float FieldLength;
+        public float FieldHalfWidth;
+        public float FieldAxialClustering;
+        public float FieldAmbientPressure;
+
+        /// <summary>Wall seconds the domain has been stable; a reseed waits for this to clear the settle window.</summary>
+        public float SettleSeconds;
+
+        public bool PendingReseed;
 
         public void Dispose(VmaAllocator allocator)
         {

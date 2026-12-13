@@ -189,17 +189,23 @@ internal static class PlumeTestScene
             var plume = scene.Plumes[focusIndex];
             var axis = float3.Normalize(plume.Direction);
 
-            // Frame against the *established* plume, and against the solver's own box rather than the analytic
-            // mixing length: the solved plume is longer than the mixing-length estimate (the box exists to hold the
-            // whole tail), so the old framing put the second half of every flame off the edge of the frame.
+            // Frame against the *established* plume. At low ambient pressure the solver box inflates to 34 exit
+            // diameters to hold a free expansion, while the luminous gas stays near the analytic mixing length;
+            // framing that box put the camera about twice too far out in vacuum, which made the vacuum plume read
+            // as a small distant blob instead of the wide blue cone it is. A rarefied engine therefore uses the
+            // analytic length with the original framing (the same framing the vacuum reference was authored
+            // against), while sea level keeps the solver box (the solved tail there runs past the mixing-length
+            // estimate).
             var established = plume;
             established.Ignition = EngineIgnitionState.Running;
-            var physicalLength = PlumeSimDomain.Create(established, default).Length;
+            var shape = RocketPlume.ComputeShape(established);
+            var rarefied = established.AtmosphericPressure <= 0.02f;
+            var physicalLength = rarefied ? shape.PlumeLength : PlumeSimDomain.Create(established, default).Length;
 
             // Frame the whole flame, not the first third of it. The old distance (0.85 plume lengths) put the tail
             // off the left edge of the frame, which made every end-of-plume check impossible to judge from a
             // screenshot: you cannot see a ragged tail that is not on screen.
-            var target = plume.Position + (axis * (physicalLength * 0.42f));
+            var target = plume.Position + (axis * (physicalLength * (rarefied ? 0.45f : 0.42f)));
 
             // A focused engine starts at zero so the whole transient can be captured by stepping one clock.
             plume.IgnitionTime = 0.0f;
@@ -210,7 +216,10 @@ internal static class PlumeTestScene
             // horizontal reference instead: the framing stays a side view for every axis.
             var reference = MathF.Abs(axis.Y) > 0.9f ? new float3(0, 0, 1) : new float3(0, 1, 0);
             var side = float3.Normalize(float3.Cross(reference, axis));
-            var distance = MathF.Max(physicalLength * 0.85f, 16.0f * MathF.Max(plume.ExitRadius, 0.02f));
+            var distance = MathF.Max(
+                physicalLength * (rarefied ? 1.35f : 0.85f),
+                16.0f * MathF.Max(plume.ExitRadius, 0.02f)
+            );
 
             scene.Camera = Camera.LookAt(
                 target + (side * distance) + new float3(0, distance * 0.20f, 0),
