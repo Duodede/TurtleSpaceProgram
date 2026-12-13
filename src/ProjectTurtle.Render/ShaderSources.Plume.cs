@@ -310,17 +310,18 @@ internal static partial class ShaderSources
             return pp.stateParams.x * __EDDY_SCROLL__;
         }
 
-        // One tile read three ways: two octaves that scroll along the jet and one projection that runs across the
-        // radius and counter-scrolls. The product gives the pattern volume; a single projection reads as a surface
-        // of revolution, because every azimuth at one station is identical. The azimuth is mirrored before the
-        // lookup so the atan seam does not show as a crease down one side.
+        // One tile read four ways: two octaves along the jet, a projection across the radius and a low-frequency
+        // lane field. The azimuth is the raw angle around the axis: the tile wraps in both directions, so there is
+        // no seam to hide, and mirroring it (as the first versions did) mapped the top and the bottom of the plume
+        // to the same coordinate - which made both edges move in and out together and turned the turbulence into a
+        // symmetric breathing of the whole tail.
         //
         // Sampled with the implicit mip level, not at LOD 0. The texture covers a few metres of flame and the
         // marching loop steps through it in centimetres, so the lookup is heavily minified: reading the top mip
         // turns the tile into texel noise (measured: the far tail quadrupled in brightness because a
-        // full-contrast noise field crosses a 0.72 extinction threshold in isolated islands). The filtered
-        // sampling is what a sampled flow property should look like at this scale.
-        vec3 PlumeEddyField(vec3 position, float along, float radialFraction)
+        // full-contrast noise field crosses an extinction threshold in isolated islands). The filtered sampling is
+        // what a sampled flow property should look like at this scale.
+        vec4 PlumeEddyField(vec3 position, float along, float radialFraction)
         {
             vec3 apex = pp.apexLength.xyz;
             vec3 axis = normalize(pp.axisExitRadius.xyz);
@@ -330,32 +331,47 @@ internal static partial class ShaderSources
             vec3 binormal = cross(axis, tangent);
 
             float angle = atan(dot(relative, binormal), dot(relative, tangent)) * 0.15915494309 + 0.5;
-            float mirror = 1.0 - abs((2.0 * angle) - 1.0);
             float scroll = PlumeEddyScroll();
 
             // One feature per few exit diameters along the axis, so a long thin plume does not collapse into a
             // handful of smooth streaks and a short one does not turn into noise.
             float axialFeatures = clamp(pp.apexLength.w / (18.0 * max(pp.axisExitRadius.w, 0.01)), 1.0, 3.5);
 
-            // The coarse octave scrolls with the flow and the fine one a little faster, which is what a shear layer
-            // looks like: small eddies are carried and strained by the large ones.
-            float coarse = texture(plumeNoise, vec2(mirror * 2.0, (along * 2.4 * axialFeatures) - scroll)).r;
-            float fine = texture(plumeNoise, vec2((mirror * 3.0) + 0.31, (along * 5.1 * axialFeatures) - (scroll * 1.4))).g;
+            // The azimuth frequencies are low on purpose. A ray crosses the plume and sweeps through a large part
+            // of the circumference, so a high azimuth frequency averages away inside one pixel and leaves the
+            // silhouette steady; a low one keeps the structure coherent along the ray and lets the edge move. The
+            // mapping is not mirrored: the first versions mirrored the angle, which mapped the top and the bottom
+            // of the plume to the same coordinate, so both edges moved together and the turbulence read as a
+            // symmetric breathing of the whole tail.
+            float coarse = texture(plumeNoise, vec2(angle * 0.8, (along * 2.4 * axialFeatures) - scroll)).r;
+            float fine = texture(plumeNoise, vec2((angle * 1.3) + 0.31, (along * 5.1 * axialFeatures) - (scroll * 1.4))).g;
 
             // A third projection that runs along the radius and counter-scrolls: one 2D tile looked like a surface
             // of revolution because the pattern only ever varied with the azimuth; multiplying by this gives the
             // product the look of a volume without a 3D texture.
             float fold = texture(plumeNoise, vec2((radialFraction * 2.2) + (along * 0.9), (along * 1.6) + (scroll * 0.7))).b;
 
-            return vec3(coarse, fine, fold);
+            // Long lanes. The axial frequency is deliberately low: what a real tail dissolves into are structures
+            // stretched along the flow, several diameters long. The higher octaves give blobs, which is what made
+            // the first version read as noise instead of gas.
+            float lane = texture(plumeNoise, vec2((angle * 0.5) + 0.17, (along * 0.8) - (scroll * 0.35))).r;
+
+            return vec4(coarse, fine, fold, lane);
         }
 
-        // 0..1 flame noise for the burn gate. The product of three lookups is not centred on 0.5: multiplying by
-        // the fold term drags the mean down to about a third, and a 0.7 threshold then deletes the whole tail
-        // instead of tearing it. Renormalise so the threshold means the same thing at every scale.
-        float PlumeFlameNoise(vec3 eddy)
+        // Where this parcel of gas ends, as a fraction of the box. Deliberately large-scale and smooth: the visible
+        // end of a flame is a few coherent tongues fading over a long stretch, not a per-sample mask. Thresholding
+        // the full-resolution eddy field per sample (the first implementation) erased isolated samples, and the tail
+        // read as the original plume with pixels punched out of it. The azimuth term gives the end a couple of
+        // lobes, the lane term stretches them along the flow, and the radial term makes the sheath die before the
+        // core so the cut turns into a taper.
+        float PlumeDissolveFront(vec4 eddy, float radialFraction)
         {
-            return clamp((mix(eddy.x, eddy.y, 0.45) * (0.30 + (0.70 * eddy.z)) - 0.12) / 0.55, 0.0, 1.0);
+            float azimuth = (eddy.x - 0.5) * 0.10;
+            float lanes = (eddy.w - 0.5) * 0.14;
+            float folds = (eddy.z - 0.5) * 0.06;
+            float taper = 0.10 * smoothstep(0.25, 1.05, radialFraction);
+            return 0.86 + azimuth + lanes + folds - taper;
         }
 
         // Radial displacement of the field lookup across the shear layer, metres. Zero on the axis (the core is a
@@ -367,11 +383,11 @@ internal static partial class ShaderSources
         // meandered the whole lookup by up to a full exit radius at 2-4 Hz, which made the flame sway on its
         // nozzle - the one motion a supersonic jet does not have. A real plume is a stable cone whose boundary
         // rolls and tears; the body stays put.
-        float PlumeShearDisplacement(vec3 eddy, float radialFraction, float localRadius, float along)
+        float PlumeShearDisplacement(vec4 eddy, float radialFraction, float localRadius, float along)
         {
             float band = smoothstep(0.30, 0.85, radialFraction) * (1.0 - smoothstep(1.00, 1.40, radialFraction));
             float grow = smoothstep(0.10, 0.50, along);
-            float fold = ((eddy.x - 0.5) * 0.90) + ((eddy.y - 0.5) * 0.30);
+            float fold = ((eddy.x - 0.5) * 0.90) + ((eddy.y - 0.5) * 0.20);
             return fold * band * grow * localRadius * __EDDY_DISPLACEMENT__;
         }
 
@@ -379,21 +395,27 @@ internal static partial class ShaderSources
         // gas a ray integrates is filamentary rather than a smooth cone. Gated to the shear band (the core is a
         // solved flow, and modulating it only opens artificial holes in the barrel) and growing downstream with
         // the mixing; the caller maps it to a multiplier around one.
-        float PlumeEddyContrast(vec3 eddy, float radialFraction, float along)
+        //
+        // The weight is on the coarse octave and the lanes. The fine and radial projections vary over a few
+        // centimetres of the ray, so using them here multiplies the per-sample emission by what is effectively
+        // noise and the volume reads as speckle rather than as gas.
+        float PlumeEddyContrast(vec4 eddy, float radialFraction, float along)
         {
             float shear = smoothstep(0.30, 0.95, radialFraction);
             float develop = smoothstep(0.04, 0.50, along);
-            float rolls = ((eddy.x - 0.5) * 1.10) + ((eddy.y - 0.5) * 0.45) + ((eddy.z - 0.5) * 0.55);
+            float rolls = ((eddy.x - 0.5) * 1.10) + ((eddy.w - 0.5) * 0.70) + ((eddy.y - 0.5) * 0.20);
             return rolls * shear * develop * __EDDY_CONTRAST__;
         }
 
         // How far the local flame edge moves in and out, as a fraction of the local envelope radius: the outer
         // boundary of the radial fade. Modulating that boundary with the same eddies is what makes the silhouette
         // itself change, and confining it to the boundary is what keeps the motion out of the body of the flame.
-        float PlumeEdgeNibble(vec3 eddy, float along)
+        // Coarse octave and lanes only, for the same reason as the contrast: a fine boundary offset would read as
+        // a jittery, aliased outline.
+        float PlumeEdgeNibble(vec4 eddy, float along)
         {
             float develop = smoothstep(0.03, 0.35, along);
-            return (((eddy.x - 0.5) * 0.65) + ((eddy.y - 0.5) * 0.35)) * develop * __EDGE_NIBBLE__;
+            return (((eddy.x - 0.5) * 0.70) + ((eddy.w - 0.5) * 0.45) + ((eddy.y - 0.5) * 0.25)) * develop * __EDGE_NIBBLE__;
         }
         """;
 
@@ -775,7 +797,7 @@ internal static partial class ShaderSources
                         // emission contrast and the outer boundary of the radial fade. Nothing displaces the jet
                         // as a whole - a real plume is a stable cone whose boundary rolls and churns, and an
                         // earlier implementation that swayed the entire lookup read as a flame on a wobbling stick.
-                        vec3 eddy = PlumeEddyField(position, along, lateralFraction);
+                        vec4 eddy = PlumeEddyField(position, along, lateralFraction);
                         vec3 samplePosition = position;
                         if (lateralDistance > 1.0e-5)
                         {
@@ -804,47 +826,37 @@ internal static partial class ShaderSources
                             // hands over the starting shock's progress as a fraction of the box and this gate turns
                             // it into a gas front that sweeps down the plume. Without it the flame pops to its
                             // established length on the first lit frame; with it, the extension is over in about a
-                            // tenth of a second. At steady state the fraction is one and the gate collapses to the
-                            // box-boundary taper it replaces (0.96..1.0), so an established plume is untouched.
+                            // tenth of a second. Once established the gate becomes a long, soft fade instead of a
+                            // cut: a real plume does not stop at the box wall, it thins out over its last metres.
                             float startupLength = clamp(pp.fieldWindow.z, 0.02, 1.0);
-                            float gateWidth = mix(0.10, 0.04, smoothstep(0.90, 1.0, startupLength));
+                            float gateWidth = mix(0.10, 0.26, smoothstep(0.90, 1.0, startupLength));
                             float taper = 1.0 - smoothstep(max(startupLength - gateWidth, 0.0), startupLength, along);
 
-                            // Local extinction. The threshold rises along the plume, so the tail breaks into tongues
-                            // that no longer agree from one ray to the next: this is what replaces the old uniform
-                            // fade, which ended every plume on a straight line across its own axis.
-                            float develop = smoothstep(0.08, 0.40, along);
-                            float burn = 1.0;
+                            // Extinction. The flame ends where a large-scale dissolve front passes, not where a
+                            // per-sample threshold happens to fall: the first implementation compared every sample's
+                            // full-resolution noise against a rising threshold, which deleted isolated samples and
+                            // made the tail read as the same plume with pixels erased. `survive` is a smooth
+                            // multiplier, so the gas thins out instead of being cut.
+                            float develop = smoothstep(0.10, 0.45, along);
+                            float survive = 1.0;
                             float brightness = 1.0;
                             float tear = 0.0;
                             if (develop > 0.0)
                             {
-                                float noise = PlumeFlameNoise(eddy);
+                                float front = PlumeDissolveFront(eddy, lateralFraction);
+                                float dissolve = smoothstep(front - 0.26, front, along);
+                                survive = mix(1.0, 1.0 - dissolve, develop);
 
-                                // The threshold ramp has to reach further and start earlier than it did: the
-                                // low-pressure plumes are long, thin and evenly lit, so a gate that only bites in the
-                                // last few percent - or that is faded out by the "interior" weight - leaves their tail
-                                // as smooth as the old global taper. M4 measured 0 turns on all three of them.
-                                float threshold = mix(0.05, 0.72, smoothstep(0.25, 1.00, along));
-
-                                // The boundary is torn locally, not pulsed globally. The offset comes from the same
-                                // eddies that fold the shear layer, so what changes from frame to frame is *where*
-                                // the flame ends at each point along its edge. An earlier implementation breathed
-                                // the whole threshold on a 1.7 Hz oscillator, which moved the visible end as one
-                                // piece - a jump rope rather than a flame.
-                                float edgeBand = smoothstep(0.25, 0.90, lateralFraction);
-                                threshold += __EDGE_NIBBLE__ * (eddy.z - 0.5) * edgeBand * develop;
-                                float flame = smoothstep(threshold, min(threshold + 0.28, 1.0), noise);
-
-                                // Brightness still rides the same noise, but only *inside* what survives the burn
-                                // gate: the gate decides where there is flame, the modulation decides how bright.
-                                // The range reaches well below one: the old 0.60 floor meant the noise could dim the
-                                // flame but never open a hole in it, and a volume with no holes integrates into the
-                                // smooth cone the M4 metric kept reporting.
+                                // Interior weighting: gas that has cooled below the display gate keeps only the
+                                // coarse brightness structure, so the tail dims without acquiring holes.
                                 float interior = smoothstep(1000.0, 1800.0, display);
                                 float gateWeight = develop * max(interior, 0.60);
-                                burn = mix(1.0, flame, gateWeight);
-                                brightness = mix(1.0, 0.38 + (1.30 * noise), gateWeight);
+
+                                // Brightness structure: long lanes stretched along the flow plus the coarse eddies.
+                                // The amplitude never reaches zero, because a multiplier that can reach zero is only
+                                // a softer hole.
+                                float lanes = ((eddy.w - 0.5) * 0.70) + ((eddy.x - 0.5) * 0.55);
+                                brightness = mix(1.0, 1.0 + lanes, gateWeight);
 
                                 // Filaments inside the gas: the shear layer is a chain of dense, hot rolls separated
                                 // by thin, cool gaps. Zero on the axis and growing downstream with the mixing, so the
@@ -861,18 +873,26 @@ internal static partial class ShaderSources
                             // an optically thin emitter, and the optical depth only attenuates what is behind it.
                             // `display` is computed above, after the afterburn term, so all three uses agree.
 
-                            // Lateral guard. The ray is clipped to a cylinder, so a plume that reaches the wall is
-                            // cut by a straight line - which is exactly what the 1 kPa case showed: a wedge with a
-                            // ruled top edge. Fading against the *local* envelope (the cone from the lip to the
-                            // widest point) instead of the global radius turns that cut into the plume's own
-                            // spreading boundary; the last 28% is the part no flow puts gas in anyway.
+                            // The plume's outer boundary. A wide feather, not a step: the emission of a real plume
+                            // falls off over the whole outer third of its visible radius, which is what gives the
+                            // edge its glow. The eddy offset moves that boundary in and out, so the silhouette
+                            // changes; the feather is what keeps it from reading as a cut-out.
                             //
-                            // The outer boundary itself is modulated by the eddies: that nibbling is what makes the
-                            // silhouette change from frame to frame. It is the only geometric motion in the whole
-                            // integration, and it is confined to the boundary band on purpose.
-                            float fadeStart = 0.72 + PlumeEdgeNibble(eddy, along);
-                            float radialFade = 1.0 - smoothstep(fadeStart, fadeStart + 0.28, lateralFraction);
-                            float taperAndTexture = taper * brightness * jet * burn * radialFade;
+                            // The visible radius also pinches as the flame dissolves. The outer gas is the first to
+                            // fall below the display gate, so what survives at the end is a thin core; without the
+                            // pinch the fade dims a constant-width tube and the tip still reads as a cap.
+                            float pinch = mix(1.0, 0.30, smoothstep(0.40, 0.95, along));
+                            float fadeStart = (0.58 + PlumeEdgeNibble(eddy, along)) * pinch;
+                            float fadeEnd = min(fadeStart + (0.40 * pinch), 1.02);
+                            float core = 1.0 - smoothstep(fadeStart, fadeEnd, lateralFraction);
+
+                            // A faint envelope around the core. The outer mixing layer never goes fully dark, it just
+                            // stops being flame: what is left is a cool, translucent haze that carries the lane
+                            // structure, and that haze is what gives a real tail its wisps instead of a clean cone.
+                            // It rides the same eddies, so it moves with the gas and breaks up the silhouette.
+                            float halo = (1.0 - smoothstep(0.55, 1.02, lateralFraction)) * (0.55 + (0.90 * eddy.w));
+                            float radialFade = core + (0.16 * halo * (1.0 - core));
+                            float taperAndTexture = taper * brightness * jet * survive * radialFade;
                             float densityContrast = clamp(1.0 + tear, 0.30, 1.70);
 
                             // Absorption: soot and water vapour, per unit exhaust mass, gated on the display

@@ -744,7 +744,7 @@ public static class RocketPlume
     ///     can show); it is uniform along the jet, because a rate taken from the local Mach number would shear the
     ///     noise phase across every shock.
     /// </summary>
-    public const float EddyScrollRate = 5.5f;
+    public const float EddyScrollRate = 9.0f;
 
     /// <summary>
     ///     Amplitude of the shear-layer displacement, as a fraction of the local envelope radius. It applies only in
@@ -758,14 +758,14 @@ public static class RocketPlume
     ///     Strength of the eddy contrast on emission and absorption, as a multiplier around one. Zero would give the
     ///     smooth cone the effect exists to break up; values above one invert the emission of the gaps.
     /// </summary>
-    public const float EddyContrast = 0.45f;
+    public const float EddyContrast = 0.60f;
 
     /// <summary>
     ///     How far the flame edge moves in and out, in units of the smoke-fade parameter (the same units as the
     ///     0.72 radial fade start). It is the only geometric motion of the silhouette, and it is applied at the
     ///     boundary only.
     /// </summary>
-    public const float EdgeNibble = 0.22f;
+    public const float EdgeNibble = 0.34f;
 
     /// <summary>
     ///     Peak temperature of the afterburning shear layer. The exhaust leaves the nozzle cold (about 1 300 K);
