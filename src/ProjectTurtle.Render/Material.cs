@@ -65,6 +65,12 @@ public struct Material
     /// </summary>
     public bool ScreenSpaceReflection;
 
+    /// <summary>
+    ///     Draws both faces (the opaque pipeline otherwise culls back faces). Procedural game meshes are wound
+    ///     inconsistently on purpose — cylinder caps, landing legs, thin panels — so culling them punches holes.
+    /// </summary>
+    public bool DoubleSided;
+
     public static Material Dielectric(float3 color, float roughness = 0.8f, int baseColorTexture = -1) => new()
     {
         BaseColor = new float4(color, 1),

@@ -95,6 +95,7 @@ internal static partial class ShaderSources
         layout(location = 1) in vec3 normal;
         layout(location = 2) in vec2 uv;
         layout(location = 3) in vec4 tangent;
+        layout(location = 4) in vec3 color;
         """;
 
     private const string PbrVertexBody = """
@@ -102,6 +103,7 @@ internal static partial class ShaderSources
         layout(location = 1) out vec3 vNormal;
         layout(location = 2) out vec2 vUv;
         layout(location = 3) out vec4 vTangent;
+        layout(location = 4) out vec3 vColor;
 
         void main()
         {
@@ -111,6 +113,7 @@ internal static partial class ShaderSources
             // Uniform scale only for now; a non-uniform scale would need the inverse transpose.
             vNormal = mat3(pc.model) * normal;
             vUv = uv;
+            vColor = color;
 
             vec3 tangentWorld = mat3(pc.model) * tangent.xyz;
             vTangent = vec4(tangentWorld, tangent.w);
@@ -132,6 +135,7 @@ internal static partial class ShaderSources
         layout(location = 1) in vec3 vNormal;
         layout(location = 2) in vec2 vUv;
         layout(location = 3) in vec4 vTangent;
+        layout(location = 4) in vec3 vColor;
         """;
 
     private const string PbrFragmentBody = """
@@ -331,6 +335,9 @@ internal static partial class ShaderSources
                 baseColor *= sampled.rgb;
                 alpha *= sampled.a;
             }
+
+            // Procedural geometry bakes its albedo into the vertex stream; white leaves the material as authored.
+            baseColor *= vColor;
 
             // Masked materials keep depth writes but drop sub-cutoff coverage; blended materials are drawn by
             // the blend pipeline, which consumes the alpha written at the end.
@@ -1434,5 +1441,74 @@ internal static partial class ShaderSources
         ShadowMaskedFragmentHead,
         PushBlock,
         ShadowMaskedFragmentBody
+    );
+
+    /// <summary>
+    ///     Screen-space line overlay. The caller projects on the CPU and supplies the depth value it wants the
+    ///     line tested against, so orbit lines behind a planet disappear without the renderer knowing what an
+    ///     orbit is.
+    /// </summary>
+    private const string LineVertex = """
+        #version 450
+
+        layout(location = 0) in vec2 position;
+        layout(location = 1) in float depth;
+        layout(location = 2) in vec3 color;
+
+        layout(location = 0) out vec3 vColor;
+        layout(location = 1) out float vDepth;
+
+        void main()
+        {
+            // position is already in NDC; Vulkan's clip-space z is the depth buffer value, so no matrix.
+            gl_Position = vec4(position, depth, 1.0);
+            vColor = color;
+            vDepth = depth;
+        }
+        """;
+
+    private const string LineFragmentHead = """
+        #version 450
+
+        layout(location = 0) in vec3 vColor;
+        layout(location = 1) in float vDepth;
+
+        #if MSAA_DEPTH
+        layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
+        #else
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+        #endif
+
+        layout(location = 0) out vec4 outColor;
+
+        void main()
+        {
+            ivec2 pixel = ivec2(gl_FragCoord.xy);
+
+        #if MSAA_DEPTH
+            // A line is hidden by the nearest covered sample, so the depth test uses the minimum of the four.
+            float sceneDepthValue = min(
+                min(texelFetch(sceneDepth, pixel, 0).r, texelFetch(sceneDepth, pixel, 1).r),
+                min(texelFetch(sceneDepth, pixel, 2).r, texelFetch(sceneDepth, pixel, 3).r)
+            );
+        #else
+            float sceneDepthValue = texelFetch(sceneDepth, pixel, 0).r;
+        #endif
+
+            // Occluded lines are dropped instead of blended: the overlay is used for orbit charts and markers,
+            // where a line that should be behind a planet must simply not be there.
+            if (vDepth > sceneDepthValue + 1e-6)
+                discard;
+
+            outColor = vec4(vColor, 1.0);
+        }
+        """;
+
+    public static readonly string LineVertexSource = LineVertex;
+
+    public static string LineFragment(bool multisampledDepth) => string.Join(
+        Environment.NewLine + Environment.NewLine,
+        multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0",
+        LineFragmentHead
     );
 }

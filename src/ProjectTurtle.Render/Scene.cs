@@ -9,8 +9,39 @@ public struct SceneObject
 
     public Material Material;
 
-    /// <summary>Index into <see cref="Scene.Meshes" />.</summary>
+    /// <summary>Handle returned by <see cref="VulkanRenderer.AddMesh" />, not an array index.</summary>
     public int MeshIndex;
+}
+
+/// <summary>
+///     What fills the background behind the geometry. The atmosphere is the analytic sky this renderer bakes its
+///     IBL from; space is a black void (the caller draws its own star layer through <see cref="Scene.Lines" />);
+///     none clears to <see cref="Scene.Background" /> so a flat 2D view (a map screen) can own the frame.
+/// </summary>
+public enum SkyMode
+{
+    Atmosphere = 0,
+
+    Space = 1,
+
+    None = 2,
+}
+
+/// <summary>
+///     One screen-space line segment: already projected, with the depth-buffer value the caller wants it tested
+///     against. Star layers, orbit lines and HUD markers all reduce to this, which keeps the renderer free of any
+///     knowledge about orbits or cameras.
+/// </summary>
+public struct SceneLine
+{
+    /// <summary>Normalised device coordinates, x and y in -1..1, y pointing down (Vulkan clip space).</summary>
+    public float2 Position;
+
+    /// <summary>Depth to test against the scene depth buffer, 0 = nearest, 1 = farthest. Vulkan clip-space z.</summary>
+    public float Depth;
+
+    /// <summary>Linear RGB; values above 1 bloom.</summary>
+    public float3 Color;
 }
 
 /// <summary>
@@ -96,9 +127,29 @@ public sealed class Scene
     /// <summary>Matches the fixed-size light array in the frame uniform block and the shader.</summary>
     public const int MaxLights = 8;
 
-    public required MeshData[] Meshes { get; init; }
-
     public required SceneObject[] Objects { get; init; }
+
+    /// <summary>
+    ///     How many entries of <see cref="Objects" /> are live. Negative means "all of them", which suits scenes
+    ///     built around a fixed draw list; frame-driven scenes reuse one oversized array and set this instead of
+    ///     allocating a fresh one every frame.
+    /// </summary>
+    public int ObjectCount { get; set; } = -1;
+
+    /// <summary>Number of valid <see cref="Objects" /> entries, clamped to the array.</summary>
+    public int EffectiveObjectCount => ObjectCount < 0 ? Objects.Length : Math.Min(ObjectCount, Objects.Length);
+
+    /// <summary>What fills the background; see <see cref="SkyMode" />.</summary>
+    public SkyMode Sky { get; set; } = SkyMode.Atmosphere;
+
+    /// <summary>Clear colour used by <see cref="SkyMode.None" />, linear RGB. Ignored by the other modes.</summary>
+    public float3 Background { get; set; } = new(0.015f, 0.02f, 0.045f);
+
+    /// <summary>Screen-space lines drawn on top of the scene, depth-tested against it. See <see cref="SceneLine" />.</summary>
+    public SceneLine[] Lines { get; set; } = [];
+
+    /// <summary>Number of valid <see cref="Lines" /> entries.</summary>
+    public int LineCount { get; set; }
 
     public Camera Camera { get; set; }
 

@@ -91,8 +91,15 @@ public sealed partial class VulkanRenderer : IDisposable
     private VkImage[] _images = [];
     private VkImageView[] _imageViews = [];
     private readonly Instance _instance;
-    private readonly GpuMesh[] _meshes;
+    private readonly List<GpuMesh?> _meshes = [];
+
+    /// <summary>
+    ///     Meshes the caller asked to drop. They are freed at the top of the next frame, once the fence proves the
+    ///     GPU is done with them, instead of mid-frame while the previous submission may still read the buffers.
+    /// </summary>
+    private readonly List<GpuMesh> _pendingMeshFree = [];
     private readonly VkPipeline _pbrPipeline;
+    private readonly VkPipeline _pbrNoCullPipeline;
     private readonly VkPipeline _pbrBlendPipeline;
     private readonly VkPipeline _pbrMirrorPipeline;
     private readonly VkPipeline _skyReflectionPipeline;
@@ -205,7 +212,6 @@ public sealed partial class VulkanRenderer : IDisposable
 
     public unsafe VulkanRenderer(
         GlfwWindow window,
-        MeshData[] meshes,
         TextureSource[] textures,
         float3 keyLightDirection
     )
@@ -577,10 +583,7 @@ public sealed partial class VulkanRenderer : IDisposable
         );
         _particleMapped = particleAllocationInfo.PMappedData;
 
-        // Meshes.
-        _meshes = new GpuMesh[meshes.Length];
-        for (var i = 0; i < meshes.Length; i++)
-            _meshes[i] = CreateMesh(meshes[i]);
+        // Meshes are registered by the frame loop through AddMesh, so the constructor does not need a static list.
 
         // Descriptors: frame uniforms, shadows, material textures, IBL, the resolved HDR colour, the per-frame
         // particle buffer, the scene depth (soft particles), the mirror output, the reflection probe and the
@@ -1192,7 +1195,7 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
-        var vertexInput = new VertexInput(1, 4).AddBindingWithAttributes<MeshVertex>(0, 0, VkVertexInputRate.Vertex);
+        var vertexInput = new VertexInput(1, 5).AddBindingWithAttributes<MeshVertex>(0, 0, VkVertexInputRate.Vertex);
 
         var viewport = new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 };
         var scissor = new VkRect2D(_extent);
@@ -1257,6 +1260,11 @@ public sealed partial class VulkanRenderer : IDisposable
             LineWidth = 1,
         };
 
+        // Procedural game meshes are wound inconsistently (cylinder caps, landing legs, thin panels), so materials
+        // can opt out of back-face culling without paying for it on the whole scene.
+        var noCullRaster = mainRaster;
+        noCullRaster.CullMode = VkCullModeFlags.None;
+
         // Shadow pass: front-face culling plus a constant bias keeps the acne off the receiver.
         var shadowRaster = new VkPipelineRasterizationStateCreateInfo
         {
@@ -1291,6 +1299,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var dynamicStateArray = new[] { VkDynamicState.Viewport, VkDynamicState.Scissor };
         VkPipelineDynamicStateCreateInfo dynamicState;
         var pbrPipeline = VkPipeline.NullHandle;
+        var pbrNoCullPipeline = VkPipeline.NullHandle;
         var pbrBlendPipeline = VkPipeline.NullHandle;
         var pbrMirrorPipeline = VkPipeline.NullHandle;
         var skyReflectionPipeline = VkPipeline.NullHandle;
@@ -1332,6 +1341,10 @@ public sealed partial class VulkanRenderer : IDisposable
             Layout = _pipelineLayout,
         };
         pbrPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrInfo, null);
+
+        var pbrNoCullInfo = pbrInfo;
+        pbrNoCullInfo.RasterizationState = &noCullRaster;
+        pbrNoCullPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrNoCullInfo, null);
 
         // Blend-mode variant: same shaders and depth test, but alpha blending and no depth writes. It renders
         // into the separate transparent target, whose alpha accumulates coverage for the composite.
@@ -1853,6 +1866,7 @@ public sealed partial class VulkanRenderer : IDisposable
         }
 
         _pbrPipeline = pbrPipeline;
+        _pbrNoCullPipeline = pbrNoCullPipeline;
         _pbrBlendPipeline = pbrBlendPipeline;
         _pbrMirrorPipeline = pbrMirrorPipeline;
         _skyReflectionPipeline = skyReflectionPipeline;
@@ -1869,6 +1883,13 @@ public sealed partial class VulkanRenderer : IDisposable
         _bloomPrefilterPipeline = bloomPrefilterPipeline;
         _bloomDownPipeline = bloomDownPipeline;
         _bloomUpPipeline = bloomUpPipeline;
+
+        // Screen-space overlay lines: orbit charts, transfer arcs, stars and markers. Projected on the CPU, so the
+        // pass only needs the vertex stream and the scene depth image.
+        CreateLinePass(
+            glsl => Compile(glsl, ShaderKind.VertexShader),
+            glsl => Compile(glsl, ShaderKind.FragmentShader)
+        );
 
         // Commands and synchronisation.
         _commandPool = _device.CreateCommandPool(
@@ -1922,6 +1943,9 @@ public sealed partial class VulkanRenderer : IDisposable
 
         _device.WaitIdle();
         SwapchainOutOfDate = false;
+
+        // The overlay's framebuffers point at the image views being retired, so it goes first.
+        DestroyUiPass();
 
         foreach (var semaphore in _renderFinished)
             _device.DestroySemaphore(semaphore, null);
@@ -2188,8 +2212,10 @@ public sealed partial class VulkanRenderer : IDisposable
     /// <summary>Set when the surface rejected a frame because the window changed; the app rebuilds on the next tick.</summary>
     public bool SwapchainOutOfDate { get; private set; }
 
-    /// <summary>Draws one frame of <paramref name="scene" /> and presents it.</summary>
-    public unsafe void DrawFrame(Scene scene)
+    /// <summary>
+    ///     Draws one frame of <paramref name="scene" />, runs the optional 2D overlay and presents it.
+    /// </summary>
+    public unsafe void DrawFrame(Scene scene, IFrameUi? ui = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -2355,6 +2381,11 @@ public sealed partial class VulkanRenderer : IDisposable
         _device.WaitForFence(_frameFence, -1);
         _device.ResetFences([_frameFence]);
 
+        // The previous submission is finished, so meshes the caller retired since then are safe to free.
+        FlushPendingMeshFree();
+
+        UploadLines(scene.Lines, scene.LineCount);
+
         // Upload only after the previous frame's fence has been waited on: the buffers are still in use before
         // that point, and both are persistently mapped host-visible memory.
         *((FrameUniforms*)_frameUniformMapped) = uniforms;
@@ -2447,11 +2478,14 @@ public sealed partial class VulkanRenderer : IDisposable
             RecordReflectionPass(scene);
         RecordScenePass(scene, imageIndex);
         RecordParticlePass(scene, particleCount);
+        RecordLinePass();
         RecordTransparentPass(scene);
         if (scene.ScreenSpaceReflectionEnabled)
             RecordSsReflectionPass();
         RecordBloomPass();
         RecordCompositePass(swapchainImage, imageIndex);
+        if (ui is not null)
+            RecordUiPass(ui, imageIndex);
 
         _commandBuffer.End();
 

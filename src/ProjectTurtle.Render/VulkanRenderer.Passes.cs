@@ -46,7 +46,7 @@ public sealed partial class VulkanRenderer
         );
 
         BindMesh(sceneObject.MeshIndex);
-        _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+        _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
     }
 
     private unsafe void RecordShadowPass(Scene scene)
@@ -103,7 +103,7 @@ public sealed partial class VulkanRenderer
 
         // Solid casters use the vertex-only pipeline, which keeps the rasteriser's early depth and polygon
         // offset. Transparent surfaces cast no opaque shadow.
-        for (var i = 0; i < scene.Objects.Length; i++)
+        for (var i = 0; i < scene.EffectiveObjectCount; i++)
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode != AlphaMode.Opaque)
@@ -131,12 +131,12 @@ public sealed partial class VulkanRenderer
             );
 
             BindMesh(sceneObject.MeshIndex);
-            _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+            _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
         }
 
         // Masked casters: the alpha-test fragment stage needs the material texture and cutoff.
         var maskedPipelineBound = false;
-        for (var i = 0; i < scene.Objects.Length; i++)
+        for (var i = 0; i < scene.EffectiveObjectCount; i++)
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode != AlphaMode.Mask)
@@ -172,7 +172,7 @@ public sealed partial class VulkanRenderer
             );
 
             BindMesh(sceneObject.MeshIndex);
-            _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+            _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
         }
 
         _commandBuffer.EndRendering();
@@ -289,7 +289,7 @@ public sealed partial class VulkanRenderer
                 );
 
                 BindMesh(sceneObject.MeshIndex);
-                _commandBuffer.DrawIndexed(_meshes[sceneObject.MeshIndex].IndexCount, 1, 0, 0, 0);
+                _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
             }
 
             _commandBuffer.EndRendering();
@@ -393,13 +393,17 @@ public sealed partial class VulkanRenderer
             ]
         );
 
+        var clearColor = scene.Sky == SkyMode.Atmosphere
+            ? new float4(0, 0, 0, 1)
+            : new float4(scene.Background.X, scene.Background.Y, scene.Background.Z, 1);
+
         var colorAttachment = new VkRenderingAttachmentInfo
         {
             ImageView = multisampled ? _hdrColorView.VkImageView : _hdrResolveView.VkImageView,
             ImageLayout = VkImageLayout.ColorAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Clear,
             StoreOp = VkAttachmentStoreOp.Store,
-            ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 1) },
+            ClearValue = new VkClearColorValue { Float32 = clearColor },
         };
 
         var depthAttachment = new VkRenderingAttachmentInfo
@@ -427,19 +431,33 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
-        // Background first: no depth test and no depth write, so geometry always wins.
-        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _skyPipeline);
-        _commandBuffer.Draw(3, 1, 0, 0);
+        // Background first: no depth test and no depth write, so geometry always wins. Only the atmosphere
+        // mode has a sky to draw; space and flat views just keep the clear colour.
+        if (scene.Sky == SkyMode.Atmosphere)
+        {
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _skyPipeline);
+            _commandBuffer.Draw(3, 1, 0, 0);
+        }
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrPipeline);
+        var boundDoubleSided = false;
 
         // Opaque and masked only: blended surfaces live in their own pass, after the scene colour has been
         // resolved, because they refract it.
-        for (var i = 0; i < scene.Objects.Length; i++)
+        for (var i = 0; i < scene.EffectiveObjectCount; i++)
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
                 continue;
+
+            if (sceneObject.Material.DoubleSided != boundDoubleSided)
+            {
+                boundDoubleSided = sceneObject.Material.DoubleSided;
+                _commandBuffer.BindPipeline(
+                    VkPipelineBindPoint.Graphics,
+                    boundDoubleSided ? _pbrNoCullPipeline : _pbrPipeline
+                );
+            }
 
             DrawObject(sceneObject);
         }
@@ -760,7 +778,7 @@ public sealed partial class VulkanRenderer
 
         // Back to front, depth tested against the opaque pass, depth writes off.
         var blendCount = 0;
-        for (var i = 0; i < scene.Objects.Length && blendCount < MaxTransparentObjects; i++)
+        for (var i = 0; i < scene.EffectiveObjectCount && blendCount < MaxTransparentObjects; i++)
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode != AlphaMode.Blend)
@@ -1017,7 +1035,7 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrMirrorPipeline);
 
-        for (var i = 0; i < scene.Objects.Length; i++)
+        for (var i = 0; i < scene.EffectiveObjectCount; i++)
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
@@ -1153,7 +1171,7 @@ public sealed partial class VulkanRenderer
 
             _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrMirrorPipeline);
 
-            for (var i = 0; i < scene.Objects.Length; i++)
+            for (var i = 0; i < scene.EffectiveObjectCount; i++)
             {
                 var sceneObject = scene.Objects[i];
                 if (sceneObject.Material.AlphaMode == AlphaMode.Blend)

@@ -248,6 +248,9 @@ public sealed partial class VulkanRenderer
         {
             _renderFinished[i] = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
         }
+
+        _swapchainMinImageCount = capabilities.MinImageCount;
+        CreateUiPass();
     }
 
     private ImageEx CreateBloomImage(string name, int width, int height) =>
@@ -392,9 +395,70 @@ public sealed partial class VulkanRenderer
 
     private void BindMesh(int meshIndex)
     {
-        var mesh = _meshes[meshIndex];
+        if (meshIndex < 0 || meshIndex >= _meshes.Count || _meshes[meshIndex] is not { } mesh)
+            return;
+
         _commandBuffer.BindVertexBuffers(0, [mesh.VertexBuffer], [new ByteSize64(0)]);
         _commandBuffer.BindIndexBuffer(mesh.IndexBuffer, new ByteSize64(0), VkIndexType.UInt32);
+    }
+
+    private int MeshIndexCount(int meshIndex) =>
+        meshIndex >= 0 && meshIndex < _meshes.Count && _meshes[meshIndex] is { } mesh ? mesh.IndexCount : 0;
+
+    /// <summary>Uploads a CPU mesh and returns the stable handle a <see cref="SceneObject" /> refers to.</summary>
+    public int AddMesh(MeshData mesh)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _meshes.Add(CreateMesh(mesh));
+
+        return _meshes.Count - 1;
+    }
+
+    /// <summary>
+    ///     Replaces the contents of an existing handle in place. Terrain patches are rebuilt when the LOD changes;
+    ///     destroying and recreating the handle would force the frame loop to rebuild every draw reference.
+    /// </summary>
+    public void UpdateMesh(int handle, MeshData mesh)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (handle < 0 || handle >= _meshes.Count)
+            throw new ArgumentOutOfRangeException(nameof(handle), handle, "Unknown mesh handle");
+
+        if (_meshes[handle] is { } old)
+            _pendingMeshFree.Add(old);
+
+        _meshes[handle] = CreateMesh(mesh);
+    }
+
+    /// <summary>
+    ///     Releases a mesh handle. The buffers are freed at the next frame boundary, after the frame fence, so the
+    ///     caller may drop geometry it no longer draws without stalling on the GPU.
+    /// </summary>
+    public void RemoveMesh(int handle)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (handle < 0 || handle >= _meshes.Count)
+            throw new ArgumentOutOfRangeException(nameof(handle), handle, "Unknown mesh handle");
+
+        if (_meshes[handle] is not { } old)
+            return;
+
+        _pendingMeshFree.Add(old);
+        _meshes[handle] = null;
+    }
+
+    /// <summary>Frees buffers the caller retired since the last frame. Called after the frame fence is waited.</summary>
+    private void FlushPendingMeshFree()
+    {
+        foreach (var mesh in _pendingMeshFree)
+        {
+            _allocator.DestroyBuffer(mesh.VertexBuffer, mesh.VertexAllocation);
+            _allocator.DestroyBuffer(mesh.IndexBuffer, mesh.IndexAllocation);
+        }
+
+        _pendingMeshFree.Clear();
     }
 
     private unsafe GpuMesh CreateMesh(MeshData data)
@@ -879,8 +943,11 @@ public sealed partial class VulkanRenderer
 
         foreach (var mesh in _meshes)
         {
-            _allocator.DestroyBuffer(mesh.VertexBuffer, mesh.VertexAllocation);
-            _allocator.DestroyBuffer(mesh.IndexBuffer, mesh.IndexAllocation);
+            if (mesh is not { } gpu)
+                continue;
+
+            _allocator.DestroyBuffer(gpu.VertexBuffer, gpu.VertexAllocation);
+            _allocator.DestroyBuffer(gpu.IndexBuffer, gpu.IndexAllocation);
         }
 
         _allocator.DestroyBuffer(_frameUniformBuffer, _frameUniformAllocation);
@@ -966,6 +1033,7 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_pointShadowPipeline, null);
         _device.DestroyPipeline(_skyPipeline, null);
         _device.DestroyPipeline(_pbrPipeline, null);
+        _device.DestroyPipeline(_pbrNoCullPipeline, null);
         _device.DestroyPipeline(_pbrBlendPipeline, null);
         _device.DestroyPipeline(_pbrMirrorPipeline, null);
         _device.DestroyPipeline(_skyReflectionPipeline, null);
@@ -997,6 +1065,8 @@ public sealed partial class VulkanRenderer
         foreach (var semaphore in _renderFinished)
             _device.DestroySemaphore(semaphore, null);
         _device.DestroyCommandPool(_commandPool, null);
+        DestroyLinePass();
+        DestroyUiPass();
         foreach (var imageView in _imageViews)
             _device.DestroyImageView(imageView, null);
         _device.DestroySwapchainKHR(_swapchain, null);
