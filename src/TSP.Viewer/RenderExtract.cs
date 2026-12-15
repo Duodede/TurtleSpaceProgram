@@ -400,6 +400,16 @@ internal sealed class RenderExtract
         _scene.PlumeCount = 1;
     }
 
+    /// <summary>
+    ///     Picks the background for the current altitude: a ship near the surface has sky overhead, a ship in space
+    ///     does not. The IBL is baked from the atmosphere sky either way; this only chooses whether the pixel pass
+    ///     draws it.
+    /// </summary>
+    public void SetSkyFromAltitude(double surfaceAltitude)
+    {
+        _scene.Sky = surfaceAltitude < 60000.0 ? SkyMode.Atmosphere : SkyMode.Space;
+    }
+
     /// <summary>Publishes the counts, retires patch handles nobody drew, and advances the frame stamp.</summary>
     public void EndFrame()
     {

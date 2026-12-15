@@ -24,7 +24,7 @@ src/TSP.Core/                     玩法与物理层（headless）
 src/TSP.Viewer/                   可执行程序：窗口 + 帧循环 + ImGui（正在移植到新渲染器）
 src/ProjectTurtle.Render/         渲染器（HDR 前向 PBR + 尾焰栈 + 求解器）
 tests/TSP.Core.Tests/             xunit，238 项
-tests/ProjectTurtle.Render.Smoke/ 渲染器 headless 冒烟（退出码 0 = 全过；尚未进 slnx）
+tests/ProjectTurtle.Render.Smoke/ 渲染器 headless 冒烟（退出码 0 = 全过，已在 slnx 里）
 tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
 tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，**不在**解决方案里）
@@ -177,7 +177,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 ### 3.8 天空、IBL 与反射
 
 - `Scene.Sky`：`Atmosphere`（程序化天空，与 IBL 烘焙共用同一天空函数）、`Space`（黑底，星星由 `Scene.Lines` 提供）、
-  `None`（清成 `Scene.Background`）。**地图视图用 `Space`，飞行视图用 `Atmosphere`。**
+  `None`（清成 `Scene.Background`）。**当前实现：地图视图用 `None`（清成 `Background`），飞行视图用 `Space`（黑底，星星由 `Scene.Lines` 提供）。** 飞行视图贴地时想要大气天空，需要按高度在提取层切到 `Atmosphere`。
 - IBL 分两半：CPU 算 split-sum BRDF LUT（`IblMaps.CreateBrdfLut`，64²，128 采样，8 位数据贴图）；
   GPU 在启动时烘焙天空 1024×512、辐照度 32×16、预过滤镜面链 512×256 × 8 级，全是 RGBA16F
   （`VulkanRenderer.Ibl.cs`，三个全屏 pass，参数走 push constant）。
@@ -227,7 +227,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--no-bepu` | 地面接触退回自研弹簧-阻尼 |
 | `--no-attitude` | 关闭姿态物理 |
 | `--no-terrain-cache` | 关掉地形 patch 缓存（A/B 基线，帧率会掉到个位数） |
-| `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 24 位 BMP，然后退出 |
+| `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
 | `--burn <秒>` | 启动后满油门烧指定时长（无人值守点火验证） |
 | `--demo` / `--demo --hold` | 自动规划并执行 Tulth→Tunar 转移；`--hold` 停在节点上目检 |
@@ -247,7 +247,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
   退出码 0 = 全过，非 0 带失败原因）。它只引用 `ProjectTurtle.Render`，覆盖相机相对提取、图元拓扑与绕序、
   相机矩阵、光源选择与点光阴影面映射、透明排序、BRDF LUT、尾焰（点火时序、喷管与光谱、求解器打包/稳定性、
   Waterfall 曲线/模板/激波站位、负 Gerstner 剖面）——**不需要显卡**。
-  它**还没有进 `TSP.slnx`**，所以 `dotnet build TSP.slnx` 不覆盖它，要单独跑：
+  它已经在 `TSP.slnx` 里（`dotnet build` 会带上），但要单独跑才有退出码：
 
   ```powershell
   dotnet run --project tests/ProjectTurtle.Render.Smoke   # 退出码即结果

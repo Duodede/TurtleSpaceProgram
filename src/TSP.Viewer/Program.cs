@@ -1309,6 +1309,10 @@ static unsafe void Run()
             Log.Stage("extract begin");
             extract.BeginFrame(camera, fovY, near, far, flightView);
 
+            // 贴地时头顶是大气，出大气层才是星空：背景模式按高度切，不影响玩法与光照。
+            if (flightView)
+                extract.SetSkyFromAltitude(vessel.SurfaceAltitude);
+
             // 太阳方向每帧算一次，用飞船位置：飞船与它周围天体到恒星的距离差可以忽略。
             Double3 toSunNow = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Normalized;
             extract.SetSun(toSunNow);
