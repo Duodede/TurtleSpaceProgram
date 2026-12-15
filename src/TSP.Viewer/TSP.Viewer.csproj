@@ -25,6 +25,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The renderer owns the frame: window surface, swapchain, passes, pipelines, mesh/texture uploads. -->
+    <ProjectReference Include="..\ProjectTurtle.Render\ProjectTurtle.Render.csproj" />
     <ProjectReference Include="..\TSP.Core\TSP.Core.csproj" />
   </ItemGroup>
 

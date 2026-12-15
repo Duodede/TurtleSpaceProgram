@@ -1506,9 +1506,13 @@ internal static partial class ShaderSources
 
     public static readonly string LineVertexSource = LineVertex;
 
-    public static string LineFragment(bool multisampledDepth) => string.Join(
-        Environment.NewLine + Environment.NewLine,
-        multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0",
-        LineFragmentHead
-    );
+    public static string LineFragment(bool multisampledDepth)
+    {
+        var head = LineFragmentHead.Replace(
+            "#version 450",
+            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+        );
+
+        return head;
+    }
 }

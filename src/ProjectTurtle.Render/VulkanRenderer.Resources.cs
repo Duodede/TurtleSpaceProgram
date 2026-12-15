@@ -1060,7 +1060,7 @@ public sealed partial class VulkanRenderer
         _bloomUpStages.Dispose();
         _probeSkyStages.Dispose();
         _ssrStages.Dispose();
-        _device.DestroyVmaAllocator(_allocator);        _device.DestroyFence(_frameFence, null);
+        _device.DestroyFence(_frameFence, null);
         _device.DestroySemaphore(_imageAvailable, null);
         foreach (var semaphore in _renderFinished)
             _device.DestroySemaphore(semaphore, null);
@@ -1071,6 +1071,9 @@ public sealed partial class VulkanRenderer
             _device.DestroyImageView(imageView, null);
         _device.DestroySwapchainKHR(_swapchain, null);
         _instance.DestroySurfaceKHR(_surface, null);
+
+        // The allocator goes last: every mesh, uniform and overlay buffer above still lives in it.
+        _device.DestroyVmaAllocator(_allocator);
 
         _device.Dispose();
         _instance.Dispose();
