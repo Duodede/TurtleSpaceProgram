@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using Brutal.GlfwApi;
@@ -8,8 +9,9 @@ namespace ProjectTurtle.App;
 
 /// <summary>
 ///     Turns the plume test bench from a screenshot subject into a place you can stand in: number keys start and
-///     stop individual engines, and the left/right arrows sweep the bench's ambient pressure, which is the one
-///     quantity that decides the shape - over-expanded jets pinch into a shock train, under-expanded ones balloon.
+///     stop individual engines, the left/right arrows sweep the bench's ambient pressure, which is the one
+///     quantity that decides the shape - over-expanded jets pinch into a shock train, under-expanded ones balloon -
+///     and P swaps the renderer between the layered Waterfall cones and the runtime solver.
 ///     <para>
 ///         Every value it writes lives in <see cref="Scene.Plumes" />, the same struct the solver and the volume
 ///         shader read, so nothing here needs the renderer to know the bench exists. Per-frame work is a handful of
@@ -83,9 +85,24 @@ internal sealed class PlumeBench
 
     private bool _leftWasDown;
     private bool _rightWasDown;
+    private bool _styleKeyWasDown;
 
     /// <summary>Natural logarithm of the current pressure, the form the ramp integrates in so it is geometric.</summary>
     private float _logPressure;
+
+    /// <summary>
+    ///     Scripted sweeps, in order. Each one moves the ambient pressure from wherever the previous one left it to
+    ///     its target over a fixed number of seconds; this is what makes a pressure transient reproducible without
+    ///     a person holding a key.
+    /// </summary>
+    private readonly List<(float TargetAtm, float Seconds)> _sweeps = new();
+
+    private int _sweepIndex = -1;
+    private float _sweepFrom;
+    private float _sweepTo;
+    private float _sweepSeconds;
+    private float _sweepElapsed;
+    private bool _sweepActive;
 
     public PlumeBench(Scene scene, float pressureAtm, bool ignitionEnabled = true)
     {
@@ -115,6 +132,38 @@ internal sealed class PlumeBench
     /// <summary>Ambient pressure the bench is at, atmospheres. The scene's plumes carry this value.</summary>
     public float PressureAtm { get; private set; }
 
+    /// <summary>
+    ///     Queues scripted pressure sweeps, in order: each moves the ambient pressure to its target over the given
+    ///     number of seconds. Called once at start-up, before the first frame; the bench's own keys still work and
+    ///     simply move the same value.
+    /// </summary>
+    public void SetSweeps(IReadOnlyList<(float TargetAtm, float Seconds)> sweeps)
+    {
+        for (var i = 0; i < sweeps.Count; i++)
+            _sweeps.Add(sweeps[i]);
+
+        BeginNextSweep();
+    }
+
+    private void BeginNextSweep()
+    {
+        _sweepIndex++;
+        if (_sweepIndex >= _sweeps.Count)
+        {
+            _sweepActive = false;
+            return;
+        }
+
+        var (targetAtm, seconds) = _sweeps[_sweepIndex];
+        var clamped = Math.Clamp(targetAtm, MinPressureAtm, MaxPressureAtm);
+
+        _sweepFrom = _logPressure;
+        _sweepTo = clamped <= 0.0f ? LogMinPressure : MathF.Log(clamped);
+        _sweepSeconds = MathF.Max(seconds, 1.0e-4f);
+        _sweepElapsed = 0.0f;
+        _sweepActive = true;
+    }
+
     public void Update(GlfwWindow window, double nowSeconds, float deltaSeconds)
     {
         // Discrete keys are edge triggered: holding a number must not toggle an engine every frame.
@@ -131,6 +180,16 @@ internal sealed class PlumeBench
         var right = Glfw.PInvoke.GetKey(window, (int)GlfwKey.Right) == (int)GlfwKeyAction.Press;
         var direction = (right ? 1 : 0) - (left ? 1 : 0);
 
+        // P switches which renderer owns the plumes; it is edge triggered like the number keys, and it lives in its
+        // own flag because the number-key array is sized to the engine count, not to the keyboard. Only the scene's
+        // style field changes: pressure, throttle and the ignition clock stay exactly where the player left them, so
+        // the key is a pure A/B between the two renderers.
+        var styleDown = Glfw.PInvoke.GetKey(window, (int)GlfwKey.P) == (int)GlfwKeyAction.Press;
+        if (styleDown && !_styleKeyWasDown)
+            _scene.Plume = _scene.Plume == PlumeStyle.Waterfall ? PlumeStyle.Solver : PlumeStyle.Waterfall;
+
+        _styleKeyWasDown = styleDown;
+
         if (direction != 0)
         {
             var decades = (DecadesPerSecond * deltaSeconds) + (_leftWasDown || _rightWasDown ? 0.0f : TapDecades);
@@ -144,6 +203,21 @@ internal sealed class PlumeBench
 
         _leftWasDown = left;
         _rightWasDown = right;
+
+        // Scripted sweeps run after the keys so a recorded run is exactly the pressure curve the arguments describe.
+        if (_sweepActive)
+        {
+            _sweepElapsed += deltaSeconds;
+            var progress = Math.Clamp(_sweepElapsed / _sweepSeconds, 0.0f, 1.0f);
+            _logPressure = _sweepFrom + ((_sweepTo - _sweepFrom) * progress);
+            ApplyPressure();
+
+            if (progress >= 1.0f)
+            {
+                _sweepActive = false;
+                BeginNextSweep();
+            }
+        }
 
         // Spool-down. A running engine is left alone: its throttle is the authored one and its ignition state is the
         // program's, which is what keeps the start transient intact.
@@ -200,7 +274,7 @@ internal sealed class PlumeBench
         _scene.Plumes[index] = plume;
     }
 
-    /// <summary>One line for the window title: pressure, then every engine's key and state.</summary>
+    /// <summary>One line for the window title: pressure, plume renderer, then every engine's key and state.</summary>
     public string StatusLine()
     {
         _status.Clear();
@@ -215,7 +289,8 @@ internal sealed class PlumeBench
             .Append(pressure)
             .Append(" atm / ")
             .Append((PressureAtm * RocketPlume.SeaLevelPressure / 1000.0f).ToString("F1", CultureInfo.InvariantCulture))
-            .Append(" kPa");
+            .Append(" kPa")
+            .Append(_scene.Plume == PlumeStyle.Waterfall ? " [waterfall]" : " [solver]");
 
         for (var i = 0; i < _engines; i++)
         {

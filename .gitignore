@@ -22,3 +22,9 @@ Engine/
 
 # ---- local permission-fix backup (one-off, not project content) ----
 acl-recovery/
+
+# ---- third-party reference snapshots (read-only reading material, never committed) ----
+Reference/
+
+# ---- generated plume ladder volumes (80 MB total; regenerate with build/plume-ladder.ps1) ----
+assets/plumes/*.plumeladder

@@ -478,27 +478,30 @@ public sealed partial class VulkanRenderer
 
     private PlumeConstants? BuildPlumeConstants(Scene scene, in PlumeInstance plume, int plumeIndex)
     {
-        var slot = plumeIndex >= 0 && plumeIndex < _simSlots.Length ? _simSlots[plumeIndex] : null;
+        var slot = plumeIndex >= 0 && plumeIndex < _displaySlots.Length ? _displaySlots[plumeIndex] : null;
         if (slot is null)
         {
-            // The solver seeds a slot for every live engine at the top of the frame; without one there is no field to
-            // integrate, so the draw would only sample the fallback texel. Skipping it is the honest answer.
+            // The ladder fills a display slot for every live engine at the top of the frame; without one there is no
+            // field to integrate, so the draw would only sample the fallback texel. Skipping it is the honest answer.
             return null;
         }
 
         var terrain = RocketPlume.ComputeTerrain(plume, scene.GroundPlaneHeight, scene.GroundPlaneEnabled);
         var soft = MathF.Max(scene.ParticleSoftDistance, 0.05f);
 
-        // Fade a freshly seeded field in over a fraction of a second of wall time instead of popping: the seed is
-        // already shaped like a jet, so this is about not flashing the box on, not about waiting for a solve. It
-        // runs from the slot's age and is never restarted by a boundary-condition change (see RecordPlumeSimulation),
-        // which is what used to stretch the start of a flame to several seconds.
+        // Fade a freshly built display in over a fraction of a second of wall time instead of popping: the reference
+        // fields already look like a jet, so this is about not flashing the volume on, not about waiting for a solve.
         var progress = slot.Age / SimWarmupSeconds;
+        // The display follows the smoothed pressure the box is built on, not the raw key value: the box moves over a
+        // fraction of a second and the visible envelope has to move with it, continuously and with no step.
+        var displayPlume = plume;
+        displayPlume.AtmosphericPressure = slot.FieldPressure;
         return RocketPlume.BuildSolvedConstants(
-            plume,
+            displayPlume,
             soft,
             scene.PlumeTime,
             slot.Domain,
+            slot.FieldPressure,
             terrain,
             Math.Clamp(progress, 0.0f, 1.0f)
         );
@@ -546,6 +549,11 @@ public sealed partial class VulkanRenderer
     /// </summary>
     private void RecordPlumeDistortionPass(Scene scene)
     {
+        // The haze marches the solver's volume, which the Waterfall path does not have (and does not solve), so
+        // there is nothing to refract in that mode.
+        if (scene.Plume != PlumeStyle.Solver)
+            return;
+
         if (scene.PlumeCount <= 0)
             return;
 
@@ -666,7 +674,11 @@ public sealed partial class VulkanRenderer
         }
 
         // Plume emission shares the pass: additive, depth tested, written before the resolve so bloom sees it.
-        RecordPlumeGlowPass(scene);
+        // The two plume renderers are mutually exclusive, so the style picks exactly one of them.
+        if (scene.Plume == PlumeStyle.Solver)
+            RecordPlumeGlowPass(scene);
+        else
+            RecordWaterfallPlumePass(scene);
 
         _commandBuffer.EndRendering();
 

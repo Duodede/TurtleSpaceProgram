@@ -296,6 +296,31 @@ public struct PlumeConstants
 
     /// <summary>Height of the terrain plane in render space, metres.</summary>
     public float GroundHeight;
+
+    /// <summary>
+    ///     Spreading tangent of the box the solved field was built in. The pressure morph keeps the field's own gas
+    ///     and stretches it onto the current pressure's envelope, so both tangents travel to the shader.
+    /// </summary>
+    public float FieldSpread;
+
+    /// <summary>Spreading tangent the current ambient pressure calls for.</summary>
+    public float TargetSpread;
+
+    /// <summary>Axial stretch applied to the downstream half of the field, 1 when the two pressures agree.</summary>
+    public float AxialStretch;
+
+    /// <summary>Axial position where the stretch starts, metres from the exit plane.</summary>
+    public float AxialAnchor;
+
+    /// <summary>Ambient pressure the display gates (bands, afterburn, Mach disk) should believe, pascals.</summary>
+    public float TargetAmbientPressure;
+
+    /// <summary>Spare, keeps the push block a whole number of vec4s.</summary>
+    public float MorphSpare0;
+
+    public float MorphSpare1;
+
+    public float MorphSpare2;
 }
 
 /// <summary>
@@ -874,12 +899,19 @@ public static class RocketPlume
     ///     Push constants for the solved path. The geometry comes from the solver box (which is the same space the
     ///     compute field lives in), so the volume shader can address the three dimensional texture by position
     ///     alone. <paramref name="convergence" /> fades a freshly started solve in instead of popping.
+    ///     <para>
+    ///         <paramref name="fieldAtmosphericPressure" /> is the ambient pressure the solved field was built at.
+    ///         The display keeps that field and morphs its gas onto the envelope the <em>current</em> pressure calls
+    ///         for (see <see cref="PlumeConstants.FieldSpread" /> and the shaders' <c>PlumeVolumeCoord</c>), so a
+    ///         pressure sweep moves the flame immediately instead of waiting for the march to re-establish it.
+    ///     </para>
     /// </summary>
     public static PlumeConstants BuildSolvedConstants(
         in PlumeInstance plume,
         float softDistance,
         float time,
         in PlumeSimDomain domain,
+        float fieldAtmosphericPressure,
         in PlumeTerrainInfo terrain,
         float convergence
     )
@@ -892,12 +924,34 @@ public static class RocketPlume
         // ramps, and a cell length that moved with it would make the diamonds breathe for a quarter of a second.
         var settled = plume;
         settled.Ignition = EngineIgnitionState.Running;
-        var shape = ComputeShape(settled);
+
+        // The target envelope: the box the current ambient pressure would produce. The solver keeps its own box
+        // (frozen at the field pressure), so this is the shape the display morphs the solved gas onto.
+        var targetShape = ComputeShape(settled);
+        var targetDomain = PlumeSimDomain.Create(settled, terrain);
+
+        var fieldPlume = settled;
+        fieldPlume.AtmosphericPressure = fieldAtmosphericPressure;
+        var fieldShape = ComputeShape(fieldPlume);
+
+        var targetLength = MathF.Max(targetDomain.Length, 0.05f);
+        var fieldLength = MathF.Max(domain.Length, 0.05f);
+
+        // The near field (barrel shock, first cells) is not stretched: the shock-cell spacing is set by the exit
+        // Mach number, not by the ambient pressure. Only the downstream mixing tail follows the envelope, which is
+        // why the anchor sits a quarter of the way down the box.
+        var anchor = 0.25f * MathF.Min(targetLength, fieldLength);
+        var axialStretch = (targetLength - anchor) / MathF.Max(fieldLength - anchor, 1.0e-3f);
+
+        var targetAmbient = MathF.Max(
+            MathF.Max(plume.AtmosphericPressure, 0.0f) * SeaLevelPressure,
+            1.0f
+        );
 
         return new PlumeConstants
         {
             Apex = plume.Position,
-            Length = MathF.Max(domain.Length, 0.05f),
+            Length = targetLength,
             Axis = axis,
             ExitRadius = exitRadius,
             FieldDomain = new float4(
@@ -909,14 +963,15 @@ public static class RocketPlume
                 MathF.Max(domain.InflowDensity, 1.0e-9f)
             ),
             FieldWindow = new float4(
-                // Shock cell length as a fraction of the box: the display draws the crossings on this phase.
+                // Shock cell length as a fraction of the visible envelope: the display draws the crossings on this
+                // phase. Normalised by the target length so the accent follows the pressure, like the morph does.
                 Math.Clamp(
-                    (shape.CellLength * ShockCellDisplayScale) / MathF.Max(domain.Length, 0.1f),
+                    (targetShape.CellLength * ShockCellDisplayScale) / MathF.Max(targetLength, 0.1f),
                     0.005f,
                     0.5f
                 ),
                 // How hard the pressure mismatch drives the cells, 0 for a matched jet.
-                Math.Clamp(shape.ShockStrength / 0.6f, 0.0f, 1.0f),
+                Math.Clamp(targetShape.ShockStrength / 0.6f, 0.0f, 1.0f),
                 // Starting shock progress: the visible flame is gated to this fraction of the box and sweeps to one
                 // in about a tenth of a second, so the establishment is a start sequence rather than a slow fill.
                 EngineIgnition.LengthFraction(plume.Ignition.ShockPhase),
@@ -952,22 +1007,26 @@ public static class RocketPlume
             Time = time,
             Distortion = Math.Clamp(plume.Distortion, 0.0f, 1.0f),
             SoftDistance = MathF.Max(softDistance, 0.05f),
-            MarchRadius = EmissiveRadius(plume, domain),
+            MarchRadius = EmissiveRadius(targetShape, targetDomain),
             ImpactDistance = terrain.HasImpact ? terrain.ImpactDistance : 0.0f,
             WallJetRadius = terrain.WallJetRadius,
             WallJetStrength = terrain.WallJetStrength,
             GroundHeight = terrain.GroundHeight,
+            FieldSpread = Math.Clamp(fieldShape.MixingTangent, 0.03f, 0.8f),
+            TargetSpread = Math.Clamp(targetShape.MixingTangent, 0.03f, 0.8f),
+            AxialStretch = Math.Clamp(axialStretch, 0.20f, 5.0f),
+            AxialAnchor = anchor,
+            TargetAmbientPressure = targetAmbient,
         };
     }
 
     /// <summary>
-    ///     Radius of the gas that actually glows, metres: the lip radius plus the mixing-layer spread over the box,
-    ///     not the box width. A vacuum box is several times wider than its own visible plume, and marching 96 samples
-    ///     across that width spends most of them on gas the exhaust gate throws away.
+    ///     Radius of the gas that actually glows, metres: the lip radius plus the mixing-layer spread over the
+    ///     visible envelope, not the box width. Marching 96 samples across a box that is several times wider than
+    ///     its own plume spends most of them on gas the exhaust gate throws away.
     /// </summary>
-    private static float EmissiveRadius(in PlumeInstance plume, in PlumeSimDomain domain)
+    private static float EmissiveRadius(in PlumeShape shape, in PlumeSimDomain domain)
     {
-        var shape = ComputeShape(plume);
         var spread = Math.Clamp(shape.MixingTangent, 0.10f, 0.22f);
         var radius = domain.ExitRadius + (domain.Length * spread);
         return Math.Clamp(radius * 1.35f, domain.ExitRadius * 1.5f, domain.HalfWidth);

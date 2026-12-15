@@ -13,6 +13,19 @@ public struct SceneObject
     public int MeshIndex;
 }
 
+/// <summary>
+///     Which plume renderer draws <see cref="Scene.Plumes" />: the layered Waterfall-style cone shading (default,
+///     no compute) or the runtime 3D solver that fills a volume texture per engine.
+/// </summary>
+public enum PlumeStyle
+{
+    /// <summary>Layered additive cones driven by authored density curves; no compute, no solver volume.</summary>
+    Waterfall = 0,
+
+    /// <summary>Runtime compressor solve into a per-engine 3D volume, integrated by the volume shader.</summary>
+    Solver = 1,
+}
+
 /// <summary>How a light distributes its energy.</summary>
 public enum LightType
 {
@@ -197,6 +210,12 @@ public sealed class Scene
 
     /// <summary>How many entries of <see cref="Plumes" /> are live.</summary>
     public int PlumeCount { get; set; }
+
+    /// <summary>
+    ///     Which renderer draws <see cref="Plumes" />. Defaults to the Waterfall-style layered cones: the solver is
+    ///     kept as the comparison path (<c>--plume-solver</c>) and still owns the whole compute chain when selected.
+    /// </summary>
+    public PlumeStyle Plume { get; set; } = PlumeStyle.Waterfall;
 
     /// <summary>Seconds since the plume started; the frame loop feeds it so the turbulence scrolls.</summary>
     public float PlumeTime { get; set; }

@@ -26,6 +26,8 @@ internal static partial class ShaderSources
             vec4 thermal;           // x = exit temperature, y = chamber temperature, z = throttle, w = radiant scale
             vec4 stateParams;       // x = time, y = distortion, z = soft distance, w = march radius
             vec4 terrainParams;     // x = impact distance, y = wall jet radius, z = wall jet strength, w = ground height
+            vec4 morph;             // x = field spreading tangent, y = target spreading tangent, z = axial stretch, w = axial anchor (m)
+            vec4 ambientTarget;     // x = ambient pressure the display gates should believe (Pa), yzw spare
         } pp;
         """;
 
@@ -198,22 +200,52 @@ internal static partial class ShaderSources
 
         // Render-space point -> normalised coordinate in the solver volume. `inside` is false below the exit plane or
         // outside the box, where the field does not exist and must not be extrapolated.
-        vec3 PlumeVolumeCoord(vec3 position, out bool inside)
+        //
+        // Pressure morph: the solved field keeps the box it was built in, and the display warps that gas onto the
+        // envelope the current ambient pressure calls for. The axial map is identity up to the anchor (the barrel
+        // shock and the first cells are set by the exit Mach number, not by the ambient pressure) and stretches the
+        // downstream tail; the radial map keeps the nozzle radius fixed and opens the cone by the ratio of the two
+        // spreading tangents. Both maps collapse to the identity when the field pressure equals the target, which is
+        // what keeps the look at a fixed pressure byte-identical to the un-morphed path.
+        //
+        // `jacobian` is the local volume ratio of that map (display volume / field volume). The gas is squeezed or
+        // expanded by the warp, so its density and temperature have to follow: PlumeFieldAt divides the densities by
+        // it and cools the gas isentropically.
+        vec3 PlumeVolumeCoord(vec3 position, out bool inside, out float jacobian)
         {
             vec3 apex = pp.apexLength.xyz;
             vec3 axis = normalize(pp.axisExitRadius.xyz);
-            float length = max(pp.apexLength.w, 1.0e-3);
+            float targetLength = max(pp.apexLength.w, 1.0e-3);
             float halfWidth = max(pp.fieldDomain.x, 1.0e-3);
+            float exitRadius = max(pp.axisExitRadius.w, 0.01);
+
+            float anchor = clamp(pp.morph.w, 0.0, targetLength);
+            float stretch = max(pp.morph.z, 1.0e-3);
 
             vec3 relative = position - apex;
-            float along = dot(relative, axis);
-            vec3 lateral = relative - (axis * along);
+            float alongTarget = dot(relative, axis);
+            vec3 lateral = relative - (axis * alongTarget);
+
+            float alongField = alongTarget <= anchor
+                ? alongTarget
+                : anchor + ((alongTarget - anchor) / stretch);
+            float fieldLength = anchor + ((targetLength - anchor) / stretch);
+
+            float targetEnvelope = exitRadius + (alongTarget * pp.morph.y);
+            float fieldEnvelope = exitRadius + (alongField * pp.morph.x);
+            float radialScale = fieldEnvelope / max(targetEnvelope, 1.0e-4);
+            vec3 lateralField = lateral * radialScale;
+
+            // Display volume / field volume: the radial map scales both lateral axes by 1/radialScale, and the
+            // axial map scales the downstream part by `stretch`.
+            float axialScale = alongTarget > anchor ? stretch : 1.0;
+            jacobian = axialScale / max(radialScale * radialScale, 1.0e-6);
 
             vec3 tangent = normalize(cross(axis, abs(axis.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
             vec3 binormal = cross(axis, tangent);
-            float u = dot(lateral, tangent) / halfWidth;
-            float v = dot(lateral, binormal) / halfWidth;
-            float s = along / length;
+            float u = dot(lateralField, tangent) / halfWidth;
+            float v = dot(lateralField, binormal) / halfWidth;
+            float s = alongField / fieldLength;
 
             inside = (s >= 0.0) && (s <= 1.0) && (abs(u) <= 1.0) && (abs(v) <= 1.0);
 
@@ -230,7 +262,8 @@ internal static partial class ShaderSources
         vec4 PlumeFieldAt(vec3 position)
         {
             bool inside;
-            vec3 coord = PlumeVolumeCoord(position, inside);
+            float jacobian;
+            vec3 coord = PlumeVolumeCoord(position, inside, jacobian);
             if (!inside)
                 return vec4(0.0);
 
@@ -241,11 +274,19 @@ internal static partial class ShaderSources
             if (!(texel.r >= 0.0))
                 return vec4(0.0);
 
+            // Morph thermodynamics. The warp expands the gas (jacobian > 1 on the way to vacuum), so its density
+            // falls by the volume ratio and its static temperature follows the isentropic relation. Without this the
+            // expanded field stays sea-level hot and dense, and the vacuum display gates paint a bright cloud where
+            // the real plume is a thin, cold blue cone. Gamma is the exhaust's, not the ambient's; the spread across
+            // the propellants is small enough for one constant.
+            float inverse = clamp(1.0 / max(jacobian, 1.0e-3), 0.02, 64.0);
+            float cooling = pow(inverse, 0.25);
+
             return vec4(
-                min(texel.r, 64.0),
-                clamp(texel.g, 0.0, 3200.0),
-                clamp(texel.b, 0.0, 32.0),
-                clamp(texel.a, 0.0, 512.0)
+                min(texel.r * inverse, 64.0),
+                clamp(texel.g * cooling, 0.0, 3200.0),
+                clamp(texel.b / max(sqrt(cooling), 1.0e-3), 0.0, 32.0),
+                clamp(texel.a * inverse, 0.0, 512.0)
             );
         }
         """;
@@ -571,6 +612,14 @@ internal static partial class ShaderSources
             return mix(__MACH_CONTRAST_CLEAN__, __MACH_CONTRAST_SOOT__, soot);
         }
 
+        // Ambient pressure the display should believe, pascals. The morph push block carries the *current* ambient
+        // pressure, so the bands, the afterburn and the Mach-disk gate follow the pressure the user set, not the
+        // pressure the solved field was built at. The reservoir is air at 250 K, which is what the solver uses.
+        float PlumeAmbientPressure()
+        {
+            return max(pp.ambientTarget.x, 1.0e-3);
+        }
+
         // Shock crossings. The solver resolves the compression cells - a dump measured 1 279 -> 1 660 K and a
         // fourfold exhaust density on the axis in the first 1.5 m - but the volume integral and the display curve
         // average them into a few per cent of screen brightness: at 96 steps a cell is a handful of samples against
@@ -595,18 +644,9 @@ internal static partial class ShaderSources
             float core = exp(-(radial * radial) / 0.05);
             float axialFade = 1.0 - smoothstep(0.55, 0.95, along);
             float decay = exp(-__MACH_CELL_DECAY__ * cell);
-            float ambient = (1.0 / max(pp.fieldWindow.w, 1.0e-12)) * 287.05 * 250.0;
+            float ambient = PlumeAmbientPressure();
             return axialNode * core * axialFade * decay * smoothstep(2000.0, 20000.0, ambient) * strength
                 * PlumeMachDiskContrast();
-        }
-
-        // Ambient pressure, pascals, recovered from the solved field's geometry. fieldWindow.w carries
-        // 1 / rho_ambient (BuildSolvedConstants), so no extra push slot is needed; the reservoir is air at 250 K,
-        // which is what the solver uses.
-        float PlumeAmbientPressure()
-        {
-            float ambientDensity = 1.0 / max(pp.fieldWindow.w, 1.0e-12);
-            return ambientDensity * 287.05 * 250.0;
         }
         """;
 

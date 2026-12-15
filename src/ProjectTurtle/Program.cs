@@ -95,6 +95,7 @@ static void RunWindowed(LaunchOptions options)
         scene = PlumeTestScene.Create(benchPressure, options.PlumeFocus);
         textures = [];
         bench = new PlumeBench(scene, benchPressure, !options.NoPlumeIgnition);
+        bench.SetSweeps(options.BenchSweeps);
     }
     else if (options.Orbit)
     {
@@ -109,6 +110,11 @@ static void RunWindowed(LaunchOptions options)
         scene = demo.Scene;
         textures = [.. content.Textures, .. demo.ExtraTextures];
     }
+
+    // Which plume renderer draws the scene: the CLI switch wins, otherwise the scene's own authored choice, which is
+    // Waterfall. The renderer reads this field every frame, so the bench's P key and this assignment write the same
+    // state and switching renderers needs no restart.
+    scene.Plume = options.PlumeStyle ?? PlumeStyle.Waterfall;
 
     // The showcase scene decides for itself; the switch is how other scenes opt in without an editor.
     if (options.PointShadow || options.PointShadowDebug)
@@ -181,10 +187,40 @@ static void RunWindowed(LaunchOptions options)
     }
 
     var keyLight = scene.ShadowCaster ?? Light.Sun(new float3(0, -1, 0), new float3(1, 1, 1), 1);
+    var solverPlume = scene.Plume == PlumeStyle.Solver;
+
+    // Everything below the plume style switch (ladder prewarm, bake mode, the solver calibration knobs) belongs to
+    // the solver path. Under the Waterfall renderer those switches have nothing to act on, so they are reported once
+    // and dropped instead of quietly doing nothing (or failing) later.
+    if (!solverPlume)
+        WarnSolverOnlySwitches(options);
+
     using var renderer = new VulkanRenderer(window, scene.Meshes, textures, keyLight.Direction);
-    renderer.PlumeSolverStepsOverride = options.PlumeSolverSteps;
-    renderer.PlumeSimDebug = options.PlumeSimDebug;
+
+    // The ladder directory is a path, not a load: leaving it configured costs nothing and is what lets the bench's P
+    // key switch to the solver later in the same run without a restart.
+    renderer.PlumeLadderDirectory = AssetPaths.Resolve("plumes");
+
+    // The solver's start-up cost is decompressing and uploading every engine's baked ladder; the Waterfall path owns
+    // no volume and no compute at all, so it skips the prewarm entirely rather than paying for assets it never reads.
+    if (solverPlume)
+    {
+        renderer.PlumeBakeMode = options.PlumeBake;
+        if (!options.PlumeBake)
+            renderer.PrewarmPlumeLadders(scene);
+
+        renderer.PlumeSolverStepsOverride = options.PlumeSolverSteps;
+        renderer.PlumeSimDebug = options.PlumeSimDebug;
+        renderer.PlumeLocalSettleSteps = options.PlumeLocalSettle;
+        renderer.PlumeRemapTestCount = options.PlumeRemapTest;
+        renderer.PlumeRemapTestScale = options.PlumeRemapScale;
+        renderer.PlumeLocalCfl = options.PlumeLocalCfl;
+    }
+
     Console.WriteLine($"vulkan: {renderer.Summary}");
+    Console.WriteLine(
+        $"plume style: {PlumeStyleName(scene.Plume)}{(options.PlumeStyle is null ? " (scene default)" : " (--plume-style)")}"
+    );
 
     if (flyCamera is not null)
     {
@@ -195,7 +231,7 @@ static void RunWindowed(LaunchOptions options)
         else
         {
             Console.WriteLine("controls: WASD move, Space/Ctrl up-down, mouse look (M releases), Shift fast, R reset, Esc quit");
-            Console.WriteLine("          1-5 toggle engines, left/right arrows sweep ambient pressure");
+            Console.WriteLine("          1-5 toggle engines, left/right arrows sweep ambient pressure, P switches plume style");
         }
     }
 
@@ -318,7 +354,8 @@ static void RunWindowed(LaunchOptions options)
             Console.WriteLine($"screenshot: {screenshotPath}");
         }
 
-        if (frames == captureFrame && options.PlumeDumpPath is { } dumpPath)
+        if (solverPlume && scene.Plume == PlumeStyle.Solver && frames == captureFrame &&
+            options.PlumeDumpPath is { } dumpPath)
         {
             renderer.DumpPlumeField(dumpPath);
             Console.WriteLine($"plume dump: {dumpPath}");
@@ -371,4 +408,30 @@ static void ApplyPlumeIgnition(Scene scene, double now, float? frozenSeconds, bo
         plume.Ignition = EngineIgnition.Evaluate(elapsed);
         scene.Plumes[i] = plume;
     }
+}
+
+// The lowercase name the CLI and the start-up line use, so both spell the style the same way.
+static string PlumeStyleName(PlumeStyle style) => style == PlumeStyle.Solver ? "solver" : "waterfall";
+
+// Solver-only switches have nothing to act on once the Waterfall renderer owns the plumes (it runs no compute and
+// reads no volume). Naming each ignored switch beats one generic warning; this is start-up only, never per frame.
+static void WarnSolverOnlySwitches(LaunchOptions options)
+{
+    if (options.PlumeBake)
+        Console.WriteLine("warning: --plume-bake is solver-only; ignored in waterfall plume mode");
+
+    if (options.PlumeDumpPath is not null)
+        Console.WriteLine("warning: --plume-dump is solver-only; ignored in waterfall plume mode");
+
+    if (options.PlumeLocalSettle > 0)
+        Console.WriteLine("warning: --plume-local-settle is solver-only; ignored in waterfall plume mode");
+
+    if (options.PlumeRemapTest > 0)
+        Console.WriteLine("warning: --plume-remap-test is solver-only; ignored in waterfall plume mode");
+
+    if (options.PlumeSimDebug)
+        Console.WriteLine("warning: --plume-sim-debug is solver-only; ignored in waterfall plume mode");
+
+    if (options.PlumeSolverSteps is not null)
+        Console.WriteLine("warning: --plume-sim-steps is solver-only; ignored in waterfall plume mode");
 }

@@ -19,7 +19,10 @@ public struct PlumeSimConstants
     /// <summary>x, y = lateral resolution, z = axial resolution, w = read base in floats.</summary>
     public float4 Grid;
 
-    /// <summary>x = write base in floats, y = physical time step (s), z = steps taken so far, w = spare.</summary>
+    /// <summary>
+    ///     x = write base in floats, y = physical time step (s), z = physical steps taken so far, w = local CFL for a
+    ///     pseudo-time step (0 keeps the global physical step).
+    /// </summary>
     public float4 Live;
 
     /// <summary>x = exit density, y = exit velocity, z = exit pressure, w = exit temperature.</summary>
@@ -38,7 +41,10 @@ public struct PlumeSimConstants
     /// </summary>
     public float4 Limits;
 
-    /// <summary>Spare, kept so the block stays a whole number of <c>vec4</c>s.</summary>
+    /// <summary>
+    ///     Remap stage only: the previous domain (length, half width, axial clustering, lateral clustering). The
+    ///     current domain travels in <see cref="Domain" />, so this is the only spare vec4 the remap needs.
+    /// </summary>
     public float4 Extra;
 }
 
@@ -430,13 +436,23 @@ public readonly struct PlumeSimDomain
         );
     }
 
-    /// <summary>Packs the constants one solver dispatch needs.</summary>
-    public PlumeSimConstants Constants(int readBase, int writeBase, float timeStep, int iterations) =>
+    /// <summary>
+    ///     Packs the constants one solver dispatch needs. <paramref name="localCfl" /> is zero for the physical time
+    ///     march; a positive value switches the step to a per-cell pseudo-time bound (used only to track a moving
+    ///     ambient pressure).
+    /// </summary>
+    public PlumeSimConstants Constants(
+        int readBase,
+        int writeBase,
+        float timeStep,
+        int iterations,
+        float localCfl = 0.0f
+    ) =>
         new()
         {
             Domain = new float4(Length, HalfWidth, AxialClustering, LateralClustering),
             Grid = new float4(GridX, GridY, GridZ, readBase),
-            Live = new float4(writeBase, timeStep, iterations, 0),
+            Live = new float4(writeBase, timeStep, iterations, localCfl),
             Inflow = new float4(InflowDensity, InflowVelocity, InflowPressure, InflowTemperature),
             Ambient = new float4(AmbientDensity, AmbientPressure, AmbientTemperature, Gamma),
             Geometry = new float4(ExitRadius, GasConstant, DensityFloor, ExpansionTangent),

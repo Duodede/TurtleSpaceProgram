@@ -1,3 +1,5 @@
+using PlumeStyleChoice = ProjectTurtle.Render.PlumeStyle;
+
 namespace ProjectTurtle.App;
 
 /// <summary>Command-line switches for the executable. Anything unknown is rejected loudly.</summary>
@@ -45,8 +47,41 @@ internal sealed class LaunchOptions
     /// <summary>Overrides the solver's per-frame step count, for profiling a fixed cost per frame.</summary>
     public int? PlumeSolverSteps { get; private init; }
 
+    /// <summary>
+    ///     Which renderer draws the plumes: the layered Waterfall cones (<c>waterfall</c>) or the volume solver
+    ///     (<c>solver</c>). Null leaves whatever the scene authored, which is Waterfall, so the switch only has to
+    ///     exist to A/B the two paths.
+    /// </summary>
+    public PlumeStyleChoice? PlumeStyle { get; private init; }
+
+    /// <summary>
+    ///     Bake mode: instead of the runtime ladder, solve one field at the live pressure and expose it to
+    ///     <c>--plume-dump</c>. The ladder generator drives this so every rung is a pure solve, never a blended one.
+    /// </summary>
+    public bool PlumeBake { get; private init; }
+
     /// <summary>Prints each solver box once per boundary-condition change, for 'why is it shaped like that'.</summary>
     public bool PlumeSimDebug { get; private init; }
+
+    /// <summary>
+    ///     Debug (S0 calibration): local pseudo-time steps run once on a freshly seeded field, so the pressure servo's
+    ///     steady shape can be compared with the field the physical march converges to.
+    /// </summary>
+    public int PlumeLocalSettle { get; private init; }
+
+    /// <summary>
+    ///     Debug (S0 calibration): grow/shrink remap round trips run once on a freshly seeded field, without stepping,
+    ///     to measure the trilinear transport's interpolation loss on its own.
+    /// </summary>
+    public int PlumeRemapTest { get; private init; }
+
+    /// <summary>
+    ///     Debug (S0 calibration): relative box change each remap round trip uses. 1.0 is the identity control.
+    /// </summary>
+    public float PlumeRemapScale { get; private init; } = 1.01f;
+
+    /// <summary>Debug (S0 calibration): local CFL the pseudo-time settle uses.</summary>
+    public float PlumeLocalCfl { get; private init; } = 0.70f;
 
     /// <summary>Multiplies every engine's radiance gain, for tuning the display range.</summary>
     public float? PlumeEmission { get; private init; }
@@ -65,6 +100,13 @@ internal sealed class LaunchOptions
     ///     screenshot; left null the bench starts at its authored pressure and the arrow keys sweep it live.
     /// </summary>
     public float? BenchPressure { get; private init; }
+
+    /// <summary>
+    ///     Scripted ambient-pressure sweeps for the bench, in order. Each entry is (target atmospheres, seconds); the
+    ///     bench starts at <see cref="BenchPressure" /> and runs them one after another, which makes a pressure
+    ///     transient reproducible with no keyboard input.
+    /// </summary>
+    public (float TargetAtm, float Seconds)[] BenchSweeps { get; private init; } = [];
 
     /// <summary>
     ///     Freezes every engine's light-up transient at this many seconds after its own ignition, so a screenshot
@@ -110,12 +152,19 @@ internal sealed class LaunchOptions
         var noProbe = false;
         var plumeTest = false;
         int? plumeSolverSteps = null;
+        PlumeStyleChoice? plumeStyle = null;
         var plumeSimDebug = false;
+        var plumeBake = false;
+        var plumeLocalSettle = 0;
+        var plumeRemapTest = 0;
+        var plumeRemapScale = 1.01f;
+        var plumeLocalCfl = 0.70f;
         float? plumeEmission = null;
         var noPlumeHaze = false;
         string? plumeDumpPath = null;
         int? plumeFocus = null;
         float? benchPressure = null;
+        var benchSweeps = new List<(float TargetAtm, float Seconds)>();
         float? plumeIgnition = null;
         float? plumeAnimTime = null;
         var noPlumeIgnition = false;
@@ -181,6 +230,26 @@ internal sealed class LaunchOptions
                     plumeDumpPath = args[++i];
                     break;
 
+                case "--plume-bake":
+                    plumeBake = true;
+                    break;
+
+                case "--plume-style":
+                    if (i + 1 >= args.Length)
+                        throw new ArgumentException("--plume-style expects 'waterfall' or 'solver'", nameof(args));
+
+                    var styleName = args[++i].ToLowerInvariant();
+                    plumeStyle = styleName switch
+                    {
+                        "waterfall" => PlumeStyleChoice.Waterfall,
+                        "solver" => PlumeStyleChoice.Solver,
+                        _ => throw new ArgumentException(
+                            $"--plume-style expects 'waterfall' or 'solver', got '{styleName}'",
+                            nameof(args)
+                        ),
+                    };
+                    break;
+
                 case "--plume-sim-steps":
                     if (i + 1 >= args.Length || !int.TryParse(args[++i], out var simSteps) || simSteps < 0)
                         throw new ArgumentException("--plume-sim-steps expects a non-negative integer", nameof(args));
@@ -190,6 +259,36 @@ internal sealed class LaunchOptions
 
                 case "--plume-sim-debug":
                     plumeSimDebug = true;
+                    break;
+
+                case "--plume-local-settle":
+                    if (i + 1 >= args.Length || !int.TryParse(args[++i], out var localSettle) || localSettle < 0)
+                        throw new ArgumentException("--plume-local-settle expects a non-negative integer", nameof(args));
+
+                    plumeLocalSettle = localSettle;
+                    break;
+
+                case "--plume-remap-test":
+                    if (i + 1 >= args.Length || !int.TryParse(args[++i], out var remapTest) || remapTest < 0)
+                        throw new ArgumentException("--plume-remap-test expects a non-negative integer", nameof(args));
+
+                    plumeRemapTest = remapTest;
+                    break;
+
+                case "--plume-remap-scale":
+                    if (i + 1 >= args.Length || !float.TryParse(args[++i], out var remapScale) ||
+                        remapScale <= 0 || !float.IsFinite(remapScale))
+                        throw new ArgumentException("--plume-remap-scale expects a positive finite number", nameof(args));
+
+                    plumeRemapScale = remapScale;
+                    break;
+
+                case "--plume-local-cfl":
+                    if (i + 1 >= args.Length || !float.TryParse(args[++i], out var localCfl) ||
+                        localCfl <= 0 || localCfl > 2 || !float.IsFinite(localCfl))
+                        throw new ArgumentException("--plume-local-cfl expects a number in (0, 2]", nameof(args));
+
+                    plumeLocalCfl = localCfl;
                     break;
 
                 case "--plume-emission":
@@ -217,6 +316,18 @@ internal sealed class LaunchOptions
                         throw new ArgumentException("--bench-pressure expects atmospheres in 0..1", nameof(args));
 
                     benchPressure = pressureAtm;
+                    break;
+
+                case "--bench-sweep":
+                    if (i + 2 >= args.Length ||
+                        !float.TryParse(args[i + 1], out var sweepTarget) || sweepTarget < 0 ||
+                        !float.IsFinite(sweepTarget) ||
+                        !float.TryParse(args[i + 2], out var sweepSeconds) || sweepSeconds <= 0 ||
+                        !float.IsFinite(sweepSeconds))
+                        throw new ArgumentException("--bench-sweep expects <target atm> <seconds>", nameof(args));
+
+                    benchSweeps.Add((sweepTarget, sweepSeconds));
+                    i += 2;
                     break;
 
                 case "--plume-ignition":
@@ -295,12 +406,19 @@ internal sealed class LaunchOptions
             NoProbe = noProbe,
             PlumeTest = plumeTest,
             PlumeSolverSteps = plumeSolverSteps,
+            PlumeStyle = plumeStyle,
+            PlumeBake = plumeBake,
             PlumeSimDebug = plumeSimDebug,
+            PlumeLocalSettle = plumeLocalSettle,
+            PlumeRemapTest = plumeRemapTest,
+            PlumeRemapScale = plumeRemapScale,
+            PlumeLocalCfl = plumeLocalCfl,
             PlumeEmission = plumeEmission,
             NoPlumeHaze = noPlumeHaze,
             PlumeDumpPath = plumeDumpPath,
             PlumeFocus = plumeFocus,
             BenchPressure = benchPressure,
+            BenchSweeps = [.. benchSweeps],
             PlumeIgnition = plumeIgnition,
             PlumeAnimTime = plumeAnimTime,
             NoPlumeIgnition = noPlumeIgnition,

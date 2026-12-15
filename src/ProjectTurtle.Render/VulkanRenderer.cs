@@ -1117,6 +1117,10 @@ public sealed partial class VulkanRenderer : IDisposable
         // per-engine volume set, so it has to exist before them.
         CreatePlumeSolver();
 
+        // The Waterfall path shares set 0 with everything else, so it only needs its own pipeline layout, mesh and
+        // 160-byte push range; building it here keeps the two plume renderers side by side.
+        CreateWaterfallPlume();
+
         // Shaders.
         using var compiler = ShaderC.CreateCompiler();
         using var options = ShaderC.CreateCompilerOptions();
@@ -2192,6 +2196,8 @@ public sealed partial class VulkanRenderer : IDisposable
         if (SwapchainOutOfDate)
             return;
 
+        LogPlumeStyle(scene);
+
         var aspect = (float)_extent.Width / _extent.Height;
 
         // Shadow caster: the first directional light, or none. Its frustum is an orthographic box around the origin.
@@ -2428,8 +2434,10 @@ public sealed partial class VulkanRenderer : IDisposable
         _commandBuffer.Reset();
         _commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
 
-        // The solver runs first: the plume pass later in the frame samples the volumes it just published.
-        RecordPlumeSimulation(scene);
+        // The solver runs first: the plume pass later in the frame samples the volumes it just published. The
+        // Waterfall path owns no volume and no compute work at all, so the whole chain is skipped for it.
+        if (scene.Plume == PlumeStyle.Solver)
+            RecordPlumeLadder(scene);
 
         RecordShadowPass(scene);
         RecordPointShadowPass(scene, pointLightIndex);

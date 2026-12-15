@@ -28,12 +28,12 @@ internal static partial class ShaderSources
         {
             vec4 domain;    // x = axial extent (m), y = lateral half width (m), z = axial clustering, w = lateral clustering
             vec4 grid;      // x = nx, y = ny, z = nz, w = read base (floats)
-            vec4 live;      // x = write base (floats), y = CFL number, z = iterations so far, w = unused
+            vec4 live;      // x = write base (floats), y = physical time step (s), z = physical steps, w = local CFL (0 = physical)
             vec4 inflow;    // x = density, y = axial velocity, z = pressure, w = temperature
             vec4 ambient;   // x = density, y = pressure, z = temperature, w = gamma
             vec4 geometry;  // x = nozzle exit radius, y = gas constant, z = density floor, w = lip expansion tangent
             vec4 limits;    // x = max static temperature, y = max pressure, z = min temperature, w = min pressure
-            vec4 extra;     // reserved
+            vec4 extra;     // remap only: previous domain (length, half width, axial cluster, lateral cluster)
         } sp;
         """;
 
@@ -124,6 +124,17 @@ internal static partial class ShaderSources
         {
             float aw = abs(w);
             return sign(w) * ((sp.domain.w * aw) + ((1.0 - sp.domain.w) * aw * aw));
+        }
+
+        // Inverse of SimLateralMap: normalized radius -> w in [-1, 1]. The remap stage needs it to address the old
+        // grid from a physical position; the display's PlumeUnstretch is the same quadratic, but the solver keeps its
+        // own copy so the compute stages never depend on the display math.
+        float SimLateralUnmap(float s, float a)
+        {
+            float b = 1.0 - a;
+            float magnitude = abs(s);
+            return sign(s)
+                * ((-a + sqrt(max((a * a) + (4.0 * b * magnitude), 0.0))) / (2.0 * max(b, 1.0e-4)));
         }
 
         float SimLateralCoord(int k, float count)
@@ -539,6 +550,19 @@ internal static partial class ShaderSources
             // is whatever the shading adds on top. Marching time is what makes the jet stream and shed.
             float dt = sp.live.y;
 
+            // Pseudo-time (pressure servo) dispatch: every cell at its own CFL bound, so the far field can converge
+            // without waiting for the smallest near-axis cell. `sp.live.w` is the local CFL; zero keeps the physical
+            // step above. The servo only runs while the ambient pressure is moving, so the steady state is still
+            // the physical march.
+            if (sp.live.w > 0.0)
+            {
+                // Same shape as the CPU's global bound: the three face crossings share the CFL budget, so the
+                // near-axis cell gets exactly the physical step and the far cells only grow with their own spacing.
+                float wave = length(current.a.yzw) + PrimSoundSpeed(current) + 1.0e-3;
+                float rate = (wave / max(dx, 1.0e-9)) + (wave / max(dy, 1.0e-9)) + (wave / max(dz, 1.0e-9));
+                dt = sp.live.w / max(rate, 1.0e-9);
+            }
+
             vec3 normalX = vec3(1.0, 0.0, 0.0);
             vec3 normalY = vec3(0.0, 1.0, 0.0);
             vec3 normalZ = vec3(0.0, 0.0, 1.0);
@@ -635,7 +659,11 @@ internal static partial class ShaderSources
 
             if (sponge > 0.0)
             {
-                float relax = sponge * 0.30;
+                // The relaxation is a rate per unit of march time. A pseudo-time step has its own dt (larger in the
+                // coarse far field), so the fraction has to scale with it; otherwise the far field relaxes faster
+                // than the near field and the steady state depends on the local clock instead of the equations.
+                float pseudoScale = sp.live.w > 0.0 ? (dt / max(sp.live.y, 1.0e-12)) : 1.0;
+                float relax = min(sponge * 0.30 * pseudoScale, 1.0);
 
                 // The exhaust species is relaxed harder than the bulk: it is the one channel that makes the far
                 // field radiate, and it has no business lingering in gas that has already mixed out.
@@ -652,6 +680,265 @@ internal static partial class ShaderSources
             simCells[writeBase + ChEnergy] = (pressure / max(gamma - 1.0, 1.0e-3))
                 + (0.5 * density * dot(velocity, velocity));
             simCells[writeBase + ChSpecies] = clamp(fuel, 0.0, density);
+        }
+        """
+    );
+
+    /// <summary>
+    ///     Moves the conserved field from the previous domain into the next one by sampling it at physical positions.
+    ///     The box is sized from the ambient pressure, so when the pressure moves every cell keeps its index but
+    ///     changes its physical size; without this pass the stored field would be stretched or squeezed instead of
+    ///     transported. The conserved channels are densities per unit volume, which is what trilinear interpolation
+    ///     is meaningful for.
+    /// </summary>
+    public static readonly string PlumeSimRemap = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        "#version 450",
+        PlumeSimPushBlock,
+        PlumeSimCommonGlsl,
+        """
+        layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+        // Centre of a cell in the *new* domain, metres.
+        vec3 SimTargetPosition(ivec3 cell)
+        {
+            float etaZ = (float(cell.z) + 0.5) / sp.grid.z;
+            float wx = (((float(cell.x) + 0.5) * 2.0) / sp.grid.x) - 1.0;
+            float wy = (((float(cell.y) + 0.5) * 2.0) / sp.grid.y) - 1.0;
+            return vec3(
+                sp.domain.y * SimLateralMap(wx),
+                sp.domain.y * SimLateralMap(wy),
+                sp.domain.x * SimStretch(etaZ, sp.domain.z)
+            );
+        }
+
+        // Fractional cell coordinate in the *previous* domain, whose geometry is packed in sp.extra. False when the
+        // position lies outside it: those cells start as clean ambient gas, because the gas has not reached them.
+        bool SimPreviousCell(vec3 position, out vec3 cell)
+        {
+            cell = vec3(0.0);
+            if (position.z < 0.0 || position.z > sp.extra.x)
+                return false;
+
+            float halfWidth = max(sp.extra.y, 1.0e-6);
+            float wx = position.x / halfWidth;
+            float wy = position.y / halfWidth;
+            if (abs(wx) > 1.0 || abs(wy) > 1.0)
+                return false;
+
+            float etaZ = SimStretchInverse(position.z / max(sp.extra.x, 1.0e-6), sp.extra.z);
+            float etaX = SimLateralUnmap(wx, sp.extra.w);
+            float etaY = SimLateralUnmap(wy, sp.extra.w);
+
+            cell = vec3(
+                ((etaX + 1.0) * 0.5 * sp.grid.x) - 0.5,
+                ((etaY + 1.0) * 0.5 * sp.grid.y) - 0.5,
+                (etaZ * sp.grid.z) - 0.5
+            );
+            return true;
+        }
+
+        void SimInterpolateState(vec3 cell, out float density, out vec3 momentum, out float energy, out float fuel)
+        {
+            ivec3 size = ivec3(int(sp.grid.x), int(sp.grid.y), int(sp.grid.z));
+            vec3 clamped = clamp(cell, vec3(0.0), vec3(size) - vec3(1.0));
+            ivec3 first = ivec3(floor(clamped));
+            ivec3 second = min(first + ivec3(1), size - ivec3(1));
+            vec3 fraction = clamped - vec3(first);
+            int base = int(sp.grid.w);
+
+            density = 0.0;
+            momentum = vec3(0.0);
+            energy = 0.0;
+            fuel = 0.0;
+
+            for (int dz = 0; dz < 2; dz++)
+            for (int dy = 0; dy < 2; dy++)
+            for (int dx = 0; dx < 2; dx++)
+            {
+                ivec3 index = ivec3(
+                    dx == 0 ? first.x : second.x,
+                    dy == 0 ? first.y : second.y,
+                    dz == 0 ? first.z : second.z
+                );
+                float weight = ((dx == 0) ? (1.0 - fraction.x) : fraction.x)
+                    * ((dy == 0) ? (1.0 - fraction.y) : fraction.y)
+                    * ((dz == 0) ? (1.0 - fraction.z) : fraction.z);
+                int offset = base + (SimIndex(index, sp.grid.x, sp.grid.y) * Channels);
+                density += weight * simCells[offset + ChRho];
+                momentum += weight * vec3(
+                    simCells[offset + ChMomX],
+                    simCells[offset + ChMomY],
+                    simCells[offset + ChMomZ]
+                );
+                energy += weight * simCells[offset + ChEnergy];
+                fuel += weight * simCells[offset + ChSpecies];
+            }
+        }
+
+        void main()
+        {
+            ivec3 size = ivec3(int(sp.grid.x), int(sp.grid.y), int(sp.grid.z));
+            ivec3 cell = ivec3(gl_GlobalInvocationID);
+            if (any(greaterThanEqual(cell, size)))
+                return;
+
+            float density;
+            vec3 momentum;
+            float energy;
+            float fuel;
+
+            vec3 previous;
+            if (SimPreviousCell(SimTargetPosition(cell), previous))
+                SimInterpolateState(previous, density, momentum, energy, fuel);
+            else
+            {
+                density = sp.ambient.x;
+                momentum = vec3(0.0);
+                energy = sp.ambient.y / max(SimGamma() - 1.0, 1.0e-3);
+                fuel = 0.0;
+            }
+
+            int writeBase = int(sp.live.x) + (SimIndex(cell, sp.grid.x, sp.grid.y) * Channels);
+            simCells[writeBase + ChRho] = density;
+            simCells[writeBase + ChMomX] = momentum.x;
+            simCells[writeBase + ChMomY] = momentum.y;
+            simCells[writeBase + ChMomZ] = momentum.z;
+            simCells[writeBase + ChEnergy] = energy;
+            simCells[writeBase + ChSpecies] = fuel;
+        }
+        """
+    );
+
+    /// <summary>
+    ///     Pulls the fine field's thermodynamic state towards a coarse solve of the same ambient pressure. The coarse
+    ///     grid catches up with a moving boundary in a fraction of a second (its cells are larger, so its CFL step is
+    ///     larger), while the fine grid's physical march is hundreds of times slower than the wall clock. Only
+    ///     density, pressure and exhaust fraction are blended; the fine velocity field - and with it the shear layer
+    ///     and the shock train - is left alone. The rate is driven by how much pressure actually moved, so a static
+    ///     pressure leaves the field untouched.
+    /// </summary>
+    public static readonly string PlumeSimRelax = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        "#version 450",
+        PlumeSimPushBlock,
+        PlumeSimCommonGlsl,
+        """
+        layout(binding = 1) uniform sampler3D coarseState;
+
+        layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+        void main()
+        {
+            ivec3 size = ivec3(int(sp.grid.x), int(sp.grid.y), int(sp.grid.z));
+            ivec3 cell = ivec3(gl_GlobalInvocationID);
+            if (any(greaterThanEqual(cell, size)))
+                return;
+
+            // Fine cell centre -> physical position, using the fine grid's clustering.
+            float etaZ = (float(cell.z) + 0.5) / sp.grid.z;
+            float wx = (((float(cell.x) + 0.5) * 2.0) / sp.grid.x) - 1.0;
+            float wy = (((float(cell.y) + 0.5) * 2.0) / sp.grid.y) - 1.0;
+            float z = sp.domain.x * SimStretch(etaZ, sp.domain.z);
+            float x = sp.domain.y * SimLateralMap(wx);
+            float y = sp.domain.y * SimLateralMap(wy);
+
+            // The same physical position in the coarse solve's box. sp.inflow carries the coarse domain: the box is
+            // shared with the fine grid, only the clustering differs.
+            float coarseZ = clamp(z / max(sp.inflow.x, 1.0e-4), 0.0, 1.0);
+            float coarseX = clamp(x / max(sp.inflow.y, 1.0e-4), -1.0, 1.0);
+            float coarseY = clamp(y / max(sp.inflow.y, 1.0e-4), -1.0, 1.0);
+
+            vec3 coarseCoordinate = vec3(
+                (SimLateralUnmap(coarseX, sp.inflow.w) + 1.0) * 0.5,
+                (SimLateralUnmap(coarseY, sp.inflow.w) + 1.0) * 0.5,
+                SimStretchInverse(coarseZ, sp.inflow.z)
+            );
+
+            vec4 coarse = texture(coarseState, coarseCoordinate);
+            if (!(coarse.r >= 0.0))
+                return;
+
+            // The coarse display volume packs (exhaust mass, static temperature, Mach, density ratio). Rebuild the
+            // primitive state the fine field needs from those and the coarse reservoir density in sp.ambient.x.
+            float coarseDensity = max(coarse.a * max(sp.ambient.x, 1.0e-9), 1.0e-9);
+            float coarseTemperature = clamp(coarse.g, 200.0, sp.limits.x);
+            float coarsePressure = clamp(
+                coarseDensity * max(sp.geometry.y, 1.0) * coarseTemperature,
+                sp.limits.w,
+                sp.limits.y
+            );
+            float coarseFuel = clamp(coarse.r / coarseDensity, 0.0, 1.0);
+
+            Prim current = SimReadInterior(cell);
+            float rate = clamp(sp.live.y, 0.0, 1.0);
+            float density = clamp(
+                mix(current.a.x, coarseDensity, rate),
+                SimDensityFloor(),
+                SimDensityCeiling()
+            );
+            float pressure = clamp(mix(current.b.x, coarsePressure, rate), sp.limits.w, sp.limits.y);
+            float fuel = clamp(mix(current.b.y, coarseFuel, rate), 0.0, 1.0);
+            vec3 velocity = current.a.yzw;
+
+            int writeBase = int(sp.live.x) + (SimIndex(cell, sp.grid.x, sp.grid.y) * Channels);
+            simCells[writeBase + ChRho] = density;
+            simCells[writeBase + ChMomX] = density * velocity.x;
+            simCells[writeBase + ChMomY] = density * velocity.y;
+            simCells[writeBase + ChMomZ] = density * velocity.z;
+            simCells[writeBase + ChEnergy] = (pressure / max(SimGamma() - 1.0, 1.0e-3))
+                + (0.5 * density * dot(velocity, velocity));
+            simCells[writeBase + ChSpecies] = clamp(density * fuel, 0.0, density);
+        }
+        """
+    );
+
+    /// <summary>
+    ///     Blends two reference-pressure fields into the display volume, in the box the current pressure asks for.
+    ///     This is the pressure response: each rung is a solved steady field for its own ambient pressure, and the
+    ///     display is a continuous interpolation between the two neighbours of the current atmosphere. Because both
+    ///     inputs are solutions, the blend keeps the state (temperature, density, shock structure) instead of
+    ///     stretching one pressure's gas into another's envelope.
+    /// </summary>
+    public static readonly string PlumeSimBlend = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        "#version 450",
+        PlumeSimPushBlock,
+        PlumeSimCommonGlsl,
+        """
+        layout(binding = 0) uniform sampler3D rungA;
+        layout(binding = 1) uniform sampler3D rungB;
+        layout(binding = 2, rgba16f) uniform writeonly image3D blended;
+
+        layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+        void main()
+        {
+            ivec3 size = ivec3(int(sp.grid.x), int(sp.grid.y), int(sp.grid.z));
+            ivec3 cell = ivec3(gl_GlobalInvocationID);
+            if (any(greaterThanEqual(cell, size)))
+                return;
+
+            // Blend in normalized (shape) space, not at a physical position. The rungs' boxes differ with pressure,
+            // so a physical-position blend would sample the smaller box outside itself at intermediate pressures and
+            // clamp to its ambient edge - which is exactly how the flame used to vanish in the middle of a sweep.
+            vec3 coord = (vec3(cell) + vec3(0.5)) / vec3(sp.grid.xyz);
+            vec4 a = texture(rungA, coord);
+            vec4 b = texture(rungB, coord);
+            float weight = clamp(sp.live.y, 0.0, 1.0);
+
+            // r, g, b are physical quantities. a is density *relative to each rung's own reservoir*, so it has to be
+            // converted to a physical density before mixing and back to the display's ambient after: mixing the
+            // ratios directly makes the exhaust gate read a wrong density and dims the flame at intermediate
+            // pressures. sp.ambient = (rho_a of rung A, rho_a of rung B, rho_a of the display box).
+            vec4 result;
+            result.r = mix(a.r, b.r, weight);
+            result.g = mix(a.g, b.g, weight);
+            result.b = mix(a.b, b.b, weight);
+            result.a = mix(a.a * sp.ambient.x, b.a * sp.ambient.y, weight)
+                / max(sp.ambient.z, 1.0e-9);
+
+            imageStore(blended, cell, result);
         }
         """
     );

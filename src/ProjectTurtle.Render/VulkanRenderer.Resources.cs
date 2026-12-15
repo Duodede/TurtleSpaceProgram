@@ -946,6 +946,7 @@ public sealed partial class VulkanRenderer
         _ssrImage.Dispose();
 
         DisposePlumeSolver();
+        DisposeWaterfallPlume();
 
         if (_sampleCount != VkSampleCountFlags._1Bit)
         {

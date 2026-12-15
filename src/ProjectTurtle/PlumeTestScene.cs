@@ -182,44 +182,44 @@ internal static class PlumeTestScene
         scene.PlumeCount = Fuels.Length + 1;
 
         // --plume-focus N: frame one engine from close beside it so a single flame can be judged on its own. The
-        // camera looks perpendicular to the axis (a jet seen end-on is a circle) and sits about one plume length
-        // away, aimed a third of the way down the jet so the supersonic core fills the frame instead of a speck in it.
+        // camera looks perpendicular to the axis (a jet seen end-on is a circle) and sits close enough that the
+        // flame fills roughly 55% of the frame height.
         if (focus is { } focusIndex && focusIndex >= 0 && focusIndex < scene.PlumeCount)
         {
             var plume = scene.Plumes[focusIndex];
             var axis = float3.Normalize(plume.Direction);
+            var exitRadius = MathF.Max(plume.ExitRadius, 0.02f);
 
-            // Frame against the *established* plume. At low ambient pressure the solver box inflates to 34 exit
-            // diameters to hold a free expansion, while the luminous gas stays near the analytic mixing length;
-            // framing that box put the camera about twice too far out in vacuum, which made the vacuum plume read
-            // as a small distant blob instead of the wide blue cone it is. A rarefied engine therefore uses the
-            // analytic length with the original framing (the same framing the vacuum reference was authored
-            // against), while sea level keeps the solver box (the solved tail there runs past the mixing-length
-            // estimate).
+            // Frame by the plume's own physical size now. The drawn layers use shape.PlumeLength (floored at the
+            // authored length and lifted by the display gain), and the vacuum plume widens enormously because its
+            // spreading rate g goes to 1. Fit both the visible length and the diameter: a 55-70% vertical fill for
+            // the wide vacuum cone, and ~60% of the frame along the axis for the sea-level jet.
             var established = plume;
             established.Ignition = EngineIgnitionState.Running;
             var shape = RocketPlume.ComputeShape(established);
-            var rarefied = established.AtmosphericPressure <= 0.02f;
-            var physicalLength = rarefied ? shape.PlumeLength : PlumeSimDomain.Create(established, default).Length;
-
-            // Frame the whole flame, not the first third of it. The old distance (0.85 plume lengths) put the tail
-            // off the left edge of the frame, which made every end-of-plume check impossible to judge from a
-            // screenshot: you cannot see a ragged tail that is not on screen.
-            var target = plume.Position + (axis * (physicalLength * (rarefied ? 0.45f : 0.42f)));
-
-            // A focused engine starts at zero so the whole transient can be captured by stepping one clock.
-            plume.IgnitionTime = 0.0f;
-            plume.Ignition = EngineIgnition.Evaluate(0.0);
+            var displayLength = MathF.Max(shape.PlumeLength, plume.Length) * 1.10f;
+            var visibleLength = displayLength * 1.35f;
+            var outline = PlumeOutline.Compute(established, shape, visibleLength);
+            var envelopeRadius = exitRadius
+                + (outline.Growth * visibleLength)
+                + (MathF.Abs(outline.Amplitude) * exitRadius);
+            // The visible shell is much narrower than the geometric envelope because the fragment fades towards the
+            // silhouette, so frame a little over half of the envelope radius plus the visible length. This keeps the
+            // wide vacuum cone at roughly 65% of the frame height instead of zooming so far out that it becomes a
+            // speck, while the sea-level jet stays at ~60% along the axis.
+            var framedExtent = MathF.Max(visibleLength * 0.60f, 0.55f * envelopeRadius);
+            var target = plume.Position + (axis * (visibleLength * 0.42f));
 
             // A plume that points straight up or down is parallel to the fallback up vector, which makes the
             // cross product below degenerate (and Normalize of a zero vector divides by zero). Pick a
             // horizontal reference instead: the framing stays a side view for every axis.
             var reference = MathF.Abs(axis.Y) > 0.9f ? new float3(0, 0, 1) : new float3(0, 1, 0);
             var side = float3.Normalize(float3.Cross(reference, axis));
-            var distance = MathF.Max(
-                physicalLength * (rarefied ? 1.35f : 0.85f),
-                16.0f * MathF.Max(plume.ExitRadius, 0.02f)
-            );
+            var distance = MathF.Max(framedExtent / 0.710f, 16.0f * exitRadius);
+
+            // A focused engine starts at zero so the whole transient can be captured by stepping one clock.
+            plume.IgnitionTime = 0.0f;
+            plume.Ignition = EngineIgnition.Evaluate(0.0);
 
             scene.Camera = Camera.LookAt(
                 target + (side * distance) + new float3(0, distance * 0.20f, 0),
