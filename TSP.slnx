@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/ProjectTurtle.Render/ProjectTurtle.Render.csproj" />
     <Project Path="src/TSP.Core/TSP.Core.csproj" />
     <Project Path="src/TSP.Viewer/TSP.Viewer.csproj" />
   </Folder>
