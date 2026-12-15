@@ -1,0 +1,334 @@
+# AGENTS.md — TurtleSpaceProgram（TSP）
+
+乌龟为主角的航天模拟游戏。C# / .NET 10 + BRUTAL 框架，引擎层由我们自己在框架上搭。
+给所有在此仓库工作的编码 agent 的长期上下文与硬性规则。**动手前先读完本文件**。
+（本文件描述的是**合并后**的形态；合并的决策与回滚点见 `docs/adr/0012-render-merge.md`。）
+
+---
+
+## 1. 这是什么项目
+
+- KSP 风格的 3D 航天模拟：层级轨道（patched conics）、机动节点、有限推力点火、SOI 切换、
+  转移规划、零件装配、Bepu 地面接触、程序化行星地表。
+- 主角是一只乌龟，但**玩法侧还没做**。当前的"玩法"是可复现的工程验证：轨道数学、点火、着陆、
+  地形 LOD、渲染。
+- 两人协作、碎片时间、AI 辅助开发（vibecoding），娱乐项目。因此：
+  **窄而精 > 广而糙**，一次只改一个模块，改完必须能构建 + 测试 + 说明。
+- 目标机：GTX 1050 / Iris Xe 级，1080p 30fps；Windows x64 首发，Vulkan 1.3。
+
+## 2. 仓库结构与两层分界
+
+```
+TSP.slnx                          解决方案（src 3 个 + tests 1 个 + tools 2 个）
+src/TSP.Core/                     玩法与物理层（headless）
+src/TSP.Viewer/                   可执行程序：窗口 + 帧循环 + ImGui（正在移植到新渲染器）
+src/ProjectTurtle.Render/         渲染器（HDR 前向 PBR + 尾焰栈 + 求解器）
+tests/TSP.Core.Tests/             xunit，238 项
+tests/ProjectTurtle.Render.Smoke/ 渲染器 headless 冒烟（退出码 0 = 全过；尚未进 slnx）
+tools/TSP.Sandbox/                数值体检 CLI
+tools/TSP.TerrainGen/             地形素材强制重生成 CLI
+tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，**不在**解决方案里）
+data/terrain/                     地形素材（height/color 不入库，detail 四张灰度图入库）
+docs/                             决策记录 + ADR + 计划
+logs/                             viewer 的落盘日志与崩溃现场（gitignore）
+run-viewer.bat / run-tests.bat / open-log.bat   双击就跑的入口
+```
+
+**两层分界（最重要的一条）**
+
+| 层 | 内容 | 依赖 |
+| --- | --- | --- |
+| `TSP.Core` | 轨道/开普勒求解、机动节点、转移规划、零件与装配、姿态动力学、Bepu 地面接触、地形高度场/LOD/patch 缓存、`MeshData`（纯数据） | 只引 `BepuPhysics`，**不引任何窗口/图形包**，能无 GPU 跑 |
+| `ProjectTurtle.Render` | Vulkan 设备、交换链、管线、pass、网格/纹理上传、尾焰、IBL | 只引 `Ahwoo.Brutal.*` 包，**不引任何游戏层工程** |
+| `TSP.Viewer` | 开窗、把 Core 的状态**提取**成 `Scene`、喂时间、ImGui | 引 Core（+ 目标：引 Render） |
+
+- **玩法与物理住在 `TSP.Core`。渲染工作不许改它。** 需要顶点色、UV、切线、更多颜色通道，
+  在提取层做转换，不要动 Core 的 `MeshVertex`；需要更多地形细分，改 `TerrainLodSettings` 要单独说明理由。
+- Core 的可 headless 性（`dotnet test` 不需要显卡）是**测试策略的基础**，不要为了渲染把它弄坏。
+- 渲染器不认玩法概念。它只认 `Scene` / `MeshData` / `TextureSource` / `PlumeInstance`。
+  想加"这艘船在烧哪台机"这种信息，改的是 `Scene` 的字段，不是往渲染器里塞 `Vessel`。
+
+## 3. 渲染器架构
+
+### 3.1 文件分工（一个类，八个文件）
+
+| 文件 | 内容 |
+| --- | --- |
+| `VulkanRenderer.cs` | instance/device/queue/VMA、交换链与 image view、管线创建、`DrawFrame` 录制顺序、resize 入口、`Summary` |
+| `VulkanRenderer.Passes.cs` | 各 pass 的录制：阴影、点光阴影、场景、粒子、透明、SSR、合成、平面反射、探针、bloom |
+| `VulkanRenderer.Resources.cs` | 交换链尺寸的资源、纹理/网格上传、`AddMesh/UpdateMesh/RemoveMesh`、`Dispose`、与着色器对齐的 UBO 结构体 |
+| `VulkanRenderer.Ibl.cs` | GPU 端 IBL 烘焙（天空、辐照度、预过滤链） |
+| `VulkanRenderer.PlumeSim.cs` | 求解器路径：compute 管线、乒乓缓冲、每台机的 3D 体积纹理 |
+| `VulkanRenderer.WaterfallPlume.cs` | Waterfall 分层锥 draw 路径（默认） |
+| `VulkanRenderer.Lines.cs` | 屏幕空间线 overlay（星空/轨道/标记） |
+| `VulkanRenderer.Ui.cs` | ImGui 的 legacy `VkRenderPass` overlay（**渲染器里唯一不用动态渲染的地方**） |
+
+着色器源码分四个文件：`ShaderSources.cs`（PBR/天空/粒子/合成/IBL/线）、`ShaderSources.Plume.cs`（求解器体积）、
+`ShaderSources.PlumeSim.cs`（求解器 compute）、`ShaderSources.WaterfallPlume.cs`（分层锥）。
+所有 GLSL 以 C# 字符串常量形式内嵌，运行时用 `Brutal.ShaderC` 编译成 SPIR-V。
+
+### 3.2 场景与材质（host API）
+
+- `Scene`（`Scene.cs`）：扁平数组，无场景图。`Objects` + `ObjectCount`、`Camera`、`Lights`（≤ `MaxLights` = 8）、
+  `Ambient`、`Exposure`（默认 0.7）、bloom 三参数、`Particles` + `ParticleCount`、`Plumes` + `PlumeCount` + `PlumeTime`、
+  `Lines` + `LineCount`、`Sky`、`Background`，以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
+- `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）。
+- `Material`：金属度-粗糙度（glTF 2.0 参数化）。`BaseColorTexture` / `MetallicRoughnessTexture` / `NormalTexture`
+  是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 16（构造时传入 `TextureSource[]`）。
+  `AlphaMode`（Opaque / Mask / Blend）、`DoubleSided`、以及三个反射开关（`PlanarReflection` / `ReflectionProbe` /
+  `ScreenSpaceReflection`）。
+- `MeshVertex`：`Position`(0) `Normal`(1) `Uv`(2) `Tangent`(3, w=副切线手性) `Color`(4)。
+  **字段顺序就是着色器 attribute location，是契约。** 顶点色与 `BaseColor` 相乘，是线性的，白色 = 无干预。
+- `SceneLine`：调用方已经投影好的 NDC（`-1..1`，y 向下）+ 深度 + 线性颜色。
+  星空、轨道线、机动节点、HUD 标记全部降维成它——渲染器不需要知道"轨道"是什么。
+- 三角形的绕序约定见 `docs/adr/0005-winding-and-normal-map-conventions.md`：从外侧看逆时针，
+  `FrontFace = CounterClockwise`，法线贴图 +Y 朝上（OpenGL 风格）。
+
+### 3.3 Pass 顺序（改 pass 前先看这里）
+
+固定在 `VulkanRenderer.DrawFrame` 里的录制顺序就是架构：
+
+```
+solver plume ladder（仅 PlumeStyle.Solver）
+→ 太阳阴影        RecordShadowPass          2048² 深度图，纯顶点管线，5×5 PCF
+→ 点光阴影        RecordPointShadowPass     第一盏点光的 6×512² 2D-array 深度图，写线性距离/range
+→ 探针捕获        RecordProbeCapturePass    6 面 256² HDR array，捕获后 blit 出 mip
+→ 平面反射        RecordReflectionPass      镜像相机，半分辨率，不透明几何 + 天空
+→ 场景 pass       RecordScenePass           Opaque/Mask + 天空，HDR + 4× MSAA，只写不 resolve
+→ 粒子 pass       RecordParticlePass        粒子 + 尾焰，结束时 resolve；随后 RecordLinePass 画线
+→ 透明 pass       RecordTransparentPass     独立颜色目标（Load 只读深度），片元做屏幕空间折射，再 resolve
+→ SSR             RecordSsReflectionPass    屏幕空间光线步进，按 alpha 掩码命中
+→ Bloom           RecordBloomPass           半分辨率 5 级链
+→ 合成            RecordCompositePass       Exposure → ACES → sRGB → 抖动，写交换链
+→ UI overlay      RecordUiPass              ImGui，legacy VkRenderPass（Load/Store，FinalLayout=PresentSrcKHR）
+```
+
+为什么顺序是硬的（全是**不报错**的故障，只能靠这条表排查）：
+
+- 软粒子要采样场景深度、SSR 要采样"最终且可采样"的颜色、透明要采样场景色——它们都必须排在 resolve 之后。
+- 透明物体在**线 overlay 之后**画，所以透过玻璃看到的线是已画好的像素。
+- 线 overlay 深度测试开、写入关；星空不能参与深度（`SkyMode.Space` 下由线层提供背景）。
+- 阴影 pass 之后的 barrier 要包含 `LateFragmentTests`（点光 pass 用 `gl_FragDepth` 写深度）。
+
+### 3.4 帧在飞与网格句柄规则
+
+- **一帧在飞。** 一个 command buffer、一个 `_frameFence`；`DrawFrame` 开头 `WaitForFence`，
+  所以 per-frame 上传（UBO、镜像 UBO、探针 UBO、粒子 SSBO、线缓冲）都在等过 fence 之后写。
+  不要自己加第二个 fence/command buffer 去"提高并行"，那会把所有资源的生命期假设推翻。
+- **渲染器拥有 GPU 资源。** 调用方只拿到 handle，不要自己 `DestroyBuffer`。
+- `AddMesh(MeshData) → int`：返回**稳定的 handle**（内部是 `_meshes` 的下标），可以长期持有。
+- `UpdateMesh(handle, mesh)`：原地换内容。地形 patch 的 LOD 变化**必须**走它，不要 Remove + Add。
+- `RemoveMesh(handle)`：把槽置空，缓冲**在下一帧边界**（等过 fence 之后 `FlushPendingMeshFree`）才释放。
+  因此"这一帧不再画"可以立刻调用它，不需要自己等 GPU。
+- **被 `RemoveMesh` 掉的 handle 不会被复用。** handle 数是单调增长的，别设计"回收再分配"。
+- 材质纹理、光源、粒子都有固定上限（16 / 8 / 4096）：超了是被截断，不是报错。
+
+### 3.5 坐标、单位与浮点原点
+
+- 世界坐标是 **`double3`**（行星际量级，米）。渲染坐标是 **`float3`**。
+- **世界 → 渲染的相对化只准在一处做**：`CameraRelative.ToLocal(world, focus)`（`CameraRelative.cs`）。
+  它先减焦点、再窄化成 float；批量版 `ToLocal(ReadOnlySpan<double3>, in double3, Span<float3>)` 用于提取循环。
+  别处不许出现第二套坐标换算——浮点原点方案能审计，正是因为只有这一处。
+- `Camera`（`Camera.cs`）是右手系透视：`Position/Target/Up/FieldOfView/Near/Far`，行向量矩阵（`p * M`），
+  投影里 `Y.Y = -Y.Y` 翻 Y 以匹配 Vulkan 裁剪空间。**翻 Y 只发生在投影矩阵里，顶点数据不跟着翻。**
+- 单位：米、秒、千克、弧度。时间用 `double` 秒；角度只在 UI 层出现。
+- 近/远平面**按视图分别算**（地图视图与飞行视图差几个数量级）：共用一套公式会把 10 m 级飞船裁掉，
+  或让轨道线与星球分不开。经验公式与两次回归在 `docs/decision-log.md`「近远平面」两节。
+- 天体球"防缝膨胀"1.002 那类 hack 是刻意的，别当 bug 修掉。
+
+### 3.6 地形流式传输规则
+
+地形在 Core 里是 `CubeSphere` + 四叉树 + 高度图采样，**在渲染器里就是一堆普通网格**。
+
+- 每个可见 patch 一个 handle：首次出现 `AddMesh`，LOD 变化 `UpdateMesh`，视线外 `RemoveMesh`。
+  **不要**每帧重建全部 patch，也不要每帧 Add/Remove（handle 不复用，会无限增长）。
+- patch 的连接方式与分辨率无关：索引表只按分辨率建一次（`TerrainPatchMesh.BuildIndices`）；
+  顶点数 = `(res+1)² + 4(res+1)`（主体 + 四条裙边），索引数 = `res²·6 + 4·res·6`。
+- **状态按天体分开存**：`TerrainLodState`（迟滞 `CollapseHysteresis = 1.8`）、`TerrainPatchCache`（容量 3072 / 天体，
+  `staleFrames = 120`）。缓存键是 `(面, 深度, u, v)`，**键里不含天体 id**——共用会直接画出别人的地形。
+- 顶点暂存区、LOD 结果数组、patch 记录数组全部在循环外预分配。地形准备段是每帧最重的一步（命中缓存时仍约 20 ms），
+  在里面 new 数组会把帧时间拉成锯齿。
+- Core 的 `MeshData`（`TSP.Core.Rendering`，9 float 顶点：position/normal/color）与渲染器的
+  `MeshData`（`ProjectTurtle.Render`，`MeshVertex[]` + `uint[]`）**不是同一个类型**。转换在提取层做：
+  UV 补 0、切线用 `MeshVertex.DefaultTangent`、颜色直接搬。
+- 地表细节贴图（四张 512² 灰度图，`data/terrain/detail/`）走渲染器的纹理表 + triplanar 采样，
+  **不要**为它新开描述符或第二套采样器。缺图/指纹不符时 Core 会自动生成（`TerrainDetailAssets.LoadOrCreate`）。
+
+### 3.7 尾焰输入契约（`Scene.Plumes`）
+
+- 默认路径 **Waterfall 分层参数化**（`Scene.Plume = PlumeStyle.Waterfall`）：每台发动机
+  **4 次加性 draw**（`core` / `sheath` / `haze` / `glow`，`MaxDrawsPerPlume = LayerCount - 1`），
+  模板里第 5 层 `shock` 只占位、不产生 draw。**没有 compute、没有 3D 纹理、没有重采样**；
+  气压变化在下一帧直接变成顶点位置（`Plumes/PlumeOutline.cs` + `WaterfallMesh.cs`）。
+- 求解器路径（`PlumeStyle.Solver`）仍在：compute 管线 + 乒乓缓冲 + 每台机的 3D 体积纹理 + 体积积分。
+  它在**帧最前面**跑（`RecordPlumeLadder`），因为后面的尾焰 pass 要采样它刚写出的场。
+- 输入字段（`PlumeInstance`，`RocketPlume.cs`）：
+  `Position`（渲染空间）、`Direction`（背离喷口）、`Throttle`（0..1，稳定后的值）、`IgnitionTime`
+  （阀门开启时刻；负值 = 已经稳定运行）、`Ignition`（`EngineIgnitionState`，**程序每帧写回**）、
+  `Length`、`ExitRadius`、`Fuel`（Kerosene/Methalox/Hydrolox/Hypergolic/Solid）、`Nozzle`、
+  `AtmosphericPressure`（0 = 真空，1 = 海平面 101.325 kPa）、`Distortion`、`EmissionScale`。
+- 实际油门用 `PlumeInstance.EffectiveThrottle`（= `Throttle × Ignition.Throttle`），
+  不要读裸 `Throttle` 判断"这台机现在亮不亮"。
+- 点火瞬态是纯函数：`EngineIgnition.Evaluate(secondsSinceLightUp)` → `EngineIgnitionState`
+  （`Throttle/ChamberScale/Combustion/ShockPhase`）。填充 60 ms、额定 250 ms、18 Hz 振铃、
+  起动激波 120 ms 扫过全场；程序每帧按 `IgnitionTime` 求值写回，渲染器只读。
+- 上限 `Scene.MaxPlumes` = 8。`WaterfallPlume.BuildDraws` 在帧路径上**零分配**，不要在里面加 `new` / LINQ。
+
+### 3.8 天空、IBL 与反射
+
+- `Scene.Sky`：`Atmosphere`（程序化天空，与 IBL 烘焙共用同一天空函数）、`Space`（黑底，星星由 `Scene.Lines` 提供）、
+  `None`（清成 `Scene.Background`）。**地图视图用 `Space`，飞行视图用 `Atmosphere`。**
+- IBL 分两半：CPU 算 split-sum BRDF LUT（`IblMaps.CreateBrdfLut`，64²，128 采样，8 位数据贴图）；
+  GPU 在启动时烘焙天空 1024×512、辐照度 32×16、预过滤镜面链 512×256 × 8 级，全是 RGBA16F
+  （`VulkanRenderer.Ibl.cs`，三个全屏 pass，参数走 push constant）。
+- 天空函数同时存在于烘焙着色器与像素着色器：**改天空色要两处一起改**，否则地面反射与背景对不上。
+- 反射三件套各有开关与材质位：平面反射（`Scene.PlanarReflectionEnabled/Height/Strength` +
+  `Material.PlanarReflection`，镜像相机的 up **不要取反**）、六面探针（`ReflectionProbeEnabled/Position/Range/Strength` +
+  `Material.ReflectionProbe`，粗糙度走 blit 出来的 mip）、SSR（`ScreenSpaceReflectionEnabled/Strength` +
+  `Material.ScreenSpaceReflection`，掩码写在 PBR 输出的 alpha 里）。
+- **主深度图必须带 `SampledBit`**：软粒子与 SSR 都要采样它。漏掉时带样是 0（不报错），
+  表现为"软粒子不淡出、SSR 一条命中都没有"。排查先看这里。
+
+## 4. ImGui 与窗口
+
+- 窗口：GLFW + `GLFW_NO_API`，Vulkan 表面由 GLFW 创建。开窗前先碰一下 `Vulkan.GetInstanceProcAddr`
+  （GLFW 找的是 BRUTAL 自带的 loader `libVulkanEx`，不是 `libvulkan.1`）。
+- ImGui 的 Vulkan 后端（`VulkanBackend`）只接受**传统 render pass**，不接受动态渲染。渲染器为此保留一条
+  legacy 单附件 pass（`VulkanRenderer.Ui.cs`，`IFrameUi.Record(commandBuffer, imageIndex)`）。
+- 实现 `IFrameUi` 的一侧负责：建与 `renderer.UiRenderPass` 兼容的管线、用 `renderer.SwapchainFormat` 建、
+  per-image 资源数量对齐 `renderer.SwapchainImageCount`、`MinImageCount` 用 `renderer.SwapchainMinImageCount`。
+- resize 由渲染器负责（`renderer.Resize(w, h)`，尺寸没变是空操作）；UI 侧的 framebuffer 指向正在退役的
+  image view，所以重排顺序是：先拆 UI pass，再拆交换链资源。
+- `VK_ERROR_OUT_OF_DATE_KHR` 不抛异常：acquire/present 之间窗口改尺寸时置 `SwapchainOutOfDate`，下一帧重建。
+
+## 5. 构建、运行与验证
+
+```powershell
+# 构建全部（本机执行策略限制，脚本要么双击要么带 Bypass）
+dotnet build TSP.slnx
+
+# 单元测试（238 项，headless，不需要显卡）
+dotnet test TSP.slnx
+
+# 双击入口：自己 build Release 再启动，退出后打印日志尾部与 last-stage.txt
+run-viewer.bat
+
+# 或者直接跑（参数原样透传）
+dotnet run --project src/TSP.Viewer -- --map --shot _scratch/map.bmp
+```
+
+Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准**）：
+
+| 开关 | 作用 |
+| --- | --- |
+| （默认） | 地面起步：船放在母星阳面地表，接触由 Bepu 解算；飞行视图 |
+| `--orbit` | 轨道起步（合并前的主分支行为） |
+| `--map` | 地图视图（星系全景、轨道规划）；飞行视图是默认，没有 `--flight` 解析器 |
+| `--no-bepu` | 地面接触退回自研弹簧-阻尼 |
+| `--no-attitude` | 关闭姿态物理 |
+| `--no-terrain-cache` | 关掉地形 patch 缓存（A/B 基线，帧率会掉到个位数） |
+| `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 24 位 BMP，然后退出 |
+| `--shot-frame <n>` | 改截图帧号 |
+| `--burn <秒>` | 启动后满油门烧指定时长（无人值守点火验证） |
+| `--demo` / `--demo --hold` | 自动规划并执行 Tulth→Tunar 转移；`--hold` 停在节点上目检 |
+| `--coast` | 只点火不捕获，一路滑行（复刻崩溃现场用） |
+| `--alt <km>` / `--ma <度>` / `--inc <度>` | 初始轨道高度 / 平近点角 / 倾角（目检地形、极轨） |
+| `--inspect <天体>` / `--distance <米>` | 把相机搬到某天体旁目检；`--distance` 覆盖视距 |
+| `--spin <度/秒>` / `--pitch <弧度>` / `--stress` | 绕焦点匀速转 / 压向地面 / 相机与视图压力测试 |
+| `--side-velocity <m/s>` | 落地后给横向初速（贴地横飞、弹道线） |
+| `--trace-panel` | 面板每次数字格式化前落盘，定位"格式化里崩" |
+| `--crash-test` / `--crash-test-overflow` | 自毁开关，验证崩溃取证链路 |
+
+- **落盘日志是唯一的崩溃证据**：`logs/viewer-*.log` + `logs/last-stage.txt`（`src/TSP.Viewer/Diagnostics/Log.cs`）。
+  `open-log.bat` 打开最新一份。窗口崩溃时 cmd 会跟着消失，控制台里的堆栈等于没写，所以 `Log.Open(args)` 必须最先调用。
+- 截图**只认程序内回读**（`--shot`），不要用桌面截图做验收：窗口被压住、息屏、位置漂移都会毁掉证据。
+  `tools/TSP.Shot` 可以裁剪放大与求差（`--diff a.bmp b.bmp`），判"改了没有"要看差异图，别只看缩略图。
+- **渲染器这一侧只有一个 headless 冒烟工程**：`tests/ProjectTurtle.Render.Smoke`（普通 Exe，不是测试框架，
+  退出码 0 = 全过，非 0 带失败原因）。它只引用 `ProjectTurtle.Render`，覆盖相机相对提取、图元拓扑与绕序、
+  相机矩阵、光源选择与点光阴影面映射、透明排序、BRDF LUT、尾焰（点火时序、喷管与光谱、求解器打包/稳定性、
+  Waterfall 曲线/模板/激波站位、负 Gerstner 剖面）——**不需要显卡**。
+  它**还没有进 `TSP.slnx`**，所以 `dotnet build TSP.slnx` 不覆盖它，要单独跑：
+
+  ```powershell
+  dotnet run --project tests/ProjectTurtle.Render.Smoke   # 退出码即结果
+  ```
+
+  它守的是**不需要显卡**的那部分（数学、拓扑、打包、曲线），动态画面仍要靠开窗 + 多视角 `--shot` 目检 +
+  `TSP.Shot --diff` 对比。两样都要跑，别只跑一样。
+- 受限沙箱里 `dotnet build` 可能因命名管道被拒（`MSB3883 / \\.\pipe\dotnet_...` 拒绝访问）：
+  那是环境限制，不是代码错，交给用户在自己的终端跑，**不要为此改项目文件**。
+
+## 6. 半改名历史：读代码前先知道这件事
+
+- 这个仓库是**两条无关历史合出来的**：
+  - 玩法侧：`TurtleSpaceProgram` → `TSP.Core` / `TSP.Viewer` / `TSP.slnx`；
+  - 渲染侧：`ProjectTurtle` → `ProjectTurtle.Sim` / `ProjectTurtle.Render` / `ProjectTurtle.sln`。
+- 渲染器是**按文件导入**的（`72e4925`，19743 行新增），不是 `git merge`。所以：
+  - `git log` 里看不到渲染器自己的提交链。那些提交在 `fix/point-light-shadows`（`08abd9e`）上，
+    本机另有 `archive/projectturtle-main` 分支。
+  - 渲染器的命名空间、工程名、`docs/adr/0002..0011`、`docs/0007,0011,0012,0013` 里仍然写着
+    `ProjectTurtle.*` / `src/ProjectTurtle/...` / `ProjectTurtle.sln`。**这些路径在本仓库里不存在**，别照着找。
+  - 渲染分支自己的 `AGENTS.md`（随导入没有进来）描述的是那套目录。本文件取代它，冲突时以本文件为准。
+  - 因此"按名字搜索"不可靠：先 `git ls-files` / 看目录，再信文件名。
+- `EngineIgnition` 是从 `ProjectTurtle.Sim` **搬进渲染器**的（`src/ProjectTurtle.Render/Plumes/EngineIgnition.cs`），
+  这样渲染器不需要引用游戏层。要找它就搜 `ProjectTurtle.Render` 命名空间，不要搜 `TSP.Core`。
+- 回滚点：base commit **`5b67169`** 保留了合并前的完整旧渲染器
+  （`git show 5b67169:src/TSP.Viewer/Program.cs`）。详见 `docs/adr/0012-render-merge.md` §5。
+
+## 7. 不要碰 `Engine/BRUTAL/`
+
+- **本工作树里没有 `Engine/BRUTAL/`**：上游快照在 `.gitignore` 里，不随工作树分发。
+  需要在主仓库里对照框架源码；那里它是**只读**的上游快照。
+- 规则不因为"这里没有"而失效：
+  - 不改、不提交、不在里面放游戏代码，也不"顺手补一下框架"；
+  - 需要框架没有的能力，在 `src/` 里包一层；
+  - 不许凭记忆猜 BRUTAL 的 API。写之前先读 `Engine/BRUTAL/<Package>/` 的源码确认类型与签名，
+    或在 `samples/` 里找现成用法。猜 API 是这类任务最常见的失败方式。
+  - 框架是独立 git 仓库，更新只走 `fetch upstream main` + `merge --ff-only`。
+- BRUTAL 是**框架不是引擎**：没有编辑器、场景图、渲染器、资源管线。所有架构决策都是我们的。
+
+## 8. 代码约定（和框架一致的部分）
+
+- 单位/坐标见 §3.5。**先改约定、再写代码**，不要默默破例；发现约定与现实冲突，先改本文件。
+- **热路径零分配**：不允许每帧 `new` 引用类型、闭包、LINQ、字符串拼接、装箱。
+  用 `NativeList<T>` / `Span<T>` / 池化的非托管内存。渲染循环的稳态 GC 分配必须是 0
+  （标题栏/日志的字符串属于显示层开销，但别在 pass 录制里做）。
+- **数据用 struct，逻辑用 static/非虚方法**；无场景图、无 ECS 框架、无 `GameObject` / `MonoBehaviour`。
+  实体用 `(index, generation)` 句柄 + SoA 数组，句柄失效必须能检测。
+- 非托管内存走 `Mem.Alloc` + `PtrOwner<T>`；**每段 unsafe 代码都要写清为什么必须 unsafe**。
+- 命名：`PascalCase` 类型与公共成员，`_camelCase` 私有字段，`PascalCase` 常量；文件级 namespace；
+  4 空格缩进；Allman 大括号。
+- **注释写英文，文档与对话写中文。** 文档里的数字（阈值、分辨率、时长）要么来自代码，要么标明是实测值。
+- 错误处理：初始化/资源加载用异常（`InvalidOperationException` / `IOException`，消息带路径与成因）；
+  帧内热路径不抛异常，用返回值 + 日志。资源加载失败**不许静默降级**。
+- 确定性：模拟固定步长（1/120 s）+ 固定系统顺序；随机数走种子化 PRNG（Core 自带 xorshift32）。
+  `DateTime.Now` / `Guid.NewGuid` 不得影响模拟。
+- 文件放置：新文件先想清楚属于 `src/<项目>/`、`docs/`、`tests/`、`tools/`、`data/` 还是 `logs/`；
+  根目录保持现状（解决方案、README/AGENTS、`run-*.bat`、忽略文件），不要往根目录加散文件；
+  临时物放 `_scratch/`（gitignore、随时可删）。
+
+## 9. 渲染侧已知限制（不是 bug，是没做）
+
+- SSR 只反射屏幕内内容；法线由深度推导，曲面与边缘会噪，没有粗糙度模糊。
+- 平面反射只支持水平镜面，只作用于不透明几何，半分辨率、无粗糙度模糊。
+- 探针是固定位置、固定分辨率（256² × 6）的六面捕获。
+- 只有第一盏点光投射阴影；点光阴影是实心的（masked 镂空只对太阳生效）。
+- 粒子只支持加性混合（因此不排序）；透明物体每帧最多排序 256 个，超出按场景顺序画。
+- bloom 没有镜头污渍、色差、自动曝光。
+- 尾焰默认是分层锥壳（每台 4 次加性 draw）：体积感来自平面化 Fresnel + 径向衰减 + 层叠，
+  不是体积积分；马赫盘是解析驻波 + 4 个显式站位软斑，不做真实激波求解；
+  **没有尾焰照明、没有折射、没有热扰动**（求解器路径有屏幕空间热扰动与地形交互，但那是另一条路径）。
+- 求解器路径是 3D Euler（MUSCL+HLLC，96×96×112，无湍流模型），整个场景共享 16 步/帧预算，
+  不是 1:1 实时；颜色用 32 段光谱近似。
+- 没有骨骼动画、没有玩法、没有存档。
+
+## 10. 参考
+
+- 合并决策与回滚：`docs/adr/0012-render-merge.md`
+- 渲染器自身的设计：`docs/adr/0002`（前向 PBR + 动态渲染）、`0004`（IBL）、`0005`（绕序/法线贴图）、
+  `0006`（尾焰栈）、`0008`（运行期求解器）、`0009`（点火/外形/颜色）、`0010`（光谱与补燃）、
+  `0011`（Waterfall 分层，默认路径）
+- 尾焰细节：`docs/0007-plume-field-format.md`、`docs/0011-plume-motion-plan.md`、
+  `docs/0012-plume-pressure-response-plan.md`（已被 0013 取代的路线）、`docs/0013-waterfall-plume-plan.md`
+- 项目决策全表：`docs/decision-log.md`
+- 框架：<https://github.com/ahwootech/BRUTAL>（`Engine/BRUTAL/README.md`、`samples/`）

@@ -137,7 +137,7 @@ public sealed partial class VulkanRenderer
 
     private unsafe void UploadLines(SceneLine[] lines, int count)
     {
-        _lineDrawCount = Math.Min(count, MaxLines);
+        _lineDrawCount = Math.Min(count, Math.Min(MaxLines, lines.Length));
 
         if (_lineDrawCount <= 0)
             return;

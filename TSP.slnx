@@ -5,6 +5,7 @@
     <Project Path="src/TSP.Viewer/TSP.Viewer.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/ProjectTurtle.Render.Smoke/ProjectTurtle.Render.Smoke.csproj" />
     <Project Path="tests/TSP.Core.Tests/TSP.Core.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">

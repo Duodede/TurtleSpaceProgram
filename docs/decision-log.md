@@ -669,3 +669,90 @@ near 只有米级，星球一靠近就被近平面裁掉。
 **测试**：`GroundPhysicsModeTests.IsOnGround_ShouldBeTrue_WhileSolverAttached_EvenIfAirborne`
 ——落地时 true；`ContactSolver` 挂着且 `IsOnSurface=false` 仍 true；释放求解器后 false。
 全量 238 项通过。
+
+## 13. 合入渲染分支（2026-12-15）
+
+完整 ADR 见 [`adr/0012-render-merge.md`](adr/0012-render-merge.md)。本节只记**已经落地的状态**与几个容易忘的点。
+
+### 导入的是哪一份
+
+- 来源：同一仓库的 `fix/point-light-shadows` 分支，commit **`08abd9e`**
+  （`feat(plume): make Waterfall-style layered plumes the default renderer`）。
+- 落点：`72e4925 feat(render): import the HDR forward renderer and plume stack`
+  ——**按文件复制**，不是 `git merge`（19743 行新增，47 个文件）。渲染器自己的提交链只留在那个分支上。
+- host API（`Scene.Lines` / `IFrameUi` / 顶点色）是随后**新写**的：`0b000f2 feat(render): host API for the game viewer`。
+- 回滚点：base commit **`5b67169`**，旧单文件渲染器完整地躺在那次提交的 `src/TSP.Viewer/Program.cs` 里
+  （`git show 5b67169:src/TSP.Viewer/Program.cs`）。
+
+### 交换链归属：渲染器
+
+`VulkanRenderer(GlfwWindow window, TextureSource[] textures, float3 keyLightDirection)` 自己建
+instance / device / VMA allocator / swapchain / image view / 每帧 fence 与信号量，并烘焙 IBL。
+viewer 不再持有任何 `Vk*` 句柄，只调 `DrawFrame` / `Resize` / `AddMesh|UpdateMesh|RemoveMesh` / `SaveLastFrame`。
+
+- 一帧只有**一个** fence、一个 command buffer，`DrawFrame` 开头等 fence，所以隐式帧在飞数 = 1。
+- `VK_ERROR_OUT_OF_DATE_KHR` 不抛异常，置 `SwapchainOutOfDate`，下一帧重建。
+- resize 的顺序是「先拆 UI pass（它的 framebuffer 指向正在退役的 image view），再拆交换链资源」。
+
+### ImGui overlay：legacy `VkRenderPass`
+
+BRUTAL 的 ImGui Vulkan 后端只接受传统 render pass，不能 `vkCmdBeginRendering`。所以交换链图像上留了一条
+单附件 legacy pass（`src/ProjectTurtle.Render/VulkanRenderer.Ui.cs`）：`LoadOp = Load`（载入合成结果）、
+`StoreOp = Store`、`FinalLayout = PresentSrcKHR`，进 pass 前用 barrier 从 `PresentSrcKHR` 转到 `ColorAttachmentOptimal`。
+调用方实现 `IFrameUi.Record(commandBuffer, imageIndex)`，管线用 `renderer.SwapchainFormat` 建、
+per-image 资源数量对齐 `renderer.SwapchainImageCount`。
+
+**这是渲染器里唯一不用动态渲染的地方**，别"顺手统一"成动态渲染——后端不认。
+
+### 顶点色：`MeshVertex.Color`（attribute 4）
+
+新增 `float3 Color`，与材质 `BaseColor` 相乘，线性空间，白色 = 不干预。
+原因是地形与程序化天体：`TSP.Core` 的地表颜色按方向采样高度/彩色图算出，逐三角形建材质不可行，
+烘进顶点色之后一个材质就能画完整颗星球。`TSP.Core.Rendering.MeshVertex` 仍是
+position/normal/color 9 个 float，**没有改**——两边顶点布局不同，转换在 viewer 的提取层做
+（UV 补 0、切线用 `MeshVertex.DefaultTangent`、颜色直接搬）。
+
+### 天空：三种模式取代"两个视图各画各的背景"
+
+`Scene.Sky` = `Atmosphere`（程序化天空，与 IBL 烘焙共用同一天空函数）/ `Space`（黑底，
+星星由 `Scene.Lines` 提供）/ `None`（清成 `Scene.Background`）。
+星空、轨道线、机动节点、HUD 标记统一降维成 `SceneLine`（已投影 NDC + 深度 + 线性颜色），
+走 `VulkanRenderer.Lines.cs` 的线 overlay pass：CPU 投影、深度测试开、写入关，
+录制点在**粒子 pass 之后、透明 pass 之前**。
+
+### 地形：从"每帧重写一块映射缓冲"改成动态网格
+
+旧 viewer 有两块常驻映射顶点缓冲（静态网格 / 地形），地形每帧把写入游标归零重写。
+现在地形 patch 就是普通 mesh handle：
+
+| 操作 | 时机 |
+| --- | --- |
+| `AddMesh` | patch 第一次进入可见集合 |
+| `UpdateMesh` | 同一 patch 的 LOD 变化（**不要 Remove + Add**，handle 不复用） |
+| `RemoveMesh` | 离开可见集合；缓冲在下一帧边界（等过 fence）才释放 |
+
+LOD 与缓存仍然在 Core：`TerrainLodState`（每天体一份，迟滞 1.8）、`TerrainPatchCache`（每天体一份，
+容量 3072、`staleFrames = 120`，键 `(面, 深度, u, v)` **不含天体 id**，所以绝不能跨天体共用）。
+
+### `EngineIgnition` 搬进渲染器
+
+`ProjectTurtle.Sim.EngineIgnition` → `src/ProjectTurtle.Render/Plumes/EngineIgnition.cs`（命名空间
+`ProjectTurtle.Render`）。搬家理由是边界：渲染器要按 `PlumeInstance.IgnitionTime` 求值点火瞬态，
+而 `ProjectTurtle.Render.csproj` **不引用任何游戏层工程**（只引 `Ahwoo.Brutal.*`）。
+搬完之后渲染器只认 `Scene` / `MeshData` / `TextureSource` / `PlumeInstance`，这条边界是能编译验证的事实。
+
+点火瞬态仍是纯函数：`EngineIgnition.Evaluate(secondsSinceLightUp)` → `EngineIgnitionState`
+（`Throttle` / `ChamberScale` / `Combustion` / `ShockPhase`；填充 60 ms、额定 250 ms、18 Hz 振铃、
+起动激波 120 ms）。程序每帧写回 `PlumeInstance.Ignition`，渲染器只读；
+判断"这台机现在亮不亮"用 `PlumeInstance.EffectiveThrottle`（`Throttle × Ignition.Throttle`），不要读裸 `Throttle`。
+
+### 还没做的
+
+- `src/TSP.Viewer/Program.cs` 仍在跑旧的单文件 Vulkan 路径（引 `TSP.Core`，**还不引** `ProjectTurtle.Render`），
+  移植未完成；本节的"渲染器拥有帧"描述的是渲染器侧的接口与目标形态。
+- 渲染器的冒烟检查是重写的：`tests/ProjectTurtle.Render.Smoke`（普通 Exe，退出码 0 = 全过，
+  只引用 `ProjectTurtle.Render`，不需要显卡）。合入前的 `tests/ProjectTurtle.Smoke` 引用
+  `ProjectTurtle.Sim` 与旧场景代码，不能原样搬。新工程**还没加进 `TSP.slnx`**，
+  `dotnet build TSP.slnx` 不覆盖它，要单独 `dotnet run --project tests/ProjectTurtle.Render.Smoke`。
+- `tools/TSP.Shot` 在磁盘上但不在 `TSP.slnx` 里（`net10.0-windows` + `System.Drawing`），
+  所以 `dotnet build TSP.slnx` 不检查它。
