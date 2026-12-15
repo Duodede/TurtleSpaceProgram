@@ -42,7 +42,13 @@ using TSP.Viewer;
 const int MaxVertices = 1 << 16;
 
 /// <summary>实体网格顶点上限。单位球（24×48）约 6.9k 顶点，三个星球 + 飞船零件远低于这个数。</summary>
-const int MaxMeshVertices = 1 << 17;
+// 静态网格缓冲的顶点预算。
+//
+// 注意 UploadMesh 是**按索引展开**写入的（非索引绘制），所以一个球占的顶点数
+// 是 rings×segments×6，而不是 (rings+1)×(segments+1)。
+// 三颗天体各占 96×192×6 ≈ 11 万，加上飞船零件，1<<19 才够；
+// 早先 1<<17 是按单色球（48×96）算的，换成分辨率更高的贴图球立刻越界。
+const int MaxMeshVertices = 1 << 21;
 
 /// <summary>
 /// 地形顶点上限。地形每帧重写，与静态网格分开。
@@ -568,7 +574,6 @@ static unsafe void Run()
         paletteIndex++;
     }
 
-    var sphereSegments = BuildSphereWireframe(meridians: 10, parallels: 6, segments: 18);
     var stars = BuildStarField(count: 1400, seed: 20261204);
 
     // ── Vulkan 初始化 ────────────────────────────────────────
@@ -719,22 +724,33 @@ static unsafe void Run()
     }
 
     // ── 地表数据 ──────────────────────────────────────────
-    // 只给飞船当前所在的天体做地形，其余天体仍用单色球体。
-    // 数据缺失时按种子现生成（仓库里不放 PNG，见 TerrainAssets 的说明）。
-    // 地形只属于启动时的这颗天体（Tulth）。飞船之后会因 SOI 切换改变 vessel.Body，
-    // 但地形数据、绘制原点、LOD 观察点必须全部锁定在这颗天体上——
-    // 否则地形壳会跟着飞船"套"到 Tunar/Tolar 外面（远处低轨才看得出来）。
+    // 三颗天体的地表全部生成/加载。
+    //
+    // 地图视图要用彩色图给每颗球贴图，飞船切 SOI 后碰撞也要换成新天体的高度场——
+    // 只做母星的话，飞到 Tunar 头顶看到的是一颗灰球、落地却按平均半径判定，
+    // 视觉与碰撞两套数。
+    //
+    // 参数统一走 TerrainPresets：生成器、地图视图、近地面地形、碰撞必须同一份。
+    var terrainSurfaces = new Dictionary<string, TerrainSurface>(StringComparer.Ordinal);
+
+    foreach (CelestialBody body in system.All)
+    {
+        TerrainSettings bodySettings = TerrainPresets.For(body.Id, body.Radius);
+        string bodyDirectory = Path.Combine("data", "terrain", body.Id);
+
+        TerrainSurface loaded = TerrainAssets.LoadOrCreate(bodyDirectory, bodySettings, out bool bodyGenerated);
+        terrainSurfaces[body.Id] = loaded;
+
+        Log.Info($"[terrain] {body.Id}（{bodySettings.Style}）" +
+                 $"高度图 {loaded.HeightMap.Width}×{loaded.HeightMap.Height}，" +
+                 $"{(bodyGenerated ? "新生成并已写盘" : "从磁盘加载")}；" +
+                 $"半径 {loaded.MeanRadius / 1000.0:N0} km，起伏 {loaded.MaxElevation:N0} m");
+    }
+
+    // 当前渲染/碰撞用的天体。启动时就是飞船所在天体，之后随 SOI 切换更新（见主循环）。
     CelestialBody terrainBody = vessel.Body;
-    var terrainSettings = new TerrainSettings(terrainBody.Id, terrainBody.Radius, Seed: 20261208);
-    string terrainDirectory = Path.Combine("data", "terrain", terrainBody.Id);
+    TerrainSurface terrainSurface = terrainSurfaces[terrainBody.Id];
 
-    TerrainSurface terrainSurface = TerrainAssets.LoadOrCreate(terrainDirectory, terrainSettings, out bool terrainGenerated);
-    Log.Info($"[terrain] {terrainBody.Id} 高度图 {terrainSurface.HeightMap.Width}×{terrainSurface.HeightMap.Height}，" +
-             $"{(terrainGenerated ? "新生成并已写盘" : "从磁盘加载")}；" +
-             $"半径 {terrainSurface.MeanRadius / 1000.0:N0} km，起伏 {terrainSurface.MaxElevation:N0} m");
-
-    // 地形只属于母星；把它挂给飞船用于碰撞。其他天体没有高度场，
-    // Vessel 会自动退化成“平均半径球面”碰撞。
     vessel.AttachSurface(terrainSurface);
 
     if (startOnGround)
@@ -815,7 +831,23 @@ static unsafe void Run()
 
     // 持久化 LOD 状态：临界深度的方块靠迟滞维持现状，不会逐帧翻转（闪烁的来源）。
     // 1.8 比默认 1.3 更"粘"：展开后要明显不需要了才收缩，代价是少量多余顶点。
-    var terrainLodState = new TerrainLodState { CollapseHysteresis = 1.8 };
+    //
+    // 每个天体一份：LOD 的四叉树节点带历史（迟滞），两颗星的树不能共用——
+    // 共用会让切到新天体时沿用上一颗的细分状态，首帧出现错误的块。
+    var terrainLodStates = new Dictionary<string, TerrainLodState>(StringComparer.Ordinal);
+
+    TerrainLodState LodStateFor(string bodyId)
+    {
+        if (!terrainLodStates.TryGetValue(bodyId, out TerrainLodState? state))
+        {
+            state = new TerrainLodState { CollapseHysteresis = 1.8 };
+            terrainLodStates[bodyId] = state;
+        }
+
+        return state;
+    }
+
+    var terrainLodState = LodStateFor(terrainBody.Id);
 
     // 每帧的 patch 记录。与 terrainLeaves 同容量，超了就说明 LOD 参数配错。
     const int MaxTerrainPatches = 2048;
@@ -825,12 +857,28 @@ static unsafe void Run()
 
     // patch 网格缓存：镜头缓慢移动时绝大多数叶子两帧间没变，直接复用上一帧的采样结果。
     // 200 km 下 355 patch、68 万顶点，全量重算是 80–100 ms；命中后只剩一次数组拷贝。
-    // 容量按 4096 给：贴地快速转视角时旧叶子会短暂堆积（实测撞过 3072 上限，
-    // 命中率掉到 71%）。4096 × 357 顶点 × 36 B ≈ 52 MB。
-    var terrainPatchCache = new TerrainPatchCache(
-        terrainLodSettings.PatchResolution,
-        capacity: 4096,
-        staleFrames: 120);
+    //
+    // 缓存按天体分开，而且**键里不含天体**——所以绝不能共用：
+    // 同样 (面,深度,u,v) 在 Tunar 和 Tulth 上是不同的山，共用会直接画出别人的地形。
+    // 容量 3072/天体：贴地快速转视角时旧叶子会短暂堆积（实测撞过 3072 上限）。
+    var terrainPatchCaches = new Dictionary<string, TerrainPatchCache>(StringComparer.Ordinal);
+
+    TerrainPatchCache CacheFor(string bodyId)
+    {
+        if (!terrainPatchCaches.TryGetValue(bodyId, out TerrainPatchCache? cache))
+        {
+            cache = new TerrainPatchCache(
+                terrainLodSettings.PatchResolution,
+                capacity: 3072,
+                staleFrames: 120);
+
+            terrainPatchCaches[bodyId] = cache;
+        }
+
+        return cache;
+    }
+
+    var terrainPatchCache = CacheFor(terrainBody.Id);
 
     // 地形准备段（LOD 选择 + 缓存判定 + 顶点转换）的耗时统计。
     // 缓存有没有用，只看帧率会被垂直同步与别的阶段掩盖，必须单独计时。
@@ -846,24 +894,24 @@ static unsafe void Run()
     // --no-terrain-cache：关掉缓存，用于 A/B 对比"每帧全量重建"的基线。
     bool terrainCacheEnabled = !Environment.GetCommandLineArgs().Contains("--no-terrain-cache");
 
-    // 天体：单位球，半径靠 scale。颜色写进顶点，所以每个天体单独占一段。
+    // 96×192 在球直径 ~100 px 时每段约 1 px，光栅化规则会漏掉亚像素三角形，
+    // 表现是被撕成规则网格（Tolar 的暖黄配黑底最明显）。
+    // 192×384 把每段压到 0.5 px 以下，缝隙消失；每球展开 44 万顶点，
+    // 三颗合计 133 万，预算 1<<21。顶点色是线性插值，分辨率只影响内存，不改变色带边界。
     var bodySpans = new Dictionary<string, GpuMesh>(StringComparer.Ordinal);
     foreach (CelestialBody body in system.All)
     {
-        Float3 tint = body.IsRoot
-            ? new Float3(1.00f, 0.80f, 0.36f)     // 恒星：暖黄
-            : body.Id == "tunar"
-                ? new Float3(0.62f, 0.60f, 0.57f) // 卫星：灰褐
-                : new Float3(0.30f, 0.52f, 0.80f); // 母星：海蓝
+        if (!terrainSurfaces.TryGetValue(body.Id, out TerrainSurface? bodySurface)) continue;
 
-        // 有地形的那颗行星不画底球。
-        // 底球（哪怕沉到海床以下）在地平线外仍会比地形壳多露出一圈——
-        // 球越小，从高处看它的地平线反而越远，画面上是一圈蓝色条带。
-        // 地形由六个立方球面完整覆盖，不需要底球填空。
-        if (body.Id == terrainBody.Id) continue;
+        MeshData sphere = ProceduralMesh.Sphere(
+            1f,
+            rings: 192,
+            segments: 384,
+            direction => bodySurface.ColorAt(direction));
 
-        MeshData sphere = ProceduralMesh.Sphere(1f, rings: 48, segments: 96, tint);
-        bodySpans[body.Id] = UploadMesh(sphere, (float)body.Radius);
+        // 1.002 是"防缝膨胀"：让相邻三角形在深度上略微重叠，配合高分辨率
+        // 把残余的亚像素缝隙也盖住，视觉尺寸没有可感变化。
+        bodySpans[body.Id] = UploadMesh(sphere, (float)(body.Radius * 1.002));
     }
 
     // 飞船零件：装配体已经按"底部为原点、沿 +Y 堆叠"生成好了
@@ -1167,10 +1215,16 @@ static unsafe void Run()
                     #version 450
                     layout(location = 0) in vec2 position;
                     layout(location = 1) in vec3 inColor;
+                    layout(location = 2) in float inDepth;
                     layout(location = 0) out vec3 color;
                     void main()
                     {
-                        gl_Position = vec4(position, 0.0, 1.0);
+                        // inDepth 是**直接的深度缓冲值**（0..1，越大越远）。
+                        // Vulkan 的 NDC z 也是 0..1，所以不需要再换算。
+                        //
+                        // 早先这里写死 0.0：所有线段都在最前面，星球一画就把整条轨道盖住
+                        // ——包括挡在星球**前面**的那一段，看上去像轨道被剪断了。
+                        gl_Position = vec4(position, inDepth, 1.0);
                         color = inColor;
                     }
                     """u8,
@@ -1195,7 +1249,8 @@ static unsafe void Run()
         null
     );
 
-    var vertexInput = new VertexInput(1, 2).AddBindingWithAttributes<Vertex>(0, 0, VkVertexInputRate.Vertex);
+    // 3 个属性：位置、颜色、深度（见 Vertex 的注释）。
+    var vertexInput = new VertexInput(1, 3).AddBindingWithAttributes<Vertex>(0, 0, VkVertexInputRate.Vertex);
     var viewport = new VkViewport { Width = extent.Width, Height = extent.Height, MaxDepth = 1 };
     var scissor = new VkRect2D(extent);
     var viewportState = new VkPipelineViewportStateCreateInfo
@@ -1208,13 +1263,23 @@ static unsafe void Run()
 
     var pipelineLayout = device.CreatePipelineLayout([], [], null);
 
-    // 线框管线不带深度：轨道线互相重叠时不该互相遮挡，而且地图视图里
-    // 相机的 near/far 跨越九个数量级，开深度只会得到一堆 z-fighting。
+    // 线框管线：读深度、不写深度。
+    //
+    // 只有"读"才能让星球挡住它后面的轨道段，而挡住星球**前面**那段是错误的——
+    // 这就是"星球把整条轨道剪断"的来源。但线的深度精度远不如实体：
+    // 地图视图的 near/far 跨九个数量级，再参与深度**写**只会和实体互相 z-fighting，
+    // 所以 DepthWriteEnable = false，线的顺序仍然由绘制顺序决定。
+    // 线框管线：读深度、不写深度。
+    //
+    // 只有"读"才能让星球挡住它后面的轨道段，而挡住星球**前面**那段是错误的——
+    // 这就是"星球把整条轨道剪断"的来源。但线的深度精度远不如实体：
+    // 地图视图的 near/far 跨七个数量级，再参与深度**写**只会和实体互相 z-fighting，
+    // 所以 DepthWriteEnable = false，线之间的顺序仍由绘制顺序决定。
     var lineDepthState = new VkPipelineDepthStencilStateCreateInfo
     {
-        DepthTestEnable = false,
+        DepthTestEnable = true,
         DepthWriteEnable = false,
-        DepthCompareOp = VkCompareOp.Always,
+        DepthCompareOp = VkCompareOp.LessOrEqual,
     };
 
     var pipeline = device.CreateGraphicsPipeline(
@@ -1229,6 +1294,40 @@ static unsafe void Run()
             RasterizationState = Presets.Rasterization.Fill.CullNone,
             MultisampleState = Presets.Multisample.None,
             DepthStencilState = &lineDepthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = pipelineLayout,
+            RenderPass = renderPass,
+            Subpass = 0,
+        },
+        null
+    );
+
+    // 星空专用：永远画在最底层，不参与深度。
+    //
+    // 星空是"无限远背景"，不该与实体的深度做任何比较。
+    // 所有线共用一套深度公式（线顶点是屏幕空间的 2D + 深度）时，
+    // 深空星点会被量化成接近 1 的值，和距离稍远的星球/地形深度撞上，
+    // 表现为星星浮在星球和地形上——所以星空独立成一条管线：
+    // 在实体之前画（不测不写深度），后面的实体自然覆盖它。
+    var skyDepthState = new VkPipelineDepthStencilStateCreateInfo
+    {
+        DepthTestEnable = false,
+        DepthWriteEnable = false,
+        DepthCompareOp = VkCompareOp.Always,
+    };
+
+    var skyPipeline = device.CreateGraphicsPipeline(
+        VkPipelineCache.NullHandle,
+        new VkGraphicsPipelineCreateInfo
+        {
+            StageCount = shaderStages.Count,
+            Stages = shaderStages,
+            VertexInputState = vertexInput,
+            InputAssemblyState = Presets.InputAssembly.LineList,
+            ViewportState = &viewportState,
+            RasterizationState = Presets.Rasterization.Fill.CullNone,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &skyDepthState,
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = pipelineLayout,
             RenderPass = renderPass,
@@ -1628,6 +1727,26 @@ static unsafe void Run()
         DepthCompareOp = VkCompareOp.LessOrEqual,
     };
 
+    // 天体球的剔除状态：只留朝外的一面。
+    //
+    // 不剔除时前后两层三角形都参与深度测试，球越大、深度精度越差
+    // （Tolar 半径 3.18e8 m，相机在 10 倍半径外），相邻三角形在深度上分不开，
+    // 表现是一整颗球被撕成规则网格、只剩零星像素——Tunar 半径小所以看不出来。
+    // 凸球只要剔掉背面就完全正确，也不需要靠深度解决自遮挡。
+    // 天体球的剔除状态：保持不剔除。
+    //
+    // 试过三种组合（Back+CCW、Back+CW、Front+CCW）都会把整颗球剔没——
+    // 说明 ProceduralMesh.Sphere 的环绕方向与这里的 frontFace 约定对不上，
+    // 而球体数量很少，交给深度测试足够。Tolar 的破面另由近平面精度解决（见相机段）。
+    var bodyRasterState = new PtrOwner<VkPipelineRasterizationStateCreateInfo>(
+        new VkPipelineRasterizationStateCreateInfo
+        {
+            CullMode = VkCullModeFlags.None,
+            FrontFace = VkFrontFace.CounterClockwise,
+            LineWidth = 1.0f,
+        }
+    );
+
     var planetPipeline = device.CreateGraphicsPipeline(
         VkPipelineCache.NullHandle,
         new VkGraphicsPipelineCreateInfo
@@ -1648,12 +1767,7 @@ static unsafe void Run()
         null
     );
 
-    // 其他天体（恒星、卫星）用干净管线；只有母星地形走 planetPipeline。
-    //
-    // ⚠️ 不能继承星球的背面剔除。ProceduralMesh.Sphere 的三角形绕序与
-    // FrontFace=CounterClockwise 不匹配，开 Back 剔除会把整个球体剔没——
-    // 表现是"Tunar/Tolar 位置出现一个 Tulth 大小的星球"：其实是球体消失了，
-    // 露出背后的 Tulth。球体数量很少，不剔除、交给深度测试最稳。
+    // 其他天体（恒星、卫星）走 bodyPipeline，用 bodyRasterState 剔除背面。
     var bodyPipeline = device.CreateGraphicsPipeline(
         VkPipelineCache.NullHandle,
         new VkGraphicsPipelineCreateInfo
@@ -1663,7 +1777,7 @@ static unsafe void Run()
             VertexInputState = meshVertexInput,
             InputAssemblyState = Presets.InputAssembly.TriangleList,
             ViewportState = &viewportState,
-            RasterizationState = Presets.Rasterization.Fill.CullNone,
+            RasterizationState = bodyRasterState,
             MultisampleState = Presets.Multisample.None,
             DepthStencilState = &planetDepthState,
             ColorBlendState = Presets.BlendState.BlendNone,
@@ -1987,7 +2101,7 @@ static unsafe void Run()
             // 判据是"求解器还挂着"而不只是"贴着地"：撞地弹起后 IsOnSurface 会变 false，
             // 但船仍在物理气泡里（求解器继续推进），这时也必须锁 1x，
             // 否则一帧几百步会把弹起过程整段糊掉。
-            if (vessel.IsOnSurface || vessel.ContactSolver is not null)
+            if (vessel.IsOnGround)
                 effectiveScale = Math.Min(effectiveScale, 1.0);
 
             // ── 不越过节点 ──
@@ -2313,11 +2427,35 @@ static unsafe void Run()
             Double3 planetCenterNow = vessel.Body.AbsolutePositionAt(simTime);
             Double3 radialNow = (vesselWorld - planetCenterNow).Normalized;
 
-            // 地形所属天体（启动时锁定的 Tulth）：地形数据、绘制原点、LOD 观察点
-            // 一律用它，绝不能用 planetCenterNow——飞船 SOI 切到 Tunar 后两者会分岔，
-            // 用后者会把整块 Tulth 地形壳挪到 Tunar 外面套着。
+            // 地形跟随飞船所在天体：切换 SOI 之后，渲染、LOD 历史、patch 缓存、
+            // 碰撞高度场必须**一起**换。少换任何一样，都会出现"看着在新星球上、
+            // 物理还按旧星球算"的错位（这类错位在低轨几乎看不出来，一落地就穿模）。
+            if (!ReferenceEquals(terrainBody, vessel.Body) && terrainSurfaces.ContainsKey(vessel.Body.Id))
+            {
+                terrainBody = vessel.Body;
+                terrainSurface = terrainSurfaces[terrainBody.Id];
+                terrainLodState = LodStateFor(terrainBody.Id);
+                terrainPatchCache = CacheFor(terrainBody.Id);
+
+                vessel.AttachSurface(terrainSurface);
+
+                // Bepu 求解器绑着上一颗星的地形网格，换星必须重建，否则脚下是旧地面。
+                if (bepuWorld is not null)
+                {
+                    bepuWorld.Dispose();
+                    bepuWorld = null;
+                    vessel.ContactSolver = null;
+                }
+
+                Log.Info($"[terrain] 地形天体切换为 {terrainBody.Id}（渲染 / LOD / 缓存 / 碰撞同步）");
+            }
+
             Double3 terrainCenterNow = terrainBody.AbsolutePositionAt(simTime);
             Double3 velocityNow = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
+
+            bool inspectMode = inspectBodyId is not null;
+            double inspectDistance = 0.0;
+            CelestialBody? inspectBody = null;
 
             Camera camera;
 
@@ -2339,37 +2477,115 @@ static unsafe void Run()
 
             if (inspectBodyId is not null)
             {
-                CelestialBody inspected = system.Require(inspectBodyId);
-                Double3 inspectedPosition = inspected.AbsolutePositionAt(simTime);
-                camera = Camera.FromOrbit(
-                    inspectedPosition, 0.6, 0.35, inspected.Radius * 10.0, fovY);
+                inspectBody = system.Require(inspectBodyId);
+                Double3 inspectedPosition = inspectBody.AbsolutePositionAt(simTime);
 
+                // --distance <米>：目检"镜头拉近星球是否被截断"用，默认 10 倍半径。
+                inspectDistance = inspectBody.Radius * 10.0;
+
+                string[] inspectArgs = Environment.GetCommandLineArgs();
+                int distanceIndex = Array.IndexOf(inspectArgs, "--distance");
+
+                if (distanceIndex >= 0 && distanceIndex + 1 < inspectArgs.Length &&
+                    double.TryParse(inspectArgs[distanceIndex + 1], CultureInfo.InvariantCulture, out double parsedDistance))
+                {
+                    inspectDistance = parsedDistance;
+                }
+
+                camera = Camera.FromOrbit(
+                    inspectedPosition, 0.6, 0.35, inspectDistance, fovY);
+            }
+
+            // ── 近远平面：飞行视图与地图视图**各算各的** ──
+            //
+            // 不能共用一套公式。上一版把两边统一成"按视距 + 场景尺度"，
+            // 结果飞行视图也套了地图公式：飞行视图 sceneFar 是行星半径（~3e6 m），
+            // near 被抬到 3e6×1e-5 = 30 m，而飞船只有 10 m 级、离相机几十米，
+            // 整艘船和近处地形都被近平面切掉，画面只剩一块被切过的地形。
+            // 两套视图的尺度差几个数量级，必须分开。
+            float near;
+            float far;
+
+            if (flightView && !inspectMode)
+            {
+                // 飞行视图：以**飞船**为尺度。
+                // near 随飞船距离缩放，拉远后飞船才不会被 z-fighting 撕碎；
+                // far 要覆盖当前天体与地形（星球远侧也在同一投影里）。
+                double vesselDistance = camera.Eye.DistanceTo(vesselWorld);
+                double planetFar = Math.Max(
+                    (planetCenterNow - camera.Eye).Length + vessel.Body.Radius,
+                    (terrainCenterNow - camera.Eye).Length + terrainSurface.MeanRadius);
+
+                near = (float)Math.Max(0.05, vesselDistance * 0.01);
+                far = (float)Math.Max(vesselDistance * 100.0, planetFar * 1.5);
+            }
+            else
+            {
+                // 地图视图（含 inspect）：以**焦点天体 / 视距**为尺度。
+                // near 按视距取千分之一，且不超过最近天体表面距离的十分之一——
+                // 这样镜头贴到星球表面也不会被近平面切。
+                // far 只包住焦点天体与当前地形，**不算远处的恒星**：
+                // Tolar 在 7e10 m 外，算进去深度精度只剩几万公里，星球会从画面里消失。
+                double mapDistance = inspectMode ? inspectDistance : distance;
+
+                double sceneFar = Math.Max(
+                    (focusPosition - camera.Eye).Length + focus.Radius,
+                    (terrainCenterNow - camera.Eye).Length + terrainSurface.MeanRadius);
+
+                sceneFar = Math.Max(sceneFar, (vesselWorld - camera.Eye).Length + 1_000.0);
+
+                if (inspectBody is not null)
+                {
+                    sceneFar = Math.Max(
+                        sceneFar,
+                        (inspectBody.AbsolutePositionAt(simTime) - camera.Eye).Length + inspectBody.Radius);
+                }
+
+                double nearestObject = double.MaxValue;
+
+                foreach (CelestialBody body in system.All)
+                {
+                    double surfaceDistance = (body.AbsolutePositionAt(simTime) - camera.Eye).Length - body.Radius;
+                    if (surfaceDistance > 0.0) nearestObject = Math.Min(nearestObject, surfaceDistance);
+                }
+
+                if (nearestObject == double.MaxValue) nearestObject = mapDistance;
+
+                near = (float)Math.Max(0.01, Math.Min(mapDistance * 1e-3, nearestObject * 0.1));
+                far = (float)(sceneFar * 1.05);
             }
 
             double viewDistance = flightView ? flightDistance : distance;
             int count = 0;
+            int skyVertexCount = 0;
             Log.Stage("build lines");
 
             void EmitSegment(Double3 a, Double3 b, float3 color)
             {
                 if (count + 1 >= MaxVertices) return;
-                if (!ClipSegment(a, b, camera, aspect, out var pa, out var pb)) return;
+
+                if (!ClipSegment(a, b, camera, aspect, near, far, out var pa, out var pb,
+                        out float da, out float db))
+                    return;
 
                 // NaN 会一路传进顶点缓冲和 ImGui 的 draw list，轻则画不出来，
                 // 重则在 ImGui 内部做分段计算时越界崩溃。宁可少画一条线。
-                if (!float.IsFinite(pa.X) || !float.IsFinite(pa.Y) ||
-                    !float.IsFinite(pb.X) || !float.IsFinite(pb.Y))
+                if (!float.IsFinite(pa.X) || !float.IsFinite(pa.Y) || !float.IsFinite(da) ||
+                    !float.IsFinite(pb.X) || !float.IsFinite(pb.Y) || !float.IsFinite(db))
                     return;
 
-                scratch[count++] = new Vertex(pa, color);
-                scratch[count++] = new Vertex(pb, color);
+                scratch[count++] = new Vertex(pa, color, da);
+                scratch[count++] = new Vertex(pb, color, db);
             }
 
             void EmitNdc(float x, float y, float3 color)
             {
                 if (count >= MaxVertices) return;
                 if (!float.IsFinite(x) || !float.IsFinite(y)) return;
-                scratch[count++] = new Vertex(new float2(x, y), color);
+
+                // 屏幕空间的标记没有"真实距离"，压到最前面：
+                // 体积极小的天体和飞船标记不该被任意天体挡住。
+                scratch[count++] = new Vertex(new float2(x, y), color, 0.0f);
             }
 
             void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross)
@@ -2400,6 +2616,9 @@ static unsafe void Run()
             foreach (var (starA, starB) in stars)
                 EmitSegment(camera.Eye + starA * skyDistance, camera.Eye + starB * skyDistance, new float3(0.42f, 0.45f, 0.55f));
 
+            // 星空到这里的顶点单独走 skyPipeline（画在实体之前、不测深度）。
+            skyVertexCount = count;
+
             // 真实视图里天体与轨道交给实体网格和专门的绘制，这里只保留星空。
             if (!flightView)
             {
@@ -2419,15 +2638,11 @@ static unsafe void Run()
                 double distanceToCamera = (center - camera.Eye).Length;
                 double screenRadiusPixels = body.Radius / distanceToCamera * camera.Focal * (extent.Height * 0.5);
 
+                // 只有"小到看不清"时才画标记；大天体交给实体贴图球（见 build meshes 段）。
+                // 早先这里对任何可见天体都画线框球——地图上看到的是经纬网格，
+                // 而不是地表。
                 if (screenRadiusPixels < 5.0)
-                {
                     EmitScreenMarker(centerNdc, isFocus ? 9.0f : 5.0f, color, withCross: isFocus);
-                }
-                else
-                {
-                    foreach (var (unitA, unitB) in sphereSegments)
-                        EmitSegment(center + unitA * body.Radius, center + unitB * body.Radius, color);
-                }
             }
 
             foreach (var (body, line, color, soiRadius) in orbitLines)
@@ -2461,7 +2676,14 @@ static unsafe void Run()
             // 地面：Orbit 还停在落地前那条解析轨道上，画出来会穿过地表，不画。
             // 空中：优先画解析轨道；垂直起飞/下落时 e≈1、根数无定义（HasValidOrbit
             // 为 false），退化成弹道外推——否则"离地反而没线"，看着像坏了。
-            if (!vessel.IsOnSurface)
+            //
+            // 判据必须与落地判定一致（IsOnSurface **或** 求解器还挂着）：
+            // 撞地弹起后 / Bepu 求解器接管期间 IsOnSurface 会变 false，
+            // 只判 IsOnSurface 会让横躺在地面静止的船又露出一条解析轨道线
+            // （那条线是落地前的轨道，会穿到地表下面）。
+            bool vesselOnGround = vessel.IsOnGround;
+
+            if (!vesselOnGround)
             {
                 var vesselOrbitColor = new float3(0.85f, 1.00f, 1.00f);
 
@@ -2489,7 +2711,8 @@ static unsafe void Run()
 
                 // 零 Δv 的草稿节点不画预测轨道——它会和现有轨道完全重合，
                 // 只会让那条线看起来突然变粗，反而看不出"这里有个节点"。
-                if (node.DeltaV > 1e-9)
+                // 落地时也不画：预测轨道基于落地前的解析轨道，同样会穿地表。
+                if (node.DeltaV > 1e-9 && !vesselOnGround)
                 {
                     try
                     {
@@ -2566,68 +2789,72 @@ static unsafe void Run()
                 ? vessel.Attitude.ToWorld(Double3.UnitZ)
                 : radialNow;
 
+            // ── 投影：两种视图共用 ──
+            // near/far 与轨道线共用同一对平面（见上面 EmitSegment 之前的计算），
+            // 否则线的深度和实体的深度不在同一个空间，遮挡判定会全错。
+            var view = float4x4.CreateLookAt(
+                new float3(0f, 0f, 0f),
+                new float3(
+                    (float)camera.Forward.X,
+                    (float)camera.Forward.Y,
+                    (float)camera.Forward.Z),
+                new float3(
+                    (float)camera.Up.X,
+                    (float)camera.Up.Y,
+                    (float)camera.Up.Z));
+
+            viewProjection = view * PerspectiveVulkan((float)fovY, aspect, near, far);
+
+            // ── 天体球：两种视图都画 ──
+            // 地图视图过去用 sphereSegments 画线框球，只标位置与大小；
+            // 现在统一成实体贴图球，地图上才能看到大陆、月海、米粒组织。
+            //
+            // 全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到 Tunar 升起，
+            // 那是飞行视图最有说服力的画面。
+            // 球体本身不剔除、靠深度与"从远到近"排序遮挡，所以先排序。
+            int bodyCount = 0;
+            foreach (CelestialBody body in system.All)
+            {
+                bodyOrder[bodyCount] = body;
+                bodyDistances[bodyCount] = (body.AbsolutePositionAt(simTime) - camera.Eye).LengthSquared;
+                bodyCount++;
+            }
+
+            for (int i = 0; i < bodyCount - 1; i++)
+            {
+                for (int j = i + 1; j < bodyCount; j++)
+                {
+                    if (bodyDistances[j] <= bodyDistances[i]) continue;
+
+                    (bodyOrder[i], bodyOrder[j]) = (bodyOrder[j], bodyOrder[i]);
+                    (bodyDistances[i], bodyDistances[j]) = (bodyDistances[j], bodyDistances[i]);
+                }
+            }
+
+            for (int i = 0; i < bodyCount; i++)
+            {
+                CelestialBody body = bodyOrder[i];
+                if (!bodySpans.TryGetValue(body.Id, out var span)) continue;
+
+                // 只有飞行视图才跳过当前地形天体：地形壳由六个立方球面完整覆盖，
+                // 底球会在它边缘多露出一圈（球越小，地平线越远）。
+                // 地图视图不画地形壳，必须保留底球，否则"看自己的星球"是一片空白。
+                if (flightView && ReferenceEquals(body, terrainBody)) continue;
+
+                draws[drawCount++] = new MeshDraw(
+                    span,
+                    body.AbsolutePositionAt(simTime),
+                    Float3.UnitY,
+                    Float3.UnitZ);
+            }
+
+            // 天体球体的 draw 到此为止。
+            bodyDrawCount = drawCount;
+
             if (flightView)
             {
-                // 投影：near 随相机距离缩放，否则拉远之后飞船会被 z-fighting 撕碎；
-                // far 必须覆盖到星球远侧，因为星球用的是同一个投影矩阵。
-                double planetFar = Math.Max(
-                    (planetCenterNow - camera.Eye).Length + vessel.Body.Radius,
-                    (terrainCenterNow - camera.Eye).Length + terrainSurface.MeanRadius);
-                float near = (float)Math.Max(0.05, camera.Eye.DistanceTo(vesselWorld) * 0.01);
-                float far = (float)Math.Max(camera.Eye.DistanceTo(vesselWorld) * 100.0, planetFar * 1.5);
-
-                var view = float4x4.CreateLookAt(
-                    new float3(0f, 0f, 0f),
-                    new float3(
-                        (float)camera.Forward.X,
-                        (float)camera.Forward.Y,
-                        (float)camera.Forward.Z),
-                    new float3(
-                        (float)camera.Up.X,
-                        (float)camera.Up.Y,
-                        (float)camera.Up.Z));
-
-                viewProjection = view * PerspectiveVulkan((float)fovY, aspect, near, far);
-
                 var shipUp = new Float3((float)shipAxis.X, (float)shipAxis.Y, (float)shipAxis.Z);
                 var shipRoll = new Float3((float)shipRollAxis.X, (float)shipRollAxis.Y, (float)shipRollAxis.Z);
-
-                // 全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到 Tunar 升起，
-                // 那是飞行视图最有说服力的画面。
-                // 无深度管线靠绘制顺序遮挡，所以必须按"从远到近"排好。
-                int bodyCount = 0;
-                foreach (CelestialBody body in system.All)
-                {
-                    bodyOrder[bodyCount] = body;
-                    bodyDistances[bodyCount] = (body.AbsolutePositionAt(simTime) - camera.Eye).LengthSquared;
-                    bodyCount++;
-                }
-
-                for (int i = 0; i < bodyCount - 1; i++)
-                {
-                    for (int j = i + 1; j < bodyCount; j++)
-                    {
-                        if (bodyDistances[j] <= bodyDistances[i]) continue;
-
-                        (bodyOrder[i], bodyOrder[j]) = (bodyOrder[j], bodyOrder[i]);
-                        (bodyDistances[i], bodyDistances[j]) = (bodyDistances[j], bodyDistances[i]);
-                    }
-                }
-
-                for (int i = 0; i < bodyCount; i++)
-                {
-                    CelestialBody body = bodyOrder[i];
-                    if (!bodySpans.TryGetValue(body.Id, out var span)) continue;
-
-                    draws[drawCount++] = new MeshDraw(
-                        span,
-                        body.AbsolutePositionAt(simTime),
-                        Float3.UnitY,
-                        Float3.UnitZ);
-                }
-
-                // 天体球体的 draw 到此为止。
-                bodyDrawCount = drawCount;
 
                 // ── 地形 patch ──
                 //
@@ -2875,20 +3102,21 @@ static unsafe void Run()
                 VkSubpassContents.Inline
             );
 
-            Log.Stage("gpu lines");
+            Log.Stage("gpu sky");
 
-            // 先画线（星空）。线框管线关掉了深度，所以它不会挡住后面的实体，
-            // 但会被后画的星球与飞船盖住——这正是"星空在最后面"的效果。
-            if (count > 0)
+            // 星空画在最底层：专用管线关掉深度测试，后面的实体自然覆盖它。
+            // 不能跟轨道线共用带深度的管线——星空是"无限远"，和实体的深度
+            // 没有可比性，混在一起会出现星星浮在地形/星球表面。
+            if (skyVertexCount > 0)
             {
-                commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, pipeline);
+                commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, skyPipeline);
                 commandBuffer.BindVertexBuffers(0, [vertexBuffer], [new ByteSize64(0)]);
-                commandBuffer.Draw(count, 1, 0, 0);
+                commandBuffer.Draw(skyVertexCount, 1, 0, 0);
             }
 
             Log.Stage("gpu meshes");
 
-            // 再画实体：星球用无深度 + 背面剔除的管线先铺底，飞船再叠在上面。
+            // 画实体：天体球铺底、地形 patch、飞船。
             if (drawCount > 0)
             {
                 // 缓冲分两段：天体与飞船用启动时写好的静态缓冲，
@@ -2966,6 +3194,19 @@ static unsafe void Run()
 
                     commandBuffer.Draw(draw.Mesh.VertexCount, 1, draw.Mesh.FirstVertex, 0);
                 }
+            }
+
+            // ── 画线：轨道、标记（不含星空，星空已在实体之前画完）──
+            //
+            // 必须放在实体**之后**：线管线的深度**测试开、写入关**，
+            // 靠实体已经写好的深度做遮挡判定——挡在星球**前面**的那段轨道仍可见，
+            // 被星球挡住的段才消失。
+            if (count > skyVertexCount)
+            {
+                Log.Stage("gpu lines");
+                commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, pipeline);
+                commandBuffer.BindVertexBuffers(0, [vertexBuffer], [new ByteSize64(0)]);
+                commandBuffer.Draw(count - skyVertexCount, 1, skyVertexCount, 0);
             }
 
             vulkanBackend.RenderDrawData(drawData, commandBuffer);
@@ -4086,43 +4327,6 @@ static double SuggestedViewDistance(CelestialBody body, StarSystem system)
     return distance;
 }
 
-/// <summary>单位球上的经纬线框，返回成对的单位方向向量，渲染时再乘半径。</summary>
-static (Double3 A, Double3 B)[] BuildSphereWireframe(int meridians, int parallels, int segments)
-{
-    var list = new List<(Double3, Double3)>();
-
-    for (int m = 0; m < meridians; m++)
-    {
-        double lon = TwoPi * m / meridians;
-        for (int s = 0; s < segments; s++)
-        {
-            double lat1 = -Math.PI / 2 + Math.PI * s / segments;
-            double lat2 = -Math.PI / 2 + Math.PI * (s + 1) / segments;
-            list.Add((SpherePoint(lat1, lon), SpherePoint(lat2, lon)));
-        }
-    }
-
-    for (int p = 1; p < parallels; p++)
-    {
-        double lat = -Math.PI / 2 + Math.PI * p / parallels;
-        int ring = segments * 2;
-        for (int s = 0; s < ring; s++)
-        {
-            double lon1 = TwoPi * s / ring;
-            double lon2 = TwoPi * (s + 1) / ring;
-            list.Add((SpherePoint(lat, lon1), SpherePoint(lat, lon2)));
-        }
-    }
-
-    return list.ToArray();
-}
-
-static Double3 SpherePoint(double latitude, double longitude) => new(
-    Math.Cos(latitude) * Math.Cos(longitude),
-    Math.Sin(latitude),
-    Math.Cos(latitude) * Math.Sin(longitude)
-);
-
 /// <summary>
 /// 均匀分布的星空方向。返回成对的方向向量：两点相差约 0.0025 弧度，
 /// 在 720p 下投影出来约 1.5 像素，正好是一条可见的短线。
@@ -4155,16 +4359,34 @@ static (Double3 A, Double3 B)[] BuildStarField(int count, int seed)
 /// 忽隐忽现（闪烁）。正确做法是把跨越近平面的线段截断到近平面，
 /// 保留仍在视野里的那一半。这是 3D 渲染器的标准做法，缺了它就会看到闪烁。
 /// </summary>
-static bool ClipSegment(Double3 a, Double3 b, in Camera camera, float aspect, out float2 pa, out float2 pb)
+/// <summary>
+/// 屏幕空间裁剪（near 平面）并投影，同时给出两个端点的深度缓冲值。
+///
+/// 深度取**相机距离到 0..1 线性映射**（near → 0，far → 1），而不是投影矩阵的
+/// 非线性深度：轨道线动不动跨几个数量级（近月点几千公里、远月点几万公里），
+/// 非线性映射下几乎所有线都挤在 1.0 附近，和天体的深度分不开。
+/// 线只做深度**测试**、不写深度，所以不需要与实体的深度完全一致，只要能分前后。
+/// </summary>
+static bool ClipSegment(
+    Double3 a,
+    Double3 b,
+    in Camera camera,
+    float aspect,
+    double near,
+    double far,
+    out float2 pa,
+    out float2 pb,
+    out float da,
+    out float db)
 {
     double za = Double3.Dot(a - camera.Eye, camera.Forward);
     double zb = Double3.Dot(b - camera.Eye, camera.Forward);
-    double near = camera.Near;
 
     if (za <= near && zb <= near)
     {
         pa = default;
         pb = default;
+        da = db = 0f;
         return false;
     }
 
@@ -4172,12 +4394,24 @@ static bool ClipSegment(Double3 a, Double3 b, in Camera camera, float aspect, ou
     {
         double t = (near - za) / (zb - za);
         a += (b - a) * t;
+        za = near;
     }
     else if (zb <= near)
     {
         double t = (near - zb) / (za - zb);
         b += (a - b) * t;
+        zb = near;
     }
+
+    // Vulkan 深度比较是"越小越近"。这里必须和实体的投影深度**同一个公式**
+    // （透视除法后的 0..1，随距离非线性增长），不能按距离线性映射：
+    // 线性标尺下近处地形（非线性深度约 0.998）反而比远处轨道（线性 0.5）更"远"，
+    // 轨道线就会浮到地形/星球上——星星浮在星球上就是这么来的。
+    double span = Math.Max(far - near, 1.0);
+    double depthA = (far / span) * (1.0 - near / Math.Max(za, near));
+    double depthB = (far / span) * (1.0 - near / Math.Max(zb, near));
+    da = (float)Math.Clamp(depthA, 0.0, 0.999);
+    db = (float)Math.Clamp(depthB, 0.0, 0.999);
 
     bool okA = Project(a, camera, aspect, out pa);
     bool okB = Project(b, camera, aspect, out pb);
@@ -4297,12 +4531,15 @@ readonly struct Camera
     }
 }
 
-struct Vertex(float2 position, float3 color)
+struct Vertex(float2 position, float3 color, float depth)
 {
     public float2 Position = position;
     public float3 Color = color;
 
-    public const int SizeInBytes = sizeof(float) * 5;
+    /// <summary>深度缓冲值（0 = 最近，1 = 最远）。线的管线只测试不写入。</summary>
+    public float Depth = depth;
+
+    public const int SizeInBytes = sizeof(float) * 6;
 }
 
 /// <summary>实体网格顶点。必须与 mesh 着色器的 location 0/1/2 一一对应。</summary>

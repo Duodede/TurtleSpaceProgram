@@ -5,6 +5,19 @@ using TSP.Core.Numerics;
 
 namespace TSP.Core.Terrain;
 
+/// <summary>地表风格。决定高度场与调色，不影响网格/LOD/碰撞的代码路径。</summary>
+public enum TerrainStyle
+{
+    /// <summary>类地：海陆分带、山脉、雪线。</summary>
+    Terrestrial,
+
+    /// <summary>无海卫星：月海与高地、陨石坑，灰色调。</summary>
+    Moon,
+
+    /// <summary>恒星：光球米粒组织与暗斑，几乎无起伏。</summary>
+    Star,
+}
+
 /// <summary>生成一颗星球地表所需的参数。</summary>
 public sealed record TerrainSettings(
     string BodyId,
@@ -17,7 +30,8 @@ public sealed record TerrainSettings(
     // 从 100 km 高空看只有零点几度，整颗星球像一块平板。12 km 的起伏
     // 才能让低轨视角读得出山脉，又不至于到处是尖刺。
     double MaxElevation = 15_000.0,
-    double SeaDepth = 6_000.0);
+    double SeaDepth = 6_000.0,
+    TerrainStyle Style = TerrainStyle.Terrestrial);
 
 /// <summary>
 /// 地表素材的加载与生成。
@@ -53,6 +67,7 @@ public static class TerrainAssets
     private static string DescribeSettings(TerrainSettings settings) =>
         string.Create(CultureInfo.InvariantCulture,
             $"version={GeneratorVersion}\n" +
+            $"style={settings.Style}\n" +
             $"radius={settings.Radius:R}\n" +
             $"sea={settings.SeaLevel:R}\n" +
             $"max={settings.MaxElevation:R}\n" +
@@ -142,7 +157,7 @@ public static class TerrainAssets
 
                 Double3 direction = TerrainSurface.FromUv(u, v);
 
-                double raw = SampleHeightField(direction, settings.Seed);
+                double raw = SampleHeightField(direction, settings);
                 byte gray = (byte)Math.Clamp(Math.Round(raw * 255.0), 0, 255);
 
                 int o = (y * width + x) * 4;
@@ -165,17 +180,66 @@ public static class TerrainAssets
         return new TerrainSurface(settings.Radius, heightMap, colorMap, settings.SeaLevel, settings.MaxElevation, settings.SeaDepth);
     }
 
+    /// <summary>按风格选高度场。三颗天体共用同一套 0..1 灰度约定，下游（半径/配色）不感知风格。</summary>
+    private static double SampleHeightField(Double3 direction, TerrainSettings settings) =>
+        settings.Style switch
+        {
+            TerrainStyle.Moon => MoonHeight(direction, settings.Seed),
+            TerrainStyle.Star => StarHeight(direction, settings.Seed),
+            _ => TerrestrialHeight(direction, settings.Seed),
+        };
+
     /// <summary>
-    /// 高度场：低频"大陆"决定海陆，高频**山脊**决定山脉。
+    /// 卫星高度场：月海（低、平）与高地（高、坑洼）。
+    ///
+    /// 不做"山脉"——卫星上没有流水与板块，地形是被撞击出来的。
+    /// 所以用 ridged 噪声的**负值**做坑：ridged 在脊线处最大，
+    /// 取反后坑缘成一圈亮边、坑底压暗，视觉上就是环形山。
+    /// </summary>
+    private static double MoonHeight(Double3 direction, int seed)
+    {
+        // 月海：大尺度低地，约占三分之一面积。
+        double basin = SphericalNoise.Fbm(direction * 1.3, octaves: 4, lacunarity: 2.03, gain: 0.5, seed);
+        double baseHeight = 0.52 + basin * 0.42;
+
+        // 环形山：两个尺度。大的形成明显坑缘，小的铺满高地。
+        double craterLarge = SphericalNoise.Ridged(direction * 9.0, octaves: 4, lacunarity: 2.1, gain: 0.5, seed + 11);
+        double craterFine = SphericalNoise.Ridged(direction * 30.0, octaves: 3, lacunarity: 2.1, gain: 0.5, seed + 23);
+
+        // 月海里坑少：用 baseHeight 做掩码，低地几乎不长坑。
+        double craterMask = SmoothStep(0.42, 0.62, baseHeight);
+        double relief = (craterLarge * 0.62 + craterFine * 0.38) * craterMask;
+
+        double detail = SphericalNoise.Fbm(direction * 55.0, octaves: 3, lacunarity: 2.0, gain: 0.5, seed + 37) * 0.010;
+
+        return Math.Clamp(baseHeight + relief * 0.20 - 0.10 + detail, 0.0, 1.0);
+    }
+
+    /// <summary>
+    /// 恒星高度场：几乎没有几何起伏，只有大尺度对流。
+    ///
+    /// 起伏必须接近 0：恒星没有固体表面，`MaxElevation = 0` 时半径恒定。
+    /// 这里返回的灰度只用来做颜色分层的索引（亮斑/暗斑），不参与半径。
+    /// </summary>
+    private static double StarHeight(Double3 direction, int seed)
+    {
+        double granulation = SphericalNoise.Fbm(direction * 14.0, octaves: 4, lacunarity: 2.1, gain: 0.5, seed);
+        double cells = SphericalNoise.Ridged(direction * 42.0, octaves: 3, lacunarity: 2.2, gain: 0.5, seed + 7);
+
+        return Math.Clamp(0.55 + granulation * 0.22 + cells * 0.12, 0.0, 1.0);
+    }
+
+    /// <summary>
+    /// 类地高度场：低频"大陆"决定海陆，高频**山脊**决定山脉。
     ///
     /// 山脉用 ridged noise 而不是普通 FBM：对噪声取绝对值再取反，
     /// 山脊线落在 |noise| ≈ 0 的位置，于是得到连续的山脉走向。
     /// 普通 FBM 叠出来的只是一团团的斑，看起来像云，不像地。
     ///
-    /// 山脊必须乘 landMask 只在陆地上长：不加这个，海面以下也会出现山脊，
+    /// 山脊必须乘 inland 掩码只在陆地上长：不加这个，海面以下也会出现山脊，
     /// 海平面一切就变成一堆碎岛；深海区还会出现"海底山脉"透过水下颜色的亮斑。
     /// </summary>
-    private static double SampleHeightField(Double3 direction, int seed)
+    private static double TerrestrialHeight(Double3 direction, int seed)
     {
         // 大陆：低频、大尺度。四层足够；层数再多，海岸线会碎成一圈圈环礁，
         // 整颗星球看起来像群岛而不是大陆。
@@ -208,6 +272,9 @@ public static class TerrainAssets
     /// <summary>按高度、纬度、细节噪声决定像素颜色，模仿卫星影像的分带。</summary>
     private static (byte R, byte G, byte B) SampleSurfaceColor(Double3 direction, double raw, TerrainSettings settings)
     {
+        if (settings.Style == TerrainStyle.Moon) return MoonColor(direction, raw, settings);
+        if (settings.Style == TerrainStyle.Star) return StarColor(direction, raw, settings);
+
         double seaLevel = Math.Max(settings.SeaLevel, 1e-6);
         double signedLatitude = Math.Asin(Math.Clamp(direction.Y, -1.0, 1.0)) * 180.0 / Math.PI;
         double latitude = Math.Abs(signedLatitude);
@@ -272,6 +339,56 @@ public static class TerrainAssets
         color = Lerp3(color, snow, polarSnow * 0.95);
 
         return Pack(Jitter(color, speckle * 0.02));
+    }
+
+    /// <summary>
+    /// 卫星配色：暗月海到亮高地，坑缘提亮。
+    ///
+    /// 不能复用类地的分带——那会按"海拔"配出绿草与沙滩，
+    /// 一颗没有大气、没有水的卫星长出草地，比没贴图更出戏。
+    /// 坑缘用与高度场**同一参数**的 ridged 噪声，亮边才会落在真实坑沿上。
+    /// </summary>
+    private static (byte R, byte G, byte B) MoonColor(Double3 direction, double raw, TerrainSettings settings)
+    {
+        var mare = new Double3(0.19, 0.19, 0.21);      // 月海：暗灰
+        var highland = new Double3(0.60, 0.58, 0.54);  // 高地：亮灰褐
+
+        Double3 color = Lerp3(mare, highland, SmoothStep(0.42, 0.68, raw));
+
+        // 坑缘：与 MoonHeight 的 craterFine 同种子、同频率。
+        double rim = SphericalNoise.Ridged(direction * 30.0, octaves: 3, lacunarity: 2.1, gain: 0.5, settings.Seed + 23);
+        color = Lerp3(color, new Double3(0.74, 0.73, 0.70), Math.Clamp(rim, 0.0, 1.0) * 0.28);
+
+        // 极地略亮（反照率高），不做冰盖——卫星上没有冰。
+        double polar = SmoothStep(0.90, 0.99, Math.Abs(direction.Y));
+        color = Lerp3(color, new Double3(0.70, 0.70, 0.72), polar * 0.45);
+
+        double speckle = SphericalNoise.Fbm(direction * 47.0, octaves: 3, lacunarity: 2.0, gain: 0.5, settings.Seed + 303);
+
+        return Pack(Jitter(color, speckle * 0.015));
+    }
+
+    /// <summary>
+    /// 恒星配色：米粒组织 + 黑子。
+    ///
+    /// 颜色直接写成 UNORM 显示值（交换链不做 sRGB 转换），所以 1.0 已经是纯白，
+    /// 不能再按线性光强去乘——那会把整颗恒星的暖色洗掉。
+    /// </summary>
+    private static (byte R, byte G, byte B) StarColor(Double3 direction, double raw, TerrainSettings settings)
+    {
+        double granulation = SphericalNoise.Fbm(direction * 40.0, octaves: 3, lacunarity: 2.2, gain: 0.5, settings.Seed + 5);
+        double spots = SphericalNoise.Fbm(direction * 3.0, octaves: 3, lacunarity: 2.0, gain: 0.5, settings.Seed + 9);
+
+        var warm = new Double3(1.00, 0.62, 0.22);   // 光球底色
+        var hot = new Double3(1.00, 0.88, 0.58);    // 米粒亮部
+        var spot = new Double3(0.52, 0.18, 0.05);   // 黑子
+
+        Double3 color = Lerp3(warm, hot, Math.Clamp(0.45 + granulation * 0.85, 0.0, 1.0));
+
+        // 黑子要稀疏：SmoothStep 的起点高于噪声的常见取值，只在少数区域出现。
+        color = Lerp3(color, spot, SmoothStep(0.30, 0.50, spots) * 0.85);
+
+        return Pack(Jitter(color, granulation * 0.02));
     }
 
     private static double SmoothStep(double edge0, double edge1, double x)
@@ -446,4 +563,34 @@ public static class SphericalNoise
 
         return ((h & 1) == 0 ? u : -u) + ((h & 2) == 0 ? v : -v);
     }
+}
+
+/// <summary>
+/// 三颗天体的地表参数。
+///
+/// 为什么集中在这里而不是散在 Viewer 里：地图视图、近地面地形、碰撞三处
+/// 必须用**同一份**参数，否则渲染出的山和碰撞用的山不是同一座
+/// （这类偏差极难查：船看着在坡上，实际悬空）。
+/// </summary>
+public static class TerrainPresets
+{
+    /// <summary>按天体 Id 取预设。未知天体按类地处理。</summary>
+    public static TerrainSettings For(string bodyId, double radius) => bodyId switch
+    {
+        // 卫星：无海、起伏小、分辨率减半（同样的像素在更小的球上更密）。
+        "tunar" => new TerrainSettings(
+            bodyId, radius, Seed: 20261209,
+            Width: 2048, Height: 1024,
+            SeaLevel: 0.0, MaxElevation: 5_000.0, SeaDepth: 0.0,
+            Style: TerrainStyle.Moon),
+
+        // 恒星：没有固体表面，起伏取 0；保留色彩纹理（米粒组织/黑子）。
+        "tolar" => new TerrainSettings(
+            bodyId, radius, Seed: 20261207,
+            Width: 2048, Height: 1024,
+            SeaLevel: 0.0, MaxElevation: 0.0, SeaDepth: 0.0,
+            Style: TerrainStyle.Star),
+
+        _ => new TerrainSettings(bodyId, radius, Seed: 20261208),
+    };
 }

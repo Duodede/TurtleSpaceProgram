@@ -322,6 +322,18 @@ public sealed class Vessel
     /// <summary>是否处于地面接触模式（物理由接触求解器推进，而不是解析轨道）。</summary>
     public bool IsOnSurface => _onSurface;
 
+    /// <summary>
+    /// 是否"在地面上"（解析轨道不成立、渲染不该画轨道线）。
+    ///
+    /// 判据必须是 <see cref="IsOnSurface"/> **或** <see cref="ContactSolver"/> 挂着，
+    /// 不能只看前者：撞地弹起后 / 求解器接管时 `_onSurface` 会是 false，
+    /// 但船仍在物理气泡里，解析轨道已失效（它停在落地前那条轨道上，会穿过地表）。
+    /// 视图层（锁 1×、不画轨道）与物理层必须共用这一个源头——
+    /// 各处自己写 `IsOnSurface || ContactSolver is not null` 早晚漏一处，
+    /// 横躺在地面静止时地图视图又冒出航天器轨道线就是这么来的。
+    /// </summary>
+    public bool IsOnGround => _onSurface || ContactSolver is not null;
+
     /// <summary>船体最低接触点相对地表的净空（m）。负值表示已穿透。</summary>
     public double SurfaceAltitude
     {

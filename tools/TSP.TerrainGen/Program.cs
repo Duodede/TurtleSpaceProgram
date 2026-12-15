@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using TSP.Core.Numerics;
 using TSP.Core.Terrain;
+using TSP.Core.World;
 
 // ─────────────────────────────────────────────────────────────
 // TSP TerrainGen：地表素材生成与目检
@@ -28,12 +29,16 @@ string? previewDirectory = null;
 string? detailDirectory = null;
 double radius = 6_371_000.0;
 int seed = 20261208;
-int width = 2048;
-int height = 1024;
-double seaLevel = 0.42;
-double maxElevation = 18_000.0;
-double seaDepth = 9_000.0;
+int width = 4096;
+int height = 2048;
+double seaLevel = 0.50;
+double maxElevation = 15_000.0;
+double seaDepth = 6_000.0;
+TerrainStyle style = TerrainStyle.Terrestrial;
 int previewSize = 640;
+
+bool hasRadius = false, hasSeed = false, hasWidth = false, hasHeight = false;
+bool hasSea = false, hasMax = false, hasDepth = false, hasStyle = false;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -41,13 +46,17 @@ for (int i = 0; i < args.Length; i++)
     {
         case "--out": output = args[++i]; break;
         case "--id": bodyId = args[++i]; break;
-        case "--radius": radius = double.Parse(args[++i]); break;
-        case "--seed": seed = int.Parse(args[++i]); break;
-        case "--width": width = int.Parse(args[++i]); break;
-        case "--height": height = int.Parse(args[++i]); break;
-        case "--sea": seaLevel = double.Parse(args[++i]); break;
-        case "--max-elevation": maxElevation = double.Parse(args[++i]); break;
-        case "--sea-depth": seaDepth = double.Parse(args[++i]); break;
+        case "--radius": radius = double.Parse(args[++i]); hasRadius = true; break;
+        case "--seed": seed = int.Parse(args[++i]); hasSeed = true; break;
+        case "--width": width = int.Parse(args[++i]); hasWidth = true; break;
+        case "--height": height = int.Parse(args[++i]); hasHeight = true; break;
+        case "--sea": seaLevel = double.Parse(args[++i]); hasSea = true; break;
+        case "--max-elevation": maxElevation = double.Parse(args[++i]); hasMax = true; break;
+        case "--sea-depth": seaDepth = double.Parse(args[++i]); hasDepth = true; break;
+        case "--style":
+            style = Enum.Parse<TerrainStyle>(args[++i], ignoreCase: true);
+            hasStyle = true;
+            break;
         case "--preview": previewDirectory = args[++i]; break;
         case "--preview-size": previewSize = int.Parse(args[++i]); break;
         case "--detail": detailDirectory = args[++i]; break;
@@ -57,7 +66,37 @@ for (int i = 0; i < args.Length; i++)
     }
 }
 
-var settings = new TerrainSettings(bodyId, radius, seed, width, height, seaLevel, maxElevation, seaDepth);
+// 默认参数从**运行时同一份预设**取（TerrainPresets）。
+// 早先工具里另有一套默认值（2048×1024、海平面 0.42……），与 Viewer 用的
+// 4096×2048、0.50 不一致：用它生成的素材一到运行时就被判"指纹不符"重算，
+// 白等几秒还以为是缓存坏了。
+// 半径优先从天体表取：手填错一个数量级，整颗星的地形尺度就全错，
+// 而画面上只表现为"山变小了"，很难发现。
+if (!hasRadius)
+{
+    CelestialBody? known = TolarSystem.Create().All.FirstOrDefault(body => body.Id == bodyId);
+    if (known is not null) radius = known.Radius;
+}
+
+TerrainSettings basis = TerrainPresets.For(bodyId, radius);
+
+if (!hasRadius) radius = basis.Radius;
+if (!hasSeed) seed = basis.Seed;
+if (!hasWidth) width = basis.Width;
+if (!hasHeight) height = basis.Height;
+if (!hasSea) seaLevel = basis.SeaLevel;
+if (!hasMax) maxElevation = basis.MaxElevation;
+if (!hasDepth) seaDepth = basis.SeaDepth;
+if (!hasStyle) style = basis.Style;
+
+TerrainSettings settings = new(bodyId, radius, seed, width, height, seaLevel, maxElevation, seaDepth, style);
+
+// 后续体检代码沿用这些名字，回填实际生效值。
+radius = settings.Radius;
+seed = settings.Seed;
+width = settings.Width;
+height = settings.Height;
+seaLevel = settings.SeaLevel;
 
 // 只生成细节贴图时提前返回：这些图与天体无关，一次生成四张就够。
 if (detailDirectory is not null)

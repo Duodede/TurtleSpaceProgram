@@ -99,6 +99,49 @@ public sealed class GroundPhysicsModeTests
         Assert.Equal(before, solver.StepCalls);
     }
 
+    /// <summary>
+    /// 渲染层的"在地面上"必须是 <c>IsOnGround</c>（IsOnSurface 或求解器挂着），
+    /// 不能直接读 <c>IsOnSurface</c>：
+    /// 撞地弹起/求解器接管时 <c>IsOnSurface</c> 为 false，但船仍在物理气泡里，
+    /// 解析轨道已经失效（停在落地前那条轨道上，穿地表）。
+    /// 只判 IsOnSurface 的表现是：横躺在地面静止的船，地图视图里又出现一条
+    /// 属于它的轨道线。
+    /// </summary>
+    [Fact]
+    public void IsOnGround_ShouldBeTrue_WhileSolverAttached_EvenIfAirborne()
+    {
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
+        TerrainSurface surface = FlatSurface(tulth.Radius);
+
+        Vessel vessel = NewVessel(tulth);
+        vessel.AttitudePhysicsEnabled = true;
+        vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
+
+        // 刚放到地面上：两个判据都该为 true。
+        Assert.True(vessel.IsOnSurface);
+        Assert.True(vessel.IsOnGround);
+
+        var solver = new BepuContactWorld(surface, 2.4, -vessel.LowestContactOffset);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.PositionAt(0.0), vessel.Attitude.Orientation);
+        vessel.ContactSolver = solver;
+
+        // 抬离地面 1.5 m：IsOnSurface 变 false（不再贴着地），但求解器仍挂着。
+        Quat tilted = Quat.FromAxisAngle(Double3.UnitX, 40.0 * Math.PI / 180.0).Normalized;
+        vessel.SetStateForTest(
+            Double3.UnitY * (tulth.Radius + 1.5 - vessel.LowestContactOffset),
+            Double3.UnitX * 2.0,
+            tilted,
+            angularVelocity: new Double3(0.0, 0.0, 1.0));
+
+        Assert.False(vessel.IsOnSurface);
+        Assert.True(vessel.IsOnGround, "求解器还挂着时，渲染层不能把解析轨道线画出来");
+
+        // 求解器释放后才交回解析轨道：这时才允许画轨道线。
+        vessel.ContactSolver = null;
+        Assert.False(vessel.IsOnGround);
+    }
+
     // ─────────────────────────────────────────────────────────
 
     private static double AngleFromUp(Vessel vessel) =>

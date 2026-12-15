@@ -128,7 +128,21 @@ public static class ProceduralMesh
     /// 一个 32×64 的球只要 2145 个顶点，独立顶点版本会到一万六千多。
     /// </summary>
     public static MeshData Sphere(float radius, int rings, int segments, Float3 color)
+        => Sphere(radius, rings, segments, _ => color);
+
+    /// <summary>
+    /// 按方向取色的球。用于地图视图的星球贴图：把等距圆柱彩色图按顶点方向
+    /// 采样后烘进顶点色，不需要给顶点格式加 UV、也不需要额外纹理绑定。
+    ///
+    /// 为什么采样在 CPU 而不是着色器：顶点格式只有 position/normal/color，
+    /// 加 UV 与 sampler 要动管线、绑定与描述符；而地图视图看的是整颗球，
+    /// 几万顶点的分辨率足够了。近地面的细节交给 LOD 地形（它有自己的着色器）。
+    /// </summary>
+    /// <param name="shade">方向 → 颜色。方向是单位向量（球面坐标）。</param>
+    public static MeshData Sphere(float radius, int rings, int segments, Func<Double3, Float3> shade)
     {
+        ArgumentNullException.ThrowIfNull(shade);
+
         if (rings < 2) throw new ArgumentOutOfRangeException(nameof(rings));
         if (segments < 3) throw new ArgumentOutOfRangeException(nameof(segments));
 
@@ -147,7 +161,10 @@ public static class ProceduralMesh
                 float longitude = MathF.Tau * u;
 
                 var unit = new Float3(cosLat * MathF.Cos(longitude), sinLat, cosLat * MathF.Sin(longitude));
-                vertices[r * (segments + 1) + s] = new MeshVertex(unit * radius, unit, color);
+
+                Float3 tint = shade(new Double3(unit.X, unit.Y, unit.Z));
+
+                vertices[r * (segments + 1) + s] = new MeshVertex(unit * radius, unit, tint);
             }
         }
 
