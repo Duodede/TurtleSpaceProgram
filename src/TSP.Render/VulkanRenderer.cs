@@ -2346,6 +2346,15 @@ public sealed partial class VulkanRenderer : IDisposable
                 MathF.Max(scene.ReflectionProbeRange, 1),
                 ProbeLevels - 1
             ),
+            // The sky pass blends this much atmosphere in front of the star field; Space is the same pass
+            // forced to 0 so a scene cannot accidentally show a blue sky from orbit. yzw is the sky's local
+            // vertical, which orients the horizon and the ground bounce.
+            SkyParams = new float4(
+                scene.Sky == SkyMode.Space ? 0.0f : Math.Clamp(scene.SkyAir, 0.0f, 1.0f),
+                scene.SkyUp.X,
+                scene.SkyUp.Y,
+                scene.SkyUp.Z
+            ),
         };
 
         // First point light owns the cube shadow map; the pass below renders it before the main pass.

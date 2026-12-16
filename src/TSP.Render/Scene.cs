@@ -14,9 +14,10 @@ public struct SceneObject
 }
 
 /// <summary>
-///     What fills the background behind the geometry. The atmosphere is the analytic sky this renderer bakes its
-///     IBL from; space is a black void (the caller draws its own star layer through <see cref="Scene.Lines" />);
-///     none clears to <see cref="Scene.Background" /> so a flat 2D view (a map screen) can own the frame.
+///     What fills the background behind the geometry. Atmosphere is the blue analytic sky this renderer bakes its
+///     IBL from, blended over the procedural star field by <see cref="Scene.SkyAir" />; Space is the same star
+///     field with no atmosphere in front of it; None clears to <see cref="Scene.Background" /> so a flat 2D view
+///     (a map screen) can own the frame.
 /// </summary>
 public enum SkyMode
 {
@@ -144,6 +145,23 @@ public sealed class Scene
 
     /// <summary>Clear colour used by <see cref="SkyMode.None" />, linear RGB. Ignored by the other modes.</summary>
     public float3 Background { get; set; } = new(0.015f, 0.02f, 0.045f);
+
+    /// <summary>
+    ///     How much of the atmosphere sits in front of the star field, 0..1, used by
+    ///     <see cref="SkyMode.Atmosphere" />. 1 is a sea-level sky (blue above, the stars hidden), 0 is the vacuum
+    ///     of space (black, every star visible), and anything in between is the climb out: the blue thins and the
+    ///     stars come through. Callers derive it from the camera's altitude with <see cref="SkyModel.AirFactor" />;
+    ///     <see cref="SkyMode.Space" /> ignores it.
+    /// </summary>
+    public float SkyAir { get; set; } = 1.0f;
+
+    /// <summary>
+    ///     World-space "up" of the sky: the local vertical at the camera, i.e. the direction away from the planet's
+    ///     centre. The world is planet-centred and double-precision, so +Y is *not* up anywhere except the poles; a
+    ///     sky that assumed it would draw its horizon in the wrong place and turn the whole background into the
+    ///     ground half of the gradient. Defaults to +Y for scenes whose world is already Y-up.
+    /// </summary>
+    public float3 SkyUp { get; set; } = new(0.0f, 1.0f, 0.0f);
 
     /// <summary>Screen-space lines drawn on top of the scene, depth-tested against it. See <see cref="SceneLine" />.</summary>
     public SceneLine[] Lines { get; set; } = [];

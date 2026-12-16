@@ -1345,7 +1345,11 @@ static unsafe void Run()
 
             // 贴地时头顶是大气，出大气层才是星空：背景模式按高度切，不影响玩法与光照。
             if (flightView)
+            {
                 extract.SetSkyFromAltitude(vessel.SurfaceAltitude);
+                // 天空的"上"是当地地垂线，不是世界 +Y：世界是行星中心的，+Y 只在极点朝上。
+                extract.SetSkyUp(radialNow);
+            }
 
             // 太阳方向每帧算一次，用飞船位置：飞船与它周围天体到恒星的距离差可以忽略。
             Double3 toSunNow = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Normalized;
@@ -1360,9 +1364,10 @@ static unsafe void Run()
             void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross) =>
                 lines.Marker(center, radiusPixels * uiScale, host.Width, host.Height, color, withCross);
 
-            // 星空是"无限远"的背景：整段线层最先写入。它们投影到远平面附近，空处可见；
-            // 被星球/地形挡住时由渲染器的线 pass 按深度丢掉。
-            lines.Stars(stars, camera.Eye, viewDistance * 200.0, StarColor, camera, aspect, near, far);
+            // 星空是"无限远"的背景。飞行视图的天空由渲染器的星空 pass 负责（大气随高度变薄后露出来的就是它），
+            // 所以这里只在**地图视图**画线层星空——那张图上没有真正的天空，只有清屏色。
+            if (!flightView)
+                lines.Stars(stars, camera.Eye, viewDistance * 200.0, StarColor, camera, aspect, near, far);
 
             // 真实视图里天体与轨道交给实体网格和专门的绘制，这里只保留星空。
             if (!flightView)

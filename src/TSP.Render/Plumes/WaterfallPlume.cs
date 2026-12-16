@@ -356,9 +356,9 @@ public static class WaterfallTemplates
             ExpandLinear = Curve((0.0f, 0.30f * p.Expansion), (0.5f, 0.12f * p.Expansion), (1.0f, 0.02f)),
             ExpandSquare = WaterfallCurve.Constant(0.02f),
             ExpandBounded = WaterfallCurve.Constant(0.05f),
-            Falloff = Curve((0.0f, 1.0f), (0.5f, 1.35f), (1.0f, 1.70f)),
+            Falloff = Curve((0.0f, 0.80f), (0.5f, 1.05f), (1.0f, 1.30f)),
             FalloffStart = WaterfallCurve.Constant(0.0f),
-            TintFalloff = WaterfallCurve.Constant(0.55f),
+            TintFalloff = WaterfallCurve.Constant(0.85f),
             Brightness = Curve(
                 (0.0f, 0.68f * p.Brightness),
                 (0.5f, 0.82f * p.Brightness),
@@ -369,7 +369,11 @@ public static class WaterfallTemplates
             Noise = Curve((0.0f, 0.45f * p.Noise), (1.0f, 0.65f * p.Noise)),
             NoiseFresnel = WaterfallCurve.Constant(0.0f),
             FadeIn = Curve((0.0f, 0.025f), (1.0f, 0.05f)),
-            FadeOut = Curve((0.0f, 0.90f), (1.0f, 0.78f)),
+            // The tail fade is the last `fadeOut` of the cone and it cuts towards the silhouette, not across the
+            // whole tube. A long span (0.78 at sea level used to be the value) starts eating the flame at a fifth
+            // of its length, which is what made the plume look like a stub; these values keep the body solid to
+            // the last third and let the silhouette close over the tail.
+            FadeOut = Curve((0.0f, 0.62f), (1.0f, 0.50f)),
             Symmetry = WaterfallCurve.Constant(0.0f),
             SymmetryStrength = WaterfallCurve.Constant(0.0f),
             RadiusScale = Curve((0.0f, 0.90f), (1.0f, 1.02f)),
@@ -410,9 +414,9 @@ public static class WaterfallTemplates
             ),
             ExpandSquare = Curve((0.0f, 0.55f * p.Expansion), (0.5f, 0.20f * p.Expansion), (1.0f, 0.16f)),
             ExpandBounded = Curve((0.0f, 0.50f * p.Expansion), (0.6f, 0.34f * p.Expansion), (1.0f, 0.40f)),
-            Falloff = Curve((0.0f, 1.20f), (0.5f, 1.35f), (1.0f, 1.45f)),
+            Falloff = Curve((0.0f, 0.90f), (0.5f, 1.00f), (1.0f, 1.10f)),
             FalloffStart = Curve((0.0f, 0.04f), (1.0f, 0.02f)),
-            TintFalloff = Curve((0.0f, 1.40f), (1.0f, 0.70f)),
+            TintFalloff = Curve((0.0f, 1.45f), (1.0f, 0.95f)),
             // Same density response as Waterfall's redVacEffect, but with a warm floor at sea level: the orange
             // envelope is what the eye needs around the saturated core, so it stays visible instead of fading out
             // completely at d = 1.
@@ -428,9 +432,9 @@ public static class WaterfallTemplates
             NoiseFresnel = WaterfallCurve.Constant(0.0f),
             FadeIn = Curve((0.0f, 0.045f), (1.0f, 0.020f)),
             // Keep the mid/tail bright enough for the explicit shock stations (the old 0.80 tail fade started at
-            // 20% of the cone and killed the third station); the silhouette still closes along the last 40%. The
-            // vacuum end keeps the old short fade so the huge unconfined cone does not turn into a floodlight.
-            FadeOut = Curve((0.0f, 0.98f), (0.30f, 0.48f), (0.54f, 0.42f), (1.0f, 0.40f)),
+            // 20% of the cone and killed the third station); the silhouette still closes along the last third. The
+            // vacuum end keeps a slightly shorter fade so the huge unconfined cone does not turn into a floodlight.
+            FadeOut = Curve((0.0f, 0.80f), (0.30f, 0.38f), (0.54f, 0.34f), (1.0f, 0.32f)),
             Symmetry = WaterfallCurve.Constant(0.0f),
             SymmetryStrength = WaterfallCurve.Constant(0.0f),
             RadiusScale = Curve((0.0f, 1.32f), (1.0f, 1.49f)),
@@ -466,16 +470,16 @@ public static class WaterfallTemplates
             ),
             ExpandSquare = Curve((0.0f, 0.70f * p.Expansion), (0.5f, 0.30f * p.Expansion), (1.0f, 0.14f)),
             ExpandBounded = Curve((0.0f, 0.55f * p.Expansion), (0.6f, 0.36f * p.Expansion), (1.0f, 0.40f)),
-            Falloff = Curve((0.0f, 0.90f), (0.5f, 1.10f), (1.0f, 1.40f)),
+            Falloff = Curve((0.0f, 0.80f), (0.5f, 0.95f), (1.0f, 1.15f)),
             FalloffStart = WaterfallCurve.Constant(0.02f),
-            TintFalloff = Curve((0.0f, 1.60f), (1.0f, 1.00f)),
+            TintFalloff = Curve((0.0f, 1.70f), (1.0f, 1.25f)),
             Brightness = Curve((0.0f, 0.09f * p.Brightness), (0.5f, 0.095f * p.Brightness), (1.0f, 0.09f * p.Brightness)),
             Fresnel = Curve((0.0f, 0.55f), (0.5f, 0.50f), (1.0f, 0.45f)),
             FresnelInvert = Curve((0.0f, 0.90f), (1.0f, 0.60f)),
             Noise = Curve((0.0f, 1.00f * p.Noise), (1.0f, 1.00f * p.Noise)),
             NoiseFresnel = WaterfallCurve.Constant(0.0f),
             FadeIn = Curve((0.0f, 0.08f), (1.0f, 0.05f)),
-            FadeOut = Curve((0.0f, 1.00f), (0.30f, 0.52f), (0.54f, 0.47f), (1.0f, 0.45f)),
+            FadeOut = Curve((0.0f, 0.92f), (0.30f, 0.42f), (0.54f, 0.38f), (1.0f, 0.36f)),
             Symmetry = WaterfallCurve.Constant(0.0f),
             SymmetryStrength = WaterfallCurve.Constant(0.0f),
             RadiusScale = Curve((0.0f, 1.42f), (1.0f, 1.68f)),
@@ -667,13 +671,14 @@ public struct WaterfallPlumeConstants
 public static class WaterfallPlume
 {
     /// <summary>
-    ///     Display gain on the physical mixing length. At sea level <see cref="PlumeShape.PlumeLength" /> for this
-    ///     nozzle is about 1.8 m, shorter than the authored 5 m reference, so the base is floored at the authored
-    ///     length (which keeps the sea-level cone from getting shorter) and this gain lifts the whole plume to the
-    ///     requested 1.4-1.6x visible length. The physical mixing length still varies with pressure, so the vacuum
-    ///     plume remains the longest.
+    ///     Display gain on the physical mixing length. The analytic mixing length is the length at which the
+    ///     exhaust has mixed out, which is shorter than the visible flame a player reads as "the engine is
+    ///     burning"; the authored <see cref="PlumeInstance.Length" /> is the vacuum reference, so it is the floor
+    ///     and this gain stretches both ends together. 1.60 (was 1.20) is what makes the sea-level plume of the
+    ///     stock engine clearly longer than its bell instead of a stub, and the vacuum plume correspondingly
+    ///     longer. The physical mixing length still varies with pressure, so the vacuum plume stays the longest.
     /// </summary>
-    private const float DisplayLengthGain = 1.20f;
+    public const float DisplayLengthGain = 1.60f;
 
     /// <summary>
     ///     Maximum draws one engine can emit: the four drawn layers (core, sheath, haze, glow). The shock train is a

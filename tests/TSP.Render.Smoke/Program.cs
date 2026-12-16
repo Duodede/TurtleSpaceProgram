@@ -235,6 +235,62 @@ Check("BRDF LUT carries energy and a grazing response", () =>
 });
 
 
+Check("the sky hands its blue over to the star field on the way up", () =>
+{
+    // The two curves are deliberately different: pressure is the density exponential the plume reacts to, the sky
+    // is the slower visual fade of the scattered column. Confusing them blacked the sky out by 30 km.
+    if (MathF.Abs(SkyModel.AirFactor(0.0) - 1.0f) > 1.0e-6f)
+        return $"air factor at the surface is {SkyModel.AirFactor(0.0):F4}, expected 1";
+
+    if (MathF.Abs(SkyModel.PressureAtAltitude(0.0) - 1.0f) > 1.0e-6f)
+        return $"sea-level pressure is {SkyModel.PressureAtAltitude(0.0):F4}, expected 1";
+
+    // Monotone, and never negative or above one, at planet scale (the callers feed the vessel's altitude).
+    var previousAir = 1.1f;
+    var previousPressure = 1.1f;
+    for (var altitude = 0.0; altitude <= 200_000.0; altitude += 500.0)
+    {
+        var air = SkyModel.AirFactor(altitude);
+        var pressure = SkyModel.PressureAtAltitude(altitude);
+
+        if (!float.IsFinite(air) || air < 0.0f || air > 1.0f)
+            return $"air factor at {altitude:F0} m is {air}";
+
+        if (!float.IsFinite(pressure) || pressure < 0.0f || pressure > 1.0f)
+            return $"pressure at {altitude:F0} m is {pressure}";
+
+        if (air > previousAir + 1.0e-6f)
+            return $"air factor rose from {previousAir:F4} to {air:F4} at {altitude:F0} m";
+
+        if (pressure > previousPressure + 1.0e-6f)
+            return $"pressure rose from {previousPressure:F4} to {pressure:F4} at {altitude:F0} m";
+
+        previousAir = air;
+        previousPressure = pressure;
+    }
+
+    // The sky has to still be convincing where a launch is still climbing, and gone where orbit starts. 10 km is
+    // inside the blue, 20 km is thinning, 60 km is space with a faint glow.
+    if (!(SkyModel.AirFactor(10_000.0) > 0.85f))
+        return $"the sky is already {SkyModel.AirFactor(10_000.0):F3} atmosphere at 10 km";
+
+    if (!(SkyModel.AirFactor(20_000.0) > 0.6f))
+        return $"the sky is only {SkyModel.AirFactor(20_000.0):F3} atmosphere at 20 km";
+
+    if (!(SkyModel.AirFactor(50_000.0) < 0.3f))
+        return $"the sky is still {SkyModel.AirFactor(50_000.0):F3} atmosphere at 50 km";
+
+    if (!(SkyModel.AirFactor(100_000.0) < 0.01f))
+        return $"the sky is still {SkyModel.AirFactor(100_000.0):F3} atmosphere at 100 km";
+
+    // The pressure must be the thing that drives the plume, so it has to fall much faster than the blue does.
+    if (!(SkyModel.PressureAtAltitude(20_000.0) < 0.2f))
+        return $"20 km still has {SkyModel.PressureAtAltitude(20_000.0):F3} atmosphere of pressure";
+
+    return null;
+});
+
+
 Check("blackbody colour follows Wien's law", () =>
 {
     var cool = RocketPlume.Blackbody(1800.0f);
@@ -1210,7 +1266,7 @@ Check("BuildDraws packs the physical outline and shock stations into the four la
         plume.AtmosphericPressure = pressure;
         var shape = RocketPlume.ComputeShape(plume);
         var density = WaterfallTemplates.AtmosphereDensity(pressure);
-        var displayLength = MathF.Max(shape.PlumeLength, plume.Length) * 1.20f;
+        var displayLength = MathF.Max(shape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
         var reach = displayLength * 1.35f;
         var outline = PlumeOutline.Compute(plume, shape, reach);
         var draws = WaterfallPlume.BuildDraws(plume, shape, 0.0f, 0.05f, new float3(10, 20, 30), destination);
@@ -1325,7 +1381,7 @@ Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
     {
         plume.AtmosphericPressure = pressures[i];
         var shape = RocketPlume.ComputeShape(plume);
-        var displayLength = MathF.Max(shape.PlumeLength, plume.Length) * 1.20f;
+        var displayLength = MathF.Max(shape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
         var reach = displayLength * 1.35f;
         var outline = PlumeOutline.Compute(plume, shape, reach);
 
@@ -1416,7 +1472,7 @@ Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
     {
         plume.AtmosphericPressure = pressure;
         var shape = RocketPlume.ComputeShape(plume);
-        var display = MathF.Max(shape.PlumeLength, plume.Length) * 1.20f;
+        var display = MathF.Max(shape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
         var outline = PlumeOutline.Compute(plume, shape, display * 1.35f);
         if (outline.Growth < previousGrowth - 1.0e-6f)
             return $"g fell from {previousGrowth:F4} to {outline.Growth:F4} at p = {pressure}";
@@ -1448,7 +1504,7 @@ Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
     {
         plume.AtmosphericPressure = stationPressures[i];
         var shape = RocketPlume.ComputeShape(plume);
-        var display = MathF.Max(shape.PlumeLength, plume.Length) * 1.20f;
+        var display = MathF.Max(shape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
         var outline = PlumeOutline.Compute(plume, shape, display * 1.35f);
         stationStrength[i] = outline.ShockStrengths.X;
     }
@@ -1484,7 +1540,7 @@ Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
     // Vacuum radius must not pinch anywhere: sample the drawn boundary wave over the visible length.
     plume.AtmosphericPressure = 0.0f;
     var vacuumShape = RocketPlume.ComputeShape(plume);
-    var vacuumDisplay = MathF.Max(vacuumShape.PlumeLength, plume.Length) * 1.20f;
+    var vacuumDisplay = MathF.Max(vacuumShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
     var vacuumReach = vacuumDisplay * 1.35f;
     var vacuum = PlumeOutline.Compute(plume, vacuumShape, vacuumReach);
     var allStrengths = new[]
@@ -1606,7 +1662,7 @@ Check("the sea-level boundary wave is damped without touching lower pressures", 
 
     plume.AtmosphericPressure = 1.0f;
     var seaShape = RocketPlume.ComputeShape(plume);
-    var seaDisplay = MathF.Max(seaShape.PlumeLength, plume.Length) * 1.20f;
+    var seaDisplay = MathF.Max(seaShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
     var sea = PlumeOutline.Compute(plume, seaShape, seaDisplay * 1.35f);
     var seaUndamped = UndampedAmplitude(seaShape, sea.Confinement);
 
@@ -1623,7 +1679,7 @@ Check("the sea-level boundary wave is damped without touching lower pressures", 
     // 0.3 atm is below the damping window and must match the undamped formula.
     plume.AtmosphericPressure = 0.3f;
     var midShape = RocketPlume.ComputeShape(plume);
-    var midDisplay = MathF.Max(midShape.PlumeLength, plume.Length) * 1.20f;
+    var midDisplay = MathF.Max(midShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
     var mid = PlumeOutline.Compute(plume, midShape, midDisplay * 1.35f);
     var midUndamped = UndampedAmplitude(midShape, mid.Confinement);
     if (MathF.Abs(mid.Amplitude - midUndamped) > 0.06f)
@@ -1632,7 +1688,7 @@ Check("the sea-level boundary wave is damped without touching lower pressures", 
     // The low-pressure end is untouched: under-expanded A stays positive, vacuum has no wave.
     plume.AtmosphericPressure = 0.1f;
     var highShape = RocketPlume.ComputeShape(plume);
-    var highDisplay = MathF.Max(highShape.PlumeLength, plume.Length) * 1.20f;
+    var highDisplay = MathF.Max(highShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
     var high = PlumeOutline.Compute(plume, highShape, highDisplay * 1.35f);
     if (!(high.Amplitude > 0.0f))
         return $"0.1 atm is under-expanded but A = {high.Amplitude:F4}, expected positive";

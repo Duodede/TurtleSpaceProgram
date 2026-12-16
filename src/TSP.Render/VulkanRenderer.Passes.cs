@@ -431,9 +431,11 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
-        // Background first: no depth test and no depth write, so geometry always wins. Only the atmosphere
-        // mode has a sky to draw; space and flat views just keep the clear colour.
-        if (scene.Sky == SkyMode.Atmosphere)
+        // Background first: no depth test and no depth write, so geometry always wins. Both sky modes draw the
+        // same full-screen pass; Space is the star field with no atmosphere in front of it, which is what the
+        // frame constants already encode (SkyMode.Space forces the atmosphere weight to zero). Only the flat
+        // SkyMode.None view keeps the clear colour.
+        if (scene.Sky != SkyMode.None)
         {
             _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _skyPipeline);
             _commandBuffer.Draw(3, 1, 0, 0);

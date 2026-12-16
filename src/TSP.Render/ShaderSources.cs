@@ -67,6 +67,9 @@ internal static partial class ShaderSources
 
             // x: probe strength, y: 1 when a probe capture is available, z: probe range, w: reserved.
             vec4 probeParams;
+
+            // x: atmosphere amount in front of the star field (0 = space, 1 = sea-level sky), y/z/w: reserved.
+            vec4 skyParams;
         } frame;
         """;
 
@@ -625,24 +628,14 @@ internal static partial class ShaderSources
     public static readonly string FullscreenVertex =
         string.Join(Environment.NewLine + Environment.NewLine, FullscreenVertexHead, FullscreenVertexBody);
 
+    // The sky pass no longer samples the baked sky map: it evaluates the same analytic function per pixel and adds
+    // the star field, so there is nothing here to sample. The baked map stays bound for the PBR pass (IBL) and for
+    // the planar/probe passes' fallback; it is simply not this shader's input any more.
     private const string SkyFragmentHead = """
-        #version 450
 
         layout(location = 0) in vec2 vNdc;
 
-        layout(set = 0, binding = 6) uniform sampler2D skyMap;
-
         layout(location = 0) out vec4 outColor;
-
-        const float PI = 3.14159265359;
-
-        vec2 DirectionToEquirect(vec3 dir)
-        {
-            return vec2(
-                atan(dir.z, dir.x) * (0.5 / PI) + 0.5,
-                1.0 - acos(clamp(dir.y, -1.0, 1.0)) / PI
-            );
-        }
         """;
 
     private const string SkyFragmentBody = """
@@ -658,11 +651,23 @@ internal static partial class ShaderSources
                 + (frame.cameraUp.xyz * (-vNdc.y * tanHalfFov))
             );
 
-            // Explicit LOD 0: the equirect u wraps from +PI to -PI behind the camera, and letting the hardware
-            // pick a mip from those derivatives draws a seam down the sky.
-            // Linear HDR: the sun disc and the bright horizon are far above 1 and are compressed by the
-            // composite pass rather than clipped here.
-            outColor = vec4(textureLod(skyMap, DirectionToEquirect(direction), 0.0).rgb, 1.0);
+            // The directional light's direction is the direction the light travels, so the sky needs it negated.
+            // A scene with no light at all gets a fixed direction instead of a NaN from normalizing a zero vector.
+            vec3 sunDirection = frame.lightCount.x > 0.5
+                ? normalize(-frame.lights[0].directionAndRange.xyz)
+                : vec3(0.0, 1.0, 0.0);
+
+            float air = clamp(frame.skyParams.x, 0.0, 1.0);
+            vec3 skyUp = SkyUpVector(frame.skyParams.yzw);
+
+            // Light scattered by the column of air, thinned by the altitude blend, plus the stars underneath it.
+            // The sun's disc is a star too, so it survives the thinning instead of fading with the sky. The blend is
+            // additive in linear radiance, which is what makes a half-thinned sky read as a darker blue rather than
+            // as a dimmed, washed-out one.
+            vec3 atmosphere = SkyGradient(direction, air, skyUp) + SkySunGlow(direction, sunDirection, air);
+            vec3 stars = SkyStars(direction, frame.postParams.z) * (1.0 - air);
+
+            outColor = vec4(atmosphere + SkySunDisc(direction, sunDirection) + stars, 1.0);
         }
         """;
 
@@ -672,26 +677,15 @@ internal static partial class ShaderSources
     /// <summary>
     ///     Sky for the reflection probe capture. Each face layer is filled by evaluating the sky along the
     ///     direction the cube-face mapping assigns to that texel, so the probe is sampled with the same
-    ///     <c>CubeFace</c> helper the point shadow pass uses. The face index arrives in the push constant.
+    ///     <c>CubeFace</c> helper the point shadow pass uses. The face index arrives in the push constant. It draws
+    ///     the same composite as the sky pass, so a mirror in orbit reflects stars instead of a blue sky it cannot
+    ///     see.
     /// </summary>
     private const string ProbeSkyFragmentHead = """
-        #version 450
 
         layout(location = 0) in vec2 vNdc;
 
-        layout(set = 0, binding = 6) uniform sampler2D skyMap;
-
         layout(location = 0) out vec4 outColor;
-
-        const float PI = 3.14159265359;
-
-        vec2 DirectionToEquirect(vec3 dir)
-        {
-            return vec2(
-                atan(dir.z, dir.x) * (0.5 / PI) + 0.5,
-                1.0 - acos(clamp(dir.y, -1.0, 1.0)) / PI
-            );
-        }
 
         // Inverse of the CubeFace helper in the PBR shader: layer + face uv -> world direction.
         vec3 CubeDirection(int layer, vec2 uv)
@@ -712,20 +706,36 @@ internal static partial class ShaderSources
         {
             vec2 uv = (vNdc * 0.5) + 0.5;
             vec3 direction = normalize(CubeDirection(pc.shadowMatrixIndex, uv));
-            outColor = vec4(textureLod(skyMap, DirectionToEquirect(direction), 0.0).rgb, 1.0);
+
+            vec3 sunDirection = frame.lightCount.x > 0.5
+                ? normalize(-frame.lights[0].directionAndRange.xyz)
+                : vec3(0.0, 1.0, 0.0);
+
+            float air = clamp(frame.skyParams.x, 0.0, 1.0);
+            vec3 skyUp = SkyUpVector(frame.skyParams.yzw);
+            vec3 atmosphere = SkyGradient(direction, air, skyUp) + SkySunGlow(direction, sunDirection, air);
+            vec3 stars = SkyStars(direction, frame.postParams.z) * (1.0 - air);
+
+            outColor = vec4(atmosphere + SkySunDisc(direction, sunDirection) + stars, 1.0);
         }
         """;
 
     public static readonly string ProbeSkyFragment = string.Join(
         Environment.NewLine + Environment.NewLine,
+        SkyPrelude,
         ProbeSkyFragmentHead,
         FrameBlock,
         PushBlock,
         ProbeSkyFragmentBody
     );
 
-    public static readonly string SkyFragment =
-        string.Join(Environment.NewLine + Environment.NewLine, SkyFragmentHead, FrameBlock, SkyFragmentBody);
+    public static readonly string SkyFragment = string.Join(
+        Environment.NewLine + Environment.NewLine,
+        SkyPrelude,
+        SkyFragmentHead,
+        FrameBlock,
+        SkyFragmentBody
+    );
 
     private const string CompositeFragmentHead = """
         #version 450
@@ -807,13 +817,157 @@ internal static partial class ShaderSources
     );
 
     /// <summary>
+    ///     The analytic sky and the star field, in one place, for every shader that draws the background or bakes
+    ///     it. Both the IBL bake (which convolves this function into the environment maps) and the sky pass (which
+    ///     draws it behind everything) include this block, so the background and every reflection of it can never
+    ///     drift apart. The direction towards the star is a parameter rather than a uniform because the bake
+    ///     receives it in its push constants and the pixel pass reads it off the first directional light.
+    ///     <para>
+    ///         It carries the <c>#version</c> line, so every shader built from it has to put this block first.
+    ///     </para>
+    ///     <para>
+    ///         The atmosphere is split into three terms on purpose: <c>SkyGradient</c> is the light scattered by the
+    ///         column of air, <c>SkySunGlow</c> is the same air lit by the sun, and <c>SkySunDisc</c> is a star.
+    ///         Only the star survives when the observer climbs out of the atmosphere; the other two are what
+    ///         <see cref="Scene.SkyAir" /> fades out to reveal <c>SkyStars</c>.
+    ///     </para>
+    /// </summary>
+    private const string SkyPrelude = """
+        #version 450
+
+        const float SkyPI = 3.14159265359;
+
+        // Equirectangular parameterisation of a direction. v = 0 is the nadir, v = 1 the zenith, matching the
+        // layout the IBL bake writes. Used by the sky pass and by the star field, so it is defined once.
+        vec2 DirectionToEquirect(vec3 dir)
+        {
+            return vec2(
+                atan(dir.z, dir.x) * (0.5 / SkyPI) + 0.5,
+                1.0 - acos(clamp(dir.y, -1.0, 1.0)) / SkyPI
+            );
+        }
+
+        // The sky's local vertical, packed into skyParams.yzw. A zero vector means the caller never set one, and +Y
+        // is the sane default rather than a normalized NaN that would black the whole background.
+        vec3 SkyUpVector(vec3 packed)
+        {
+            return length(packed) > 1.0e-4 ? normalize(packed) : vec3(0.0, 1.0, 0.0);
+        }
+
+        // Horizon haze under a deep zenith and a dark ground bounce below the horizon. Pure atmosphere: this is the
+        // term that thins out with altitude, and it is a function of the air density because a linear dimming of a
+        // whitish gradient just turns grey. The horizon band is a grazing path through the densest layer, so it
+        // fades quadratically and is the first thing a climb removes; the saturated zenith blue is what survives to
+        // the top of the atmosphere, which is what keeps the sky blue until it is gone.
+        //
+        // The "up" of the sky is passed in rather than assumed to be +Y: the world is planet-centred, so the local
+        // vertical is a different direction at every point on the surface. A sky that used the world +Y drew its
+        // horizon in the wrong place as soon as the camera left the equator, and the whole background turned into the
+        // dark ground bounce of a hemisphere it was not in.
+        vec3 SkyGradient(vec3 direction, float air, vec3 skyUp)
+        {
+            float height = dot(direction, skyUp);
+            float upAmount = clamp(height, 0.0, 1.0);
+            vec3 horizon = vec3(0.62, 0.78, 0.98) * (air * air);
+            vec3 zenith = vec3(0.10, 0.28, 0.68) * air;
+            vec3 ground = vec3(0.32, 0.28, 0.24) * (air * air);
+
+            if (height >= 0.0)
+                return mix(horizon, zenith, pow(upAmount, 0.35));
+
+            return mix(horizon, ground, pow(-height, 0.5));
+        }
+
+        // The sun's disc. It is a star, not atmosphere: a camera in space still sees it, so the altitude blend must
+        // not fade it. 60x luminance is what makes it bloom in the composite pass.
+        vec3 SkySunDisc(vec3 direction, vec3 sunDirection)
+        {
+            float alignment = max(0.0, dot(direction, sunDirection));
+            return vec3(1.0, 0.93, 0.82) * (pow(alignment, 300.0) * 60.0);
+        }
+
+        // Aerosol/Mie forward scatter around the disc. This belongs to the atmosphere and fades with it.
+        vec3 SkySunGlow(vec3 direction, vec3 sunDirection, float air)
+        {
+            float alignment = max(0.0, dot(direction, sunDirection));
+            return vec3(1.0, 0.93, 0.82) * (pow(alignment, 12.0) * 1.2 * air);
+        }
+
+        // What the environment maps are baked from: a full sea-level atmosphere with a dense sun in it. Must stay in
+        // sync with what the sky pass draws at SkyAir = 1. The bake runs in its own canonical +Y-up frame, which is
+        // the one approximation left: the environment maps are not re-oriented to the local vertical.
+        vec3 SkyAtmosphere(vec3 direction, vec3 sunDirection)
+        {
+            return SkyGradient(direction, 1.0, vec3(0.0, 1.0, 0.0))
+                + SkySunDisc(direction, sunDirection)
+                + SkySunGlow(direction, sunDirection, 1.0);
+        }
+
+        // ── Star field ───────────────────────────────────────────────────────────────────────────────────────
+        // Procedural stars over the same equirectangular parameterisation. Two layers: a coarse one for the handful
+        // of bright, blooming stars and a fine one for the dust between them. Each grid cell holds at most one star
+        // at a jittered position, and the radius is derived from the pixel size, so a star is about two pixels
+        // across at any resolution instead of a blob or a sub-pixel flicker.
+        vec3 SkyStarHash(vec2 cell, float layer)
+        {
+            vec3 p = vec3(cell, (cell.x * 0.37) + (cell.y * 57.0) + (layer * 19.0));
+            p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+            p += dot(p, p.yxz + 33.33);
+            return fract((p.xxy + p.yxx) * p.zyx);
+        }
+
+        vec3 SkyStars(vec3 direction, float pixelSize)
+        {
+            vec2 uv = DirectionToEquirect(direction);
+
+            // The vertical axis spans PI radians over the height, so one pixel is this much uv, and it is also the
+            // unit the star radius below is measured in once it is scaled by the cell count.
+            float pixel = max(pixelSize, 1.0e-6);
+
+            // The equirect grid packs the same number of cells into less solid angle near the poles; scaling the
+            // acceptance by sin(theta) keeps the star density even instead of bunching them at the zenith.
+            float sinTheta = length(direction.xz);
+
+            vec3 total = vec3(0.0);
+
+            for (int layer = 0; layer < 2; layer++)
+            {
+                float cells = 96.0 * exp2(float(layer));
+                vec2 grid = vec2(cells * 2.0, cells);
+                vec2 scaled = uv * grid;
+                vec2 cell = floor(scaled);
+
+                vec3 random = SkyStarHash(cell, float(layer));
+
+                // Sparse cells: most of the sky is empty. The fine layer is denser because its stars are fainter.
+                float acceptance = (layer == 0 ? 0.045 : 0.020) * sinTheta;
+                if (random.z >= acceptance)
+                    continue;
+
+                vec2 offset = scaled - (cell + random.xy);
+                float radius = max((0.55 + (0.75 * random.x)) * pixel * grid.y, 1.0e-5);
+                float core = 1.0 - smoothstep(0.0, radius, length(offset));
+
+                // Bright stars read white-blue, the faint ones slightly warm. Magnitudes are cubed so the field is
+                // mostly faint dust with a handful of bright stars, which is what keeps it from looking like snow:
+                // only the coarse layer's brightest few climb above the bloom threshold.
+                float magnitude = pow(random.x, 3.0);
+                vec3 tint = mix(vec3(0.72, 0.82, 1.0), vec3(1.0, 0.86, 0.68), random.y);
+                float brightness = layer == 0 ? 2.4 : 0.55;
+                total += tint * (core * core * brightness * (0.10 + (0.90 * magnitude)));
+            }
+
+            return total;
+        }
+        """;
+
+    /// <summary>
     ///     Shared prologue of the three IBL bake stages. Everything is procedural: the sky function, the
     ///     direction mapping and the sampling helpers are ports of the CPU versions that used to bake these
     ///     maps, so the result is equivalent but orders of magnitude faster. Push constants carry the sun
     ///     direction and the per-stage parameters, so the bake needs no descriptor sets at all.
     /// </summary>
     private const string IblBakeHead = """
-        #version 450
 
         layout(location = 0) in vec2 vNdc;
 
@@ -825,39 +979,11 @@ internal static partial class ShaderSources
 
         layout(location = 0) out vec4 outColor;
 
-        const float PI = 3.14159265359;
-
-        // Equirectangular sky: horizon haze, blue zenith, dark ground bounce, one sun disc. Must stay in sync
-        // with what the sky pass draws, since the irradiance and prefilter stages integrate the same function.
-        vec3 SkyRadiance(vec3 direction)
-        {
-            vec3 zenith = vec3(0.16, 0.34, 0.68);
-            vec3 horizon = vec3(0.62, 0.78, 0.98);
-            vec3 ground = vec3(0.32, 0.28, 0.24);
-
-            vec3 color;
-            if (direction.y >= 0.0)
-            {
-                float t = pow(direction.y, 0.65);
-                color = mix(horizon, zenith, t);
-            }
-            else
-            {
-                float t = pow(-direction.y, 0.5);
-                color = mix(horizon, ground, t);
-            }
-
-            float alignment = max(0.0, dot(direction, bake.sunDirection.xyz));
-            float disc = pow(alignment, 300.0) * 60.0;
-            float glow = pow(alignment, 12.0) * 1.2;
-            return color + (vec3(1.0, 0.93, 0.82) * (disc + glow));
-        }
-
         // Matches IblMaps.DirectionFromUv: v = 0 is the bottom of the map (nadir), v = 1 the zenith.
         vec3 DirectionFromUv(vec2 uv)
         {
-            float phi = (uv.x - 0.5) * 2.0 * PI;
-            float theta = (1.0 - uv.y) * PI;
+            float phi = (uv.x - 0.5) * 2.0 * SkyPI;
+            float theta = (1.0 - uv.y) * SkyPI;
             float sinTheta = sin(theta);
             return vec3(sinTheta * cos(phi), cos(theta), sinTheta * sin(phi));
         }
@@ -888,7 +1014,7 @@ internal static partial class ShaderSources
         vec3 ImportanceSampleGgx(vec2 xi, vec3 normal, float roughness)
         {
             float a = roughness * roughness;
-            float phi = 2.0 * PI * xi.x;
+            float phi = 2.0 * SkyPI * xi.x;
             float cosTheta = sqrt((1.0 - xi.y) / (1.0 + (((a * a) - 1.0) * xi.y)));
             float sinTheta = sqrt(max(0.0, 1.0 - (cosTheta * cosTheta)));
 
@@ -898,7 +1024,7 @@ internal static partial class ShaderSources
 
         vec3 CosineSampleHemisphere(vec2 xi)
         {
-            float phi = 2.0 * PI * xi.x;
+            float phi = 2.0 * SkyPI * xi.x;
             float radius = sqrt(xi.y);
             return vec3(radius * cos(phi), radius * sin(phi), sqrt(max(0.0, 1.0 - xi.y)));
         }
@@ -908,7 +1034,7 @@ internal static partial class ShaderSources
         void main()
         {
             vec2 uv = (vNdc * 0.5) + 0.5;
-            outColor = vec4(SkyRadiance(DirectionFromUv(uv)), 1.0);
+            outColor = vec4(SkyAtmosphere(DirectionFromUv(uv), bake.sunDirection.xyz), 1.0);
         }
         """;
 
@@ -924,7 +1050,7 @@ internal static partial class ShaderSources
             {
                 vec2 xi = Hammersley(i, sampleCount);
                 vec3 direction = TangentToWorld(normal, CosineSampleHemisphere(xi));
-                sum += SkyRadiance(direction);
+                sum += SkyAtmosphere(direction, bake.sunDirection.xyz);
             }
 
             outColor = vec4(sum / float(sampleCount), 1.0);
@@ -952,7 +1078,7 @@ internal static partial class ShaderSources
                 if (nDotL <= 0.0)
                     continue;
 
-                sum += SkyRadiance(direction) * nDotL;
+                sum += SkyAtmosphere(direction, bake.sunDirection.xyz) * nDotL;
                 weight += nDotL;
             }
 
@@ -965,18 +1091,21 @@ internal static partial class ShaderSources
 
     public static readonly string IblBakeSky = string.Join(
         Environment.NewLine + Environment.NewLine,
+        SkyPrelude,
         IblBakeHead,
         IblBakeSkyBody
     );
 
     public static readonly string IblBakeIrradiance = string.Join(
         Environment.NewLine + Environment.NewLine,
+        SkyPrelude,
         IblBakeHead,
         IblBakeIrradianceBody
     );
 
     public static readonly string IblBakePrefilter = string.Join(
         Environment.NewLine + Environment.NewLine,
+        SkyPrelude,
         IblBakeHead,
         IblBakePrefilterBody
     );

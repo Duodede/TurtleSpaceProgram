@@ -1129,6 +1129,9 @@ public sealed partial class VulkanRenderer
 
         // x: probe strength, y: 1 when a probe capture is available, z: probe range, w: reserved.
         public float4 ProbeParams;
+
+        // x: atmosphere amount in front of the star field (0 = space, 1 = sea-level sky), y/z/w: reserved.
+        public float4 SkyParams;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>

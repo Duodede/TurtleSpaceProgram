@@ -109,7 +109,8 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 - 软粒子要采样场景深度、SSR 要采样"最终且可采样"的颜色、透明要采样场景色——它们都必须排在 resolve 之后。
 - 透明物体在**线 overlay 之后**画，所以透过玻璃看到的线是已画好的像素。
-- 线 overlay 深度测试开、写入关；星空不能参与深度（`SkyMode.Space` 下由线层提供背景）。
+- 线 overlay 深度测试开、写入关；星空在天空 pass 里（`SkyMode.Space` 就是"没有大气"的天空），
+  不参与深度，也不该由线层再画一遍。
 - 阴影 pass 之后的 barrier 要包含 `LateFragmentTests`（点光 pass 用 `gl_FragDepth` 写深度）。
 
 ### 3.4 帧在飞与网格句柄规则
@@ -178,16 +179,31 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 ### 3.8 天空、IBL 与反射
 
-- `Scene.Sky`：`Atmosphere`（程序化天空，与 IBL 烘焙共用同一天空函数）、`Space`（黑底，星星由 `Scene.Lines` 提供）、
-  `None`（清成 `Scene.Background`）。**当前实现：地图视图用 `None`（清成 `Background`），飞行视图用 `Space`（黑底，星星由 `Scene.Lines` 提供）。** 飞行视图贴地时想要大气天空，需要按高度在提取层切到 `Atmosphere`。
+- `Scene.Sky`：`Atmosphere`（程序化大气**叠在星空上**，与 IBL 烘焙共用同一天空函数）、`Space`（同一趟天空 pass，
+  大气权重强制为 0，只剩星空）、`None`（清成 `Scene.Background`）。
+  **当前实现：地图视图用 `None`（清成 `Background` + 线层星星），飞行视图用 `Atmosphere`，由 `Scene.SkyAir` 按高度决定
+  蓝色占多少。** 天空 pass **不再**只是贴一张烘焙好的天图：它每条像素现算大气渐变 + 太阳 + 星空，
+  所以 `SkyMode.Space` 也是"有星星的天空"，不需要调用方再画线。
+- `Scene.SkyAir`（0..1）是大气在星空前面的份额，`SkyMode.Space` 下被强制当 0；调用方用
+  `SkyModel.AirFactor(高度)` 求它（高斯，`AirFadeHeight = 40 km`：10 km ≈0.94、20 km ≈0.78、40 km ≈0.37、60 km ≈0.10）。
+  尾焰的 `PlumeInstance.AtmosphericPressure` 用的是**另一条**曲线 `SkyModel.PressureAtAltitude`
+  （密度指数，8 km）：可见的蓝天是整个气柱散射出来的，比喷管感受到的密度活得久得多，把两者混用会让天空在 30 km 就黑掉。
+- `Scene.SkyUp` 是天空的"上"：世界是行星中心的，**+Y 不是任何地方的地垂线**。提取层每帧传当地径向
+  （`RenderExtract.SetSkyUp`），否则地平线画错位置、整个背景变成渐变的下半球（那个半球是暗的）。
 - IBL 分两半：CPU 算 split-sum BRDF LUT（`IblMaps.CreateBrdfLut`，64²，128 采样，8 位数据贴图）；
   GPU 在启动时烘焙天空 1024×512、辐照度 32×16、预过滤镜面链 512×256 × 8 级，全是 RGBA16F
   （`VulkanRenderer.Ibl.cs`，三个全屏 pass，参数走 push constant）。
-- 天空函数同时存在于烘焙着色器与像素着色器：**改天空色要两处一起改**，否则地面反射与背景对不上。
+- 天空函数只在 `ShaderSources.SkyPrelude` 里写一份，烘焙着色器与天空 pass 都 include 它：
+  **改天空色只改这一处**，否则地面反射与背景对不上。`SkyPrelude` 带 `#version` 行，用它就得排在最前。
+  烘焙用的是规范 +Y-up 帧（环境贴图不按当地垂线重定向），这是唯一剩下的近似。
+- 星空是程序化的：两层抖动网格（亮星 + 尘埃），星点半径按 `frame.postParams.z`（1/高度）换算成像素，
+  所以换分辨率不会变大变小；哈希里的 `sin(theta)` 用来抵消等距柱状投影在两极的密度堆积。
+  它只活在天空 pass 里，不参与深度；调用方的 `Scene.Lines` 星星只留给地图视图（飞行视图再画就重了）。
 - 反射三件套各有开关与材质位：平面反射（`Scene.PlanarReflectionEnabled/Height/Strength` +
   `Material.PlanarReflection`，镜像相机的 up **不要取反**）、六面探针（`ReflectionProbeEnabled/Position/Range/Strength` +
   `Material.ReflectionProbe`，粗糙度走 blit 出来的 mip）、SSR（`ScreenSpaceReflectionEnabled/Strength` +
-  `Material.ScreenSpaceReflection`，掩码写在 PBR 输出的 alpha 里）。
+  `Material.ScreenSpaceReflection`，掩码写在 PBR 输出的 alpha 里）。平面反射与探针的天空走同一个 `SkyPrelude`，
+  所以它们在轨道上反射的是星空。
 - **主深度图必须带 `SampledBit`**：软粒子与 SSR 都要采样它。漏掉时带样是 0（不报错），
   表现为"软粒子不淡出、SSR 一条命中都没有"。排查先看这里。
 
@@ -324,6 +340,10 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 - 只有第一盏点光投射阴影；点光阴影是实心的（masked 镂空只对太阳生效）。
 - 粒子只支持加性混合（因此不排序）；透明物体每帧最多排序 256 个，超出按场景顺序画。
 - bloom 没有镜头污渍、色差、自动曝光。
+- 天空不是散射解：蓝-白渐变、地平线雾带、太阳盘与光晕都是手调常数，只按高度整体变薄；
+  没有日夜、没有日出日落、没有大气对太阳方向的响应（太阳在背面时天空照样亮）。
+  IBL 只在启动时烘一次，且烤在规范 +Y-up 帧里，不跟随当地垂地线与太阳方向；
+  所以"蓝天下的反射"和"蓝天下的背景"在轨道上会有偏差。
 - 尾焰默认是分层锥壳（每台 4 次加性 draw）：体积感来自平面化 Fresnel + 径向衰减 + 层叠，
   不是体积积分；马赫盘是解析驻波 + 4 个显式站位软斑，不做真实激波求解；
   **没有尾焰照明、没有折射、没有热扰动**（求解器路径有屏幕空间热扰动与地形交互，但那是另一条路径）。

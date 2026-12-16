@@ -186,19 +186,23 @@ vec3 world = apex + axis * (p.y * length)
            + up    * (p.z * exitRadius);
 ```
 
-`head.w` 与 `dir.w` 由 CPU 按层乘好 `LengthScale` / `RadiusScale`（`length = max(shape.PlumeLength, plume.Length) × 1.20 × layer.LengthScale`、`exitRadius × layer.RadiusScale`；LengthScale core 0.55 / sheath 1.35 / haze 1.60 / glow 0.10），着色器不再单独带缩放，push 为 **208 B**。`Outline = (A, λ, g, L_d)`、`ShockPositions`、`ShockStrengths` 在 push 里；`A` 每层乘 `ShockResponse`，λ/g/L_d/站位/强度共享。`push.shape` 的旧膨胀项仅为布局保留、shader 不再消费。`turbulent` 只来自 `plumeNoise` 的径向软边，没有 cos/方位/谐波/相位扰动（见 ADR-0011 §3.6）。`right/up` 由 axis 现算（朝上/朝下用参考向量兜底，避免 0009 §11.x 的 `cross(up, axis)` 除零）。输出 `vWorld`、`vUv`（`uv * (tileU, tileV)`）、`vAlong = arg`。
+`head.w` 与 `dir.w` 由 CPU 按层乘好 `LengthScale` / `RadiusScale`（`length = max(shape.PlumeLength, plume.Length) × DisplayLengthGain × layer.LengthScale`，`DisplayLengthGain = 1.60`（2026-12-16 由 1.20 提高，见 decision-log §15）、`exitRadius × layer.RadiusScale`；LengthScale core 0.55 / sheath 1.35 / haze 1.60 / glow 0.10），着色器不再单独带缩放，push 为 **208 B**。`Outline = (A, λ, g, L_d)`、`ShockPositions`、`ShockStrengths` 在 push 里；`A` 每层乘 `ShockResponse`，λ/g/L_d/站位/强度共享。`push.shape` 的旧膨胀项仅为布局保留、shader 不再消费。`turbulent` 只来自 `plumeNoise` 的径向软边，没有 cos/方位/谐波/相位扰动（见 ADR-0011 §3.6）。`right/up` 由 axis 现算（朝上/朝下用参考向量兜底，避免 0009 §11.x 的 `cross(up, axis)` 除零）。输出 `vWorld`、`vUv`（`uv * (tileU, tileV)`）、`vAlong = arg`。
 
 ### 5.2 片元
 
 1. 视图向量 `V = normalize(cam - vWorld)`，法线 `N` 用插值法线（径向）；`rim` 用 Waterfall 的平面化公式：
    `flow = normalize(cross(cross(axis, N), N)); view = normalize(cross(cross(V, flow), flow)); rim = smoothstep(0,1,abs(dot(N, view)))`。
-2. `fade = pow(min(1, (1+falloffStart)*vUv.y), falloff)`；`tint = mix(endTint, startTint, pow(fade*(rim*0.5+0.5), tintFalloff))`。
+2. `fade = pow(min(1, (1+falloffStart)*vUv.y), falloff)`；`tint = mix(endTint, startTint, pow(axial*(rim*0.5+0.5), tintFalloff))`，
+   `axial = 1 - along`。**色温坐标不能挂 `fade`**：把尾部点亮（减小 falloff / fadeOut）会连带把整根柱子染成喷口那色，
+   实测是一根死白的柱体（decision-log §15.2）。
 3. 噪声：`texture(plumeNoise, vUv + vec2(speedU, speedV)*time)`（复用 `set 0 binding 16`），`noiseFactor = mix(tex.rgb, 1, fade)`；`_Noise` 控制纹理对比度。
 4. 淡入/淡出：`fade *= smoothstep(0, fadeIn, along)`；尾部按 `fadeOut` 和 `rim` 收；周向对称 `cos(symmetry*π*u)`。
 5. Fresnel 指数：`pow(rim, (1-noise+0.5*noiseAmt)*fresnel)` 与 `pow(rimInverted, ...*fresnelInvert)`。
 6. 输出：`outColor = vec4(clamp(tint * rimTerms * fade * noiseFactor * brightness, 0, clipBrightness), 0.0)`；混合 `One/One`，不写深度。4 个显式站位在片元里叠加轴线软斑：`radialKnot = exp(-(r/0.28)^2) * (1 - smoothstep(0.55,0.95,r))`、`node = clamp(Σ S_i·exp(-((x-x_i)/(0.10λ))^2)·radialKnot, 0, 1)`，增益 2.5、白混 15%，只加亮度不加 draw。
 7. 深度：管线开 `DepthTest = LEqual`、`DepthWrite = false`；再用 `sceneDepth`（MSAA 时 `sampler2DMS`，取 4 样本 min）做一档软交界淡出，避免与地面/机身形成硬切边（复用 `PlumeSceneDistance` 的写法，本文件自带一份，避免动旧着色器文件）。片元的 `localRadius` 用与顶点相同的物理边界驻波重算（`(meanRadius + wave) * turbulent`），径向衰减才贴着鼓包而不是光滑锥。
-8. `CullMode = Front`（只画背面），保证每个像素只叠加一次；`Cull OFF` 的 2× 亮度留给后续调参（第一版不要双面，否则两层壳互相打架）。
+8. `CullMode = None`（双面）+ 片元乘 `WaterfallShellGain = 0.5`：每条视线穿过近壁与远壁两层，而平面化 Fresnel / 径向衰减 /
+   轴向剖面都对法线符号对称，两层着色相同，所以 0.5 精确抵掉第二层。**不要再改回 `CullMode.Front`**：开放锥壳在
+   "镜头沿轴从上游看"时整根壳全是正面，会被剔到一根不剩——这就是"尾焰在某些角度消失"的根因（decision-log §15.1）。
 
 MSAA 变体：`Fragment(bool multisampledDepth)` 在 `#version 450` 后注入 `#define MSAA_DEPTH`，与现有尾焰着色器的做法一致。
 
@@ -211,7 +215,7 @@ MSAA 变体：`Fragment(bool multisampledDepth)` 在 `#version 450` 后注入 `#
 ## 6. 渲染集成
 
 - 新文件 `VulkanRenderer.WaterfallPlume.cs`：
-  - `CreateWaterfallPlume()`：创建 mesh（`CreateMesh`）、管线（顶点/片元、`One/One`、深度 LEqual/不写、`CullMode.Front`、`FrontFace.CounterClockwise`）、push range 208 B；复用 `_setLayout`（set 0 已含 `sceneDepth`、`plumeNoise`），不需要 set 1。
+  - `CreateWaterfallPlume()`：创建 mesh（`CreateMesh`）、管线（顶点/片元、`One/One`、深度 LEqual/不写、`CullMode.None`、`FrontFace.CounterClockwise`）、push range 208 B；复用 `_setLayout`（set 0 已含 `sceneDepth`、`plumeNoise`），不需要 set 1。
   - `RecordWaterfallPlumePass(scene)`：与现有 `RecordPlumeGlowPass` 同位置（粒子 pass 内、resolve 前），按 `Scene.PlumeStyle` 二选一；每台机按模板层数循环，逐层 push + draw，**零分配**。
   - `Dispose` 里销毁管线/mesh（mesh 走现有 `GpuMesh` 释放路径）。
 - `Scene` 新增：
@@ -233,8 +237,9 @@ public PlumeStyle Plume { get; set; } = PlumeStyle.Waterfall;
   过膨胀 A<0（先收腰）、欠膨胀 A>0（先鼓出）；真空 `confinement=0` → `A=0、g=1、S=0`，半径单调变宽。
   core 的 `RadiusScale` 为 0.90（真空）→1.02（海平面），1 atm 的 `Dir.w` 略大于 `ExitRadius`；sheath/haze 的 `FadeIn` 减半。
   `MachDiskPosition` 不再用于摆小锥。
-- 层长按 `max(shape.PlumeLength, plume.Length) × 1.20 × LengthScale`（core 0.55 / sheath 1.35 / haze 1.60 / glow 0.10），
-  1 atm 的鞘约 8.1 m；层数上限固定（4 层 = 4 次 draw/台，`shock` 仅占位），`Scene.MaxPlumes = 8` 时最坏 32 次小 draw，可接受。
+- 层长按 `max(shape.PlumeLength, plume.Length) × DisplayLengthGain × LengthScale`（`DisplayLengthGain = 1.60`，
+  core 0.55 / sheath 1.35 / haze 1.60 / glow 0.10），层数上限固定（4 层 = 4 次 draw/台，`shock` 仅占位），
+  `Scene.MaxPlumes = 8` 时最坏 32 次小 draw，可接受。
 
 ---
 

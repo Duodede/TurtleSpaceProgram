@@ -236,6 +236,15 @@ public static class ShaderSourcesWaterfallPlume
         // card sticking out of the model rather than as gas; this fade turns the intersection into a soft knee.
         const float WaterfallSoftDistance = 0.05;
 
+        // The cone is rasterised double-sided, so a view ray through the plume crosses two shells: the near wall and
+        // the far wall. Every term below that shapes the emission - the planarised Fresnel (which takes the absolute
+        // value of the normal dot), the radial attenuation (which measures a distance from the projected axis) and
+        // the axial profile (which reads the interpolated downstream coordinate) - is symmetric in the sign of the
+        // surface normal. Both shells therefore shade identically and would add up to twice the emission the
+        // templates were authored against. Halving it here keeps the layer curves the only place that decides how
+        // bright a plume is, and it is what makes the flame read the same from any camera angle.
+        const float WaterfallShellGain = 0.5;
+
         vec2 WaterfallResolution()
         {
         #if MSAA_DEPTH
@@ -337,7 +346,9 @@ public static class ShaderSourcesWaterfallPlume
             // Fade the shell to zero at the silhouette (soft outline instead of a cut-out card) while making the
             // projected axis up to 1.65x brighter (a thick column of gas instead of an empty tube). The square-root
             // term keeps the falloff convex so the brightness drops slowly through the body and quickly at the rim.
-            float radialFade = smoothstep(1.0, 0.78, radialRatio);
+            // The smoothstep is written in ascending edge order on purpose: GLSL leaves smoothstep undefined when
+            // edge0 >= edge1, and some drivers do return NaN for it.
+            float radialFade = 1.0 - smoothstep(0.78, 1.0, radialRatio);
             float radialBody = 0.55 + (1.1 * sqrt(max(0.0, 1.0 - (radialRatio * radialRatio))));
             float volume = radialFade * radialBody;
 
@@ -367,13 +378,14 @@ public static class ShaderSourcesWaterfallPlume
             float falloffBase = max(min(1.0, (1.0 + push.optics.y) * axial), 1.0e-4);
             float fade = pow(falloffBase, max(push.optics.x, 0.0));
 
-            // Colour runs from the tail tint towards the start tint as the tube gets denser, with the rim folded in
-            // so the edges cool off slightly faster than the core.
-            vec3 tint = mix(
-                push.tint1.rgb,
-                push.tint0.rgb,
-                pow(max(fade * ((rim * 0.5) + 0.5), 1.0e-4), max(push.optics.z, 0.0))
-            );
+            // Colour runs from the tail tint towards the start tint as the gas leaves the nozzle, with the rim folded
+            // in so the edges cool off slightly faster than the core. The blend is driven by the axial coordinate,
+            // not by the opacity falloff: tying it to `fade` made a long plume one flat white column, because the
+            // gentle falloff that keeps the tail visible is the same curve that would have cooled it down. The
+            // layer's `tintFalloff` (optics.z) is the exponent on the coordinate, so each layer still decides how
+            // fast it cools.
+            float tintBlend = pow(max(axial * ((rim * 0.5) + 0.5), 1.0e-4), max(push.optics.z, 0.0));
+            vec3 tint = mix(push.tint1.rgb, push.tint0.rgb, tintBlend);
 
             // At a shock station the gas is compressed and hotter, so the knot is nudged towards white. The mix is
             // only 15% and follows the same narrow radial profile, so the knot has no hard rim and no wide band.
@@ -436,7 +448,7 @@ public static class ShaderSourcesWaterfallPlume
             fade *= smoothstep(0.0, WaterfallSoftDistance, sceneDistance - worldDistance);
 
             vec3 radiance = tint * fresnelTerm * fade * noiseFactor * volume
-                * (1.0 + (ShockNodeGain * node)) * push.optics.w;
+                * (1.0 + (ShockNodeGain * node)) * push.optics.w * WaterfallShellGain;
             outColor = vec4(clamp(radiance, vec3(0.0), vec3(push.tint0.w)), 0.0);
         }
         """;

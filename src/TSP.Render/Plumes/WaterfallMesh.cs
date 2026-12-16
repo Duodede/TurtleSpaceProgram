@@ -14,8 +14,9 @@ namespace TSP.Render;
 ///         <item>the tangent runs along increasing uv.x with the bitangent facing +Y (w = -1).</item>
 ///     </list>
 ///     Triangles are counter-clockwise seen from outside, matching the project-wide <c>FrontFace = CounterClockwise</c>
-///     convention, and there are no end caps because plumes are drawn double-sided by culling the near shell in the
-///     pipeline, not by closing the volume.
+///     convention, and there are no end caps because the plume pipeline rasterises both faces: a view ray always
+///     crosses the near wall and the far wall, and the fragment stage halves the emission to account for it (see
+///     <c>WaterfallShellGain</c>). Closing the volume with caps would add a third shell on the axis instead.
 /// </summary>
 public static class WaterfallMesh
 {

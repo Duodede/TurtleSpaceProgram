@@ -248,9 +248,11 @@ internal sealed class RenderExtract
         };
 
         // The map view is a chart drawn over the old flat clear colour (SkyMode.None clears to Background). The
-        // flight view is space: black, with the star layer from Scene.Lines supplying the background. The renderer
-        // clears both Space and None to Scene.Background, so the colour here is what makes the two modes differ.
-        _scene.Sky = flightView ? SkyMode.Space : SkyMode.None;
+        // flight view draws the real sky in both of its states: the atmosphere pass is the same star field with
+        // an amount of blue air in front of it, and SetSkyFromAltitude decides how much air that is. Clearing
+        // both to Scene.Background keeps the flat view's colour the only one that comes from Background.
+        _scene.Sky = flightView ? SkyMode.Atmosphere : SkyMode.None;
+        _scene.SkyAir = 1.0f;
         _scene.Background = flightView ? float3.Zero : LineOverlay.ToLinear(ClearColor);
 
         _scene.ObjectCount = 0;
@@ -348,9 +350,10 @@ internal sealed class RenderExtract
     ///     along the current thrust direction, throttle only while the engine is actually burning.
     /// </summary>
     /// <remarks>
-    ///     TODO: the propellant family is hard-coded (the part model carries no fuel type), the ambient pressure is
-    ///     pinned to vacuum (there is no atmosphere model yet), and the light-up transient is bypassed by reporting
-    ///     a running engine. All three need a data source in the simulation layer.
+    ///     TODO: the propellant family is hard-coded (the part model carries no fuel type), and the light-up
+    ///     transient is bypassed by reporting a running engine. Both need a data source in the simulation layer.
+    ///     The ambient pressure comes from <see cref="SkyModel.PressureAtAltitude" />, the density exponential on an
+    ///     8 km scale height; the sky's own thinning is a slower 40 km curve, deliberately (see <see cref="SkyModel" />).
     /// </remarks>
     public void SetVesselPlume(
         Vessel vessel,
@@ -389,11 +392,9 @@ internal sealed class RenderExtract
         // A negative ignition time means "already running": the viewer owns no ignition clock for this engine yet.
         plume.IgnitionTime = -1.0f;
         plume.Ignition = EngineIgnitionState.Running;
-        plume.AtmosphericPressure = 0.0f;
-        // No atmosphere model in the simulation layer yet: a scale-height falloff keeps the ambient pressure
-        // continuous with altitude (1 atm at the surface, effectively vacuum above ~100 km) without touching Core.
-        double altitude = double.IsFinite(vessel.SurfaceAltitude) ? Math.Max(0.0, vessel.SurfaceAltitude) : 0.0;
-        plume.AtmosphericPressure = (float)Math.Exp(-altitude / 8000.0);
+        // The rocket physics wants the ambient pressure, which is the density exponential rather than the sky's
+        // slower fade: a jet stops seeing an atmosphere long before the last blue leaves the zenith.
+        plume.AtmosphericPressure = SkyModel.PressureAtAltitude(vessel.SurfaceAltitude);
         plume.EmissionScale = 2.0f;
 
         _scene.Plumes[0] = plume;
@@ -401,14 +402,18 @@ internal sealed class RenderExtract
     }
 
     /// <summary>
-    ///     Picks the background for the current altitude: a ship near the surface has sky overhead, a ship in space
-    ///     does not. The IBL is baked from the atmosphere sky either way; this only chooses whether the pixel pass
-    ///     draws it.
+    ///     Picks how much atmosphere is in front of the stars for the current altitude: a sea-level sky is solid
+    ///     blue, and the climb to orbit thins it until the star field is the whole background. The IBL is baked
+    ///     from the full atmosphere either way; this only decides what the sky pass draws.
     /// </summary>
-    public void SetSkyFromAltitude(double surfaceAltitude)
-    {
-        _scene.Sky = surfaceAltitude < 60000.0 ? SkyMode.Atmosphere : SkyMode.Space;
-    }
+    public void SetSkyFromAltitude(double surfaceAltitude) =>
+        _scene.SkyAir = SkyModel.AirFactor(surfaceAltitude);
+
+    /// <summary>
+    ///     Points the sky's horizon at this world position's vertical. The world is planet-centred, so this is the
+    ///     direction from the planet's centre to the camera; without it the sky cannot know which way is up.
+    /// </summary>
+    public void SetSkyUp(Double3 worldUp) => _scene.SkyUp = ToFloat(worldUp.Normalized);
 
     /// <summary>Publishes the counts, retires patch handles nobody drew, and advances the frame stamp.</summary>
     public void EndFrame()

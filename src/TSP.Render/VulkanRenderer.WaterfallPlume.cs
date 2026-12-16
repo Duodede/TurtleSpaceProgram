@@ -144,15 +144,20 @@ public sealed partial class VulkanRenderer
             MaxDepthBounds = 1,
         };
 
-        // Only the back faces are rasterised: a cone seen from outside contributes one shell per layer, which is
-        // the single additive pass Waterfall uses (double-sided drawing is a look knob that would double every
-        // layer's brightness here, so it is deliberately left off for the first version).
+        // No culling. The cone is an open shell, so a single cull mode always throws away half of what the eye
+        // should see through, and which half it throws away depends on where the camera is: with front faces
+        // culled, a plume whose axis points away from the eye lost the near wall, and a plume whose axis points
+        // *at* the eye (the machine coming at the camera, or a nose-on chase view) had every triangle classified
+        // as front-facing, so the flame vanished outright. Both shells shade identically - the planarised Fresnel,
+        // the radial attenuation and the axial profile are all symmetric in the sign of the surface normal - so
+        // drawing both and halving the emission (WaterfallShellGain in the fragment stage) is the version that
+        // looks the same from every angle.
         var raster = new VkPipelineRasterizationStateCreateInfo
         {
             DepthClampEnable = false,
             RasterizerDiscardEnable = false,
             PolygonMode = VkPolygonMode.Fill,
-            CullMode = VkCullModeFlags.FrontBit,
+            CullMode = VkCullModeFlags.None,
             FrontFace = VkFrontFace.CounterClockwise,
             DepthBiasEnable = false,
             LineWidth = 1,
