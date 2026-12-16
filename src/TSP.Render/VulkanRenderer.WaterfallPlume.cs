@@ -36,6 +36,9 @@ public sealed partial class VulkanRenderer
     private readonly WaterfallPlumeConstants[] _waterfallPushScratch =
         new WaterfallPlumeConstants[WaterfallPlume.MaxDrawsPerPlume];
 
+    /// <summary>One-shot latch so a broken engine logs once instead of flooding the frame log.</summary>
+    private bool _plumeShapeErrorLogged;
+
     /// <summary>Last plume style logged, so the start-up line prints once per actual switch instead of every frame.</summary>
     private PlumeStyle? _loggedPlumeStyle;
 
@@ -250,15 +253,36 @@ public sealed partial class VulkanRenderer
             if (plume.EffectiveThrottle <= 0.001f)
                 continue;
 
-            var shape = RocketPlume.ComputeShape(plume);
-            var draws = WaterfallPlume.BuildDraws(
-                plume,
-                shape,
-                scene.PlumeTime,
-                scene.ParticleSoftDistance,
-                cameraPosition,
-                scratch
-            );
+            PlumeShape shape;
+            int draws;
+
+            // The plume maths is the only CPU-side code on the frame path that can hand the GPU a bad value if
+            // an edge case slips through; a malformed engine must cost that engine's flame, not the frame.
+            try
+            {
+                shape = RocketPlume.ComputeShape(plume);
+                draws = WaterfallPlume.BuildDraws(
+                    plume,
+                    shape,
+                    scene.PlumeTime,
+                    scene.ParticleSoftDistance,
+                    cameraPosition,
+                    scratch
+                );
+            }
+            catch (Exception error)
+            {
+                if (!_plumeShapeErrorLogged)
+                {
+                    _plumeShapeErrorLogged = true;
+                    Console.Error.WriteLine(
+                        $"[plume] engine {i} skipped ({error.GetType().Name}: {error.Message}); "
+                        + "the rest of the frame continues"
+                    );
+                }
+
+                continue;
+            }
 
             for (var draw = 0; draw < draws; draw++)
             {

@@ -19,19 +19,21 @@
 ## 2. 仓库结构与两层分界
 
 ```
-TSP.slnx                          解决方案（src 3 个 + tests 1 个 + tools 2 个）
+TSP.slnx                          解决方案（src 3 个 + tests 2 个 + tools 2 个）
 src/TSP.Core/                     玩法与物理层（headless）
-src/TSP.Viewer/                   可执行程序：窗口 + 帧循环 + ImGui（正在移植到新渲染器）
-src/TSP.Render/         渲染器（HDR 前向 PBR + 尾焰栈 + 求解器）
+src/TSP.Viewer/                   可执行程序：窗口 + 帧循环 + ImGui + 渲染提取
+src/TSP.Render/                   渲染器（HDR 前向 PBR + 尾焰栈 + 求解器）
 tests/TSP.Core.Tests/             xunit，238 项
-tests/TSP.Render.Smoke/ 渲染器 headless 冒烟（退出码 0 = 全过，已在 slnx 里）
+tests/TSP.Render.Smoke/           渲染器 headless 冒烟（退出码 0 = 全过）
 tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
-tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，**不在**解决方案里）
+tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，不在 slnx 里）
+scripts/                          启动脚本：play（不编译）/ build / run-viewer / run-tests / open-log
 data/terrain/                     地形素材（height/color 不入库，detail 四张灰度图入库）
-docs/                             决策记录 + ADR + 计划
+docs/                             决策记录 + ADR + 计划（尾焰计划在 docs/plume/）
+artifacts/screenshots/            截图输出（gitignore）
 logs/                             viewer 的落盘日志与崩溃现场（gitignore）
-run-viewer.bat / run-tests.bat / open-log.bat   双击就跑的入口
+Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitignore，只读）
 ```
 
 **两层分界（最重要的一条）**
@@ -40,7 +42,7 @@ run-viewer.bat / run-tests.bat / open-log.bat   双击就跑的入口
 | --- | --- | --- |
 | `TSP.Core` | 轨道/开普勒求解、机动节点、转移规划、零件与装配、姿态动力学、Bepu 地面接触、地形高度场/LOD/patch 缓存、`MeshData`（纯数据） | 只引 `BepuPhysics`，**不引任何窗口/图形包**，能无 GPU 跑 |
 | `TSP.Render` | Vulkan 设备、交换链、管线、pass、网格/纹理上传、尾焰、IBL | 只引 `Ahwoo.Brutal.*` 包，**不引任何游戏层工程** |
-| `TSP.Viewer` | 开窗、把 Core 的状态**提取**成 `Scene`、喂时间、ImGui | 引 Core（+ 目标：引 Render） |
+| `TSP.Viewer` | 开窗、把 Core 的状态**提取**成 `Scene`、喂时间、ImGui、窗口缩放 | 引 Core + Render |
 
 - **玩法与物理住在 `TSP.Core`。渲染工作不许改它。** 需要顶点色、UV、切线、更多颜色通道，
   在提取层做转换，不要动 Core 的 `MeshVertex`；需要更多地形细分，改 `TerrainLodSettings` 要单独说明理由。
@@ -197,24 +199,33 @@ solver plume ladder（仅 PlumeStyle.Solver）
   legacy 单附件 pass（`VulkanRenderer.Ui.cs`，`IFrameUi.Record(commandBuffer, imageIndex)`）。
 - 实现 `IFrameUi` 的一侧负责：建与 `renderer.UiRenderPass` 兼容的管线、用 `renderer.SwapchainFormat` 建、
   per-image 资源数量对齐 `renderer.SwapchainImageCount`、`MinImageCount` 用 `renderer.SwapchainMinImageCount`。
-- resize 由渲染器负责（`renderer.Resize(w, h)`，尺寸没变是空操作）；UI 侧的 framebuffer 指向正在退役的
-  image view，所以重排顺序是：先拆 UI pass，再拆交换链资源。
+- 窗口默认 **2560×1440**（`--size WxH` 覆盖），**可缩放**；UI 以 1320×900 为设计基准按高度等比缩放
+  （`RenderHost.UiScale = height / 900`，HUD 像素常量乘它，ImGui 用 `style.FontScaleMain` + `ScaleAllSizes`）。
+- resize 由渲染器负责（`renderer.Resize(w, h)`）：尺寸变了重建交换链；表面过期（含帧失败后的恢复）即使尺寸不变也重建。
+- UI 侧的 framebuffer 指向正在退役的 image view，所以先拆 framebuffer 再拆交换链资源。**overlay 的
+  `VkRenderPass` 在同格式 resize 时保持同一个对象**：ImGui 1.92 的纹理 id 是烘焙进后端的，重建后端会让旧纹理 id
+  失效并在下一帧抛 `ImDrawCmd ... wasn't uploaded`。只有 pass 或 image count 真变化时才重建 ImGui 上下文。
 - `VK_ERROR_OUT_OF_DATE_KHR` 不抛异常：acquire/present 之间窗口改尺寸时置 `SwapchainOutOfDate`，下一帧重建。
+- **帧内异常不许把帧循环弄死**：`_frameInFlight` 只在真正 submit 过时为 true，失败路径 `WaitIdle` → 置
+  `SwapchainOutOfDate` → 下一帧重建；否则下一次 `WaitForFence` 会等一个永远不会 signal 的 fence（32 km 卡死就是这么来的）。
 
 ## 5. 构建、运行与验证
 
 ```powershell
-# 构建全部（本机执行策略限制，脚本要么双击要么带 Bypass）
-dotnet build TSP.slnx
+# 改完代码：构建一次（Release）
+scripts\build.cmd
 
-# 单元测试（238 项，headless，不需要显卡）
-dotnet test TSP.slnx
+# 日常启动：不编译、不 restore，直接跑已构建的 exe（秒开）
+scripts\play.cmd
+scripts\play.cmd --map
+scripts\play.cmd --size 1920x1080
+scripts\play.cmd shot ground        # 渲染 120 帧到 artifacts\screenshots\ground.png
 
-# 双击入口：自己 build Release 再启动，退出后打印日志尾部与 last-stage.txt
-run-viewer.bat
+# 改完代码想“构建 + 启动 + 退出后打印日志尾部”
+scripts\run-viewer.cmd
 
-# 或者直接跑（参数原样透传）
-dotnet run --project src/TSP.Viewer -- --map --shot _scratch/map.bmp
+# 全量验证：xunit + 渲染冒烟（headless）
+scripts\run-tests.cmd
 ```
 
 Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准**）：
@@ -229,6 +240,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--no-terrain-cache` | 关掉地形 patch 缓存（A/B 基线，帧率会掉到个位数） |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
+| `--size WxH` | 窗口初始尺寸，默认 `2560x1440`（窗口可自由缩放，UI 按高度等比缩放） |
 | `--burn <秒>` | 启动后满油门烧指定时长（无人值守点火验证） |
 | `--demo` / `--demo --hold` | 自动规划并执行 Tulth→Tunar 转移；`--hold` 停在节点上目检 |
 | `--coast` | 只点火不捕获，一路滑行（复刻崩溃现场用） |
@@ -240,9 +252,10 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--crash-test` / `--crash-test-overflow` | 自毁开关，验证崩溃取证链路 |
 
 - **落盘日志是唯一的崩溃证据**：`logs/viewer-*.log` + `logs/last-stage.txt`（`src/TSP.Viewer/Diagnostics/Log.cs`）。
-  `open-log.bat` 打开最新一份。窗口崩溃时 cmd 会跟着消失，控制台里的堆栈等于没写，所以 `Log.Open(args)` 必须最先调用。
+  `scripts\open-log.cmd` 打开最新一份。窗口崩溃时 cmd 会跟着消失，控制台里的堆栈等于没写，所以 `Log.Open(args)` 必须最先调用。
 - 截图**只认程序内回读**（`--shot`），不要用桌面截图做验收：窗口被压住、息屏、位置漂移都会毁掉证据。
-  `tools/TSP.Shot` 可以裁剪放大与求差（`--diff a.bmp b.bmp`），判"改了没有"要看差异图，别只看缩略图。
+  截图统一落在 `artifacts\screenshots\`（gitignore）。`tools/TSP.Shot` 可以裁剪放大与求差（`--diff a.png b.png`），
+  判"改了没有"要看差异图，别只看缩略图。
 - **渲染器这一侧只有一个 headless 冒烟工程**：`tests/TSP.Render.Smoke`（普通 Exe，不是测试框架，
   退出码 0 = 全过，非 0 带失败原因）。它只引用 `TSP.Render`，覆盖相机相对提取、图元拓扑与绕序、
   相机矩阵、光源选择与点光阴影面映射、透明排序、BRDF LUT、尾焰（点火时序、喷管与光谱、求解器打包/稳定性、
@@ -250,7 +263,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
   它已经在 `TSP.slnx` 里（`dotnet build` 会带上），但要单独跑才有退出码：
 
   ```powershell
-  dotnet run --project tests/TSP.Render.Smoke   # 退出码即结果
+  dotnet run --project tests/TSP.Render.Smoke   # 退出码即结果（含尾焰全高度段回归）
   ```
 
   它守的是**不需要显卡**的那部分（数学、拓扑、打包、曲线），动态画面仍要靠开窗 + 多视角 `--shot` 目检 +
@@ -258,28 +271,22 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 - 受限沙箱里 `dotnet build` 可能因命名管道被拒（`MSB3883 / \\.\pipe\dotnet_...` 拒绝访问）：
   那是环境限制，不是代码错，交给用户在自己的终端跑，**不要为此改项目文件**。
 
-## 6. 半改名历史：读代码前先知道这件事
+## 6. 两条历史的由来（读 `git log` 前先知道）
 
-- 这个仓库是**两条无关历史合出来的**：
-  - 玩法侧：`TurtleSpaceProgram` → `TSP.Core` / `TSP.Viewer` / `TSP.slnx`；
-  - 渲染侧：`ProjectTurtle` → `ProjectTurtle.Sim` / `TSP.Render` / `ProjectTurtle.sln`。
-- 渲染器是**按文件导入**的（`72e4925`，19743 行新增），不是 `git merge`。所以：
-  - `git log` 里看不到渲染器自己的提交链。那些提交在 `fix/point-light-shadows`（`08abd9e`）上，
-    本机另有 `archive/projectturtle-main` 分支。
-  - 渲染器的命名空间、工程名、`docs/adr/0002..0011`、`docs/0007,0011,0012,0013` 里仍然写着
-    `ProjectTurtle.*` / `src/ProjectTurtle/...` / `ProjectTurtle.sln`。**这些路径在本仓库里不存在**，别照着找。
-  - 渲染分支自己的 `AGENTS.md`（随导入没有进来）描述的是那套目录。本文件取代它，冲突时以本文件为准。
-  - 因此"按名字搜索"不可靠：先 `git ls-files` / 看目录，再信文件名。
-- `EngineIgnition` 是从 `ProjectTurtle.Sim` **搬进渲染器**的（`src/TSP.Render/Plumes/EngineIgnition.cs`），
-  这样渲染器不需要引用游戏层。要找它就搜 `TSP.Render` 命名空间，不要搜 `TSP.Core`。
-- 回滚点：base commit **`5b67169`** 保留了合并前的完整旧渲染器
+- 仓库由两条**无关历史**按文件合并而来，现在只有一套目录与命名：
+  - 玩法/物理：`TSP.Core`、`TSP.Viewer`（队友仓库）；
+  - 渲染：原 `ProjectTurtle.Render` 的代码按文件导入后整体改名为 `TSP.Render`——工程名、命名空间、
+    测试工程、解决方案条目都已统一，`src/ProjectTurtle*`、`ProjectTurtle.sln` 在本仓库**不存在**。
+- 导入不是 `git merge`：`git log` 里看不到渲染器自己的提交链。那些提交在远端分支
+  `origin/fix/point-light-shadows`（`08abd9e`）上；本地旧工作树与旧分支已经清理，需要对照时从远端取。
+- `EngineIgnition` 跟着渲染器搬到了 `src/TSP.Render/Plumes/EngineIgnition.cs`（`TSP.Render` 命名空间）。
+- 回滚点：base commit **`5b67169`** 保留合并前的旧渲染器实现
   （`git show 5b67169:src/TSP.Viewer/Program.cs`）。详见 `docs/adr/0012-render-merge.md` §5。
 
 ## 7. 不要碰 `Engine/BRUTAL/`
 
-- **本工作树里没有 `Engine/BRUTAL/`**：上游快照在 `.gitignore` 里，不随工作树分发。
-  需要在主仓库里对照框架源码；那里它是**只读**的上游快照。
-- 规则不因为"这里没有"而失效：
+- **`Engine/BRUTAL/` 是上游快照**：独立 git 仓库、在 `.gitignore` 里、只读，不作为本仓库内容提交。
+- 规则是硬的：
   - 不改、不提交、不在里面放游戏代码，也不"顺手补一下框架"；
   - 需要框架没有的能力，在 `src/` 里包一层；
   - 不许凭记忆猜 BRUTAL 的 API。写之前先读 `Engine/BRUTAL/<Package>/` 的源码确认类型与签名，
@@ -304,8 +311,8 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 - 确定性：模拟固定步长（1/120 s）+ 固定系统顺序；随机数走种子化 PRNG（Core 自带 xorshift32）。
   `DateTime.Now` / `Guid.NewGuid` 不得影响模拟。
 - 文件放置：新文件先想清楚属于 `src/<项目>/`、`docs/`、`tests/`、`tools/`、`data/` 还是 `logs/`；
-  根目录保持现状（解决方案、README/AGENTS、`run-*.bat`、忽略文件），不要往根目录加散文件；
-  临时物放 `_scratch/`（gitignore、随时可删）。
+  根目录保持现状（解决方案、README/AGENTS、忽略文件、`NuGet.Config.example`），不要往根目录加散文件；
+  启动脚本进 `scripts/`，截图进 `artifacts/screenshots/`，临时物放 `_scratch/`（gitignore、随时可删）。
 
 ## 9. 渲染侧已知限制（不是 bug，是没做）
 
@@ -328,7 +335,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 - 渲染器自身的设计：`docs/adr/0002`（前向 PBR + 动态渲染）、`0004`（IBL）、`0005`（绕序/法线贴图）、
   `0006`（尾焰栈）、`0008`（运行期求解器）、`0009`（点火/外形/颜色）、`0010`（光谱与补燃）、
   `0011`（Waterfall 分层，默认路径）
-- 尾焰细节：`docs/0007-plume-field-format.md`、`docs/0011-plume-motion-plan.md`、
-  `docs/0012-plume-pressure-response-plan.md`（已被 0013 取代的路线）、`docs/0013-waterfall-plume-plan.md`
+- 尾焰细节：`docs/plume/0007-plume-field-format.md`、`docs/plume/0011-plume-motion-plan.md`、
+  `docs/plume/0012-plume-pressure-response-plan.md`（已被 0013 取代的路线）、`docs/plume/0013-waterfall-plume-plan.md`
 - 项目决策全表：`docs/decision-log.md`
 - 框架：<https://github.com/ahwootech/BRUTAL>（`Engine/BRUTAL/README.md`、`samples/`）

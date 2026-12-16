@@ -29,6 +29,15 @@ public sealed partial class VulkanRenderer
 
     private bool _uiPassCreated;
 
+    /// <summary>Swapchain format the overlay pass was built against; a format change needs a new pass.</summary>
+    private VkFormat _uiPassFormat;
+
+    /// <summary>
+    ///     Bumped whenever the overlay render pass object is recreated. The host watches this because its ImGui
+    ///     backend bakes the pass (and its textures) into device objects and cannot survive a new pass.
+    /// </summary>
+    public int UiPassRevision { get; private set; }
+
     /// <summary>The Vulkan device this renderer created; the UI layer builds its pipelines against it.</summary>
     public DeviceEx Device => _device;
 
@@ -49,6 +58,9 @@ public sealed partial class VulkanRenderer
 
     private unsafe void CreateUiPass()
     {
+        // Recreating the pass (format change) must retire the old one first; framebuffers are rebuilt below.
+        DestroyUiPass();
+
         var colorAttachment = new VkAttachmentDescription
         {
             Format = _format,
@@ -98,7 +110,14 @@ public sealed partial class VulkanRenderer
 
         _uiPass = _device.CreateRenderPass(renderPassInfo, null);
         _uiPassCreated = true;
+        _uiPassFormat = _format;
+        UiPassRevision++;
 
+        CreateUiFramebuffers();
+    }
+
+    private unsafe void CreateUiFramebuffers()
+    {
         _uiFramebuffers = new VkFramebuffer[_imageViews.Length];
         for (var i = 0; i < _imageViews.Length; i++)
         {
@@ -118,12 +137,17 @@ public sealed partial class VulkanRenderer
         }
     }
 
-    private void DestroyUiPass()
+    private void DestroyUiFramebuffers()
     {
         foreach (var framebuffer in _uiFramebuffers)
             _device.DestroyFramebuffer(framebuffer, null);
 
         _uiFramebuffers = [];
+    }
+
+    private void DestroyUiPass()
+    {
+        DestroyUiFramebuffers();
 
         if (_uiPassCreated)
         {

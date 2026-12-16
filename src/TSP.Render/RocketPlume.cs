@@ -638,13 +638,21 @@ public static class RocketPlume
 
         // The first shock station is always defined: it is the Mach disk when one exists, and the first
         // expansion minimum of the cell train when it does not. The shader uses it to anchor the cell phase.
-        var machDiskPosition = 0.55f * cellLength;
+        // Even the no-disk anchor has to stay inside the visible plume: in vacuum the cell length exceeds the
+        // envelope, and a station beyond the flame only produced dead draws.
+        var machDiskPosition = MathF.Min(0.55f * cellLength, 0.75f * plumeLength);
         var machDiskRadius = 0.0f;
 
         if (machDiskStrength > 0.005f)
         {
             machDiskPosition = 0.67f * exitDiameter * MathF.Sqrt(MathF.Max(pressureRatio, 1.0f));
-            machDiskPosition = Math.Clamp(machDiskPosition, 0.55f * cellLength, 0.75f * plumeLength);
+
+            // In a thin atmosphere the shock cell is longer than the visible plume; clamping with an unordered
+            // pair throws ("min > max") and used to kill the frame at ~32 km. The visible envelope is the hard
+            // limit, so the floor is pulled down to the ceiling instead of trusting the cell length.
+            var machDiskCeiling = 0.75f * plumeLength;
+            var machDiskFloor = MathF.Min(0.55f * cellLength, machDiskCeiling);
+            machDiskPosition = Math.Clamp(machDiskPosition, machDiskFloor, machDiskCeiling);
             machDiskRadius = exitRadius
                 * Math.Clamp(0.55f + (0.14f * MathF.Log(MathF.Max(pressureRatio, 1.0f))), 0.35f, 1.50f);
         }
@@ -1028,7 +1036,10 @@ public static class RocketPlume
     {
         var spread = Math.Clamp(shape.MixingTangent, 0.10f, 0.22f);
         var radius = domain.ExitRadius + (domain.Length * spread);
-        return Math.Clamp(radius * 1.35f, domain.ExitRadius * 1.5f, domain.HalfWidth);
+
+        // The lip can be a large fraction of the box in vacuum; order the bounds so a narrow domain cannot throw.
+        var floor = MathF.Min(domain.ExitRadius * 1.5f, domain.HalfWidth);
+        return Math.Clamp(radius * 1.35f, floor, domain.HalfWidth);
     }
 
     /// <summary>

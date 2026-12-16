@@ -32,7 +32,7 @@ internal sealed class RenderHost : IFrameUi, IDisposable
 
     private readonly VulkanRenderer _renderer;
 
-    private readonly GlfwBackend _glfwBackend;
+    private GlfwBackend _glfwBackend;
 
     private VulkanBackend _vulkanBackend;
 
@@ -40,8 +40,19 @@ internal sealed class RenderHost : IFrameUi, IDisposable
 
     private bool _disposed;
 
+    /// <summary>UI scale already applied to the ImGui style, so <c>ScaleAllSizes</c> is called with a delta only.</summary>
+    private float _appliedUiScale = 1.0f;
+
+    /// <summary>True while <see cref="_drawData" /> belongs to the live ImGui context and backend.</summary>
+    private bool _uiFrameValid;
+
+    /// <summary>Overlay-pass revision and image count the current ImGui backend was built against.</summary>
+    private int _backendUiPassRevision = -1;
+
+    private int _backendImageCount = -1;
+
     /// <param name="title">Window title.</param>
-    /// <param name="size">Framebuffer size in pixels. The window is not resizable.</param>
+    /// <param name="size">Framebuffer size in pixels. The window is user-resizable and the UI scales with it.</param>
     /// <param name="keyLightDirection">
     ///     Direction the key light travels, used once to bake the IBL sky so the sun disc sits where the sun is.
     /// </param>
@@ -49,7 +60,7 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     {
         // The window hints have to be set before the window exists; GLFW_NO_API because Vulkan owns the surface.
         Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_NO_API);
-        Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_FALSE);
+        Glfw.WindowHint(GlfwWindowHint.Resizable, Glfw.Constants.GLFW_TRUE);
 
         _window = Glfw.CreateWindow(new GlfwWindow.CreateInfo { Title = title, Size = size });
 
@@ -63,6 +74,8 @@ internal sealed class RenderHost : IFrameUi, IDisposable
 
         _glfwBackend = new GlfwBackend(_window, GlfwBackend.ClientApi.Vulkan);
         _vulkanBackend = CreateVulkanBackend();
+        _backendUiPassRevision = _renderer.UiPassRevision;
+        _backendImageCount = _renderer.SwapchainImageCount;
     }
 
     /// <summary>The window the viewer polls and subscribes its input callbacks to.</summary>
@@ -76,6 +89,13 @@ internal sealed class RenderHost : IFrameUi, IDisposable
 
     /// <summary>Current swapchain height in pixels.</summary>
     public int Height => _renderer.Height;
+
+    /// <summary>
+    ///     UI scale relative to the 1320×900 design size the HUD and panel were authored at. HUD geometry
+    ///     multiplies its pixel constants by this, and ImGui text/padding are scaled with it, so a 2560×1440
+    ///     window shows the same proportions instead of a HUD that shrinks with the frame.
+    /// </summary>
+    public float UiScale => Height <= 0 ? 1.0f : Height / 900.0f;
 
     /// <summary>
     ///     Builds the ImGui Vulkan backend against the renderer's own handles: its presentation pass, colour format,
@@ -100,7 +120,28 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     /// <summary>Starts an ImGui frame. The panel, HUD and nav ball draw between this and <see cref="EndUiFrame" />.</summary>
     public void BeginUiFrame()
     {
+        // Window changes are handled here, before any UI is recorded: a swapchain rebuild can recreate the overlay
+        // render pass, which forces the ImGui context to be rebuilt, and that must not happen after a draw list has
+        // been captured (its texture ids would be stale).
+        int2 framebuffer = _window.FramebufferSize;
+        if (_renderer.SwapchainOutOfDate || framebuffer.X != _renderer.Width || framebuffer.Y != _renderer.Height)
+            RebuildSwapchain(framebuffer);
+
         _glfwBackend.NewFrame();
+
+        // Text and paddings scale with the window so the panel stays readable at 2560x1440 and on any resize.
+        // FontScaleMain is the ImGui 1.92 global factor; style sizes are scaled incrementally so they are not
+        // multiplied twice. Must happen before NewFrame.
+        float scale = UiScale;
+        ImGuiStylePtr style = ImGui.GetStyle();
+        style.FontScaleMain = scale;
+
+        if (MathF.Abs(scale - _appliedUiScale) > 0.005f)
+        {
+            style.ScaleAllSizes(scale / _appliedUiScale);
+            _appliedUiScale = scale;
+        }
+
         ImGui.NewFrame();
 
         // The formatted-string arena is only valid for one frame.
@@ -112,6 +153,7 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     {
         ImGui.Render();
         _drawData = ImGui.GetDrawData();
+        _uiFrameValid = true;
     }
 
     /// <summary>Draws one frame and presents it, with the recorded ImGui draw data on top.</summary>
@@ -119,39 +161,49 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     {
         ArgumentNullException.ThrowIfNull(scene);
 
-        int2 framebuffer = _window.FramebufferSize;
-
-        if (_renderer.SwapchainOutOfDate || framebuffer.X != _renderer.Width || framebuffer.Y != _renderer.Height)
-            RebuildSwapchain(framebuffer);
-
         _renderer.DrawFrame(scene, this);
     }
 
     /// <summary>
-    ///     Rebuilds the swapchain and the UI layer that points into it. Order matters: the ImGui backend's
-    ///     framebuffers reference the image views and the render pass the renderer is about to retire, so the
-    ///     backend goes first and comes back after the renderer has recreated both.
+    ///     Rebuilds the swapchain and, only when the overlay pass or the image count actually changed, the ImGui
+    ///     backends. Recreating the backends resets the ImGui context because every texture id it handed out
+    ///     (the font atlas included) is registered with the old backend and would otherwise crash the first draw.
     /// </summary>
     private void RebuildSwapchain(int2 framebuffer)
     {
         bool extentChanged = framebuffer.X != _renderer.Width || framebuffer.Y != _renderer.Height;
 
-        if (!extentChanged)
-        {
-            // Out of date without a size change. Renderer.Resize is a no-op for an unchanged extent (it also owns
-            // clearing the out-of-date flag), so this branch only asks it to rebuild and logs the event. A fixed
-            // size window should not reach here at all; if it ever does, the renderer has to grow a "rebuild the
-            // surface in place" entry point.
-            Log.Warn($"[render] swapchain out of date at {framebuffer.X}x{framebuffer.Y}");
-            _renderer.Resize(framebuffer.X, framebuffer.Y);
-            return;
-        }
+        Log.Warn(
+            extentChanged
+                ? $"[render] swapchain resized to {framebuffer.X}x{framebuffer.Y}, rebuilding the UI layer"
+                : $"[render] swapchain out of date at {framebuffer.X}x{framebuffer.Y}, rebuilding in place"
+        );
 
-        Log.Warn($"[render] swapchain resized to {framebuffer.X}x{framebuffer.Y}, rebuilding the UI layer");
-
-        _vulkanBackend.Dispose();
         _renderer.Resize(framebuffer.X, framebuffer.Y);
+
+        bool backendStale = _renderer.UiPassRevision != _backendUiPassRevision
+            || _renderer.SwapchainImageCount != _backendImageCount;
+
+        if (backendStale)
+            RebuildUiBackends();
+    }
+
+    /// <summary>Destroys the ImGui context and both of its backends, then rebuilds them against the current pass.</summary>
+    private void RebuildUiBackends()
+    {
+        _vulkanBackend.Dispose();
+        _glfwBackend.Dispose();
+        ImGui.DestroyContext();
+
+        ImGui.CreateContext();
+        ImGui.GetIO().IniFilename = null;
+
+        _glfwBackend = new GlfwBackend(_window, GlfwBackend.ClientApi.Vulkan);
         _vulkanBackend = CreateVulkanBackend();
+        _backendUiPassRevision = _renderer.UiPassRevision;
+        _backendImageCount = _renderer.SwapchainImageCount;
+        _uiFrameValid = false;
+        _appliedUiScale = 1.0f;
     }
 
     /// <summary>
@@ -160,6 +212,11 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     /// </summary>
     public void Record(VkCommandBuffer commandBuffer, int imageIndex)
     {
+        // No UI frame was captured for this presentation (the context was rebuilt after it); an empty overlay is
+        // better than a draw list whose texture ids belong to a destroyed backend.
+        if (!_uiFrameValid || _drawData.CmdListsCount == 0)
+            return;
+
         // The pass hands over a raw handle; the ImGui backend wants the wrapper, which needs the device for its
         // function table. imageIndex is unused: the backend keeps one vertex/index buffer per swapchain image.
         var commands = new CommandBuffer(_renderer.Device, commandBuffer);

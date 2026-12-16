@@ -204,6 +204,13 @@ public sealed partial class VulkanRenderer : IDisposable
     private ImageViewEx _probeDepthView;
     private bool _descriptorsReady;
     private int _lastImageIndex = -1;
+
+    /// <summary>
+    ///     True when the most recent frame was actually submitted. A frame that dies while recording must not
+    ///     leave the fence unsignalled, otherwise the next <c>WaitForFence</c> blocks the whole app forever.
+    ///     It starts true because the fence is created signalled, and submitting a signalled fence is invalid.
+    /// </summary>
+    private bool _frameInFlight = true;
     private VkSwapchainKHR _swapchain;
     private bool _disposed;
 
@@ -1933,19 +1940,29 @@ public sealed partial class VulkanRenderer : IDisposable
         _ => format.ToString(),
     };
 
-    /// <summary>Rebuilds the swapchain and everything sized to it. No-op when the size did not change.</summary>
+    /// <summary>
+    ///     Rebuilds the swapchain and everything sized to it. No-op when the size did not change unless the
+    ///     surface asked for a rebuild (a failed frame or a driver-reported out-of-date), in which case the
+    ///     images, semaphores and overlay pass are recreated at the current extent.
+    /// </summary>
     public void Resize(int width, int height)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if (width <= 0 || height <= 0 || (width == _extent.Width && height == _extent.Height))
+        if (width <= 0 || height <= 0)
+            return;
+
+        var forced = SwapchainOutOfDate;
+        if (!forced && width == _extent.Width && height == _extent.Height)
             return;
 
         _device.WaitIdle();
         SwapchainOutOfDate = false;
+        _frameInFlight = false;
 
-        // The overlay's framebuffers point at the image views being retired, so it goes first.
-        DestroyUiPass();
+        // The overlay's framebuffers point at the image views being retired, so they go first. The render pass
+        // itself survives a same-format resize, which keeps the host's ImGui backend (and its textures) alive.
+        DestroyUiFramebuffers();
 
         foreach (var semaphore in _renderFinished)
             _device.DestroySemaphore(semaphore, null);
@@ -2378,10 +2395,14 @@ public sealed partial class VulkanRenderer : IDisposable
 
         var particleCount = Math.Min(scene.ParticleCount, Math.Min(scene.Particles.Length, MaxParticles));
 
-        _device.WaitForFence(_frameFence, -1);
-        _device.ResetFences([_frameFence]);
+        if (_frameInFlight)
+        {
+            _device.WaitForFence(_frameFence, -1);
+            _device.ResetFences([_frameFence]);
+            _frameInFlight = false;
+        }
 
-        // The previous submission is finished, so meshes the caller retired since then are safe to free.
+        // The previous submission (if any) is finished, so meshes the caller retired are safe to free.
         FlushPendingMeshFree();
 
         UploadLines(scene.Lines, scene.LineCount);
@@ -2458,64 +2479,91 @@ public sealed partial class VulkanRenderer : IDisposable
             );
         }
 
-        _device.AcquireNextImageKHR(_swapchain, -1, _imageAvailable, VkFence.NullHandle, out var imageIndex);
-        _lastImageIndex = imageIndex;
+        var imageIndex = -1;
 
-        var swapchainImage = _images[imageIndex];
-        _commandBuffer.Reset();
-        _commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
-
-        // The solver runs first: the plume pass later in the frame samples the volumes it just published. The
-        // Waterfall path owns no volume and no compute work at all, so the whole chain is skipped for it.
-        if (scene.Plume == PlumeStyle.Solver)
-            RecordPlumeLadder(scene);
-
-        RecordShadowPass(scene);
-        RecordPointShadowPass(scene, pointLightIndex);
-        if (probeEnabled)
-            RecordProbeCapturePass(scene);
-        if (planarReflection)
-            RecordReflectionPass(scene);
-        RecordScenePass(scene, imageIndex);
-        RecordParticlePass(scene, particleCount);
-        RecordLinePass();
-        RecordTransparentPass(scene);
-        if (scene.ScreenSpaceReflectionEnabled)
-            RecordSsReflectionPass();
-        RecordBloomPass();
-        RecordCompositePass(swapchainImage, imageIndex);
-        if (ui is not null)
-            RecordUiPass(ui, imageIndex);
-
-        _commandBuffer.End();
-
-        var signalSemaphore = _renderFinished[imageIndex];
-        _queue.Submit(
-            [_imageAvailable],
-            [VkPipelineStageFlags.ColorAttachmentOutputBit],
-            [_commandBuffer],
-            [signalSemaphore],
-            _frameFence
-        );
-
-        var swapchain = _swapchain;
         try
         {
-            _queue.PresentKHR(
-            new VkPresentInfoKHR
-            {
-                WaitSemaphoreCount = 1,
-                WaitSemaphores = &signalSemaphore,
-                SwapchainCount = 1,
-                Swapchains = &swapchain,
-                ImageIndices = &imageIndex,
-                }
+            _device.AcquireNextImageKHR(_swapchain, -1, _imageAvailable, VkFence.NullHandle, out imageIndex);
+            _lastImageIndex = imageIndex;
+
+            var swapchainImage = _images[imageIndex];
+            _commandBuffer.Reset();
+            _commandBuffer.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+            // The solver runs first: the plume pass later in the frame samples the volumes it just published. The
+            // Waterfall path owns no volume and no compute work at all, so the whole chain is skipped for it.
+            if (scene.Plume == PlumeStyle.Solver)
+                RecordPlumeLadder(scene);
+
+            RecordShadowPass(scene);
+            RecordPointShadowPass(scene, pointLightIndex);
+            if (probeEnabled)
+                RecordProbeCapturePass(scene);
+            if (planarReflection)
+                RecordReflectionPass(scene);
+            RecordScenePass(scene, imageIndex);
+            RecordParticlePass(scene, particleCount);
+            RecordLinePass();
+            RecordTransparentPass(scene);
+            if (scene.ScreenSpaceReflectionEnabled)
+                RecordSsReflectionPass();
+            RecordBloomPass();
+            RecordCompositePass(swapchainImage, imageIndex);
+            if (ui is not null)
+                RecordUiPass(ui, imageIndex);
+
+            _commandBuffer.End();
+
+            var signalSemaphore = _renderFinished[imageIndex];
+            _queue.Submit(
+                [_imageAvailable],
+                [VkPipelineStageFlags.ColorAttachmentOutputBit],
+                [_commandBuffer],
+                [signalSemaphore],
+                _frameFence
             );
+
+            _frameInFlight = true;
+
+            var swapchain = _swapchain;
+            try
+            {
+                _queue.PresentKHR(
+                new VkPresentInfoKHR
+                {
+                    WaitSemaphoreCount = 1,
+                    WaitSemaphores = &signalSemaphore,
+                    SwapchainCount = 1,
+                    Swapchains = &swapchain,
+                    ImageIndices = &imageIndex,
+                    }
+                );
+            }
+            catch (VkResultError error) when (error.Result == VkResult.ErrorOutOfDateKHR)
+            {
+                // The window changed size between acquire and present; rebuild next tick instead of crashing.
+                SwapchainOutOfDate = true;
+            }
         }
-        catch (VkResultError error) when (error.Result == VkResult.ErrorOutOfDateKHR)
+        catch (Exception)
         {
-            // The window changed size between acquire and present; rebuild next tick instead of crashing.
+            // A frame that fails while recording was never submitted: the acquired image and its semaphore are
+            // still live and the frame fence is unsignalled. Idle, drop the in-flight state and ask for a fresh
+            // swapchain; the caller rethrows to its own crash-tolerant loop.
+            _device.WaitIdle();
+            _frameInFlight = false;
             SwapchainOutOfDate = true;
+
+            try
+            {
+                _commandBuffer.Reset();
+            }
+            catch (Exception)
+            {
+                // The buffer may be mid-recording; the swapchain rebuild recreates the sync state anyway.
+            }
+
+            throw;
         }
     }
 

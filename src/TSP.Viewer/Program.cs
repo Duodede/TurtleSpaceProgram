@@ -142,6 +142,10 @@ static unsafe void Run()
     double burnSeconds = -1.0;
     int shotFrame = 40;
 
+    // 窗口默认 2560×1440，可用 --size WxH 覆盖。窗口可缩放，UI 按高度等比例缩放。
+    int windowWidth = 2560;
+    int windowHeight = 1440;
+
     double sideVelocity = double.NaN;
 
     {
@@ -160,6 +164,22 @@ static unsafe void Run()
         int frameIndex = Array.IndexOf(argv, "--shot-frame");
         if (frameIndex >= 0 && frameIndex + 1 < argv.Length)
             shotFrame = int.Parse(argv[frameIndex + 1], CultureInfo.InvariantCulture);
+
+        // --size 1920x1080：窗口初始尺寸（也是截图尺寸）。
+        int sizeIndex = Array.IndexOf(argv, "--size");
+        if (sizeIndex >= 0 && sizeIndex + 1 < argv.Length)
+        {
+            string[] dimensions = argv[sizeIndex + 1].Split('x', 'X');
+            if (dimensions.Length == 2
+                && int.TryParse(dimensions[0], CultureInfo.InvariantCulture, out int width)
+                && int.TryParse(dimensions[1], CultureInfo.InvariantCulture, out int height)
+                && width > 0
+                && height > 0)
+            {
+                windowWidth = width;
+                windowHeight = height;
+            }
+        }
     }
 
     bool shotTaken = false;
@@ -179,7 +199,7 @@ static unsafe void Run()
         (float)sunTravelAtStart.Z);
 
     Log.Stage("renderer init");
-    using var host = new RenderHost("TSP Viewer — Tolar System", new int2(1320, 900), keyLightDirection);
+    using var host = new RenderHost("TSP Viewer — Tolar System", new int2(windowWidth, windowHeight), keyLightDirection);
     Log.Info($"[gpu] {host.Renderer.Summary}");
 
     Glfw.PInvoke.FocusWindow(host.Window);
@@ -747,9 +767,8 @@ static unsafe void Run()
     extract.RegisterVessel(assembly);
 
     // ── 主循环 ──────────────────────────────────────────────
-    // aspect 与 fovY 是相机、线投影与 ImGui HUD 共用的两个量；aspect 必须与渲染器实际拿到的
-    // 交换链尺寸一致，否则画面会横向拉伸。
-    float aspect = host.Width / (float)host.Height;
+    // aspect 与 fovY 是相机、线投影与 ImGui HUD 共用的两个量；aspect 每帧按当前交换链尺寸重算，
+    // 这样窗口缩放后画面不会被横向拉伸。HUD 的像素常量按 1440 高度等比缩放。
     const double fovY = 1.0;
 
     int consecutiveErrors = 0;
@@ -761,6 +780,10 @@ static unsafe void Run()
         try
         {
             Log.Frame++;
+
+            // 窗口随时可能被拖动缩放：这两项都必须跟随当前交换链尺寸，不能在循环外冻结。
+            float aspect = host.Width / (float)host.Height;
+            float uiScale = host.UiScale;
 
             // 栈水位看门狗：每 600 帧量一次剩余栈。
             // 栈泄漏不会立刻暴露（要跑几千帧才崩），但它有明确的特征——剩余栈单调下降。
@@ -1324,7 +1347,7 @@ static unsafe void Run()
                 lines.Segment(a, b, camera, aspect, near, far, color);
 
             void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross) =>
-                lines.Marker(center, radiusPixels, host.Width, host.Height, color, withCross);
+                lines.Marker(center, radiusPixels * uiScale, host.Width, host.Height, color, withCross);
 
             // 星空是"无限远"的背景：整段线层最先写入。它们投影到远平面附近，空处可见；
             // 被星球/地形挡住时由渲染器的线 pass 按深度丢掉。
@@ -1643,7 +1666,7 @@ static unsafe void Run()
             Log.Stage("imgui panel");
             host.BeginUiFrame();
 
-            DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates, flightView, chaseCamera);
+            DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates, flightView, chaseCamera, uiScale);
 
             // 导航球只在飞行视图里出现——地图视图已经有轨道线提供方位信息了。
             // 它显示飞船自身的姿态，与相机无关，所以拖动视角不会让它转动。
@@ -1656,10 +1679,10 @@ static unsafe void Run()
                         : null;
 
                 Log.Stage("hud");
-                DrawHud(vessel, simTime, ref altitudeAgl, ref speedFrame, host.Width, host.Height);
+                DrawHud(vessel, simTime, ref altitudeAgl, ref speedFrame, host.Width, host.Height, uiScale);
 
                 Log.Stage("navball");
-                DrawNavBall(shipAxis, shipRollAxis, radialNow, velocityNow, nodeDirection, host.Width, host.Height);
+                DrawNavBall(shipAxis, shipRollAxis, radialNow, velocityNow, nodeDirection, host.Width, host.Height, uiScale);
             }
 
             Log.Stage("imgui render");
@@ -1732,7 +1755,8 @@ static void DrawPanel(
     bool paused,
     double[] warpRates,
     bool flightView,
-    bool chaseCamera)
+    bool chaseCamera,
+    float uiScale)
 {
     // 面板上的每个按钮都可能踩到数值边界（轨道恰好退化、拱点时刻算出来是 NaN）。
     // 异常从 ImGui 回调里直接冒泡会杀死整个循环，所以统一兜一层，
@@ -1758,8 +1782,8 @@ static void DrawPanel(
     if (Program.TracePanel)
         Log.Info($"[panel] enter stack={Program.RemainingStackBytes()}");
 
-    ImGui.SetNextWindowPos(new float2(12, 12), ImGuiCond.FirstUseEver);
-    ImGui.SetNextWindowSize(new float2(404, 870), ImGuiCond.FirstUseEver);
+    ImGui.SetNextWindowPos(new float2(12f * uiScale, 12f * uiScale), ImGuiCond.FirstUseEver);
+    ImGui.SetNextWindowSize(new float2(404f * uiScale, 870f * uiScale), ImGuiCond.FirstUseEver);
 
     if (ImGui.Begin("TSP"u8))
     {
@@ -2221,7 +2245,8 @@ static void DrawHud(
     ref bool altitudeAgl,
     ref int speedFrame,
     int width,
-    int height)
+    int height,
+    float scale)
 {
     ImDrawListPtr list = ImGui.GetForegroundDrawList();
     ImFontPtr font = ImGui.GetFont();
@@ -2234,7 +2259,7 @@ static void DrawHud(
     Double3 velocity = vessel.VelocityAt(simTime);
 
     float centerX = width * 0.5f;
-    const float modeFontSize = 15f;
+    float modeFontSize = 15f * scale;
 
     // ── 高度（顶部中心）──
     double altitude = altitudeAgl
@@ -2244,24 +2269,24 @@ static void DrawHud(
     string altitudeText = FormatDistance(altitude);
     string altitudeMode = altitudeAgl ? "AGL" : "ASL";
 
-    const float altitudeFontSize = 52f;
-    const float altitudeY = 8f;
+    float altitudeFontSize = 52f * scale;
+    float altitudeY = 8f * scale;
 
     float2 altitudeExtent = font.CalcTextSizeA(altitudeFontSize, float.MaxValue, 0f, altitudeText);
     float2 altitudeModeExtent = font.CalcTextSizeA(modeFontSize, float.MaxValue, 0f, altitudeMode);
 
     float altitudeX = centerX - altitudeExtent.X * 0.5f;
-    var altitudeRectMin = new float2(altitudeX - 16f, altitudeY - 4f);
+    var altitudeRectMin = new float2(altitudeX - (16f * scale), altitudeY - (4f * scale));
     var altitudeRectMax = new float2(
-        altitudeX + altitudeExtent.X + 16f,
-        altitudeY + altitudeExtent.Y + altitudeModeExtent.Y + 8f);
+        altitudeX + altitudeExtent.X + (16f * scale),
+        altitudeY + altitudeExtent.Y + altitudeModeExtent.Y + (8f * scale));
 
     bool altitudeHovered = IsMouseInside(altitudeRectMin, altitudeRectMax);
 
     list.AddText(font, altitudeFontSize, new float2(altitudeX, altitudeY),
         altitudeHovered ? hoverColor : valueColor, altitudeText);
     list.AddText(font, modeFontSize,
-        new float2(centerX - altitudeModeExtent.X * 0.5f, altitudeY + altitudeExtent.Y + 2f),
+        new float2(centerX - altitudeModeExtent.X * 0.5f, altitudeY + altitudeExtent.Y + (2f * scale)),
         altitudeHovered ? hoverColor : modeColor, altitudeMode);
 
     if (altitudeHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
@@ -2269,8 +2294,8 @@ static void DrawHud(
 
     // ── 速度（导航球正上方）──
     // 与 DrawNavBall 用同一组常量；改一处必须改另一处。
-    const float navRadius = 84f;
-    var navCenter = new float2(width - navRadius - 40f, height - navRadius - 40f);
+    float navRadius = 84f * scale;
+    var navCenter = new float2(width - navRadius - (40f * scale), height - navRadius - (40f * scale));
 
     // 两种口径：
     //   SURFACE  = 相对地表（地形坐标系）。地形当前不自转，所以它就等于相对天体中心；
@@ -2285,16 +2310,16 @@ static void DrawHud(
     string speedText = FormatSpeed(speed);
     string speedMode = speedFrame == 0 ? "SURFACE" : "INERTIAL";
 
-    const float speedFontSize = 32f;
-    float speedY = navCenter.Y - navRadius - 50f;
+    float speedFontSize = 32f * scale;
+    float speedY = navCenter.Y - navRadius - (50f * scale);
 
     float2 speedExtent = font.CalcTextSizeA(speedFontSize, float.MaxValue, 0f, speedText);
     float2 speedModeExtent = font.CalcTextSizeA(modeFontSize, float.MaxValue, 0f, speedMode);
 
-    var speedRectMin = new float2(navCenter.X - speedExtent.X * 0.5f - 16f, speedY - 4f);
+    var speedRectMin = new float2(navCenter.X - speedExtent.X * 0.5f - (16f * scale), speedY - (4f * scale));
     var speedRectMax = new float2(
-        navCenter.X + speedExtent.X * 0.5f + 16f,
-        speedY + speedExtent.Y + speedModeExtent.Y + 6f);
+        navCenter.X + speedExtent.X * 0.5f + (16f * scale),
+        speedY + speedExtent.Y + speedModeExtent.Y + (6f * scale));
 
     bool speedHovered = IsMouseInside(speedRectMin, speedRectMax);
 
@@ -2406,10 +2431,11 @@ static void DrawNavBall(
     Double3 prograde,
     Double3? nodeDirection,
     int width,
-    int height)
+    int height,
+    float scale)
 {
-    const float radius = 84f;
-    var center = new float2(width - radius - 40f, height - radius - 40f);
+    float radius = 84f * scale;
+    var center = new float2(width - radius - (40f * scale), height - radius - (40f * scale));
 
     Double3 forward = shipAxis.Normalized;
     if (forward.LengthSquared < 1e-12) forward = Double3.UnitY;
@@ -2465,7 +2491,7 @@ static void DrawNavBall(
     else
     {
         list.AddText(
-            new float2(center.X - 22f, center.Y - 6f),
+            new float2(center.X - (22f * scale), center.Y - (6f * scale)),
             groundMark,
             downVisible ? "DOWN"u8 : "UP"u8);
     }

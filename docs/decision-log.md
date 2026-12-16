@@ -756,3 +756,41 @@ LOD 与缓存仍然在 Core：`TerrainLodState`（每天体一份，迟滞 1.8�
   `dotnet build TSP.slnx` 不覆盖它，要单独 `dotnet run --project tests/TSP.Render.Smoke`。
 - `tools/TSP.Shot` 在磁盘上但不在 `TSP.slnx` 里（`net10.0-windows` + `System.Drawing`），
   所以 `dotnet build TSP.slnx` 不检查它。
+
+---
+
+## 14. 统一目录 + 32.6 km 卡死 + 2560×1440 可缩放（2026-12-16）
+
+**目录与命名**
+
+- 仓库只保留一套命名：`TSP.Core` / `TSP.Viewer` / `TSP.Render`。原 `ProjectTurtle.Render` 的代码、
+  工程名、命名空间与测试工程全部改为 `TSP.Render`，`ProjectTurtle.sln`、`src/ProjectTurtle*` 不再存在。
+- 合并树直接成为 `main`；本地旧分支（`fix/point-light-shadows`、`archive/projectturtle-main`）与
+  `_scratch` 工作树已清理。渲染器的旧提交链仍在远端 `origin/fix/point-light-shadows`（`08abd9e`）。
+- 运行文件与产物分开：启动脚本进 `scripts/`（`play` 不编译、`build`、`run-viewer`、`run-tests`、`open-log`），
+  截图进 `artifacts/screenshots/`，二者都不再散落在根目录或 `_shots/`。
+- `Engine/BRUTAL/` 与 `_scratch/` 明确进 `.gitignore`。
+
+**32.6 km 卡死（根因两个，缺一不可）**
+
+1. `RocketPlume.ComputeShape` 在稀薄大气段用 `Math.Clamp(value, 0.55·cellLength, 0.75·plumeLength)`：
+   冲击胞长度随气压降低超过可见焰长，**下界大于上界**，`Math.Clamp` 抛 `ArgumentException`
+   （日志实测 `'7.5003514' cannot be greater than 7.5`）。同一类问题在 `EmissiveRadius` 也修了。
+2. 异常发生在 `DrawFrame` 已 acquire、尚未 submit 的窗口里；下一帧的 `WaitForFence` 等一个永远不会
+   signal 的 fence → 整个进程死等。现在 `_frameInFlight` 只对真正提交过的帧等待；异常路径 `WaitIdle`
+   → 置 `SwapchainOutOfDate` → 下一帧重建，并保留原有崩溃容错。另加尾焰逐台 `try/catch`（坏一台焰只丢一台）
+   和冒烟回归“海平面→真空形状有限且有序”。
+   排查依据：`logs/viewer-20261216-095805.log` 最后一帧 `alt=32.2km`，尾焰 `ComputeShape` 抛异常。
+
+**2560×1440 与等比缩放**
+
+- 窗口默认 2560×1440（`--size WxH` 可覆盖），恢复 `GLFW_RESIZABLE`。
+- `RenderHost.UiScale = height / 900`：HUD 像素常量按它缩放，ImGui 用 `FontScaleMain` + 增量 `ScaleAllSizes`。
+- resize 走 `renderer.Resize`；**overlay `VkRenderPass` 在同格式 resize 时保持不变**（ImGui 1.92 的纹理 id
+  烘焙在后端里，重建后端会让 `ImDrawCmd` 引用失效纹理并抛异常），只有 pass 或 image count 变化时才重建
+  ImGui 上下文；窗口变化处理移到 `BeginUiFrame` 之前，避免在已捕获 draw data 之后销毁上下文。
+
+**启动速度**
+
+- 新增 `scripts/play.cmd`：不执行 `dotnet build`/restore，直接运行 `bin\Release\net10.0\TSP.Viewer.exe`；
+  改完代码后再跑一次 `scripts/build.cmd`。这样“打开测试”从十几秒缩到 1–2 秒（地形缓存命中时）。

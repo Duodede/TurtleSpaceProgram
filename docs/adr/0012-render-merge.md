@@ -234,3 +234,15 @@ solver plume ladder（仅 PlumeStyle.Solver）
   移植是**未完成状态**；AGENTS.md 里描述的是目标形态与已经存在的渲染器边界。
 - 点光阴影只投射第一盏点光、masked 阴影只对太阳生效、SSR 只反射屏幕内内容、探针位置/分辨率固定——
   这些限制继承自渲染器，合并不会改善，见 AGENTS.md「渲染侧已知限制」。
+
+---
+
+## 附录（2026-12-16）：目录与命名的最终形态
+
+合并后的代码已经不再保留导入时的路径：
+
+- `src/ProjectTurtle.Render` → `src/TSP.Render`，工程名、命名空间、程序集名统一为 `TSP.Render`；
+  `tests/ProjectTurtle.Render.Smoke` → `tests/TSP.Render.Smoke`。
+- 渲染器代码按文件导入后作为普通提交进入历史（`72e4925`），此后与玩法侧共用同一个 `main`；
+  旧分支与旧工作树清理完毕，回滚仍以 `5b67169` 为准。
+- 启动脚本统一到 `scripts/`，截图输出统一到 `artifacts/screenshots/`（gitignore）。

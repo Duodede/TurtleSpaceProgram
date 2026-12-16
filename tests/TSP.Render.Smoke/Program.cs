@@ -1780,6 +1780,47 @@ Check("the Waterfall unit cone winds with its outward normals", () =>
     return WindingProblem(WaterfallMesh.Create(32, 12));
 });
 
+// Regression for the 32.6 km freeze: the shock cell grows longer than the visible plume as the air thins, and an
+// unordered Math.Clamp there threw ArgumentException. The frame died while recording, the fence was never
+// submitted, and the next frame blocked on WaitForFence forever. The shape must stay finite and ordered from sea
+// level to vacuum.
+Check("plume shape stays finite and ordered from sea level to vacuum", () =>
+{
+    var plume = PlumeInstance.Create(
+        FuelType.Hydrolox,
+        new float3(0, 0, 0),
+        new float3(0, -1, 0),
+        8.0f,
+        1.5f,
+        1.0f
+    );
+    plume.Ignition = EngineIgnitionState.Running;
+
+    for (var altitude = 0.0; altitude <= 120000.0; altitude += 250.0)
+    {
+        plume.AtmosphericPressure = (float)Math.Exp(-altitude / 8000.0);
+
+        var shape = RocketPlume.ComputeShape(plume);
+
+        if (!float.IsFinite(shape.PlumeLength) || !float.IsFinite(shape.CellLength)
+            || !float.IsFinite(shape.MachDiskPosition) || !float.IsFinite(shape.ShockStrength))
+            return $"non-finite shape at {altitude:F0} m";
+
+        if (shape.MachDiskPosition < 0.0f)
+            return $"negative Mach disk position at {altitude:F0} m";
+
+        // Without a shock train the "first station" is a cell anchor and is allowed to sit beyond the visible
+        // plume (the draw path clips it); only a real Mach disk has to stay inside the flame.
+        if (shape.ShockStrength > 1.0e-4f && shape.MachDiskPosition > shape.PlumeLength + 1e-3f)
+            return $"Mach disk {shape.MachDiskPosition:F2} m outside the {shape.PlumeLength:F2} m plume at {altitude:F0} m";
+
+        if (shape.PlumeLength <= 0.0f)
+            return $"plume length collapsed at {altitude:F0} m";
+    }
+
+    return null;
+});
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 

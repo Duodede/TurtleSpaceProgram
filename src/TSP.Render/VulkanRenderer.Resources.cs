@@ -250,7 +250,14 @@ public sealed partial class VulkanRenderer
         }
 
         _swapchainMinImageCount = capabilities.MinImageCount;
-        CreateUiPass();
+
+        // The overlay pass only depends on the colour format, so a resize keeps the same pass object and the host
+        // keeps its ImGui backend; only the framebuffers point at the new image views. ImGui 1.92 textures are
+        // baked into the backend, so recreating it on every resize would invalidate every texture id.
+        if (!_uiPassCreated || _uiPassFormat != _format)
+            CreateUiPass();
+        else
+            CreateUiFramebuffers();
     }
 
     private ImageEx CreateBloomImage(string name, int width, int height) =>
