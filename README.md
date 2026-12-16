@@ -35,7 +35,11 @@ scripts\play.cmd
 scripts\play.cmd --map
 scripts\play.cmd --size 1920x1080
 scripts\play.cmd shot ground      # 渲染 120 帧，存到 artifacts\screenshots\ground.png
+scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟，不写截图）
 ```
+
+运行与开窗测试**不需要提权**：它们只是执行已构建的 `bin\Release\...\TSP.Viewer.exe`。
+只有 `dotnet build` / restore 会被受限环境的命名管道与 TLS 挡住，那一步需要你自己终端或授权。
 
 `scripts\run-viewer.cmd` 是“构建 + 启动 + 退出后打印日志尾部”的一体入口；
 `scripts\run-tests.cmd` 跑 xunit 与渲染冒烟；`scripts\open-log.cmd` 打开最新一份日志。

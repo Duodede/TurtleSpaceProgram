@@ -251,6 +251,10 @@ internal sealed class RenderHost : IFrameUi, IDisposable
 
         _disposed = true;
 
+        // The last frame may still be executing. Its draws reference the ImGui backend's per-image vertex/index
+        // buffers, so freeing those first would lose the device; drain the GPU before touching either backend.
+        _renderer.WaitIdle();
+
         // Reverse creation order: the ImGui backend holds device objects, the renderer holds the device.
         _vulkanBackend.Dispose();
         _glfwBackend.Dispose();

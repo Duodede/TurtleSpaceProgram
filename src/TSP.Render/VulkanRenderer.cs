@@ -1941,6 +1941,16 @@ public sealed partial class VulkanRenderer : IDisposable
     };
 
     /// <summary>
+    ///     Blocks until the GPU is idle. The host calls this before destroying its own ImGui objects: the last
+    ///     submitted frame may still be reading them, and freeing in-flight resources can lose the device.
+    /// </summary>
+    public void WaitIdle()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _device.WaitIdle();
+    }
+
+    /// <summary>
     ///     Rebuilds the swapchain and everything sized to it. No-op when the size did not change unless the
     ///     surface asked for a rebuild (a failed frame or a driver-reported out-of-date), in which case the
     ///     images, semaphores and overlay pass are recreated at the current extent.

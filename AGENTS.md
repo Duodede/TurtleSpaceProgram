@@ -28,7 +28,7 @@ tests/TSP.Render.Smoke/           渲染器 headless 冒烟（退出码 0 = 全�
 tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
 tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，不在 slnx 里）
-scripts/                          启动脚本：play（不编译）/ build / run-viewer / run-tests / open-log
+scripts/                          启动脚本：play（不编译）/ test-window / build / run-viewer / run-tests / open-log
 data/terrain/                     地形素材（height/color 不入库，detail 四张灰度图入库）
 docs/                             决策记录 + ADR + 计划（尾焰计划在 docs/plume/）
 artifacts/screenshots/            截图输出（gitignore）
@@ -241,6 +241,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
 | `--size WxH` | 窗口初始尺寸，默认 `2560x1440`（窗口可自由缩放，UI 按高度等比缩放） |
+| `--frames <n>` | 开窗跑 n 帧后自动关闭（`scripts\test-window.cmd` 的后端；0 = 一直跑） |
 | `--burn <秒>` | 启动后满油门烧指定时长（无人值守点火验证） |
 | `--demo` / `--demo --hold` | 自动规划并执行 Tulth→Tunar 转移；`--hold` 停在节点上目检 |
 | `--coast` | 只点火不捕获，一路滑行（复刻崩溃现场用） |
@@ -268,8 +269,9 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 
   它守的是**不需要显卡**的那部分（数学、拓扑、打包、曲线），动态画面仍要靠开窗 + 多视角 `--shot` 目检 +
   `TSP.Shot --diff` 对比。两样都要跑，别只跑一样。
-- 受限沙箱里 `dotnet build` 可能因命名管道被拒（`MSB3883 / \\.\pipe\dotnet_...` 拒绝访问）：
-  那是环境限制，不是代码错，交给用户在自己的终端跑，**不要为此改项目文件**。
+- **权限边界**：运行/开窗测试（`scripts\play.cmd`、`scripts\test-window.cmd`）只执行已构建的 exe，
+  在默认沙箱权限下即可，**不要为了开窗而提权**；受限沙箱里只有 `dotnet build`/restore 会因命名管道
+  （`MSB3883 / \\.\pipe\dotnet_...`）或 TLS 被拒，那一步交给用户终端或单独授权，**不要为此改项目文件**。
 
 ## 6. 两条历史的由来（读 `git log` 前先知道）
 

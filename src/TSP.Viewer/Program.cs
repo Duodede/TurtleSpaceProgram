@@ -142,6 +142,10 @@ static unsafe void Run()
     double burnSeconds = -1.0;
     int shotFrame = 40;
 
+    // --frames <n>：开窗跑 n 帧后自动关闭（无人值守的开窗冒烟；0 = 一直跑）。
+    // 与 --shot 的区别：不读回像素、不需要写文件，只验证窗口/渲染能正常出帧。
+    int framesToRun = 0;
+
     // 窗口默认 2560×1440，可用 --size WxH 覆盖。窗口可缩放，UI 按高度等比例缩放。
     int windowWidth = 2560;
     int windowHeight = 1440;
@@ -164,6 +168,10 @@ static unsafe void Run()
         int frameIndex = Array.IndexOf(argv, "--shot-frame");
         if (frameIndex >= 0 && frameIndex + 1 < argv.Length)
             shotFrame = int.Parse(argv[frameIndex + 1], CultureInfo.InvariantCulture);
+
+        int runFramesIndex = Array.IndexOf(argv, "--frames");
+        if (runFramesIndex >= 0 && runFramesIndex + 1 < argv.Length)
+            framesToRun = int.Parse(argv[runFramesIndex + 1], CultureInfo.InvariantCulture);
 
         // --size 1920x1080：窗口初始尺寸（也是截图尺寸）。
         int sizeIndex = Array.IndexOf(argv, "--size");
@@ -774,6 +782,9 @@ static unsafe void Run()
     int consecutiveErrors = 0;
     string lastStateSignature = string.Empty;
     double nextSnapshot = 0.0;
+
+    // Wall clock at loop start; --frames reports the achieved frame rate on close.
+    double runStartTime = Glfw.Time;
 
     while (!host.Window.ShouldClose)
     {
@@ -1704,6 +1715,15 @@ static unsafe void Run()
                 string written = host.SaveLastFrame(screenshotRequest);
                 Log.Info($"[shot] 已保存 {written}（{host.Width}x{host.Height}）");
 
+                host.Window.ShouldClose = true;
+            }
+
+            // --frames：开窗冒烟，跑够帧数就自己关。
+            if (framesToRun > 0 && Log.Frame >= framesToRun)
+            {
+                double elapsed = now - runStartTime;
+                double fps = elapsed > 1e-6 ? framesToRun / elapsed : 0.0;
+                Log.Info($"[frames] reached {framesToRun} frames in {elapsed:F1}s ({fps:F1} fps), closing");
                 host.Window.ShouldClose = true;
             }
 
