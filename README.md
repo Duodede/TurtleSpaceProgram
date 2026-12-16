@@ -11,7 +11,7 @@ KSP 风格的围绕龟龟展开的 3D 航天模拟游戏，使用VibeCoding开�
 | --- | --- |
 | `src/TSP.Core` | 玩法与物理层：轨道、机动节点、转移规划、零件、Bepu 地面接触、程序化地形（headless，不引图形包） |
 | `src/TSP.Viewer` | 可执行程序：窗口、帧循环、ImGui 面板（正在移植到新渲染器） |
-| `src/ProjectTurtle.Render` | HDR 前向 PBR 渲染器：阴影、IBL、反射、SSR、bloom、尾焰与运行期求解器 |
+| `src/TSP.Render` | HDR 前向 PBR 渲染器：阴影、IBL、反射、SSR、bloom、尾焰与运行期求解器 |
 | `tests/TSP.Core.Tests` | 单元测试（xunit） |
 | `tools/TSP.*` | CLI：数值体检、地形素材重生成、截图裁剪 |
 | `data/terrain/` | 地形素材 |
@@ -32,7 +32,7 @@ KSP 风格的围绕龟龟展开的 3D 航天模拟游戏，使用VibeCoding开�
 dotnet build TSP.slnx                  # 解决方案：3 个 src + 1 个 tests + 2 个 tools 工程
 dotnet test TSP.slnx                   # 单元测试，headless，不需要显卡
 dotnet run --project src/TSP.Viewer    # 直接跑 viewer（开关原样透传）
-dotnet run --project tests/ProjectTurtle.Render.Smoke   # 渲染器 headless 冒烟，退出码 0 = 全过
+dotnet run --project tests/TSP.Render.Smoke   # 渲染器 headless 冒烟，退出码 0 = 全过
 ```
 
 `run-tests.bat` 跑全量单元测试；`open-log.bat` 打开最新一份 `logs/viewer-*.log`。
@@ -57,8 +57,8 @@ dotnet run --project tests/ProjectTurtle.Render.Smoke   # 渲染器 headless 冒
 截图验收只认 `--shot` 的回读结果（不依赖窗口是否被遮挡）；`tools/TSP.Shot` 可以裁剪放大，
 `TSP.Shot --diff a.bmp b.bmp` 给出变化像素占比与差异图。
 
-渲染器的 headless 冒烟检查在 `tests/ProjectTurtle.Render.Smoke`：普通可执行程序，退出码 0 表示全过，
-非 0 会打印失败项与原因；它只引用 `ProjectTurtle.Render`，不需要显卡。
+渲染器的 headless 冒烟检查在 `tests/TSP.Render.Smoke`：普通可执行程序，退出码 0 表示全过，
+非 0 会打印失败项与原因；它只引用 `TSP.Render`，不需要显卡。
 这个工程**还没加进 `TSP.slnx`**，所以 `dotnet build TSP.slnx` 不覆盖它，要单独 `dotnet run`。
 动态画面的回归手段仍是开窗 + 多视角 `--shot` 目检 + 差异图对比。
 

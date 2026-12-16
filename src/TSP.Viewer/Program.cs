@@ -30,7 +30,7 @@ using TSP.Viewer;
 //   滚轮      缩放
 //   ESC       退出
 //
-// 渲染由 ProjectTurtle.Render 拥有（窗口、交换链、管线、缓冲都在那边）；
+// 渲染由 TSP.Render 拥有（窗口、交换链、管线、缓冲都在那边）；
 // 本文件只剩三件事：把 Core 的状态提取成 Scene、喂时间、画 ImGui。
 //   RenderHost     → 窗口 + VulkanRenderer + ImGui 后端（IPlatformBackend / IFrameUi）
 //   RenderExtract  → 世界坐标 → 相机相对坐标的唯一转换点，网格注册与地形 patch 句柄
@@ -169,7 +169,7 @@ static unsafe void Run()
     CelestialBody focus = system.Require("tulth");
 
     // ── 渲染宿主 ────────────────────────────────────────────
-    // 窗口、Vulkan 设备、交换链、管线、缓冲与 ImGui 后端全部由 RenderHost / ProjectTurtle.Render
+    // 窗口、Vulkan 设备、交换链、管线、缓冲与 ImGui 后端全部由 RenderHost / TSP.Render
     // 拥有。这里只交一个"主光方向"给启动时的 IBL 烘焙：天空里的日面要落在真实太阳的方向上。
     // 光的方向取"传播方向"（从恒星指向母星），与 Light.Direction 的约定一致。
     Double3 sunTravelAtStart = (focus.AbsolutePositionAt(0.0) - system.Root.AbsolutePositionAt(0.0)).Normalized;
@@ -566,7 +566,7 @@ static unsafe void Run()
 
     // ── 渲染宿主已就位 ──────────────────────────────────────
     // 旧的 Vulkan 初始化（instance / device / VMA / 交换链 / 渲染通道 / 五条管线 / 描述符集 /
-    // 顶点与地形缓冲 / 截图回读缓冲）整段删掉了。那些现在全部由 ProjectTurtle.Render 拥有，
+    // 顶点与地形缓冲 / 截图回读缓冲）整段删掉了。那些现在全部由 TSP.Render 拥有，
     // RenderHost 只负责把窗口、渲染器与 ImGui 后端装到一起。
     // 这里往下只剩"把 Core 的状态提取成 Scene"所需的数据准备。
 

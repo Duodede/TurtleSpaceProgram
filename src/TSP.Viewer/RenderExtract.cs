@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Brutal.Numerics;
-using ProjectTurtle.Render;
+using TSP.Render;
 using TSP.Core.Numerics;
 using TSP.Core.Parts;
 using TSP.Core.Rendering;
@@ -10,8 +10,8 @@ using TSP.Core.Vessels;
 using TSP.Core.World;
 using CoreMesh = TSP.Core.Rendering.MeshData;
 using CoreVertex = TSP.Core.Rendering.MeshVertex;
-using RenderMesh = ProjectTurtle.Render.MeshData;
-using RenderVertex = ProjectTurtle.Render.MeshVertex;
+using RenderMesh = TSP.Render.MeshData;
+using RenderVertex = TSP.Render.MeshVertex;
 
 namespace TSP.Viewer;
 
@@ -87,7 +87,7 @@ internal sealed class RenderExtract
     private readonly VulkanRenderer _renderer;
 
     // Fully qualified: the class exposes a Scene property, and the member name must not shadow the type name.
-    private readonly ProjectTurtle.Render.Scene _scene;
+    private readonly TSP.Render.Scene _scene;
 
     private readonly SceneObject[] _objects = new SceneObject[MaxObjects];
 
@@ -158,7 +158,7 @@ internal sealed class RenderExtract
         _patchMesh = new RenderMesh("terrain-patch", _patchVertices, _patchIndices);
 
         // One scene object for the whole run: the ownership arrays never change size, only the counts do.
-        _scene = new ProjectTurtle.Render.Scene
+        _scene = new TSP.Render.Scene
         {
             Objects = _objects,
             Lines = _lines.Lines,

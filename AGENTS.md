@@ -22,9 +22,9 @@
 TSP.slnx                          解决方案（src 3 个 + tests 1 个 + tools 2 个）
 src/TSP.Core/                     玩法与物理层（headless）
 src/TSP.Viewer/                   可执行程序：窗口 + 帧循环 + ImGui（正在移植到新渲染器）
-src/ProjectTurtle.Render/         渲染器（HDR 前向 PBR + 尾焰栈 + 求解器）
+src/TSP.Render/         渲染器（HDR 前向 PBR + 尾焰栈 + 求解器）
 tests/TSP.Core.Tests/             xunit，238 项
-tests/ProjectTurtle.Render.Smoke/ 渲染器 headless 冒烟（退出码 0 = 全过，已在 slnx 里）
+tests/TSP.Render.Smoke/ 渲染器 headless 冒烟（退出码 0 = 全过，已在 slnx 里）
 tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
 tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，**不在**解决方案里）
@@ -39,7 +39,7 @@ run-viewer.bat / run-tests.bat / open-log.bat   双击就跑的入口
 | 层 | 内容 | 依赖 |
 | --- | --- | --- |
 | `TSP.Core` | 轨道/开普勒求解、机动节点、转移规划、零件与装配、姿态动力学、Bepu 地面接触、地形高度场/LOD/patch 缓存、`MeshData`（纯数据） | 只引 `BepuPhysics`，**不引任何窗口/图形包**，能无 GPU 跑 |
-| `ProjectTurtle.Render` | Vulkan 设备、交换链、管线、pass、网格/纹理上传、尾焰、IBL | 只引 `Ahwoo.Brutal.*` 包，**不引任何游戏层工程** |
+| `TSP.Render` | Vulkan 设备、交换链、管线、pass、网格/纹理上传、尾焰、IBL | 只引 `Ahwoo.Brutal.*` 包，**不引任何游戏层工程** |
 | `TSP.Viewer` | 开窗、把 Core 的状态**提取**成 `Scene`、喂时间、ImGui | 引 Core（+ 目标：引 Render） |
 
 - **玩法与物理住在 `TSP.Core`。渲染工作不许改它。** 需要顶点色、UV、切线、更多颜色通道，
@@ -149,7 +149,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - 顶点暂存区、LOD 结果数组、patch 记录数组全部在循环外预分配。地形准备段是每帧最重的一步（命中缓存时仍约 20 ms），
   在里面 new 数组会把帧时间拉成锯齿。
 - Core 的 `MeshData`（`TSP.Core.Rendering`，9 float 顶点：position/normal/color）与渲染器的
-  `MeshData`（`ProjectTurtle.Render`，`MeshVertex[]` + `uint[]`）**不是同一个类型**。转换在提取层做：
+  `MeshData`（`TSP.Render`，`MeshVertex[]` + `uint[]`）**不是同一个类型**。转换在提取层做：
   UV 补 0、切线用 `MeshVertex.DefaultTangent`、颜色直接搬。
 - 地表细节贴图（四张 512² 灰度图，`data/terrain/detail/`）走渲染器的纹理表 + triplanar 采样，
   **不要**为它新开描述符或第二套采样器。缺图/指纹不符时 Core 会自动生成（`TerrainDetailAssets.LoadOrCreate`）。
@@ -243,14 +243,14 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
   `open-log.bat` 打开最新一份。窗口崩溃时 cmd 会跟着消失，控制台里的堆栈等于没写，所以 `Log.Open(args)` 必须最先调用。
 - 截图**只认程序内回读**（`--shot`），不要用桌面截图做验收：窗口被压住、息屏、位置漂移都会毁掉证据。
   `tools/TSP.Shot` 可以裁剪放大与求差（`--diff a.bmp b.bmp`），判"改了没有"要看差异图，别只看缩略图。
-- **渲染器这一侧只有一个 headless 冒烟工程**：`tests/ProjectTurtle.Render.Smoke`（普通 Exe，不是测试框架，
-  退出码 0 = 全过，非 0 带失败原因）。它只引用 `ProjectTurtle.Render`，覆盖相机相对提取、图元拓扑与绕序、
+- **渲染器这一侧只有一个 headless 冒烟工程**：`tests/TSP.Render.Smoke`（普通 Exe，不是测试框架，
+  退出码 0 = 全过，非 0 带失败原因）。它只引用 `TSP.Render`，覆盖相机相对提取、图元拓扑与绕序、
   相机矩阵、光源选择与点光阴影面映射、透明排序、BRDF LUT、尾焰（点火时序、喷管与光谱、求解器打包/稳定性、
   Waterfall 曲线/模板/激波站位、负 Gerstner 剖面）——**不需要显卡**。
   它已经在 `TSP.slnx` 里（`dotnet build` 会带上），但要单独跑才有退出码：
 
   ```powershell
-  dotnet run --project tests/ProjectTurtle.Render.Smoke   # 退出码即结果
+  dotnet run --project tests/TSP.Render.Smoke   # 退出码即结果
   ```
 
   它守的是**不需要显卡**的那部分（数学、拓扑、打包、曲线），动态画面仍要靠开窗 + 多视角 `--shot` 目检 +
@@ -262,7 +262,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 
 - 这个仓库是**两条无关历史合出来的**：
   - 玩法侧：`TurtleSpaceProgram` → `TSP.Core` / `TSP.Viewer` / `TSP.slnx`；
-  - 渲染侧：`ProjectTurtle` → `ProjectTurtle.Sim` / `ProjectTurtle.Render` / `ProjectTurtle.sln`。
+  - 渲染侧：`ProjectTurtle` → `ProjectTurtle.Sim` / `TSP.Render` / `ProjectTurtle.sln`。
 - 渲染器是**按文件导入**的（`72e4925`，19743 行新增），不是 `git merge`。所以：
   - `git log` 里看不到渲染器自己的提交链。那些提交在 `fix/point-light-shadows`（`08abd9e`）上，
     本机另有 `archive/projectturtle-main` 分支。
@@ -270,8 +270,8 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
     `ProjectTurtle.*` / `src/ProjectTurtle/...` / `ProjectTurtle.sln`。**这些路径在本仓库里不存在**，别照着找。
   - 渲染分支自己的 `AGENTS.md`（随导入没有进来）描述的是那套目录。本文件取代它，冲突时以本文件为准。
   - 因此"按名字搜索"不可靠：先 `git ls-files` / 看目录，再信文件名。
-- `EngineIgnition` 是从 `ProjectTurtle.Sim` **搬进渲染器**的（`src/ProjectTurtle.Render/Plumes/EngineIgnition.cs`），
-  这样渲染器不需要引用游戏层。要找它就搜 `ProjectTurtle.Render` 命名空间，不要搜 `TSP.Core`。
+- `EngineIgnition` 是从 `ProjectTurtle.Sim` **搬进渲染器**的（`src/TSP.Render/Plumes/EngineIgnition.cs`），
+  这样渲染器不需要引用游戏层。要找它就搜 `TSP.Render` 命名空间，不要搜 `TSP.Core`。
 - 回滚点：base commit **`5b67169`** 保留了合并前的完整旧渲染器
   （`git show 5b67169:src/TSP.Viewer/Program.cs`）。详见 `docs/adr/0012-render-merge.md` §5。
 

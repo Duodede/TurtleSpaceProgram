@@ -80,7 +80,7 @@ v.vertex.xyz += normal * value;
 
 ## 3. 我们的映射
 
-### 3.1 层与模板（`src/ProjectTurtle.Render/Plumes/WaterfallPlume.cs`）
+### 3.1 层与模板（`src/TSP.Render/Plumes/WaterfallPlume.cs`）
 
 每种燃料固定 5 层，顺序 `core`、`sheath`、`haze`、`shock`、`glow`（`WaterfallTemplates.LayerCount = 5`），但只有前四个（跳过 `shock`）会进入 draw：
 
@@ -341,7 +341,7 @@ dotnet run --project src/ProjectTurtle -- --plume-test --plume-focus 3 --frames 
   - `Source/Waterfall/EffectControllers/AtmosphereDensityController.cs`、`Source/Waterfall/Settings.cs`
 - 本仓库：
   - 计划：`docs/0013-waterfall-plume-plan.md`
-  - 实现：`src/ProjectTurtle.Render/Plumes/WaterfallPlume.cs`、`WaterfallMesh.cs`、`src/ProjectTurtle.Render/ShaderSources.WaterfallPlume.cs`、
-    `src/ProjectTurtle.Render/VulkanRenderer.WaterfallPlume.cs`
+  - 实现：`src/TSP.Render/Plumes/WaterfallPlume.cs`、`WaterfallMesh.cs`、`src/TSP.Render/ShaderSources.WaterfallPlume.cs`、
+    `src/TSP.Render/VulkanRenderer.WaterfallPlume.cs`
   - 开关：`Scene.Plume`（默认 `PlumeStyle.Waterfall`）、`--plume-style waterfall|solver`、试验台 `P` 键
   - 历史：`docs/adr/0008-runtime-gpu-plume-solver.md`、`0009`、`0010`、`docs/0012-plume-pressure-response-plan.md`

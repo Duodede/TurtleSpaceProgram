@@ -11,7 +11,7 @@
 
 | 位置 | 内容 |
 | --- | --- |
-| `src/ProjectTurtle.Render/RocketPlume.cs`（721 行） | 喷管热力学解算（面积比→出流马赫、等熵出流、普朗特-迈耶/斜激波、激波胞长、马赫盘、混合长度）+ `PlumeConstants`（128 B push constant） |
+| `src/TSP.Render/RocketPlume.cs`（721 行） | 喷管热力学解算（面积比→出流马赫、等熵出流、普朗特-迈耶/斜激波、激波胞长、马赫盘、混合长度）+ `PlumeConstants`（128 B push constant） |
 | `ShaderSources.cs` L1115–1790（约 675 行） | 体积场 GLSL：`PlumeSample` 求局部密度/温度，`PlumeGlowFragment` 沿视线 **96 步**均匀 march 做发射-吸收积分，`PlumeDistortionFragment` 32 步算光学厚度。单次 `PlumeSample` 里 `PlumeNoise` 被调 5 次（湍流 3 + 丝状 2），每次 3 个八度 × 8 次 `hash` = **每次采样约 120 次 hash**，乘 96 步 ≈ **每像素 1.2 万次 hash** |
 | `VulkanRenderer.Passes.cs` L476–532 | 每台发动机一个**面向相机的四边形**，`Draw(6,1,0,0)`，加性混合，画在粒子 pass 内（深度只读） |
 | `MeshPrimitives.Plume` | **死代码**，只有冒烟测试在用（旧锥面方案残留） |
@@ -197,20 +197,20 @@ src/ProjectTurtle.Sim/Propulsion/PlumeState.cs        // 原 PlumeShape，去掉
 ### 新增（Render）
 
 ```
-src/ProjectTurtle.Render/Plumes/PlumeInstance.cs      // 渲染实例（原 PlumeInstance 收窄）
-src/ProjectTurtle.Render/Plumes/PlumeEffectSpec.cs    // 一层的静态定义（形状/色/曲线/混合/变体）
-src/ProjectTurtle.Render/Plumes/PlumeProfile.cs       // 一个发动机模板 = effect 数组 + 绑定
-src/ProjectTurtle.Render/Plumes/PlumeProfiles.cs      // 内置模板：kerolox-lower / hydrolox-upper / methalox-lower / hypergolic-upper / solid-booster / vernier
-src/ProjectTurtle.Render/Plumes/PlumeCurve.cs         // 1D 分段曲线（FloatCurve 等价物）
-src/ProjectTurtle.Render/Plumes/PlumeControllers.cs   // throttle/atmo/random/mach 求值，纯函数
-src/ProjectTurtle.Render/Plumes/PlumeEffectParams.cs  // GPU 结构（SSBO 布局，AoS→SoA 可后置）
-src/ProjectTurtle.Render/Plumes/PlumeBatch.cs         // 每帧展开 effect 列表 + 合批（零分配）
-src/ProjectTurtle.Render/Plumes/PlumeMeshes.cs        // 单位圆柱/锥/盘/billboard，uv.x=环向 uv.y=轴向
-src/ProjectTurtle.Render/Plumes/PlumeNoise.cs         // 程序化可平铺噪声贴图（256²，4 通道）
-src/ProjectTurtle.Render/Plumes/PlumeField.cs         // 烘焙场贴图：按环境压选切片 + 参数插值
-src/ProjectTurtle.Render/Plumes/PlumeSpectral.cs      // 光谱 LUT（Planck × CIE 配色函数 → 线性 sRGB）
-src/ProjectTurtle.Render/ShaderSources.Plume.cs       // partial：体积/网格/distortion 三套
-src/ProjectTurtle.Render/VulkanRenderer.Plumes.cs     // pass：SSBO 上传、合批绘制
+src/TSP.Render/Plumes/PlumeInstance.cs      // 渲染实例（原 PlumeInstance 收窄）
+src/TSP.Render/Plumes/PlumeEffectSpec.cs    // 一层的静态定义（形状/色/曲线/混合/变体）
+src/TSP.Render/Plumes/PlumeProfile.cs       // 一个发动机模板 = effect 数组 + 绑定
+src/TSP.Render/Plumes/PlumeProfiles.cs      // 内置模板：kerolox-lower / hydrolox-upper / methalox-lower / hypergolic-upper / solid-booster / vernier
+src/TSP.Render/Plumes/PlumeCurve.cs         // 1D 分段曲线（FloatCurve 等价物）
+src/TSP.Render/Plumes/PlumeControllers.cs   // throttle/atmo/random/mach 求值，纯函数
+src/TSP.Render/Plumes/PlumeEffectParams.cs  // GPU 结构（SSBO 布局，AoS→SoA 可后置）
+src/TSP.Render/Plumes/PlumeBatch.cs         // 每帧展开 effect 列表 + 合批（零分配）
+src/TSP.Render/Plumes/PlumeMeshes.cs        // 单位圆柱/锥/盘/billboard，uv.x=环向 uv.y=轴向
+src/TSP.Render/Plumes/PlumeNoise.cs         // 程序化可平铺噪声贴图（256²，4 通道）
+src/TSP.Render/Plumes/PlumeField.cs         // 烘焙场贴图：按环境压选切片 + 参数插值
+src/TSP.Render/Plumes/PlumeSpectral.cs      // 光谱 LUT（Planck × CIE 配色函数 → 线性 sRGB）
+src/TSP.Render/ShaderSources.Plume.cs       // partial：体积/网格/distortion 三套
+src/TSP.Render/VulkanRenderer.Plumes.cs     // pass：SSBO 上传、合批绘制
 ```
 
 ### 新增（tools）
@@ -253,7 +253,7 @@ tests/ProjectTurtle.Smoke/PlumeChecks.cs   // ≥12 项
 
 ### 删除
 
-- `src/ProjectTurtle.Render/RocketPlume.cs`（内容拆到 Sim + Plumes）
+- `src/TSP.Render/RocketPlume.cs`（内容拆到 Sim + Plumes）
 - `MeshPrimitives.Plume`（死代码）
 - `PlumeConstants` / `BuildConstants`（被 `PlumeEffectParams` 取代）
 
@@ -409,8 +409,8 @@ p_a_eff = p_a + q_imp
 ### 11.5 文件级改动（追加到 §7）
 
 ```
-src/ProjectTurtle.Render/Plumes/PlumeImpact.cs      // 撞击点/法线/距离（D1 深度或 D2 显式地面）
-src/ProjectTurtle.Render/Plumes/PlumeWallJet.cs     // T2 经验式参数 + 水跃环；T3 的 q_imp
+src/TSP.Render/Plumes/PlumeImpact.cs      // 撞击点/法线/距离（D1 深度或 D2 显式地面）
+src/TSP.Render/Plumes/PlumeWallJet.cs     // T2 经验式参数 + 水跃环；T3 的 q_imp
 ```
 
 | 文件 | 改动 |

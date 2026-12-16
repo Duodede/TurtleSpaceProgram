@@ -90,8 +90,8 @@
 
 | 文件 | 改动 |
 | --- | --- |
-| `src/ProjectTurtle.Render/RocketPlume.cs` | `BandColor` 改为物理带色（单位亮度）；`BandFraction` 按文献重排（煤油 0.16、甲烷 0.85、氢氧 0.96、固体 0.08）；新增 `Bands()` 预乘带占比；真空发射标定 3.5×→1.75× |
-| `src/ProjectTurtle.Render/ShaderSources.Plume.cs` | `PlumeSootLoad`（从带色亮度反解）；`PlumeRadiance` 只留连续谱；新增 `PlumeBands`（非热、淬灭、真空标定）；新增 `PlumeAfterburn`；新增 `PlumeAmbientPressure`（从 `fieldWindow.w` 反推）；新增 `PlumeTurbulentWarp`；`PlumeTurbulence` 本地包络与轴向特征；径向淡出改本地包络；`PlumeHuePreserving` 接入输出 |
+| `src/TSP.Render/RocketPlume.cs` | `BandColor` 改为物理带色（单位亮度）；`BandFraction` 按文献重排（煤油 0.16、甲烷 0.85、氢氧 0.96、固体 0.08）；新增 `Bands()` 预乘带占比；真空发射标定 3.5×→1.75× |
+| `src/TSP.Render/ShaderSources.Plume.cs` | `PlumeSootLoad`（从带色亮度反解）；`PlumeRadiance` 只留连续谱；新增 `PlumeBands`（非热、淬灭、真空标定）；新增 `PlumeAfterburn`；新增 `PlumeAmbientPressure`（从 `fieldWindow.w` 反推）；新增 `PlumeTurbulentWarp`；`PlumeTurbulence` 本地包络与轴向特征；径向淡出改本地包络；`PlumeHuePreserving` 接入输出 |
 | `_scratch/plume-now/outline_diff.py` | 新增：on/off 差分口径的 M4，替代失效的暖色阈值（不入库） |
 
 **push block 仍是 128 B**，布局未变；没有新增纹理/描述符；烘焙路径保留。

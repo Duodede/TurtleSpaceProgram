@@ -6,7 +6,7 @@
   `docs/adr/0004-image-based-lighting.md`、`docs/adr/0005-winding-and-normal-map-conventions.md`、
   `docs/adr/0011-waterfall-plume-system.md`、`docs/0007-plume-field-format.md`、`docs/0011-plume-motion-plan.md`、
   `docs/0013-waterfall-plume-plan.md`
-- 源码位置：`src/ProjectTurtle.Render/`（新）、`src/TSP.Viewer/Program.cs`（旧的单文件 Vulkan viewer）
+- 源码位置：`src/TSP.Render/`（新）、`src/TSP.Viewer/Program.cs`（旧的单文件 Vulkan viewer）
 - 回滚点：base commit **`5b67169`**（`feat(terrain): 三颗天体风格化地表与地图贴图，修复遮挡/近平面/星空/轨道判据`）
 
 ## 1. 背景：两个仓库，两套渲染器
@@ -16,15 +16,15 @@
 | | 主分支（TSP） | 渲染分支（ProjectTurtle） |
 | --- | --- | --- |
 | 产品 | `TurtleSpaceProgram`，KSP 风格航天模拟 | 同一款游戏的表现层试验场 |
-| 命名 | `TSP.Core` / `TSP.Viewer` / `TSP.slnx` | `ProjectTurtle.Sim` / `ProjectTurtle.Render` / `ProjectTurtle.sln` |
-| 渲染 | 一个**单文件** Vulkan viewer（`src/TSP.Viewer/Program.cs`，4000+ 行）：自己建 instance / device / swapchain，自己写 render pass + framebuffer + ImGui 回调 | 一个**多层** HDR 前向 PBR 渲染器（`src/ProjectTurtle.Render/`，14 个部分类文件）：动态渲染、4× MSAA、太阳/点光阴影、IBL、平面反射、六面探针、SSR、bloom、软粒子、透明折射，外加 Waterfall 尾焰栈与可选运行期求解器 |
+| 命名 | `TSP.Core` / `TSP.Viewer` / `TSP.slnx` | `ProjectTurtle.Sim` / `TSP.Render` / `ProjectTurtle.sln` |
+| 渲染 | 一个**单文件** Vulkan viewer（`src/TSP.Viewer/Program.cs`，4000+ 行）：自己建 instance / device / swapchain，自己写 render pass + framebuffer + ImGui 回调 | 一个**多层** HDR 前向 PBR 渲染器（`src/TSP.Render/`，14 个部分类文件）：动态渲染、4× MSAA、太阳/点光阴影、IBL、平面反射、六面探针、SSR、bloom、软粒子、透明折射，外加 Waterfall 尾焰栈与可选运行期求解器 |
 | 玩法 | 轨道、机动节点、转移规划、零件装配、Bepu 地面物理、程序化地形与 LOD 缓存 | 无（渲染 demo 场景 + 尾焰试验台） |
 
 两条历史各自都「能跑」，但不能同时存在：它们都要创建 `VkInstance`、`VkDevice`、`VkSwapchainKHR`，
 都要挂 ImGui 的 Vulkan 后端，都要在窗口上 `Present`。合并的第一件事不是搬代码，而是**决定谁拥有帧**。
 
 渲染器这一侧已经做完了合入前的准备：它把 `EngineIgnition` 从 `ProjectTurtle.Sim` 搬到了
-`src/ProjectTurtle.Render/Plumes/EngineIgnition.cs`，并且 `ProjectTurtle.Render.csproj` 不引用任何游戏层工程
+`src/TSP.Render/Plumes/EngineIgnition.cs`，并且 `TSP.Render.csproj` 不引用任何游戏层工程
 （只引 `Ahwoo.Brutal.*` 包）。也就是说渲染器现在只认 `Scene` / `MeshData` / `PlumeInstance`，
 不知道轨道、飞船、任务的存在。这让「渲染器独立于玩法层」这条边界变成可验证的工程事实，而不是口号。
 
@@ -34,7 +34,7 @@ BRUTAL 的 ImGui Vulkan 后端（`Brutal.ImGui.Backends`）只能往 `VkRenderPa
 不支持 `vkCmdBeginRendering`。渲染器其余所有 pass 都是动态渲染（`docs/adr/0002-forward-pbr-renderer.md` 决策 3），
 所以交换链图像上必须留一条**legacy 单附件 render pass** 给 UI：
 
-- `src/ProjectTurtle.Render/VulkanRenderer.Ui.cs` —— `CreateUiPass` / `RecordUiPass` / `IFrameUi`。
+- `src/TSP.Render/VulkanRenderer.Ui.cs` —— `CreateUiPass` / `RecordUiPass` / `IFrameUi`。
 - 附件格式 = 交换链格式，`LoadOp = Load`（载入合成结果）、`StoreOp = Store`、`FinalLayout = PresentSrcKHR`。
 - 进 pass 前用一次 `VkImageMemoryBarrier` 把图像从 `PresentSrcKHR` 转到 `ColorAttachmentOptimal`。
 - resize 时先拆 UI pass（它的 framebuffer 指向正在退役的 image view），再重建。
@@ -93,7 +93,7 @@ viewer 不再持有任何 `Vk*` 句柄。它拿到的入口只有：
 
 ### 3.2 帧由渲染器录制，顺序固定在 `DrawFrame`
 
-`VulkanRenderer.DrawFrame`（`src/ProjectTurtle.Render/VulkanRenderer.cs`）里的录制顺序就是架构：
+`VulkanRenderer.DrawFrame`（`src/TSP.Render/VulkanRenderer.cs`）里的录制顺序就是架构：
 
 ```
 solver plume ladder（仅 PlumeStyle.Solver）
@@ -166,7 +166,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 ### 4.3 天空有三种模式
 
 旧 viewer 的两种视图（Map / Flight）各自画自己的背景；渲染器把背景收敛成一个枚举
-`Scene.Sky`（`src/ProjectTurtle.Render/Scene.cs`）：
+`Scene.Sky`（`src/TSP.Render/Scene.cs`）：
 
 | `SkyMode` | 行为 | 用途 |
 | --- | --- | --- |
@@ -176,7 +176,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 星空、轨道线、机动节点标记、HUD 屏幕标记统一降维成 `SceneLine`（已投影的 NDC + 深度 + 线性颜色），
 渲染器只知道「一条线」，不知道轨道是什么。这一层是合入时新加的 host API
-（`src/ProjectTurtle.Render/VulkanRenderer.Lines.cs`，`MaxLines = 65536`），
+（`src/TSP.Render/VulkanRenderer.Lines.cs`，`MaxLines = 65536`），
 旧 viewer 的 `skyPipeline` / `pipeline` 两条管线被它取代。
 
 ### 4.4 顶点色变成一等属性
@@ -197,7 +197,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 ### 4.6 半改名的历史
 
-- 渲染器代码的命名空间仍是 `ProjectTurtle.Render`，工程文件是 `src/ProjectTurtle.Render/ProjectTurtle.Render.csproj`，
+- 渲染器代码的命名空间仍是 `TSP.Render`，工程文件是 `src/TSP.Render/TSP.Render.csproj`，
   而玩法层是 `TSP.Core` / `TSP.Viewer`。这不是笔误，是**导入时故意不改**：改命名空间会让 8 个 `VulkanRenderer`
   部分类文件、全部着色器内字符串、所有 `project.assets.json` 一起动，而合入阶段最不需要的就是大范围改名。
 - 解决方案文件 `TSP.slnx` 里现在有 3 个 `src` 工程 + 1 个 `tests` 工程 + 2 个 `tools` 工程；
@@ -224,13 +224,13 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 ## 6. 待办 / 已知缺口（合入时点）
 
-- 渲染器的冒烟检查是**重写**的，不是搬来的：`tests/ProjectTurtle.Render.Smoke` 是一个普通 Exe
-  （退出码 0 = 全过），只引用 `ProjectTurtle.Render`，覆盖相机相对提取、图元拓扑与绕序、相机矩阵、
+- 渲染器的冒烟检查是**重写**的，不是搬来的：`tests/TSP.Render.Smoke` 是一个普通 Exe
+  （退出码 0 = 全过），只引用 `TSP.Render`，覆盖相机相对提取、图元拓扑与绕序、相机矩阵、
   光源选择与点光阴影面映射、透明排序、BRDF LUT、尾焰（点火时序/喷管与光谱/求解器打包与稳定性/
   Waterfall 曲线与模板/激波站位/负 Gerstner 剖面）。合入前的 `tests/ProjectTurtle.Smoke` 引用
   `ProjectTurtle.Sim` 与旧场景代码，不能原样搬。新工程**还没加进 `TSP.slnx`**，
-  所以 `dotnet build TSP.slnx` 不覆盖它，要单独 `dotnet run --project tests/ProjectTurtle.Render.Smoke`。
-- `src/TSP.Viewer/Program.cs` 目前仍是旧渲染器（引用 `TSP.Core`，不引用 `ProjectTurtle.Render`），
+  所以 `dotnet build TSP.slnx` 不覆盖它，要单独 `dotnet run --project tests/TSP.Render.Smoke`。
+- `src/TSP.Viewer/Program.cs` 目前仍是旧渲染器（引用 `TSP.Core`，不引用 `TSP.Render`），
   移植是**未完成状态**；AGENTS.md 里描述的是目标形态与已经存在的渲染器边界。
 - 点光阴影只投射第一盏点光、masked 阴影只对太阳生效、SSR 只反射屏幕内内容、探针位置/分辨率固定——
   这些限制继承自渲染器，合并不会改善，见 AGENTS.md「渲染侧已知限制」。

@@ -1,0 +1,295 @@
+using Brutal.Numerics;
+
+namespace TSP.Render;
+
+/// <summary>One drawable: a mesh, a material and a transform.</summary>
+public struct SceneObject
+{
+    public float4x4 Model;
+
+    public Material Material;
+
+    /// <summary>Handle returned by <see cref="VulkanRenderer.AddMesh" />, not an array index.</summary>
+    public int MeshIndex;
+}
+
+/// <summary>
+///     What fills the background behind the geometry. The atmosphere is the analytic sky this renderer bakes its
+///     IBL from; space is a black void (the caller draws its own star layer through <see cref="Scene.Lines" />);
+///     none clears to <see cref="Scene.Background" /> so a flat 2D view (a map screen) can own the frame.
+/// </summary>
+public enum SkyMode
+{
+    Atmosphere = 0,
+
+    Space = 1,
+
+    None = 2,
+}
+
+/// <summary>
+///     One screen-space line segment: already projected, with the depth-buffer value the caller wants it tested
+///     against. Star layers, orbit lines and HUD markers all reduce to this, which keeps the renderer free of any
+///     knowledge about orbits or cameras.
+/// </summary>
+public struct SceneLine
+{
+    /// <summary>Normalised device coordinates, x and y in -1..1, y pointing down (Vulkan clip space).</summary>
+    public float2 Position;
+
+    /// <summary>Depth to test against the scene depth buffer, 0 = nearest, 1 = farthest. Vulkan clip-space z.</summary>
+    public float Depth;
+
+    /// <summary>Linear RGB; values above 1 bloom.</summary>
+    public float3 Color;
+}
+
+/// <summary>
+///     Which plume renderer draws <see cref="Scene.Plumes" />: the layered Waterfall-style cone shading (default,
+///     no compute) or the runtime 3D solver that fills a volume texture per engine.
+/// </summary>
+public enum PlumeStyle
+{
+    /// <summary>Layered additive cones driven by authored density curves; no compute, no solver volume.</summary>
+    Waterfall = 0,
+
+    /// <summary>Runtime compressor solve into a per-engine 3D volume, integrated by the volume shader.</summary>
+    Solver = 1,
+}
+
+/// <summary>How a light distributes its energy.</summary>
+public enum LightType
+{
+    /// <summary>Infinitely distant, single direction: the sun. Only the first directional light casts shadows.</summary>
+    Directional = 0,
+
+    /// <summary>Falls off with distance; no shadow casting yet.</summary>
+    Point = 1,
+}
+
+/// <summary>
+///     One additive billboard particle, already in camera-relative render space. The field layout matches the
+///     <c>Particle</c> block in the particle shader byte for byte (two vec4s, 32 bytes).
+/// </summary>
+public struct ParticleInstance
+{
+    public float3 Position;
+
+    /// <summary>Diameter in metres.</summary>
+    public float Size;
+
+    /// <summary>Linear colour; values above 1 are what makes embers glow once tone mapped.</summary>
+    public float3 Color;
+
+    public float Alpha;
+}
+
+/// <summary>A single light. Field packing matches the shader's <c>LightData</c> block.</summary>
+public struct Light
+{
+    public LightType Type;
+
+    public float3 Position;
+
+    public float3 Direction;
+
+    public float3 Color;
+
+    public float Intensity;
+
+    /// <summary>Distance at which a point light's contribution reaches zero.</summary>
+    public float Range;
+
+    public static Light Sun(float3 direction, float3 color, float intensity) => new()
+    {
+        Type = LightType.Directional,
+        Direction = float3.Normalize(direction),
+        Color = color,
+        Intensity = intensity,
+        Range = 1,
+    };
+
+    public static Light Point(float3 position, float3 color, float intensity, float range) => new()
+    {
+        Type = LightType.Point,
+        Position = position,
+        Color = color,
+        Intensity = intensity,
+        Range = range,
+    };
+}
+
+/// <summary>
+///     Everything the renderer needs for a frame. Flat arrays on purpose: no scene graph, per AGENTS.md.
+/// </summary>
+public sealed class Scene
+{
+    /// <summary>Matches the fixed-size light array in the frame uniform block and the shader.</summary>
+    public const int MaxLights = 8;
+
+    public required SceneObject[] Objects { get; init; }
+
+    /// <summary>
+    ///     How many entries of <see cref="Objects" /> are live. Negative means "all of them", which suits scenes
+    ///     built around a fixed draw list; frame-driven scenes reuse one oversized array and set this instead of
+    ///     allocating a fresh one every frame.
+    /// </summary>
+    public int ObjectCount { get; set; } = -1;
+
+    /// <summary>Number of valid <see cref="Objects" /> entries, clamped to the array.</summary>
+    public int EffectiveObjectCount => ObjectCount < 0 ? Objects.Length : Math.Min(ObjectCount, Objects.Length);
+
+    /// <summary>What fills the background; see <see cref="SkyMode" />.</summary>
+    public SkyMode Sky { get; set; } = SkyMode.Atmosphere;
+
+    /// <summary>Clear colour used by <see cref="SkyMode.None" />, linear RGB. Ignored by the other modes.</summary>
+    public float3 Background { get; set; } = new(0.015f, 0.02f, 0.045f);
+
+    /// <summary>Screen-space lines drawn on top of the scene, depth-tested against it. See <see cref="SceneLine" />.</summary>
+    public SceneLine[] Lines { get; set; } = [];
+
+    /// <summary>Number of valid <see cref="Lines" /> entries.</summary>
+    public int LineCount { get; set; }
+
+    public Camera Camera { get; set; }
+
+    /// <summary>Lights to shade with; only the first <see cref="MaxLights" /> are uploaded.</summary>
+    public Light[] Lights { get; set; } = [];
+
+    public float3 Ambient { get; set; } = new(0.05f, 0.06f, 0.08f);
+
+    /// <summary>Scene exposure applied before tone mapping; 1 is neutral.</summary>
+    public float Exposure { get; set; } = 0.7f;
+
+    /// <summary>
+    ///     How much of the blurred HDR highlight chain is added back before tone mapping. 0 disables the effect
+    ///     visually; the chain still runs, which costs very little at half resolution.
+    /// </summary>
+    public float BloomIntensity { get; set; } = 0.35f;
+
+    /// <summary>Luminance (after exposure) above which HDR pixels start contributing to bloom.</summary>
+    public float BloomThreshold { get; set; } = 1.0f;
+
+    /// <summary>Width of the soft knee below the threshold, in luminance units.</summary>
+    public float BloomKnee { get; set; } = 0.5f;
+
+    /// <summary>
+    ///     Enables the first point light's shadow. Off by default because it costs a six-face depth pass;
+    ///     scenes that want it (the asset showcase) turn it on.
+    /// </summary>
+    public bool PointShadowEnabled { get; set; }
+
+    /// <summary>
+    ///     Replaces the shaded image with the first point light's shadow term: white is lit, black is occluded
+    ///     and grey is outside the light's range. Needs <see cref="PointShadowEnabled" />.
+    /// </summary>
+    public bool PointShadowDebug { get; set; }
+
+    /// <summary>Half-extent of the orthographic shadow frustum, in metres.</summary>
+    public float ShadowRadius { get; set; } = 12.0f;
+
+    /// <summary>
+    ///     Additive billboard particles for this frame. <see cref="ParticleCount" /> says how many of the array
+    ///     entries are live, so the app can reuse one preallocated array instead of rebuilding it every frame.
+    /// </summary>
+    public ParticleInstance[] Particles { get; set; } = [];
+
+    /// <summary>Number of valid entries in <see cref="Particles" />; the renderer clamps it to its own capacity.</summary>
+    public int ParticleCount { get; set; }
+
+    /// <summary>
+    ///     Depth range, in metres, over which a particle fades out as it approaches scene geometry. 0 disables
+    ///     the soft fade (particles then end on a hard intersection line).
+    /// </summary>
+    public float ParticleSoftDistance { get; set; } = 0.35f;
+
+    /// <summary>
+    ///     Height of an implicit ground plane in render space, used by the plume terrain interaction. Scenes that
+    ///     have real terrain geometry leave <see cref="GroundPlaneEnabled" /> on as well: the plane is the cheap
+    ///     analytic fallback the plume can query without reading the depth buffer.
+    /// </summary>
+    public float GroundPlaneHeight { get; set; }
+
+    /// <summary>Whether the implicit ground plane exists for the plume terrain interaction.</summary>
+    public bool GroundPlaneEnabled { get; set; }
+
+    /// <summary>
+    ///     Renders the scene once more from a camera mirrored across <see cref="PlanarReflectionHeight" />, so
+    ///     surfaces with <see cref="Material.PlanarReflection" /> reflect the actual scene instead of only the
+    ///     procedural sky. Costs one half-resolution opaque pass.
+    /// </summary>
+    public bool PlanarReflectionEnabled { get; set; }
+
+    /// <summary>World-space height of the mirror plane, in metres. The plane is horizontal (normal +Y).</summary>
+    public float PlanarReflectionHeight { get; set; } = -0.5f;
+
+    /// <summary>How strongly the planar reflection replaces the environment term, 0..1.</summary>
+    public float PlanarReflectionStrength { get; set; } = 0.85f;
+
+    /// <summary>
+    ///     Captures the scene once per frame into a six-face probe at <see cref="ReflectionProbePosition" />, so
+    ///     surfaces with <see cref="Material.ReflectionProbe" /> reflect the local scene. Costs six small draws.
+    /// </summary>
+    public bool ReflectionProbeEnabled { get; set; }
+
+    /// <summary>World position of the probe. Put it where reflective objects are, not at the origin by rote.</summary>
+    public float3 ReflectionProbePosition { get; set; }
+
+    /// <summary>Far plane of the probe faces; anything beyond it is not captured.</summary>
+    public float ReflectionProbeRange { get; set; } = 60.0f;
+
+    /// <summary>How strongly the probe replaces the environment term on flagged surfaces, 0..1.</summary>
+    public float ReflectionProbeStrength { get; set; } = 0.9f;
+
+    /// <summary>
+    ///     Enables the screen-space reflection pass: a half-resolution-independent ray march over the resolved
+    ///     colour and depth buffers, applied to surfaces whose material opts in.
+    /// </summary>
+    public bool ScreenSpaceReflectionEnabled { get; set; }
+
+    /// <summary>How strongly the screen-space reflection replaces the shaded colour, 0..1.</summary>
+    public float ScreenSpaceReflectionStrength { get; set; } = 0.65f;
+
+    /// <summary>Maximum number of engines drawn per frame.</summary>
+    public const int MaxPlumes = 8;
+
+    /// <summary>
+    ///     Rocket plumes: emission (blackbody colour, pressure-dependent shape, Mach diamonds, turbulence) plus a
+    ///     screen-space heat distortion. <see cref="PlumeCount" /> entries are drawn.
+    /// </summary>
+    public PlumeInstance[] Plumes { get; set; } = new PlumeInstance[MaxPlumes];
+
+    /// <summary>How many entries of <see cref="Plumes" /> are live.</summary>
+    public int PlumeCount { get; set; }
+
+    /// <summary>
+    ///     Which renderer draws <see cref="Plumes" />. Defaults to the Waterfall-style layered cones: the solver is
+    ///     kept as the comparison path (<c>--plume-solver</c>) and still owns the whole compute chain when selected.
+    /// </summary>
+    public PlumeStyle Plume { get; set; } = PlumeStyle.Waterfall;
+
+    /// <summary>Seconds since the plume started; the frame loop feeds it so the turbulence scrolls.</summary>
+    public float PlumeTime { get; set; }
+
+    /// <summary>
+    ///     Screen-space refraction strength for blended surfaces: how far the scene lookup is pushed by the
+    ///     surface normal. 0 turns refraction off and leaves plain alpha blending.
+    /// </summary>
+    public float TransparentRefraction { get; set; } = 1.0f;
+
+    /// <summary>How much of the shadow term to apply; 0 disables occlusion visually.</summary>
+    public float ShadowStrength { get; set; } = 1.0f;
+
+    /// <summary>The directional light that drives the shadow map, or null when the scene has none.</summary>
+    public Light? ShadowCaster
+    {
+        get
+        {
+            foreach (var light in Lights)
+                if (light.Type == LightType.Directional)
+                    return light;
+
+            return null;
+        }
+    }
+}

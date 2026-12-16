@@ -697,7 +697,7 @@ viewer 不再持有任何 `Vk*` 句柄，只调 `DrawFrame` / `Resize` / `AddMes
 ### ImGui overlay：legacy `VkRenderPass`
 
 BRUTAL 的 ImGui Vulkan 后端只接受传统 render pass，不能 `vkCmdBeginRendering`。所以交换链图像上留了一条
-单附件 legacy pass（`src/ProjectTurtle.Render/VulkanRenderer.Ui.cs`）：`LoadOp = Load`（载入合成结果）、
+单附件 legacy pass（`src/TSP.Render/VulkanRenderer.Ui.cs`）：`LoadOp = Load`（载入合成结果）、
 `StoreOp = Store`、`FinalLayout = PresentSrcKHR`，进 pass 前用 barrier 从 `PresentSrcKHR` 转到 `ColorAttachmentOptimal`。
 调用方实现 `IFrameUi.Record(commandBuffer, imageIndex)`，管线用 `renderer.SwapchainFormat` 建、
 per-image 资源数量对齐 `renderer.SwapchainImageCount`。
@@ -736,9 +736,9 @@ LOD 与缓存仍然在 Core：`TerrainLodState`（每天体一份，迟滞 1.8�
 
 ### `EngineIgnition` 搬进渲染器
 
-`ProjectTurtle.Sim.EngineIgnition` → `src/ProjectTurtle.Render/Plumes/EngineIgnition.cs`（命名空间
-`ProjectTurtle.Render`）。搬家理由是边界：渲染器要按 `PlumeInstance.IgnitionTime` 求值点火瞬态，
-而 `ProjectTurtle.Render.csproj` **不引用任何游戏层工程**（只引 `Ahwoo.Brutal.*`）。
+`ProjectTurtle.Sim.EngineIgnition` → `src/TSP.Render/Plumes/EngineIgnition.cs`（命名空间
+`TSP.Render`）。搬家理由是边界：渲染器要按 `PlumeInstance.IgnitionTime` 求值点火瞬态，
+而 `TSP.Render.csproj` **不引用任何游戏层工程**（只引 `Ahwoo.Brutal.*`）。
 搬完之后渲染器只认 `Scene` / `MeshData` / `TextureSource` / `PlumeInstance`，这条边界是能编译验证的事实。
 
 点火瞬态仍是纯函数：`EngineIgnition.Evaluate(secondsSinceLightUp)` → `EngineIgnitionState`
@@ -748,11 +748,11 @@ LOD 与缓存仍然在 Core：`TerrainLodState`（每天体一份，迟滞 1.8�
 
 ### 还没做的
 
-- `src/TSP.Viewer/Program.cs` 仍在跑旧的单文件 Vulkan 路径（引 `TSP.Core`，**还不引** `ProjectTurtle.Render`），
+- `src/TSP.Viewer/Program.cs` 仍在跑旧的单文件 Vulkan 路径（引 `TSP.Core`，**还不引** `TSP.Render`），
   移植未完成；本节的"渲染器拥有帧"描述的是渲染器侧的接口与目标形态。
-- 渲染器的冒烟检查是重写的：`tests/ProjectTurtle.Render.Smoke`（普通 Exe，退出码 0 = 全过，
-  只引用 `ProjectTurtle.Render`，不需要显卡）。合入前的 `tests/ProjectTurtle.Smoke` 引用
+- 渲染器的冒烟检查是重写的：`tests/TSP.Render.Smoke`（普通 Exe，退出码 0 = 全过，
+  只引用 `TSP.Render`，不需要显卡）。合入前的 `tests/ProjectTurtle.Smoke` 引用
   `ProjectTurtle.Sim` 与旧场景代码，不能原样搬。新工程**还没加进 `TSP.slnx`**，
-  `dotnet build TSP.slnx` 不覆盖它，要单独 `dotnet run --project tests/ProjectTurtle.Render.Smoke`。
+  `dotnet build TSP.slnx` 不覆盖它，要单独 `dotnet run --project tests/TSP.Render.Smoke`。
 - `tools/TSP.Shot` 在磁盘上但不在 `TSP.slnx` 里（`net10.0-windows` + `System.Drawing`），
   所以 `dotnet build TSP.slnx` 不检查它。

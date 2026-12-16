@@ -262,9 +262,9 @@ M1–M5 进冒烟（能从场/常量算的部分）+ 截图脚本（必须出图
 | --- | --- |
 | `docs/adr/0009-plume-ignition-shape-colour.md` | 本文 |
 | `docs/0010-plume-field-format-v2.md` | v2 字节布局（绝对量 + 层头 + 归一化约定） |
-| `src/ProjectTurtle.Render/Plumes/PlumeEmissionTables.cs` | 连续谱 + 能带 → RGB/吸收 LUT（CPU 烘，启动期一次） |
-| `src/ProjectTurtle.Render/Plumes/PlumeNoise3D.cs` | 32³×4 八度可平铺噪声体（与 `PlumeNoise` 同风格、确定性） |
-| `src/ProjectTurtle.Render/Plumes/PlumeExtinction.cs` | 局部熄灭/燃尽场（3D 噪声 + 多尺度 + 时间项） |
+| `src/TSP.Render/Plumes/PlumeEmissionTables.cs` | 连续谱 + 能带 → RGB/吸收 LUT（CPU 烘，启动期一次） |
+| `src/TSP.Render/Plumes/PlumeNoise3D.cs` | 32³×4 八度可平铺噪声体（与 `PlumeNoise` 同风格、确定性） |
+| `src/TSP.Render/Plumes/PlumeExtinction.cs` | 局部熄灭/燃尽场（3D 噪声 + 多尺度 + 时间项） |
 | `src/ProjectTurtle.Sim/Engines/EngineIgnition.cs` | 起机时间轴（headless、固定步长、确定性） |
 | `tools/PlumeBake/PlumeEmissionProfile.cs` | 轴向发射剖面（64 texel 反 CDF 表）+ `emissiveLength/Radius` 计算 |
 
@@ -275,11 +275,11 @@ M1–M5 进冒烟（能从场/常量算的部分）+ 截图脚本（必须出图
 | `tools/PlumeBake/PlumeLayerModel.cs` | 窗口收敛到 ≤ 34 d_e（与 `PlumeSimDomain` 一致）；`MixingLength` 的 `√(ρ_e/ρ_a)` 夹取复核 |
 | `tools/PlumeBake/PlumeFieldSampler.cs` | 绝对 ρ、`Y_fuel`、`T_frozen`、去掉等熵走到 `p_a` 的塌陷；末端不再单调 |
 | `tools/PlumeBake/PlumeFieldWriter.cs` / `PlumeFieldHeader.cs` / `PlumeFieldVerifier.cs` | v2 格式（保留 v1 读） |
-| `src/ProjectTurtle.Render/Plumes/PlumeField.cs` / `PlumeFieldSet.cs` | 读 v2、层头字段、发射窗口 |
-| `src/ProjectTurtle.Render/ShaderSources.Plume.cs` | 积分器重写（j/κ 分离、发射窗口裁剪、反 CDF 采样、3D 熄灭、光谱 LUT、去 taper） |
-| `src/ProjectTurtle.Render/RocketPlume.cs` | `PlumeConstants` 重排（或改 SSBO）、`BuildConstants` 用发射窗口、`BandColor/BandFraction` 退役 |
-| `src/ProjectTurtle.Render/VulkanRenderer.Passes.cs` | push constant 组包、起机参数注入 |
-| `src/ProjectTurtle.Render/ShaderSources.cs` | D9 的保色相合成（可选，默认只作用于尾焰） |
+| `src/TSP.Render/Plumes/PlumeField.cs` / `PlumeFieldSet.cs` | 读 v2、层头字段、发射窗口 |
+| `src/TSP.Render/ShaderSources.Plume.cs` | 积分器重写（j/κ 分离、发射窗口裁剪、反 CDF 采样、3D 熄灭、光谱 LUT、去 taper） |
+| `src/TSP.Render/RocketPlume.cs` | `PlumeConstants` 重排（或改 SSBO）、`BuildConstants` 用发射窗口、`BandColor/BandFraction` 退役 |
+| `src/TSP.Render/VulkanRenderer.Passes.cs` | push constant 组包、起机参数注入 |
+| `src/TSP.Render/ShaderSources.cs` | D9 的保色相合成（可选，默认只作用于尾焰） |
 | `src/ProjectTurtle/PlumeTestScene.cs` | 时间轴驱动、错相位点火 |
 | `src/ProjectTurtle/LaunchOptions.cs` / `Program.cs` | `--plume-ignition`、`--plume-stats`、`--plume-field-version` |
 | `tests/ProjectTurtle.Smoke/Program.cs` | §7 的新断言（替换 `Blackbody` 那组里与能带相关的部分） |
@@ -833,7 +833,7 @@ R1 把求解器定为形态权威后，烘焙场只剩"A/B 基线 + 兜底"这�
 - `src/ProjectTurtle/PlumeBench.cs`：`DefaultPressureAtm = 1`、`MinPressureAtm = 0`、`MaxPressureAtm = 1`；`VacuumPressureAtm`、`PressureFromLog`；HUD 在真 0 时显示 `0`。
 - `src/ProjectTurtle/LaunchOptions.cs`、`Program.cs`：`--bench-pressure` 接受 0。
 - `src/ProjectTurtle/PlumeTestScene.cs`：低气压下的 `--plume-focus` 取景长度。
-- `src/ProjectTurtle.Render/RocketPlume.cs`、`ShaderSources.Plume.cs`：`MachDiskContrast*`、`MachDiskCellDecay` 与 `PlumeMachDiskContrast`。
+- `src/TSP.Render/RocketPlume.cs`、`ShaderSources.Plume.cs`：`MachDiskContrast*`、`MachDiskCellDecay` 与 `PlumeMachDiskContrast`。
 - `tests/ProjectTurtle.Smoke/Program.cs`：扫程端点与新检查。
 
 ### 11.21 动态扫气压：盒变了就要重播种子（2026-12-13）
