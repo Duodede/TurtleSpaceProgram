@@ -154,6 +154,13 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - Core 的 `MeshData`（`TSP.Core.Rendering`，9 float 顶点：position/normal/color）与渲染器的
   `MeshData`（`TSP.Render`，`MeshVertex[]` + `uint[]`）**不是同一个类型**。转换在提取层做：
   UV 补 0、切线用 `MeshVertex.DefaultTangent`、颜色直接搬。
+- **按天体距离分两档渲染**：相机离地表 ≤1.5×半径时画地形 patch 壳；超过 1.5×半径时
+  不生成/不上传任何地形 patch，改画启动时烘好顶点色的**天体球**（`TerrainSimplifyEnterMultiple` /
+  `ExitMultiple = 1.3` 迟滞防边界抖动）。远距星球靠这颗球保持稳定，别把 LOD 壳留到远距——
+  天体尺度下统一深度缓冲的分辨率不够，正反面/多层 patch 会 z-fighting 成"贴图闪烁"。
+- **天体球与地形材质必须单面（`DoubleSided = false`）**：Core 绕序是从外侧看逆时针，与渲染器
+  `FrontFace = CounterClockwise` 一致；开双面会把球/地形的背面也画进来，在 10⁶ m 尺度下
+  与正面撞深度——表现是整颗星球贴图闪烁和近距边缘闪烁。飞船零件仍可双面（小尺度无害）。
 - 地表细节贴图（四张 512² 灰度图，`data/terrain/detail/`）走渲染器的纹理表 + triplanar 采样，
   **不要**为它新开描述符或第二套采样器。缺图/指纹不符时 Core 会自动生成（`TerrainDetailAssets.LoadOrCreate`）。
 

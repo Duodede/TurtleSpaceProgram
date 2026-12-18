@@ -752,6 +752,16 @@ static unsafe void Run()
 
     var terrainPatchCache = CacheFor(terrainBody.Id);
 
+    // 远距简化状态（带迟滞）：
+    // 相机离地表超过 1.5×天体半径时，地形起伏在屏幕上只剩约 2 px（Tulth 的 15 km
+    // 在 1440p 下），却还要为整颗星球跑地形 LOD/缓存/generation；而且天体尺度下
+    // 统一深度缓冲的分辨率跟不上，多层地形/背面会互相抢深度而闪。
+    // 远距直接改画**启动时烘好顶点色的天体球**（单位球 + 半径 scale）：
+    // 简洁、稳定、没有 LOD 切换；落回 1.3×半径内再恢复地形 patch 壳（迟滞防边界抖动）。
+    const double TerrainSimplifyEnterMultiple = 1.5;
+    const double TerrainSimplifyExitMultiple = 1.3;
+    bool terrainFarSimplified = false;
+
     // 地形准备段（LOD 选择 + 缓存判定 + 顶点转换）的耗时统计。
     // 缓存有没有用，只看帧率会被垂直同步与别的阶段掩盖，必须单独计时。
     var terrainPrepareWatch = System.Diagnostics.Stopwatch.StartNew();
@@ -1216,6 +1226,7 @@ static unsafe void Run()
                 terrainSurface = terrainSurfaces[terrainBody.Id];
                 terrainLodState = LodStateFor(terrainBody.Id);
                 terrainPatchCache = CacheFor(terrainBody.Id);
+                terrainFarSimplified = false;
 
                 vessel.AttachSurface(terrainSurface);
 
@@ -1533,9 +1544,40 @@ static unsafe void Run()
             // 只有飞行视图才跳过当前地形天体：地形壳由六个立方球面完整覆盖，
             // 底球会在它边缘多露出一圈（球越小，地平线越远）。
             // 地图视图不画地形壳，必须保留底球，否则"看自己的星球"是一片空白。
+            // 远距简化判定：相机离地表超过 2×半径 → 不再生成地形 patch，改画预烘焙贴图球。
+            // 落回 1.8×半径内恢复（迟滞），避免在阈值附近来回切换。
+            bool terrainFarNow = false;
+
+            if (flightView)
+            {
+                double cameraAltitude = (camera.Eye - terrainCenterNow).Length - terrainSurface.MeanRadius;
+                double radius = terrainSurface.MeanRadius;
+                bool wasFar = terrainFarSimplified;
+
+                terrainFarSimplified = terrainFarSimplified
+                    ? cameraAltitude > radius * TerrainSimplifyExitMultiple
+                    : cameraAltitude > radius * TerrainSimplifyEnterMultiple;
+
+                terrainFarNow = terrainFarSimplified;
+
+                if (wasFar != terrainFarSimplified)
+                {
+                    Log.Info(terrainFarSimplified
+                        ? $"[terrain] 远距简化：alt={cameraAltitude / 1000.0:F0}km（{cameraAltitude / radius:F1}×半径），改画预烘焙贴图球"
+                        : $"[terrain] 恢复地形壳：alt={cameraAltitude / 1000.0:F0}km（{cameraAltitude / radius:F1}×半径）");
+                }
+            }
+
+            // 天体球：两种视图都画，全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到
+            // Tunar 升起，那是飞行视图最有说服力的画面。
+            // 不再需要"从远到近"排序：渲染器的不透明 pass 有深度测试，绘制顺序不影响遮挡。
+            //
+            // 只有飞行视图**近距**才跳过当前地形天体：地形壳由六个立方球面完整覆盖，
+            // 底球会在它边缘多露出一圈。远距简化时反过来：不画地形壳，只画这个贴图球。
+            // 地图视图不画地形壳，必须保留底球，否则"看自己的星球"是一片空白。
             foreach (CelestialBody body in system.All)
             {
-                if (flightView && ReferenceEquals(body, terrainBody))
+                if (flightView && !terrainFarNow && ReferenceEquals(body, terrainBody))
                     continue;
 
                 extract.AddBody(body.Id, body.AbsolutePositionAt(simTime), camera.Eye);
@@ -1548,8 +1590,11 @@ static unsafe void Run()
                 // LOD 选择与缓存判定一如既往，区别只在出口：以前是把顶点写进映射缓冲再记一段
                 // 偏移，现在把顶点交给渲染器、拿回一个网格句柄。句柄按 patch key 存在
                 // RenderExtract 里，缓存命中时只重挂 draw，不重传几何。
+                //
+                // 远距简化时不跑这一段：既不选 LOD、也不传 mesh，直接交给上面的贴图球。
                 int terrainPatchCount = 0;
                 int terrainVertexCount = 0;
+                if (!terrainFarNow)
                 {
                     Double3 observerRelative = camera.Eye - terrainCenterNow;
                     terrainSelectWatch.Restart();

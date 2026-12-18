@@ -870,3 +870,47 @@ LOD 与缓存仍然在 Core：`TerrainLodState`（每天体一份，迟滞 1.8�
 验证：`--alt 20/45/100` 三张（蓝 → 深蓝带星 → 星空）、地面点火侧视、轨道 100 km 前/后/侧三视角；
 `tests/TSP.Render.Smoke` 新增一条 "the sky hands its blue over to the star field on the way up"
 （两条曲线的端点、单调、以及 10/20/50/100 km 的取值区间）。
+### 行星尺度：单面剔除 + 远距简化贴图球（2026-12-18）
+
+**症状**：合并新渲染器后，飞行视图稍远处看星球，贴图整片闪烁；较近位置的星球边缘
+也有一圈少部分闪烁。
+
+**根因有两条，叠在一起**：
+
+1. `RenderExtract` 给天体球/地形材质都开了 `DoubleSided = true`（`CullNone`）。
+   飞行视图的深度范围从飞船尺度（near ≈ 0.24 m）一直到行星（far ~ 10⁷ m），
+   统一深度缓冲在行星尺度上的量化误差达数十~数千公里：球/地形正面与背面、
+   相邻 patch 在同一像素深度相等，后画的三角形覆盖先画的。相机一动，"谁后画"
+   就不稳定 → 整片贴图闪烁（远）与轮廓一圈闪烁（近）。
+   Core 绕序本来就是"从外看逆时针"，与渲染器 `FrontFace = CounterClockwise` 匹配——
+   双面是多余的，而且正是 z-fighting 的来源。飞船零件保持双面（小尺度无害）。
+2. 远距仍跑完整地形 LOD：相机离地表 > 1.5R 时，地形起伏在屏幕上只剩约 2 px，
+   但 LOD 仍按距离切块、切缓存，粗网格顶点色/LOD 跳变继续制造闪烁，还白耗
+   地形选择/上传时间。
+
+**修法**：
+
+- `Material.DoubleSided = false`（`_bodyMaterial`、`_terrainMaterial`）；实测球/地形/
+  卫星/地面视图均正常显示（没有消失、没有裂缝）。
+- 飞行视图加**远距简化状态**（`TerrainSimplifyEnterMultiple = 1.5`，
+  `ExitMultiple = 1.3` 迟滞）：
+  - 相机在地表上方 > 1.5×天体半径：**不跑地形 LOD/缓存/patch 上传**，
+    改画启动时预烘焙顶点色的天体球（192×384，单位球 + 半径 scale，1.002 膨胀）；
+  - 落回 < 1.3×半径：恢复地形 patch 壳；
+  - 切换天体（SOI）时重置该状态。
+
+**验证**：
+
+| 视角 | 结果 |
+| --- | --- |
+| 地面起步（alt 0） | 地形 330 patch，deepest 9，画面完整（单面剔除后无缺失） |
+| 低轨 200 km | 地形 320 patch，deepest 7，正常 |
+| 高轨 4000 km（1.37R） | 仍走地形（48 patch，deepest 2） |
+| 高轨 5000 km（1.72R） | 不生成地形，改画贴图球 |
+| `--inspect tulth --distance 15000000` | 贴图球完整，海陆/云/极地清晰，无网格碎片 |
+| 地图视图 `--inspect tunar` | 卫星球仍正常（单面剔除无影响） |
+
+全量 xunit 238/238，`TSP.Render.Smoke` SMOKE PASS。
+
+**注意**：不要把 `DoubleSided` 改回 true；若将来要换 SSAA/深度方案，先读本节。
+远距阈值是按"地形起伏 ≤ 约 2 px"（Tulth 15 km @ 1440p）定的，改天体半径/起伏要重估。
