@@ -163,6 +163,16 @@ solver plume ladder（仅 PlumeStyle.Solver）
   与正面撞深度——表现是整颗星球贴图闪烁和近距边缘闪烁。飞船零件仍可双面（小尺度无害）。
 - 地表细节贴图（四张 512² 灰度图，`data/terrain/detail/`）走渲染器的纹理表 + triplanar 采样，
   **不要**为它新开描述符或第二套采样器。缺图/指纹不符时 Core 会自动生成（`TerrainDetailAssets.LoadOrCreate`）。
+  实现契约：
+  - 纹理表槽位 0..3 = 草/岩/沙/雪（`TerrainDetailKind` 顺序；Viewer 启动时 `srgb: false` 上传，
+    `terrainDetailTextureBase = 0`）；
+  - `Material.DetailTextureBase`：-1 = 无细节（默认）；否则为起始槽，四槽必须连续。地形材质设它，
+    天体球、飞船零件、glTF 材质不设；
+  - push constant 恰好 128 字节（Vulkan 最低保证），**不要再加字段**：`materialFlags` bit 5 = 启用，
+    bits 8..11 = 起始槽（`VulkanRenderer.Passes.cs` 的 `DrawObject` 编码，`PbrFragment` 解码）；
+  - 片元用 `vDetailPosition`（顶点本地位置 × 模型尺度，米）做 triplanar（约 10 m 一张图），
+    **不能用 `vWorldPosition`**——它是相机相对坐标，镜头一动纹理就滑。顶点色选层（雪/沙/岩/草）、
+    4 km 处淡出、`vColor.b - vColor.r` 判水体不采样；灰度均值约 0.75，调制 `0.25 + texel` 均值 ≈ 1.0。
 
 ### 3.7 尾焰输入契约（`Scene.Plumes`）
 

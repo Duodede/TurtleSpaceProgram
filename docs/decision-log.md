@@ -914,3 +914,35 @@ LOD 与缓存仍然在 Core：`TerrainLodState`（每天体一份，迟滞 1.8�
 
 **注意**：不要把 `DoubleSided` 改回 true；若将来要换 SSAA/深度方案，先读本节。
 远距阈值是按"地形起伏 ≤ 约 2 px"（Tulth 15 km @ 1440p）定的，改天体半径/起伏要重估。
+
+### 贴地后地面没有细节纹理：合并时渲染链路丢失（2026-12-19）
+
+**症状**：航天器贴地后地面是一整片均匀的顶点色，近距离看不到草/岩/沙/雪颗粒。
+
+**根因（不是光影）**：合并新渲染器时，旧 Viewer 的 `sampler2DArray detailTextures` +
+triplanar 采样被替换掉了，新链路里细节贴图**完全没有接上**：
+
+- `RenderHost` 构造 `VulkanRenderer` 时传的是空纹理表 `[]`（注释还写着"颜色全烘进顶点色"）；
+- `RenderExtract` 的 `_terrainMaterial` 是纯白 `Dielectric`，没有任何纹理；
+- 着色器没有 triplanar 采样；`TerrainDetailAssets` 在 Viewer/Render 里零引用
+  （只在 Core 与测试中，四张 PNG 和 `detail.meta` 仍在 `data/terrain/detail/` 里）。
+
+**修法**（落实 AGENTS.md 3.6 的既定约定，不开新描述符/采样器）：
+
+| 层 | 改动 |
+| --- | --- |
+| `TSP.Viewer/Program.cs` | 启动时 `TerrainDetailAssets.LoadOrCreate` 读四层，切成 4 个 `TextureSource`（`srgb: false`，灰度调制数据）传给 `RenderHost` |
+| `TSP.Viewer/RenderHost.cs` | 构造参数新增 `TextureSource[] textures`，传给 `VulkanRenderer` |
+| `TSP.Render/Material.cs` | 新增 `DetailTextureBase`（-1 关闭，否则纹理表起始槽；4 层连续） |
+| `TSP.Render/VulkanRenderer.Passes.cs` | push constant 恰好 128 字节（Vulkan 最低保证）不能再加字段：`materialFlags` bit 5 = 启用、bits 8..11 = 起始槽 |
+| `TSP.Render/ShaderSources.cs` | 顶点多输出 `vDetailPosition = position × 模型尺度`（本地米，**不能**用相机相对的 `vWorldPosition`）；片元 triplanar 采 4 层，按顶点色 + 坡度选层、4 km 淡出、`b-r` 判水体不采样，调制 `0.25 + texel`（均值 ≈1.0） |
+| `TSP.Viewer/RenderExtract.cs` | 仅地形材质设 `DetailTextureBase = 0`；天体球、飞船零件保持 -1 |
+
+**验证**（`--shot` 2560×1440，裁同区域对比）：
+
+- 改前 `pre-crop`：地面完全均匀（单一色块）；改后 `detail-crop` / `detail-zoom`：出现细碎自然颗粒，无条纹/接缝；
+- 默认贴地视图（`detail-default`）：地平线与地面纹理正常，船体不受影响；
+- 地图视图 `--inspect tunar`（`detail-map-tunar`）：卫星完整、轨道遮挡正常（detail 标志不在球上）；
+- 全量 xunit **238/238**，`TSP.Render.Smoke` **SMOKE PASS**。
+
+**未修（按总师要求）**：画面整体偏亮/泛白、阴影关闭属于光影与曝光调校，本次未动。

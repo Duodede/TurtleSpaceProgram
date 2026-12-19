@@ -128,7 +128,7 @@ internal sealed class RenderExtract
 
     private int _frame;
 
-    public RenderExtract(VulkanRenderer renderer, int patchResolution)
+    public RenderExtract(VulkanRenderer renderer, int patchResolution, int terrainDetailTextureBase)
     {
         ArgumentNullException.ThrowIfNull(renderer);
 
@@ -150,6 +150,10 @@ internal sealed class RenderExtract
 
         Material terrainMaterial = Material.Dielectric(new float3(1, 1, 1), 0.96f);
         terrainMaterial.DoubleSided = false;
+        // Four greyscale detail layers (grass/rock/sand/snow) live in the renderer's texture table,
+        // loaded by the viewer at start-up and sampled triplanar in the scene shader. Only terrain
+        // patches carry it: body spheres and ship parts keep flat vertex colour / their authored look.
+        terrainMaterial.DetailTextureBase = terrainDetailTextureBase;
         _terrainMaterial = terrainMaterial;
 
         // Every terrain patch shares one index table (the topology depends only on the resolution) and one vertex

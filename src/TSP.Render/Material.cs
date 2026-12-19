@@ -41,6 +41,15 @@ public struct Material
     /// <summary>Scales the tangent-space normal's xy before it is applied.</summary>
     public float NormalScale;
 
+    /// <summary>
+    ///     First slot in the renderer's texture table of the four terrain detail layers, in the order
+    ///     grass, rock, sand, snow — the four slots must be consecutive. -1 means the material has no
+    ///     terrain detail. The renderer samples them triplanar in the object's local metres (independent of
+    ///     the camera) and multiplies the albedo, so a few metres of ground show grain instead of flat
+    ///     vertex colour. Terrain patches own it; body spheres and ship parts do not.
+    /// </summary>
+    public int DetailTextureBase;
+
     /// <summary>Opaque, masked or blended; see <see cref="AlphaMode" />.</summary>
     public AlphaMode AlphaMode;
 
@@ -83,6 +92,7 @@ public struct Material
         NormalScale = 1,
         AlphaMode = AlphaMode.Opaque,
         AlphaCutoff = 0.5f,
+        DetailTextureBase = -1,
     };
 
     public static Material Metal(float3 color, float roughness = 0.25f, int baseColorTexture = -1) => new()
@@ -97,6 +107,7 @@ public struct Material
         NormalScale = 1,
         AlphaMode = AlphaMode.Opaque,
         AlphaCutoff = 0.5f,
+        DetailTextureBase = -1,
     };
 
     public static Material Glow(float3 color, float strength) => new()
@@ -111,6 +122,7 @@ public struct Material
         NormalScale = 1,
         AlphaMode = AlphaMode.Opaque,
         AlphaCutoff = 0.5f,
+        DetailTextureBase = -1,
     };
 
     /// <summary>
@@ -129,5 +141,6 @@ public struct Material
         NormalScale = 1,
         AlphaMode = AlphaMode.Blend,
         AlphaCutoff = 0.5f,
+        DetailTextureBase = -1,
     };
 }

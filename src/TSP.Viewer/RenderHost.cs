@@ -56,7 +56,11 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     /// <param name="keyLightDirection">
     ///     Direction the key light travels, used once to bake the IBL sky so the sun disc sits where the sun is.
     /// </param>
-    public RenderHost(string title, int2 size, float3 keyLightDirection)
+    /// <param name="textures">
+    ///     The texture table scene materials index into. The viewer puts the four terrain detail layers
+    ///     (grass/rock/sand/snow) at slots 0..3; vertex colour alone still tints everything else.
+    /// </param>
+    public RenderHost(string title, int2 size, float3 keyLightDirection, TextureSource[] textures)
     {
         // The window hints have to be set before the window exists; GLFW_NO_API because Vulkan owns the surface.
         Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_NO_API);
@@ -65,8 +69,8 @@ internal sealed class RenderHost : IFrameUi, IDisposable
         _window = Glfw.CreateWindow(new GlfwWindow.CreateInfo { Title = title, Size = size });
 
         // The renderer creates its own instance, device, swapchain and presentation pass, and from here on it owns
-        // the frame. An empty texture table is deliberate: the viewer authors its colours into vertex colours.
-        _renderer = new VulkanRenderer(_window, [], keyLightDirection);
+        // the frame. The texture table is handed in so terrain patches can sample the detail layers.
+        _renderer = new VulkanRenderer(_window, textures, keyLightDirection);
 
         // The ImGui context must exist before either backend is built.
         ImGui.CreateContext();

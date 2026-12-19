@@ -34,7 +34,11 @@ public sealed partial class VulkanRenderer
             MaterialFlags = (int)material.AlphaMode
                 | (material.PlanarReflection ? 4 : 0)
                 | (material.ReflectionProbe ? 8 : 0)
-                | (material.ScreenSpaceReflection ? 16 : 0),
+                | (material.ScreenSpaceReflection ? 16 : 0)
+                // The push block is exactly the 128-byte guaranteed size, so the detail layer table
+                // rides in the spare flag bits: bit 5 = detail enabled, bits 8..11 = base texture slot.
+                | (material.DetailTextureBase >= 0 ? 32 : 0)
+                | ((material.DetailTextureBase & 15) << 8),
             AlphaCutoff = material.AlphaCutoff,
         };
 

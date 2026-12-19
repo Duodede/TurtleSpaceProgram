@@ -207,7 +207,38 @@ static unsafe void Run()
         (float)sunTravelAtStart.Z);
 
     Log.Stage("renderer init");
-    using var host = new RenderHost("TSP Viewer — Tolar System", new int2(windowWidth, windowHeight), keyLightDirection);
+
+    // ── 地表细节贴图 ──────────────────────────────────────────
+    // 四张灰度图（草/岩/沙/雪）走渲染器纹理表的 0..3 槽，场景着色器按地形材质
+    // （Material.DetailTextureBase）triplanar 采样后调制反照率——贴地时地面才有颗粒。
+    // 缺图或指纹不符时由 Core 现生成并写盘（与高度图同一套约定）。
+    byte[] detailPixels = TerrainDetailAssets.LoadOrCreate(
+        Path.Combine("data", "terrain", "detail"), out bool detailCreated);
+    var detailTextures = new TSP.Render.TextureSource[TerrainDetailAssets.LayerCount];
+    int detailLayerBytes = TerrainDetailAssets.TextureSize * TerrainDetailAssets.TextureSize * 4;
+
+    for (int layer = 0; layer < TerrainDetailAssets.LayerCount; layer++)
+    {
+        var layerRgba = new byte[detailLayerBytes];
+        detailPixels.AsSpan(layer * detailLayerBytes, detailLayerBytes).CopyTo(layerRgba);
+        // 灰度细节是反照率调制数据，不是颜色贴图：按线性采样，别让硬件再解一次 sRGB。
+        detailTextures[layer] = new TSP.Render.TextureSource(
+            TerrainDetailAssets.FileNames[layer],
+            TerrainDetailAssets.TextureSize,
+            TerrainDetailAssets.TextureSize,
+            layerRgba,
+            TSP.Render.TextureSampler.Default,
+            srgb: false);
+    }
+
+    Log.Info($"[terrain] 细节贴图 {TerrainDetailAssets.LayerCount} 层×{TerrainDetailAssets.TextureSize}²，" +
+             $"{(detailCreated ? "新生成并已写盘" : "从磁盘加载")}");
+
+    // 地形材质引用纹理表的起始槽位（四层连续）。
+    const int terrainDetailTextureBase = 0;
+
+    using var host = new RenderHost(
+        "TSP Viewer — Tolar System", new int2(windowWidth, windowHeight), keyLightDirection, detailTextures);
     Log.Info($"[gpu] {host.Renderer.Summary}");
 
     Glfw.PInvoke.FocusWindow(host.Window);
@@ -779,7 +810,7 @@ static unsafe void Run()
     // ── 渲染资源（一次性注册）──────────────────────────────
     // 以前这里是"把顶点按索引展开写进映射缓冲 + push constant 里带缩放"，现在每份几何都是一个
     // 渲染器网格句柄：天体球与飞船零件各注册一次，之后每帧只往 Scene 里塞变换。
-    var extract = new RenderExtract(host.Renderer, terrainLodSettings.PatchResolution);
+    var extract = new RenderExtract(host.Renderer, terrainLodSettings.PatchResolution, terrainDetailTextureBase);
 
     extract.RegisterBodies(system, terrainSurfaces);
     extract.RegisterVessel(assembly);

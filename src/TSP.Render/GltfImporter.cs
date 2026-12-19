@@ -133,6 +133,8 @@ public static class GltfImporter
                     _ => AlphaMode.Opaque,
                 },
                 AlphaCutoff = source.AlphaCutoff,
+                // glTF materials have no terrain detail layer; the four-slot table belongs to the viewer.
+                DetailTextureBase = -1,
             };
         }
 

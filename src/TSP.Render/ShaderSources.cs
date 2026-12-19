@@ -107,6 +107,9 @@ internal static partial class ShaderSources
         layout(location = 2) out vec2 vUv;
         layout(location = 3) out vec4 vTangent;
         layout(location = 4) out vec3 vColor;
+        // Object-local metres (model scale applied). Terrain detail is sampled triplanar in this space:
+        // vWorldPosition is camera-relative and would make the grain slide as the camera moves.
+        layout(location = 5) out vec3 vDetailPosition;
 
         void main()
         {
@@ -117,6 +120,7 @@ internal static partial class ShaderSources
             vNormal = mat3(pc.model) * normal;
             vUv = uv;
             vColor = color;
+            vDetailPosition = position * length(pc.model[0].xyz);
 
             vec3 tangentWorld = mat3(pc.model) * tangent.xyz;
             vTangent = vec4(tangentWorld, tangent.w);
@@ -139,6 +143,7 @@ internal static partial class ShaderSources
         layout(location = 2) in vec2 vUv;
         layout(location = 3) in vec4 vTangent;
         layout(location = 4) in vec3 vColor;
+        layout(location = 5) in vec3 vDetailPosition;
         """;
 
     private const string PbrFragmentBody = """
@@ -204,6 +209,22 @@ internal static partial class ShaderSources
         vec3 FresnelSchlick(float cosTheta, vec3 f0)
         {
             return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+        }
+
+        // One greyscale terrain detail layer, blended across the three axis projections of the normal.
+        // index is a slot in materialTextures; the four layers (grass/rock/sand/snow) occupy consecutive slots.
+        float SampleDetailTriplanar(vec3 p, vec3 n, int index)
+        {
+            vec3 blend = pow(abs(n), vec3(8.0));
+            blend /= max(blend.x + blend.y + blend.z, 1e-4);
+
+            vec3 q = p * 0.10;   // about 10 m per tile: a fine grain close to the ground
+
+            float x = texture(materialTextures[index], q.yz).r;
+            float y = texture(materialTextures[index], q.xz).r;
+            float z = texture(materialTextures[index], q.xy).r;
+
+            return x * blend.x + y * blend.y + z * blend.z;
         }
 
         float SampleShadow(vec3 worldPosition, float nDotL)
@@ -341,6 +362,38 @@ internal static partial class ShaderSources
 
             // Procedural geometry bakes its albedo into the vertex stream; white leaves the material as authored.
             baseColor *= vColor;
+
+            // Terrain detail: four greyscale maps (grass/rock/sand/snow) at consecutive table slots from
+            // pc.materialFlags bits 8..11, enabled by bit 5. The active layer comes from the vertex colour
+            // (the palette already encodes biome) and the slope; it fades out by 4 km so far terrain keeps
+            // its vertex colour instead of aliasing, and water (blue-dominant) gets no grain.
+            if (((pc.materialFlags >> 5) & 1) != 0)
+            {
+                float detailDistance = length(vWorldPosition - frame.cameraPosition.xyz);
+                float detailFade = clamp(1.0 - detailDistance / 4000.0, 0.0, 1.0);
+                detailFade *= 1.0 - smoothstep(0.10, 0.22, vColor.b - vColor.r);
+
+                if (detailFade > 0.002)
+                {
+                    vec3 dn = normalize(vNormal);
+                    int detailBase = (pc.materialFlags >> 8) & 15;
+
+                    float whiteness = min(vColor.r, min(vColor.g, vColor.b));
+                    float snowMask = smoothstep(0.72, 0.88, whiteness);
+                    float warmth = clamp((vColor.r - vColor.b) * 3.2, 0.0, 1.0);
+                    float sandMask = warmth * smoothstep(0.45, 0.66, vColor.r);
+                    float slope = 1.0 - clamp(dot(dn, normalize(vDetailPosition)), 0.0, 1.0);
+                    float rockMask = smoothstep(0.30, 0.55, slope);
+
+                    float texel = SampleDetailTriplanar(vDetailPosition, dn, detailBase);
+                    texel = mix(texel, SampleDetailTriplanar(vDetailPosition, dn, detailBase + 1), rockMask);
+                    texel = mix(texel, SampleDetailTriplanar(vDetailPosition, dn, detailBase + 2), sandMask);
+                    texel = mix(texel, SampleDetailTriplanar(vDetailPosition, dn, detailBase + 3), snowMask);
+
+                    // Greyscale means are ~0.75, so 0.25 + 1.0 * texel averages 1.0: grain without a brightness shift.
+                    baseColor *= mix(1.0, 0.25 + texel, detailFade);
+                }
+            }
 
             // Masked materials keep depth writes but drop sub-cutoff coverage; blended materials are drawn by
             // the blend pipeline, which consumes the alpha written at the end.
