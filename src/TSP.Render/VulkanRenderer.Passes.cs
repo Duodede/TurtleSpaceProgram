@@ -415,7 +415,11 @@ public sealed partial class VulkanRenderer
             ImageView = _depthView.VkImageView,
             ImageLayout = VkImageLayout.DepthAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Clear,
-            StoreOp = VkAttachmentStoreOp.DontCare,
+            // 必须 Store：后续的粒子/线 overlay/透明/SSR 全都要采样这张深度图（软粒子、折射、轨道线遮挡）。
+            // 之前写 DontCare，规范允许驱动在结束渲染时丢弃深度内容——实测地图视图里读回来是清屏值 1.0，
+            // 于是所有线/标记（`vDepth > sceneDepth`）永远不丢弃：星球背面的轨道段与飞船标记照样画在盘面上，
+            // 看起来就像飞船在背面朝左/逆行飞（总师反馈的"东西颠倒"）。
+            StoreOp = VkAttachmentStoreOp.Store,
             ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
         };
 

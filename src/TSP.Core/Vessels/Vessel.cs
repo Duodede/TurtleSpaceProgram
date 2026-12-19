@@ -412,12 +412,15 @@ public sealed class Vessel
             AttachSurface(surface);
 
         // 船体轴对齐**当地地表法线**，不是径向：坡地上径向会让船底一侧
-        // 埋进山里，看起来像半个发动机插在土里。滚转参考取世界 +Z，
-        // 保证每次放置姿态一致。
+        // 埋进山里，看起来像半个发动机插在土里。
+        //
+        // 姿态与 KSP 发射台一致：前部（+Y）朝上（地表法线）、右部（+X）朝当地东向、
+        // 背（+Z = X×Y）朝当地南向。滚转参考传的是"体 +X 要对准的世界方向"（见 PointingAlong），
+        // 所以传东向。这样自西向东发射时按 D（朝右偏航）就是把船头往东压。
         Double3 surfaceNormal = surface?.NormalAt(up) ?? up;
-        Double radiusHere = surface?.RadiusAt(up) ?? Body.Radius;
+        double radiusHere = surface?.RadiusAt(up) ?? Body.Radius;
 
-        Attitude = AttitudeState.PointingAlong(surfaceNormal, Double3.UnitZ);
+        Attitude = AttitudeState.PointingAlong(surfaceNormal, LocalFrame.EastAt(up));
 
         // 船体原点在质心，底环在质心下方 CenterOfMassHeight。
         // 初始留 5 cm 净空，让接触求解器自己压实，不靠“硬塞进地面”获得支撑。
@@ -1846,8 +1849,30 @@ public sealed class Vessel
     }
 
     /// <summary>把船体推力轴摆到指定方向（初始化与自动驾驶用）。</summary>
-    public void AlignThrustAxis(Double3 worldDirection) =>
-        Attitude = AttitudeState.PointingAlong(worldDirection);
+    /// <summary>
+    /// 把船头（体 +Y）对准世界方向，并把背部（体 +Z）对齐当地天顶（径向）——即轨道上的
+    /// "水平飞行"：导航球地平线水平、蓝色朝天顶。
+    ///
+    /// 方向与径向几乎平行（竖直上下）时改用发射台约定：右（体 +X）朝当地东向、背朝南。
+    /// 只对准推力轴、不控制滚转会让初始姿态的滚转任意，导航球地平线是竖的（不是仪表坏了）。
+    /// </summary>
+    public void AlignThrustAxis(Double3 worldDirection)
+    {
+        Double3 direction = worldDirection.Normalized;
+        if (direction.LengthSquared < 0.5)
+            return;
+
+        Double3 radial = _position.LengthSquared > 1e-12 ? _position.Normalized : Double3.UnitY;
+
+        // PointingAlong 的第二个参数是"体 +X 要对准的世界方向"。
+        // 想让体 +Z（背）→ dorsal，需要 X = Y × Z = direction × dorsal。
+        Double3 dorsal = radial - direction * Double3.Dot(radial, direction);
+        Double3 rollReference = dorsal.LengthSquared > 1e-8
+            ? Double3.Cross(direction, dorsal.Normalized)
+            : LocalFrame.EastAt(radial);
+
+        Attitude = AttitudeState.PointingAlong(direction, rollReference);
+    }
 
     /// <summary>烧掉 dv 需要多少时间（s）。</summary>
     private double RemainingBurnTime(double dv)

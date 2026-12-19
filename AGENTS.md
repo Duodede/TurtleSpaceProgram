@@ -232,12 +232,51 @@ solver plume ladder（仅 PlumeStyle.Solver）
   legacy 单附件 pass（`VulkanRenderer.Ui.cs`，`IFrameUi.Record(commandBuffer, imageIndex)`）。
 - 实现 `IFrameUi` 的一侧负责：建与 `renderer.UiRenderPass` 兼容的管线、用 `renderer.SwapchainFormat` 建、
   per-image 资源数量对齐 `renderer.SwapchainImageCount`、`MinImageCount` 用 `renderer.SwapchainMinImageCount`。
-- 窗口默认 **2560×1440**（`--size WxH` 覆盖），**可缩放**；UI 以 1320×900 为设计基准按高度等比缩放
+- 窗口默认 **1920×1080**（`--size WxH` 覆盖），**可缩放**；UI 以 1320×900 为设计基准按高度等比缩放
   （`RenderHost.UiScale = height / 900`，HUD 像素常量乘它，ImGui 用 `style.FontScaleMain` + `ScaleAllSizes`）。
 - resize 由渲染器负责（`renderer.Resize(w, h)`）：尺寸变了重建交换链；表面过期（含帧失败后的恢复）即使尺寸不变也重建。
 - UI 侧的 framebuffer 指向正在退役的 image view，所以先拆 framebuffer 再拆交换链资源。**overlay 的
   `VkRenderPass` 在同格式 resize 时保持同一个对象**：ImGui 1.92 的纹理 id 是烘焙进后端的，重建后端会让旧纹理 id
   失效并在下一帧抛 `ImDrawCmd ... wasn't uploaded`。只有 pass 或 image count 真变化时才重建 ImGui 上下文。
+- 导航球（`src/TSP.Viewer/NavBallRenderer.cs`）是 ImGui 前景 drawlist 自绘的 2D 仪表，不碰 3D 渲染：
+  - 球面填充、经纬网/地平线、六个矢量标记**共用**同一个 `ToBall` 投影（世界方向 → `(dot d,R / U / F)`）；
+    屏幕中心 = 船头（体 +Y），屏幕上 = 滚转参考（体 +Z），右 = `forward × up`。
+    任何一类元素另写一套投影，旋转时就会“网格转了、点没跟着走”。
+  - 蓝 = 朝径向（天空），橙 = 朝地心；经纬网以当地径向为极轴（θ = 90° 是地平线，也是蓝橙分界）。
+    只在 Z > 0 的前半球渲染；**标记淡出按环到球轮廓的剩余像素算**（环有半径，必须在碰到球轮廓前淡到 0，
+    否则环会画到球外的游戏画面上）。
+  - 输入必须是世界方向：`shipAxis` / `rollAxis` / `radialNow` / `vessel.VelocityAt(simTime)`（地面/点火时解析
+    轨道不可信）；速度 < 5 cm/s 判静止、速度近纯径向时法向无定义，对应标记不画；径向 ± 永远画。
+  - 六点配色：速度 ± 绿、径向 ± **淡蓝**（与 KSP 一致）、法向 ± 紫、节点/推力蓝。
+  - 自转参考系适配：所有方向参数必须来自**同一个参考系**；经纬网经度零点用参数 `spinAxis`（自转轴，默认世界 +Y）。
+    自转上线时调用方传地表参考系里的径向/速度（或先减自转线速度）并按需传入自转轴，`NavBallRenderer` 本身不用改。
+  - **手写 ImGui 顶点必须带白色像素 UV**：`list.PrimVtx(pos, uv, col)` 的 uv 要用
+    `ImGui.GetFontTexUvWhitePixel()`；传 (0,0) 会采到透明像素，整片三角形不可见（踩过，不报错）。
+    `ImColor8` 不公开通道字段，alpha/shade 在自有的 `Rgba` 结构里算完再构造。
+- **姿态与方向约定**（2026-12-19 定，`ProgradeFrameTests` 钉住）：
+  - 体轴：+Y = 前（船头 / 推力轴），+X = 右，+Z = 背；右手系 X×Y=Z。
+    发射台（`PlaceOnSurface`）：前 +Y 朝上（地表法线）、右 +X 朝东、背 +Z 朝南（与 KSP 一致）。
+  - `LocalFrame`：自转轴 = 世界 +Y（北极）；自西向东自转 / 公转 / 入轨都是绕 +Y 正方向，
+    `EastAt(radial) = normalize(Y × radial)`、`NorthAt`。行星/卫星公转和 `--orbit` 低轨已经顺行（h·+Y > 0）。
+  - 键位：W/S = 朝背部/腹部（抬头/低头），A/D = 左/右偏航，Q/E = 从尾部朝前看逆时针/顺时针滚转（E = +Roll = 绕 +Y）。
+    力矩映射：Pitch → 绕 X，Roll → 绕 Y，Yaw → 绕 Z（`AttitudeController.ManualTorque`）。
+  - 初始/对齐姿态：`AlignThrustAxis` 让背部 +Z 朝当地天顶（轨道水平飞行 → 导航球地平线水平）；
+    方向近径向时退化为"右朝东"。**别只构造 `PointingAlong(dir)` 不带滚转参考**——滚转任意会让地平线竖着。
+- **时间加速**：档位表 `[1, 5, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7]`，下标硬编码都跟着表走（加 5x 时整体右移过）。
+  发动机开启（`vessel.IsBurning`：节点点火或手动推力）时最高 **5x**，并且**把选择的挡位写回**
+  （`ClampEngineWarp`，每帧推进前后各一次）而不是只做局部限速——否则关机时会瞬间弹回旧高挡。
+  面板与状态日志显示**实际生效倍率** `effectiveScale`（被对准/地面 1x 限速时面板写成 `warp 1x (set 5x)`）。
+- **地图视图朝向与遮挡**（2026-12-19 夜，总师报"朝东飞但地图里朝左"）：
+  - 相机 up = 世界 +Y（北极）在屏幕上的投影 → 北极始终朝上；地图 pitch 锁在 `[0.06, 1.45]`
+    （`MapPitchMin/Max`）→ 相机只在北侧上方俯视，顺行（h=+Y）轨道在屏幕上是逆时针（近侧左→右）。
+    旧下限 −1.45 能拖到南侧；从南看顺行变顺时针，像星系南北颠倒。
+  - 两个让地图线"永远浮在星球前面"的坑：
+    ① `LineOverlay.ClipSegment/DepthAt` 的深度上限**不能是 0.999**：地图 near/far 比很大时全部真实深度都在
+      [0.999, 1)（星球表面 ≈0.9994），钳到 0.999 等于把每条线和每个标记都钉在星球前面；用 `0.999999`。
+    ② 场景 pass 的深度附件 `StoreOp` 必须是 `Store`（不能 `DontCare`）：后面粒子/线/透明/SSR 都采样它；
+      `DontCare` 下驱动可丢弃，实测读回清屏值 1.0，线着色器的深度丢弃永不触发（软粒子/折射同理）。
+  - 标记：有世界位置的（飞船、机动节点）用 `LineOverlay.DepthAt` 传真实深度，被星球挡住就不画——
+    否则飞船在背面时标记仍穿过盘面自右向左滑，看起来就是"朝左飞/逆行"；< 5 px 的远处天体标记仍钉 Depth 0。
 - `VK_ERROR_OUT_OF_DATE_KHR` 不抛异常：acquire/present 之间窗口改尺寸时置 `SwapchainOutOfDate`，下一帧重建。
 - **帧内异常不许把帧循环弄死**：`_frameInFlight` 只在真正 submit 过时为 true，失败路径 `WaitIdle` → 置
   `SwapchainOutOfDate` → 下一帧重建；否则下一次 `WaitForFence` 会等一个永远不会 signal 的 fence（32 km 卡死就是这么来的）。
@@ -273,7 +312,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--no-terrain-cache` | 关掉地形 patch 缓存（A/B 基线，帧率会掉到个位数） |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
-| `--size WxH` | 窗口初始尺寸，默认 `2560x1440`（窗口可自由缩放，UI 按高度等比缩放） |
+| `--size WxH` | 窗口初始尺寸，默认 `1920x1080`（窗口可自由缩放，UI 按高度等比缩放） |
 | `--frames <n>` | 开窗跑 n 帧后自动关闭（`scripts\test-window.cmd` 的后端；0 = 一直跑） |
 | `--burn <秒>` | 启动后满油门烧指定时长（无人值守点火验证） |
 | `--demo` / `--demo --hold` | 自动规划并执行 Tulth→Tunar 转移；`--hold` 停在节点上目检 |
