@@ -101,6 +101,15 @@ internal sealed class RenderExtract
 
     private readonly Material _terrainMaterial;
 
+    /// <summary>Texture table indices per body id, for bodies whose sphere uses an authored/cached texture set.</summary>
+    private readonly IReadOnlyDictionary<string, BodyTextureIndices>? _bodyTextures;
+
+    /// <summary>Per-body material created in <see cref="RegisterBodies" />; bodies without a texture set fall back.</summary>
+    private readonly Dictionary<string, Material> _bodyMaterials = new(StringComparer.Ordinal);
+
+    /// <summary>Per-body terrain material; textured bodies sample the planet texture set on the patch mesh too.</summary>
+    private readonly Dictionary<string, Material> _terrainMaterials = new(StringComparer.Ordinal);
+
     /// <summary>Mesh handle and model scale per body id, resolved once at start-up.</summary>
     private readonly Dictionary<string, BodyMesh> _bodyMeshes = new(StringComparer.Ordinal);
 
@@ -128,11 +137,15 @@ internal sealed class RenderExtract
 
     private int _frame;
 
-    public RenderExtract(VulkanRenderer renderer, int patchResolution)
+    public RenderExtract(
+        VulkanRenderer renderer,
+        int patchResolution,
+        IReadOnlyDictionary<string, BodyTextureIndices>? bodyTextures = null)
     {
         ArgumentNullException.ThrowIfNull(renderer);
 
         _renderer = renderer;
+        _bodyTextures = bodyTextures;
 
         Material bodyMaterial = Material.Dielectric(new float3(1, 1, 1), 0.92f);
         bodyMaterial.DoubleSided = true;
@@ -196,18 +209,72 @@ internal sealed class RenderExtract
             // captured out-variable is not tracked.
             TerrainSurface surface = maybeSurface;
 
-            CoreMesh sphere = ProceduralMesh.Sphere(
-                1f,
-                BodyRings,
-                BodySegments,
-                direction => surface.ColorAt(direction)
-            );
+            CoreMesh sphere;
+            if (_bodyTextures is not null &&
+                _bodyTextures.TryGetValue(body.Id, out BodyTextureIndices textures))
+            {
+                // The albedo map is sRGB-decoded by the sampler while the scene's sun/exposure were tuned against
+                // the old linear vertex colours; lift the diffuse albedo factor so the planet sits at the same
+                // exposure without re-authoring the shared scene lighting.
+                Material textured = CreateTexturedMaterial(textures);
+                _bodyMaterials[body.Id] = textured;
 
-            int handle = _renderer.AddMesh(ToRenderMesh($"body:{body.Id}", sphere));
+                // Terrain patches around the same planet use the same seamless projection: this is the surface
+                // the flight view actually shows when the body is close enough for the terrain shell to cover it.
+                _terrainMaterials[body.Id] = textured;
+
+                sphere = ProceduralMesh.Sphere(
+                    1f,
+                    BodyRings,
+                    BodySegments,
+                    _ => new Float3(1f, 1f, 1f)
+                );
+            }
+            else
+            {
+                sphere = ProceduralMesh.Sphere(
+                    1f,
+                    BodyRings,
+                    BodySegments,
+                    direction => surface.ColorAt(direction)
+                );
+            }
+
+            int handle = _renderer.AddMesh(ToRenderMesh($"body:{body.Id}", sphere, sphericalUv: true));
 
             // The sphere is a unit mesh; the radius (and the seam-covering inflation) lives in the model matrix.
             _bodyMeshes[body.Id] = new BodyMesh(handle, (float)(body.Radius * BodyInflation));
         }
+    }
+
+    /// <summary>
+    ///     Builds the material for a body with a planet texture set. The spherical mapping flag makes the fragment
+    ///     shader derive the equirectangular uv and gradients from the per-pixel surface direction around the model
+    ///     origin, so the body sphere and its terrain patches share one seamless projection.
+    /// </summary>
+    private static Material CreateTexturedMaterial(BodyTextureIndices textures)
+    {
+        Material material = Material.Dielectric(new float3(2.4f, 2.4f, 2.4f), 1.0f, textures.Albedo);
+        material.Metallic = 0.0f;
+        material.Roughness = 1.0f;
+        material.SphericalMapping = true;
+        material.DoubleSided = true;
+        material.MetallicRoughnessTexture = textures.Surface;
+        material.NormalTexture = textures.Normal;
+        material.DetailTexture = textures.DetailAlbedo;
+        material.DetailNormalTexture = textures.DetailNormal;
+        material.DetailTextureLevel1 = textures.DetailAlbedoLevel1;
+        material.DetailNormalTextureLevel1 = textures.DetailNormalLevel1;
+        material.DetailTextureLevel2 = textures.DetailAlbedoLevel2;
+        material.DetailNormalTextureLevel2 = textures.DetailNormalLevel2;
+        // Unit-sphere local coordinates: the level-0 repeat period is MeanRadius / DetailScale (~19.4 m on
+        // the 2914 km world, ~1.9 cm per texel of the 1024² near maps). Levels 1/2 cover 4×4 and 16×16 near
+        // tiles with dedicated 512² maps; the shader cross-fades levels by screen footprint and breaks tiling.
+        material.DetailScale = 150_000.0f;
+        material.DetailStrength = 0.75f;
+        material.DetailNormalStrength = 0.9f;
+        material.NormalScale = 1.35f;
+        return material;
     }
 
     /// <summary>Uploads the vessel's part meshes once. They are authored around the stack origin (bottom, +Y up).</summary>
@@ -248,12 +315,14 @@ internal sealed class RenderExtract
         };
 
         // The map view is a chart drawn over the old flat clear colour (SkyMode.None clears to Background). The
-        // flight view draws the real sky in both of its states: the atmosphere pass is the same star field with
-        // an amount of blue air in front of it, and SetSkyFromAltitude decides how much air that is. Clearing
-        // both to Scene.Background keeps the flat view's colour the only one that comes from Background.
+        // flight view draws the real sky in both of its states: the sky pass draws the star field and the sun
+        // disc, and the composite adds single-scattered atmosphere over every pixel along its view ray, thinned by
+        // the camera's actual altitude and the body's surface density. SetSkyFromAltitude feeds those values.
         _scene.Sky = flightView ? SkyMode.Atmosphere : SkyMode.None;
-        _scene.SkyAir = 1.0f;
+        _scene.SkyAltitude = 0.0f;
+        _scene.SkyDensityScale = 0.0f;
         _scene.Background = flightView ? float3.Zero : LineOverlay.ToLinear(ClearColor);
+        _scene.EclipseSphere = default;
 
         _scene.ObjectCount = 0;
         _scene.LineCount = 0;
@@ -265,11 +334,15 @@ internal sealed class RenderExtract
     ///     from the vessel towards the star; <see cref="Light.Direction" /> is the direction the light travels, so
     ///     it is negated here.
     /// </summary>
-    public void SetSun(Double3 directionToStar)
+    public void SetSun(Double3 directionToStar, double sunAngularRadius)
     {
         var travel = new float3((float)-directionToStar.X, (float)-directionToStar.Y, (float)-directionToStar.Z);
 
         _lights[0] = Light.Sun(travel, SunColor, SunIntensity);
+        // Apparent radius of the star's disc, not a fixed blob size: the sky shader draws the disc at this angle.
+        _scene.SkySunAngularRadius = double.IsFinite(sunAngularRadius) && sunAngularRadius > 0.0
+            ? (float)Math.Min(sunAngularRadius, 0.5)
+            : _scene.SkySunAngularRadius;
     }
 
     /// <summary>Queues one celestial body sphere. Both views draw every body; the terrain shell is added separately.</summary>
@@ -278,7 +351,11 @@ internal sealed class RenderExtract
         if (!_bodyMeshes.TryGetValue(bodyId, out BodyMesh mesh) || _objectCount >= _objects.Length)
             return;
 
-        AddObject(mesh.Handle, _bodyMaterial, ModelMatrix(ToLocal(worldCenter, eye), mesh.Scale, float3.UnitY, float3.UnitZ));
+        Material material = _bodyMaterials.TryGetValue(bodyId, out Material textured)
+            ? textured
+            : _bodyMaterial;
+
+        AddObject(mesh.Handle, material, ModelMatrix(ToLocal(worldCenter, eye), mesh.Scale, float3.UnitY, float3.UnitZ));
     }
 
     /// <summary>
@@ -321,6 +398,7 @@ internal sealed class RenderExtract
         // in a float vertex would quantise to half a metre and tear neighbouring patches apart.
         float scale = (float)surface.MeanRadius;
         var id = new PatchId(bodyId, TerrainPatchCache.KeyOf(leaf));
+        bool textured = _terrainMaterials.ContainsKey(bodyId);
 
         int handle;
 
@@ -330,19 +408,20 @@ internal sealed class RenderExtract
 
             if (rebuild)
             {
-                ConvertTerrainVertices(vertices, scale);
+                ConvertTerrainVertices(vertices, scale, textured);
                 _renderer.UpdateMesh(handle, _patchMesh);
             }
         }
         else
         {
-            ConvertTerrainVertices(vertices, scale);
+            ConvertTerrainVertices(vertices, scale, textured);
             handle = _renderer.AddMesh(_patchMesh);
         }
 
         _patches[id] = new PatchSlot(handle, _frame);
 
-        AddObject(handle, _terrainMaterial, ModelMatrix(ToLocal(planetCenter, eye), scale, float3.UnitY, float3.UnitZ));
+        Material material = textured ? _terrainMaterials[bodyId] : _terrainMaterial;
+        AddObject(handle, material, ModelMatrix(ToLocal(planetCenter, eye), scale, float3.UnitY, float3.UnitZ));
     }
 
     /// <summary>
@@ -352,8 +431,10 @@ internal sealed class RenderExtract
     /// <remarks>
     ///     TODO: the propellant family is hard-coded (the part model carries no fuel type), and the light-up
     ///     transient is bypassed by reporting a running engine. Both need a data source in the simulation layer.
-    ///     The ambient pressure comes from <see cref="SkyModel.PressureAtAltitude" />, the density exponential on an
-    ///     8 km scale height; the sky's own thinning is a slower 40 km curve, deliberately (see <see cref="SkyModel" />).
+    ///     The ambient pressure comes from <see cref="SkyModel.PressureAtAltitude" /> at
+    ///     <paramref name="radialAltitude" /> — the height over the body's reference sphere, the same datum the
+    ///     atmosphere scattering uses. It is deliberately not the clearance above the terrain under the vessel:
+    ///     that jumps by the terrain relief every time the ship flies over a mountain or an ocean.
     /// </remarks>
     public void SetVesselPlume(
         Vessel vessel,
@@ -361,7 +442,8 @@ internal sealed class RenderExtract
         Double3 vesselWorld,
         Double3 shipAxis,
         Double3 eye,
-        float plumeTime)
+        float plumeTime,
+        double radialAltitude)
     {
         ArgumentNullException.ThrowIfNull(vessel);
         ArgumentNullException.ThrowIfNull(assembly);
@@ -392,9 +474,9 @@ internal sealed class RenderExtract
         // A negative ignition time means "already running": the viewer owns no ignition clock for this engine yet.
         plume.IgnitionTime = -1.0f;
         plume.Ignition = EngineIgnitionState.Running;
-        // The rocket physics wants the ambient pressure, which is the density exponential rather than the sky's
-        // slower fade: a jet stops seeing an atmosphere long before the last blue leaves the zenith.
-        plume.AtmosphericPressure = SkyModel.PressureAtAltitude(vessel.SurfaceAltitude);
+        // The rocket physics wants the ambient pressure, which is the density exponential above the reference
+        // sphere rather than the clearance over the local terrain below the ship.
+        plume.AtmosphericPressure = SkyModel.PressureAtAltitude(radialAltitude);
         plume.EmissionScale = 2.0f;
 
         _scene.Plumes[0] = plume;
@@ -402,18 +484,38 @@ internal sealed class RenderExtract
     }
 
     /// <summary>
-    ///     Picks how much atmosphere is in front of the stars for the current altitude: a sea-level sky is solid
-    ///     blue, and the climb to orbit thins it until the star field is the whole background. The IBL is baked
-    ///     from the full atmosphere either way; this only decides what the sky pass draws.
+    ///     Feeds the atmospheric scattering pass the camera's height above the reference sphere and that sphere's
+    ///     radius. The sky is integrated from the exponential density column every frame, so there is no discrete
+    ///     mode switch: the blue thins and the stars show through the remaining air all the way out.
+    ///     <paramref name="altitude" /> must be measured from the same reference sphere the atmosphere is
+    ///     integrated around — not from the terrain below, whose relief would modulate the density exponentially.
     /// </summary>
-    public void SetSkyFromAltitude(double surfaceAltitude) =>
-        _scene.SkyAir = SkyModel.AirFactor(surfaceAltitude);
+    public void SetSkyFromAltitude(double altitude, double planetRadius, float atmosphereDensityScale)
+    {
+        _scene.SkyAltitude = double.IsFinite(altitude) ? (float)Math.Max(altitude, 0.0) : 0.0f;
+        _scene.SkyPlanetRadius = double.IsFinite(planetRadius)
+            ? (float)Math.Max(planetRadius, 1.0)
+            : (float)SkyModel.DefaultPlanetRadius;
+        _scene.SkyDensityScale = Math.Clamp(atmosphereDensityScale, 0.0f, 1.0f);
+    }
 
     /// <summary>
     ///     Points the sky's horizon at this world position's vertical. The world is planet-centred, so this is the
     ///     direction from the planet's centre to the camera; without it the sky cannot know which way is up.
     /// </summary>
     public void SetSkyUp(Double3 worldUp) => _scene.SkyUp = ToFloat(worldUp.Normalized);
+
+    /// <summary>
+    ///     Publishes the planet sphere the sun can be occluded by, in render space (relative to the same eye the
+    ///     bodies and terrain are drawn relative to). The PBR shader fades direct sunlight and daylight sky
+    ///     inside this sphere's umbra; without it a vessel above the night side stays sunlit because the
+    ///     directional light does not know the planet is in the way. Radius &lt;= 0 disables the occluder.
+    /// </summary>
+    public void SetEclipseOccluder(Double3 worldCenter, double radius, Double3 eye)
+    {
+        float r = double.IsFinite(radius) && radius > 0.0 ? (float)radius : 0.0f;
+        _scene.EclipseSphere = new float4(ToLocal(worldCenter, eye), r);
+    }
 
     /// <summary>Publishes the counts, retires patch handles nobody drew, and advances the frame stamp.</summary>
     public void EndFrame()
@@ -485,7 +587,7 @@ internal sealed class RenderExtract
     ///     Converts a Core mesh (position/normal/colour, int indices) into the renderer's layout: UV 0, default
     ///     tangent, colour copied — the vertex colour is what tints every body and part.
     /// </summary>
-    private static RenderMesh ToRenderMesh(string name, CoreMesh source)
+    private static RenderMesh ToRenderMesh(string name, CoreMesh source, bool sphericalUv = false)
     {
         var vertices = new RenderVertex[source.Vertices.Length];
 
@@ -493,11 +595,35 @@ internal sealed class RenderExtract
         {
             CoreVertex v = source.Vertices[i];
 
+            float2 uv = default;
+            float4 tangent = RenderVertex.DefaultTangent;
+
+            if (sphericalUv)
+            {
+                // Asset/vertex arrays are in ring-major order, (rings + 1) columns per ring, matching
+                // ProceduralMesh.Sphere. Its s parameter runs longitude from +X through +Z; v runs north to south.
+                int columns = BodySegments + 1;
+                int ring = i / columns;
+                int segment = i % columns;
+
+                float u = (float)segment / BodySegments;
+                float vv = 1.0f - (float)ring / BodyRings;
+                uv = new float2(u, vv);
+
+                double longitude = Math.Tau * u;
+                tangent = new float4(
+                    (float)-Math.Sin(longitude),
+                    0f,
+                    (float)Math.Cos(longitude),
+                    1f
+                );
+            }
+
             vertices[i] = new RenderVertex(
                 new float3(v.Position.X, v.Position.Y, v.Position.Z),
                 new float3(v.Normal.X, v.Normal.Y, v.Normal.Z),
-                default,
-                RenderVertex.DefaultTangent,
+                uv,
+                tangent,
                 new float3(v.Color.X, v.Color.Y, v.Color.Z)
             );
         }
@@ -511,7 +637,7 @@ internal sealed class RenderExtract
     }
 
     /// <summary>Writes one patch into the shared upload arrays, scaled into radius-ratio vertex space.</summary>
-    private void ConvertTerrainVertices(ReadOnlySpan<CoreVertex> source, float scale)
+    private void ConvertTerrainVertices(ReadOnlySpan<CoreVertex> source, float scale, bool textured)
     {
         if (source.Length < _patchVertices.Length)
             throw new ArgumentException(
@@ -525,12 +651,17 @@ internal sealed class RenderExtract
         {
             CoreVertex v = source[i];
 
+            // Textured planets take their colour from the texture set; white tint keeps the vertex stream neutral.
+            float3 tint = textured
+                ? new float3(1.0f, 1.0f, 1.0f)
+                : new float3(v.Color.X, v.Color.Y, v.Color.Z);
+
             _patchVertices[i] = new RenderVertex(
                 new float3(v.Position.X * inverse, v.Position.Y * inverse, v.Position.Z * inverse),
                 new float3(v.Normal.X, v.Normal.Y, v.Normal.Z),
                 default,
                 RenderVertex.DefaultTangent,
-                new float3(v.Color.X, v.Color.Y, v.Color.Z)
+                tint
             );
         }
     }
@@ -577,3 +708,18 @@ internal sealed class RenderExtract
         public readonly int LastFrame = lastFrame;
     }
 }
+
+/// <summary>
+///     Base slots in the renderer's fixed texture table for one body's maps and the three multi-level detail
+///     sets (each base is followed by four biome layers: grass / rock / sand / snow).
+/// </summary>
+internal readonly record struct BodyTextureIndices(
+    int Albedo,
+    int Normal,
+    int Surface,
+    int DetailAlbedo,
+    int DetailNormal,
+    int DetailAlbedoLevel1,
+    int DetailNormalLevel1,
+    int DetailAlbedoLevel2,
+    int DetailNormalLevel2);

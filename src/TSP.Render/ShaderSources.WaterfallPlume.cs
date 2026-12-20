@@ -54,7 +54,7 @@ public static class ShaderSourcesWaterfallPlume
             vec4 cam;       // xyz = camera position (render space), w = time in seconds
             vec4 shape;     // legacy expansion terms (the physical outline replaced them; kept for layout)
             vec4 optics;    // falloff, falloffStart, tintFalloff, brightness
-            vec4 fresnel;   // fresnel, fresnelInvert, noise, spare
+            vec4 fresnel;   // fresnel, fresnelInvert, noise, max drawn radius in metres (for end-on views)
             vec4 fade;      // fadeIn, fadeOut, symmetry, symmetryStrength
             vec4 motion;    // speedU, speedV, tileU, tileV
             vec4 tint0;     // rgb = start tint (linear), w = clip brightness
@@ -255,18 +255,20 @@ public static class ShaderSourcesWaterfallPlume
         }
 
         // Distance from the camera to the first opaque surface behind this pixel. The depth image is sampled as a
-        // texture rather than tested, so with 4x MSAA there are four samples per pixel: the minimum is the nearest
-        // surface, which is the one a soft intersection has to respect. Taking only sample zero clips against a
-        // quarter of the real surface and leaves a visible step along geometry edges.
+        // texture rather than tested, so with 4x MSAA there are four samples per pixel: reversed-Z keeps the
+        // nearest surface at the largest value (0 is the far plane), which is the one a soft intersection has to
+        // respect. Taking only sample zero clips against a quarter of the real surface and leaves a visible step
+        // along geometry edges.
         float WaterfallSceneDistance(vec2 fragmentCoord)
         {
             vec2 resolution = WaterfallResolution();
             ivec2 pixel = clamp(ivec2(fragmentCoord), ivec2(0), ivec2(resolution) - ivec2(1));
 
         #if MSAA_DEPTH
-            float rawDepth = 1.0;
+            // Reversed-Z: the nearest covered sample is the largest value; 0 is the far plane.
+            float rawDepth = 0.0;
             for (int i = 0; i < 4; i++)
-                rawDepth = min(rawDepth, texelFetch(sceneDepth, pixel, i).r);
+                rawDepth = max(rawDepth, texelFetch(sceneDepth, pixel, i).r);
         #else
             float rawDepth = texelFetch(sceneDepth, pixel, 0).r;
         #endif
@@ -320,7 +322,17 @@ public static class ShaderSourcesWaterfallPlume
             vec3 radialVector = relative - (axis * axialDistance);
             float viewDepth = dot(radialVector, V);
             float screenRadial = length(radialVector - (V * viewDepth));
-            float radialRatio = clamp(screenRadial / localRadius, 0.0, 1.0);
+            float sideRatio = clamp(screenRadial / localRadius, 0.0, 1.0);
+
+            // End-on (camera on the exhaust axis, looking into or out of the nozzle) the shell projects as the
+            // annulus between the exit ring and the widest ring, and a surface point's screen offset from the
+            // projected axis is its own radius — the side-view measure is 1 on every fragment, so the radial fade
+            // would erase the whole flame. There the radial coordinate is the ring radius relative to the widest
+            // drawn ring (package.fresnel.w), which reproduces the same bright-inner / fading-outer profile as a
+            // projected disc. The blend runs over the range where the projected axis is degenerating.
+            float endOn = smoothstep(0.55, 0.92, abs(dot(V, axis)));
+            float endOnRatio = clamp(localRadius / max(push.fresnel.w, 1.0e-5), 0.0, 1.0);
+            float radialRatio = mix(sideRatio, endOnRatio, endOn);
 
             // Explicit shock stations, solved on the CPU. Each station is a soft Gaussian in the downstream
             // coordinate (width 0.10 cell) times a narrow radial profile, so it reads as a diamond/circular knot on
@@ -365,7 +377,12 @@ public static class ShaderSourcesWaterfallPlume
             float viewLength = length(viewAxis);
             vec3 view = viewLength > 1.0e-5 ? viewAxis / viewLength : V;
 
-            float rim = smoothstep(0.0, 1.0, abs(dot(N, view)));
+            // End-on the tube wall is perpendicular to the view on every fragment, so the planarised Fresnel reads
+            // rim = 0 across the whole projected disc and blacks the flame out together with the radial fade. Let
+            // the projected radial coordinate play the rim's role there: 1 on the bright inner ring, 0 at the
+            // outer edge, which keeps the Fresnel falloff continuous with the volume term.
+            float sideRim = smoothstep(0.0, 1.0, abs(dot(N, view)));
+            float rim = mix(sideRim, 1.0 - endOnRatio, endOn);
 
             // Opacity gradient along the tube. vAlong is the mesh's axial uv (the generator writes uv.y = ring / rings
             // and position.y = the same parameter), so it is measured from the exit plane: 0 at the nozzle, 1 at the
@@ -429,7 +446,8 @@ public static class ShaderSourcesWaterfallPlume
             vec3 rimExponent = max(fresnelShape * push.fresnel.x, vec3(0.0));
             vec3 rimTerm = pow(vec3(max(rim, 1.0e-4)), rimExponent);
 
-            float rimInverted = smoothstep(1.0, 0.0, abs(dot(N, normalize(V))));
+            // Ascending edges on purpose: GLSL leaves smoothstep undefined when edge0 >= edge1.
+            float rimInverted = 1.0 - smoothstep(0.0, 1.0, abs(dot(N, normalize(V))));
             vec3 invertedExponent = clamp(fresnelShape * push.fresnel.y, vec3(0.001), vec3(10.0));
             vec3 invertedTerm = pow(vec3(max(rimInverted, 1.0e-4)), invertedExponent);
 

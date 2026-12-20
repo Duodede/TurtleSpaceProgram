@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Threading.Tasks;
 using TSP.Core.Numerics;
 
 namespace TSP.Core.Terrain;
@@ -62,7 +63,7 @@ public static class TerrainAssets
     /// 生成算法版本。改了高度场/配色逻辑就 +1，否则旧素材会继续被复用
     /// （只比对半径与尺寸时踩过：调色板提亮了，画面还是旧的暗色）。
     /// </summary>
-    public const int GeneratorVersion = 4;
+    public const int GeneratorVersion = 10;
 
     private static string DescribeSettings(TerrainSettings settings) =>
         string.Create(CultureInfo.InvariantCulture,
@@ -147,30 +148,59 @@ public static class TerrainAssets
         var heightPixels = new byte[width * height * 4];
         var colorPixels = new byte[width * height * 4];
 
-        for (int y = 0; y < height; y++)
+        if (settings.Style == TerrainStyle.Terrestrial)
         {
-            float v = (y + 0.5f) / height;
-
-            for (int x = 0; x < width; x++)
+            Parallel.For(0, height, y =>
             {
-                float u = (x + 0.5f) / width;
+                float v = (y + 0.5f) / height;
+                for (int x = 0; x < width; x++)
+                {
+                    float u = (x + 0.5f) / width;
+                    Double3 direction = TerrainSurface.FromUv(u, v);
 
-                Double3 direction = TerrainSurface.FromUv(u, v);
+                    TerrestrialFields fields = EvaluateTerrestrial(direction, settings);
+                    double raw = fields.Raw;
+                    byte gray = (byte)Math.Clamp(Math.Round(raw * 255.0), 0, 255);
 
-                double raw = SampleHeightField(direction, settings);
-                byte gray = (byte)Math.Clamp(Math.Round(raw * 255.0), 0, 255);
+                    int o = (y * width + x) * 4;
+                    heightPixels[o] = gray;
+                    heightPixels[o + 1] = gray;
+                    heightPixels[o + 2] = gray;
+                    heightPixels[o + 3] = 255;
 
-                int o = (y * width + x) * 4;
-                heightPixels[o] = gray;
-                heightPixels[o + 1] = gray;
-                heightPixels[o + 2] = gray;
-                heightPixels[o + 3] = 255;
+                    (byte r, byte g, byte b) = SampleTerrestrialColor(direction, settings, in fields);
+                    colorPixels[o] = r;
+                    colorPixels[o + 1] = g;
+                    colorPixels[o + 2] = b;
+                    colorPixels[o + 3] = 255;
+                }
+            });
+        }
+        else
+        {
+            for (int y = 0; y < height; y++)
+            {
+                float v = (y + 0.5f) / height;
+                for (int x = 0; x < width; x++)
+                {
+                    float u = (x + 0.5f) / width;
+                    Double3 direction = TerrainSurface.FromUv(u, v);
 
-                (byte r, byte g, byte b) = SampleSurfaceColor(direction, raw, settings);
-                colorPixels[o] = r;
-                colorPixels[o + 1] = g;
-                colorPixels[o + 2] = b;
-                colorPixels[o + 3] = 255;
+                    double raw = SampleHeightField(direction, settings);
+                    byte gray = (byte)Math.Clamp(Math.Round(raw * 255.0), 0, 255);
+
+                    int o = (y * width + x) * 4;
+                    heightPixels[o] = gray;
+                    heightPixels[o + 1] = gray;
+                    heightPixels[o + 2] = gray;
+                    heightPixels[o + 3] = 255;
+
+                    (byte r, byte g, byte b) = SampleSurfaceColor(direction, raw, settings);
+                    colorPixels[o] = r;
+                    colorPixels[o + 1] = g;
+                    colorPixels[o + 2] = b;
+                    colorPixels[o + 3] = 255;
+                }
             }
         }
 
@@ -186,7 +216,7 @@ public static class TerrainAssets
         {
             TerrainStyle.Moon => MoonHeight(direction, settings.Seed),
             TerrainStyle.Star => StarHeight(direction, settings.Seed),
-            _ => TerrestrialHeight(direction, settings.Seed),
+            _ => EvaluateTerrestrial(direction, settings).Raw,
         };
 
     /// <summary>
@@ -229,44 +259,211 @@ public static class TerrainAssets
         return Math.Clamp(0.55 + granulation * 0.22 + cells * 0.12, 0.0, 1.0);
     }
 
-    /// <summary>
-    /// 类地高度场：低频"大陆"决定海陆，高频**山脊**决定山脉。
-    ///
-    /// 山脉用 ridged noise 而不是普通 FBM：对噪声取绝对值再取反，
-    /// 山脊线落在 |noise| ≈ 0 的位置，于是得到连续的山脉走向。
-    /// 普通 FBM 叠出来的只是一团团的斑，看起来像云，不像地。
-    ///
-    /// 山脊必须乘 inland 掩码只在陆地上长：不加这个，海面以下也会出现山脊，
-    /// 海平面一切就变成一堆碎岛；深海区还会出现"海底山脉"透过水下颜色的亮斑。
-    /// </summary>
-    private static double TerrestrialHeight(Double3 direction, int seed)
-    {
-        // 大陆：低频、大尺度。四层足够；层数再多，海岸线会碎成一圈圈环礁，
-        // 整颗星球看起来像群岛而不是大陆。
-        double continent = SphericalNoise.Fbm(direction * 1.15, octaves: 4, lacunarity: 2.03, gain: 0.5, seed);
+    private static readonly Double3 DuneWindAxis = new Double3(0.88, 0.12, 0.46).Normalized;
+    private static readonly Double3 DuneWindAxisB = new Double3(0.42, -0.16, -0.89).Normalized;
 
-        // 基准高度。0.58 的幅度让海陆大约各占一半，又不会把大陆顶到雪线以上。
+    /// <summary>主风向与次风向之间约 45° 的中间走向（新月形沙丘群）。</summary>
+    private static readonly Double3 DuneAxisC = (DuneWindAxis + DuneWindAxisB).Normalized;
+
+    /// <summary>主风向长波沙垄的波长（米）。</summary>
+    private const double DuneLinearWavelength = 40_000.0;
+
+    /// <summary>次风向长波沙垄的波长（米）。</summary>
+    private const double DuneSecondWavelength = 33_000.0;
+
+    /// <summary>新月形沙丘链的较短波长（米）。</summary>
+    private const double DunePatchWavelength = 26_000.0;
+
+    /// <summary>沙丘剖面：迎风坡缓、背风坡陡（二次谐波让波峰前倾），除 1.34 后值域约 ±1。</summary>
+    private static double DuneProfile(double phase, double skew) =>
+        (Math.Sin(phase) + (0.34 * Math.Sin((2.0 * phase) + skew))) / 1.34;
+
+    private readonly struct TerrestrialFields
+    {
+        public readonly double Raw;
+        public readonly double Desert;
+        public readonly double Aridity;
+        public readonly double AbsLatitudeDeg;
+        public readonly double MountainMask;
+        public readonly double HillMask;
+        public readonly double DuneCoverage;
+        public readonly double DuneWave;
+
+        public TerrestrialFields(
+            double raw,
+            double desert,
+            double aridity,
+            double absLatitudeDeg,
+            double mountainMask,
+            double hillMask,
+            double duneCoverage,
+            double duneWave)
+        {
+            Raw = raw;
+            Desert = desert;
+            Aridity = aridity;
+            AbsLatitudeDeg = absLatitudeDeg;
+            MountainMask = mountainMask;
+            HillMask = hillMask;
+            DuneCoverage = duneCoverage;
+            DuneWave = duneWave;
+        }
+    }
+
+    /// <summary>
+    /// 类地行星的完整地形场：大陆/海岸由低频大陆噪声决定，其上分出平原、丘陵、山脉和沙漠沙丘。
+    ///
+    /// · 平原：地形省噪声低处，只有很弱的起伏；
+    /// · 丘陵：中等省噪声区的圆丘（约 90 km 尺度），高度变化数百米但不到雪线；
+    /// · 山脉：高省噪声区的 ridged 山系（大/中/小三个尺度），是唯一能顶到雪线以上的地形；
+    /// · 沙丘：副热带干旱区（与配色共用 moisture/desert 公式）的低地沙海，按低频分区噪声划成不规则
+    ///   沙丘场：两套走向相差约 93° 的长波沙垄、中间走向（约 45°）且被掩码切碎的新月形沙丘链、无方向性
+    ///   的星状/杂乱沙丘。每块内部走向固定（局部平行是真实沙海的形态），块与块走向不同、边界交叉过渡，
+    ///   加上中等相位扭曲与中尺度振幅起伏，全图不再是一条走向的平行线。
+    /// 所有场都是方向的纯函数且整数种子确定，逐像素独立，C# 端可并行按行生成。
+    /// </summary>
+    private static TerrestrialFields EvaluateTerrestrial(Double3 direction, TerrainSettings settings)
+    {
+        int seed = settings.Seed;
+
+        // 大陆与海陆分布（保持原有海陆占比与海岸形态）。
+        double continent = SphericalNoise.Fbm(direction * 1.15, octaves: 4, lacunarity: 2.03, gain: 0.5, seed);
         double baseHeight = 0.5 + continent * 0.58;
 
-        // 山脉：两个尺度的 ridged 噪声叠加。
-        //   · 6.0  → 约 480 km 的山系走向；
-        //   · 38.0 → 约 77 km 的山脊细节（在 2048 贴图上约 9 像素，不会被采样抹平）。
-        // 只用一个低频的话，山体会被插值成一面缓坡，低轨看上去仍然是平板。
+        // 大尺度地形省：relief 决定山脉带，rolling 决定丘陵/平原分布。
+        double relief = SphericalNoise.Fbm(direction * 2.15, octaves: 3, lacunarity: 2.05, gain: 0.5, seed + 511);
+        double rolling = SphericalNoise.Fbm(direction * 3.70, octaves: 3, lacunarity: 2.05, gain: 0.5, seed + 513);
+
+        // 与配色共用的气候场：副热带干旱带 + 大尺度湿度噪声。
+        double latitudeAbs = Math.Abs(Math.Asin(Math.Clamp(direction.Y, -1.0, 1.0))) * 180.0 / Math.PI;
+        double moisture = SphericalNoise.Fbm(direction * 7.0, octaves: 3, lacunarity: 2.1, gain: 0.5, seed + 404);
+        double desertBelt = Math.Exp(-Math.Pow((latitudeAbs - 24.0) / 13.0, 2.0));
+        double aridity = 0.5 + (moisture * 0.5);
+        double desert = SmoothStep(0.45, 0.75, desertBelt * (0.55 + (0.45 * aridity)));
+
+        double inland = SmoothStep(0.52, 0.68, baseHeight);
+        double mountainMask = Math.Clamp(inland * SmoothStep(0.02, 0.38, relief), 0.0, 1.0);
+        double hillMask = Math.Clamp(
+            inland * (1.0 - mountainMask) * SmoothStep(-0.28, 0.22, rolling + (0.15 * relief)),
+            0.0,
+            1.0);
+
+        // 山脉：三个尺度的 ridged 噪声只在山系带里长。
         double ridgeLarge = SphericalNoise.Ridged(direction * 6.0, octaves: 4, lacunarity: 2.15, gain: 0.5, seed + 101);
         double ridgeFine = SphericalNoise.Ridged(direction * 38.0, octaves: 3, lacunarity: 2.1, gain: 0.5, seed + 111);
-        // 24 km 尺度的山脊：这是"从 100 km 高空能看清"的那一层。
-        // 只靠 77 km 以上的尺度，地形在低轨看起来仍是一片缓坡。
         double ridgeMicro = SphericalNoise.Ridged(direction * 120.0, octaves: 2, lacunarity: 2.0, gain: 0.5, seed + 121);
-        double ridge = ridgeLarge * 0.50 + ridgeFine * 0.30 + ridgeMicro * 0.20;
+        double ridge = (ridgeLarge * 0.48) + (ridgeFine * 0.32) + (ridgeMicro * 0.20);
+        double mountains = ridge * mountainMask * 0.44;
 
-        // inland 掩码让山从海岸线往里长，而不是贴着海岸起脊——那会变成一圈尖刺。
-        double inland = SmoothStep(0.52, 0.70, baseHeight);
-        double mountains = ridge * inland * 0.40;
+        // 丘陵：圆润的 FBM 起伏（不要 ridged，否则和山脉分不开），幅度足以读出丘陵但不上雪线。
+        double hillShape = SphericalNoise.Fbm(direction * 42.0, octaves: 4, lacunarity: 2.05, gain: 0.5, seed + 523);
+        double hills = hillShape * hillMask * 0.075;
 
-        // 细节只扰动海岸与低地，幅度必须小；大了会把大陆啃出碎洞。
-        double detail = SphericalNoise.Fbm(direction * 26.0, octaves: 3, lacunarity: 2.07, gain: 0.5, seed + 202) * 0.012;
+        // 细粒起伏只轻微扰动；平原最低，丘陵/山地稍多。
+        double detail = SphericalNoise.Fbm(direction * 46.0, octaves: 3, lacunarity: 2.0, gain: 0.5, seed + 202)
+            * (0.003 + (0.005 * hillMask) + (0.005 * mountainMask));
 
-        return Math.Clamp(baseHeight + mountains + detail, 0.0, 1.0);
+        double preDune = Math.Clamp(baseHeight + mountains + hills + detail, 0.0, 1.0);
+
+        // 沙丘：干旱 + 低地 + 非山 + 成片沙海掩码。只在离海面有安全余量的低地展开，避免沙丘把岸线挖进海里。
+        double dunePatch = SphericalNoise.Fbm(direction * 8.5, octaves: 3, lacunarity: 2.08, gain: 0.5, seed + 601);
+        double lowland = SmoothStep(0.53, 0.555, preDune) * (1.0 - SmoothStep(0.64, 0.72, preDune));
+        double duneSwath = 0.25 + (0.75 * SmoothStep(-0.35, 0.05, dunePatch));
+        double duneCoverage = Math.Clamp(
+            desert * lowland * (1.0 - mountainMask) * (1.0 - (0.35 * hillMask)) * duneSwath,
+            0.0,
+            1.0);
+
+        double duneWave = 0.0;
+        if (duneCoverage > 0.0)
+        {
+            double radius = Math.Max(settings.Radius, 100_000.0);
+            double kA = (Math.PI * 2.0 * radius) / DuneLinearWavelength;
+            double kB = (Math.PI * 2.0 * radius) / DuneSecondWavelength;
+            double kC = (Math.PI * 2.0 * radius) / DunePatchWavelength;
+
+            // 沙海由几种走向明显不同的沙丘场拼成：低频分区噪声把沙漠划成不规则块，每块是一种形态。
+            // 走向离散（而非随噪声连续旋转）：固定风向的局部平行垄脊才是真实沙海的观感，
+            // 全局不再是一条走向的平行线；块边界处两套波列短暂交叉过渡，形成自然的杂乱带。
+            double t = 0.5 + (0.5 * Math.Clamp(
+                SphericalNoise.Fbm(direction * 2.45, octaves: 2, lacunarity: 2.05, gain: 0.5, seed + 631) * 1.6,
+                -1.0,
+                1.0));
+            const double Band = 0.025;
+            double wLinearA = 1.0 - SmoothStep(0.30 - Band, 0.30 + Band, t);
+            double wPatch = SmoothStep(0.30 - Band, 0.30 + Band, t) * (1.0 - SmoothStep(0.55 - Band, 0.55 + Band, t));
+            double wLinearB = SmoothStep(0.55 - Band, 0.55 + Band, t) * (1.0 - SmoothStep(0.78 - Band, 0.78 + Band, t));
+            double wStar = SmoothStep(0.78 - Band, 0.78 + Band, t);
+
+            // 中尺度振幅起伏：有的地方沙垄高、有的地方近乎平坦，垄脊不再处处等幅连续。
+            double ampNoise = SphericalNoise.Fbm(direction * 8.5, octaves: 2, lacunarity: 2.1, gain: 0.5, seed + 661);
+            double duneAmp = 0.12 + (0.88 * SmoothStep(-0.34, 0.20, ampNoise));
+
+            double wave = 0.0;
+            if (wLinearA > 0.001)
+            {
+                // 长波弯曲沙垄（主风向）：中等相位扭曲让垄脊弯曲、布满分叉，但不至于绕成同心环。
+                double warp = (SphericalNoise.Fbm(direction * 5.8, octaves: 3, lacunarity: 2.05, gain: 0.5, seed + 641) * 9.5)
+                    + (SphericalNoise.Fbm(direction * 15.0, octaves: 2, lacunarity: 2.1, gain: 0.5, seed + 643) * 2.8)
+                    + (SphericalNoise.Fbm(direction * 34.0, octaves: 2, lacunarity: 2.05, gain: 0.5, seed + 667) * 0.55);
+                double phase = (Double3.Dot(direction, DuneWindAxis) * kA) + warp;
+                double skew = 0.55 + (SphericalNoise.Fbm(direction * 5.0, octaves: 2, lacunarity: 2.0, gain: 0.5, seed + 645) * 0.45);
+                double lineGate = 0.76 + (0.24 * SmoothStep(
+                    -0.22,
+                    0.18,
+                    SphericalNoise.Fbm(direction * 17.0, octaves: 2, lacunarity: 2.1, gain: 0.5, seed + 669)));
+                wave += wLinearA * DuneProfile(phase, skew) * lineGate;
+            }
+
+            if (wPatch > 0.001)
+            {
+                // 新月形沙丘群：中间走向（A/B 之间约 45°），较短波长 + 掩码切成断续的弧形沙丘链。
+                double warp = (SphericalNoise.Fbm(direction * 8.0, octaves: 2, lacunarity: 2.1, gain: 0.5, seed + 647) * 4.2)
+                    + (SphericalNoise.Fbm(direction * 21.0, octaves: 2, lacunarity: 2.05, gain: 0.5, seed + 649) * 1.6);
+                double phase = (Double3.Dot(direction, DuneAxisC) * kC) + warp;
+                double patchGate = SmoothStep(
+                    -0.08,
+                    0.20,
+                    SphericalNoise.Fbm(direction * 19.0, octaves: 2, lacunarity: 2.1, gain: 0.5, seed + 651));
+                wave += wPatch * DuneProfile(phase, 0.8) * patchGate;
+            }
+
+            if (wLinearB > 0.001)
+            {
+                // 第二套长波沙垄：风向与主风向近于垂直（约 93°），波长略短。
+                double warp = (SphericalNoise.Fbm(direction * 6.5, octaves: 3, lacunarity: 2.05, gain: 0.5, seed + 653) * 8.0)
+                    + (SphericalNoise.Fbm(direction * 16.0, octaves: 2, lacunarity: 2.1, gain: 0.5, seed + 655) * 2.4);
+                double phase = (Double3.Dot(direction, DuneWindAxisB) * kB) + warp;
+                double skew = 0.65 + (SphericalNoise.Fbm(direction * 4.6, octaves: 2, lacunarity: 2.0, gain: 0.5, seed + 657) * 0.4);
+                double patchGate = 0.72 + (0.28 * SmoothStep(
+                    -0.25,
+                    0.15,
+                    SphericalNoise.Fbm(direction * 13.0, octaves: 2, lacunarity: 2.1, gain: 0.5, seed + 659)));
+                wave += wLinearB * DuneProfile(phase, skew) * patchGate;
+            }
+
+            if (wStar > 0.001)
+            {
+                // 星状/杂乱沙丘：两个尺度的 ridged 沙山，完全没有统一走向。
+                double lumpLarge = SphericalNoise.Ridged(direction * 13.0, octaves: 2, lacunarity: 2.05, gain: 0.5, seed + 663);
+                double lumpFine = SphericalNoise.Ridged(direction * 46.0, octaves: 2, lacunarity: 2.15, gain: 0.5, seed + 665);
+                double mound = (lumpLarge * 0.45) + (lumpFine * 0.55);
+                wave += wStar * Math.Clamp((mound - 0.46) * 2.6, -1.0, 1.0);
+            }
+
+            duneWave = Math.Clamp(wave * duneAmp, -1.0, 1.0);
+        }
+
+        double raw = Math.Clamp(preDune + (duneWave * 0.030 * duneCoverage), 0.0, 1.0);
+        return new TerrestrialFields(
+            raw,
+            desert,
+            aridity,
+            latitudeAbs,
+            mountainMask,
+            hillMask,
+            duneCoverage,
+            duneWave);
     }
 
     /// <summary>按高度、纬度、细节噪声决定像素颜色，模仿卫星影像的分带。</summary>
@@ -275,15 +472,18 @@ public static class TerrainAssets
         if (settings.Style == TerrainStyle.Moon) return MoonColor(direction, raw, settings);
         if (settings.Style == TerrainStyle.Star) return StarColor(direction, raw, settings);
 
+        TerrestrialFields fields = EvaluateTerrestrial(direction, settings);
+        return SampleTerrestrialColor(direction, settings, in fields);
+    }
+
+    private static (byte R, byte G, byte B) SampleTerrestrialColor(
+        Double3 direction,
+        TerrainSettings settings,
+        in TerrestrialFields fields)
+    {
+        double raw = fields.Raw;
         double seaLevel = Math.Max(settings.SeaLevel, 1e-6);
-        double signedLatitude = Math.Asin(Math.Clamp(direction.Y, -1.0, 1.0)) * 180.0 / Math.PI;
-        double latitude = Math.Abs(signedLatitude);
-
-        // 颜色扰动：让色块边缘不整齐，否则分带看起来像图纸上的等高线填色。
         double speckle = SphericalNoise.Fbm(direction * 47.0, octaves: 3, lacunarity: 2.0, gain: 0.5, settings.Seed + 303);
-
-        // 大尺度湿度：决定同一纬度上是草原还是沙漠。
-        double moisture = SphericalNoise.Fbm(direction * 7.0, octaves: 3, lacunarity: 2.1, gain: 0.5, settings.Seed + 404);
 
         if (raw < seaLevel)
         {
@@ -301,37 +501,44 @@ public static class TerrainAssets
             return Pack(Jitter(water, speckle * 0.012));
         }
 
-        // 陆地：按**绝对高度**分带。高度必须用与几何完全相同的映射函数——
-        // 两处各写一份的话，雪线会和真实地形对不上（踩过：几何 8 km、配色 11.5 km）。
         double elevation = ElevationFromRaw(raw, settings.SeaLevel, settings.MaxElevation, settings.SeaDepth, settings.SeaLevel > 0);
-        double t = elevation + speckle * 180.0;
+        double t = elevation + (speckle * 180.0);
+        double desert = fields.Desert;
+        double aridity = fields.Aridity;
+        double latitude = fields.AbsLatitudeDeg;
 
-        // 副热带沙漠带（约 15°–35°），叠加湿度噪声决定哪里真的干旱。
-        // 没有这一带，整颗星球会是一条均匀的绿带，很像"程序生成"。
-        double desertBelt = Math.Exp(-Math.Pow((latitude - 24.0) / 13.0, 2.0));
-        double aridity = 0.5 + moisture * 0.5;
-        double desert = SmoothStep(0.45, 0.75, desertBelt * (0.55 + 0.45 * aridity));
-
-        // 颜色在 UNORM 交换链上是"直接显示值"（不做 sRGB 转换）。
-        // 旧调色板是照 sRGB 直觉写的，实际渲染出来整体偏暗；这里统一提亮一档。
         var beach = new Double3(0.82, 0.77, 0.60);
         var grass = new Double3(0.36, 0.56, 0.24);
         var forest = new Double3(0.26, 0.46, 0.20);
+        var steppe = new Double3(0.50, 0.54, 0.28);
         var taiga = new Double3(0.28, 0.40, 0.25);
-        var sand = new Double3(0.84, 0.75, 0.53);
+        var sandBase = new Double3(0.84, 0.75, 0.53);
+        var sandTrough = new Double3(0.78, 0.68, 0.48);
+        var sandCrest = new Double3(0.90, 0.81, 0.60);
+        var gravel = new Double3(0.63, 0.56, 0.45);
         var rock = new Double3(0.54, 0.50, 0.44);
         var snow = new Double3(0.95, 0.96, 0.98);
 
         Double3 color = beach;
         color = Lerp3(color, grass, SmoothStep(30.0, 220.0, t));
-        color = Lerp3(color, forest, SmoothStep(250.0, 1600.0 + 900.0 * aridity, t));
-        color = Lerp3(color, sand, desert * SmoothStep(50.0, 500.0, t));
+        double plain = Math.Clamp(1.0 - fields.HillMask - fields.MountainMask, 0.0, 1.0);
+        color = Lerp3(color, steppe, plain * (0.32 + (0.18 * aridity)) * (1.0 - desert));
+        color = Lerp3(color, forest, SmoothStep(250.0, 1600.0 + (900.0 * aridity), t));
+        color = Lerp3(color, forest, fields.HillMask * 0.28 * (1.0 - desert) * SmoothStep(80.0, 700.0, t));
+
+        // 沙漠：沙海（沙丘）与砾漠分开。沙丘带用波峰/波谷的细小色差把沙垄读出来；
+        // 该色差只是反照率纹理变化 ±5%，真实阴影仍由法线贴图和地形光照给出。
+        double duneCrest = Math.Clamp(0.5 + (0.5 * fields.DuneWave), 0.0, 1.0);
+        Double3 duneTone = Lerp3(sandTrough, sandCrest, duneCrest);
+        Double3 desertTone = Lerp3(sandBase, gravel, (1.0 - fields.DuneCoverage) * 0.55);
+        desertTone = Lerp3(desertTone, duneTone, fields.DuneCoverage);
+        color = Lerp3(color, desertTone, desert * SmoothStep(30.0, 220.0, t));
+
         color = Lerp3(color, taiga, SmoothStep(45.0, 64.0, latitude));
         color = Lerp3(color, rock, SmoothStep(3500.0, 5500.0, t));
 
-        // 雪线随纬度下降：赤道约 9 km，极地约 5 km。只让高山戴雪，
-        // 不再像旧版那样半个星球都在雪线以上。
-        double snowLine = 9000.0 - 4000.0 * SmoothStep(35.0, 75.0, latitude);
+        // 雪线随纬度下降：赤道约 9 km，极地约 5 km。
+        double snowLine = 9000.0 - (4000.0 * SmoothStep(35.0, 75.0, latitude));
         color = Lerp3(color, snow, SmoothStep(snowLine - 260.0, snowLine + 260.0, t));
 
         // 极地冰盖：阈值收到 0.93，温带不会被误涂白。

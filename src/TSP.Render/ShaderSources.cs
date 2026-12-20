@@ -13,8 +13,9 @@ namespace TSP.Render;
 ///     </para>
 ///     <para>
 ///         The scene is rendered into an RGBA16F target. Every pass writes linear radiance without tone mapping;
-///         <see cref="CompositeFragment" /> applies exposure, ACES and the sRGB transfer to the swapchain. That
-///         split is what lets sun highlights, emissive materials and additive particles exceed 1 and survive.
+///         the composite pass applies exposure, ACES and the sRGB transfer to the swapchain, and integrates the
+///         atmosphere along each pixel's view ray before compositing the blended layer. That split is what lets
+///         sun highlights, emissive materials and additive particles exceed 1 and survive.
 ///     </para>
 /// </summary>
 internal static partial class ShaderSources
@@ -46,7 +47,7 @@ internal static partial class ShaderSources
             // x: light index, y: range, z: debug selector.
             vec4 pointShadowParams;
 
-            // x: exposure applied by the composite pass, y: 1/width, z: 1/height, w: unused.
+            // x: exposure applied by the composite pass, y: 1/width, z: 1/height, w: sun disc angular radius (rad).
             vec4 postParams;
 
             // x: bloom threshold, y: soft knee, z: bloom intensity, w: unused.
@@ -68,8 +69,15 @@ internal static partial class ShaderSources
             // x: probe strength, y: 1 when a probe capture is available, z: probe range, w: reserved.
             vec4 probeParams;
 
-            // x: atmosphere amount in front of the star field (0 = space, 1 = sea-level sky), y/z/w: reserved.
+            // x: 1 when the sky pass draws the celestial background, y/z/w: local sky-up vector (zero = +Y).
             vec4 skyParams;
+
+            // x: planet radius (m), y: camera altitude (m), z: surface atmosphere density scale (0 = airless),
+            // w: largest distance from the depth buffer the atmosphere integration trusts (m).
+            vec4 atmosphereParams;
+
+            // Planet occluder for the sun: xyz sphere centre in render space, w radius (m, <= 0 disables).
+            vec4 eclipseSphere;
         } frame;
         """;
 
@@ -88,6 +96,15 @@ internal static partial class ShaderSources
             int shadowMatrixIndex; // -1 = directional/sun, 0..5 = cube face of the point light or probe
             int materialFlags;     // bits 0-1: alpha mode; bit 2: planar reflection; bit 3: reflection probe
             float alphaCutoff;     // coverage threshold for masked materials
+            int detailTexture;       // first of four triplanar detail albedo slots, -1 = none
+            float detailScale;       // detail repeats per unit direction
+            float detailStrength;    // albedo modulation strength
+            int detailNormalTexture; // first of four detail normal+roughness slots, -1 = none
+            float detailNormalStrength;
+            int detailTextureLevel1;       // first of four large-area (4x4 tile) detail albedo slots, -1 = none
+            int detailNormalTextureLevel1; // first of four large-area detail normal+roughness slots, -1 = none
+            int detailTextureLevel2;       // first of four far-area (16x16 tile) detail albedo slots, -1 = none
+            int detailNormalTextureLevel2; // first of four far-area detail normal+roughness slots, -1 = none
         } pc;
         """;
 
@@ -99,6 +116,7 @@ internal static partial class ShaderSources
         layout(location = 2) in vec2 uv;
         layout(location = 3) in vec4 tangent;
         layout(location = 4) in vec3 color;
+        layout(location = 5) in vec3 localPosition;
         """;
 
     private const string PbrVertexBody = """
@@ -107,6 +125,7 @@ internal static partial class ShaderSources
         layout(location = 2) out vec2 vUv;
         layout(location = 3) out vec4 vTangent;
         layout(location = 4) out vec3 vColor;
+        layout(location = 5) out vec3 vLocalPosition;
 
         void main()
         {
@@ -117,6 +136,7 @@ internal static partial class ShaderSources
             vNormal = mat3(pc.model) * normal;
             vUv = uv;
             vColor = color;
+            vLocalPosition = position;
 
             vec3 tangentWorld = mat3(pc.model) * tangent.xyz;
             vTangent = vec4(tangentWorld, tangent.w);
@@ -139,13 +159,14 @@ internal static partial class ShaderSources
         layout(location = 2) in vec2 vUv;
         layout(location = 3) in vec4 vTangent;
         layout(location = 4) in vec3 vColor;
+        layout(location = 5) in vec3 vLocalPosition;
         """;
 
     private const string PbrFragmentBody = """
         layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 
         // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[16];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[32];
 
         // Cube shadow map for the first point light.
         layout(set = 0, binding = 7) uniform sampler2DArray pointShadowMap;
@@ -204,6 +225,51 @@ internal static partial class ShaderSources
         vec3 FresnelSchlick(float cosTheta, vec3 f0)
         {
             return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+        }
+
+        // Canonical sun direction the startup IBL bake used (VulkanRenderer.Ibl.cs BakeIbl). The maps are baked
+        // once and never re-rendered; rotating lookups by the shortest arc from the live sun onto this direction
+        // re-orients the sky irradiance/reflection around the actual sun. Keep both literals in sync.
+        const vec3 IblCanonicalSun = normalize(vec3(0.20, 0.90, 0.38));
+
+        // Rotate v by the shortest-arc rotation that maps `sunDirection` onto `IblCanonicalSun` (i.e. the
+        // inverse of the rotation taking the canonical baked sun to the live sun). Handles parallel and
+        // antiparallel cases so there is no singular cross product.
+        vec3 IblBakedDirection(vec3 v, vec3 sunDirection)
+        {
+            float cosAngle = clamp(dot(sunDirection, IblCanonicalSun), -1.0, 1.0);
+            vec3 axis = cross(sunDirection, IblCanonicalSun);
+            float sinAngle = length(axis);
+            if (sinAngle < 1.0e-5)
+            {
+                if (cosAngle > 0.0)
+                    return v;
+                vec3 ortho = cross(
+                    sunDirection,
+                    abs(sunDirection.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)
+                );
+                ortho = normalize(ortho);
+                return (2.0 * dot(ortho, v) * ortho) - v;
+            }
+            axis /= sinAngle;
+            return (v * cosAngle) + (cross(axis, v) * sinAngle) + (axis * dot(axis, v) * (1.0 - cosAngle));
+        }
+
+        // Planet umbra: the occluder is a sphere in render space (frame.eclipseSphere). A point whose ray to
+        // the sun passes through it is shadowed. The penumbra follows the sun's angular radius and distance
+        // along the ray, so the limb/terminator transition is soft and stable. Returns 1 lit .. 0 umbra.
+        float PlanetEclipse(vec3 point, vec3 toSun)
+        {
+            float radius = frame.eclipseSphere.w;
+            if (radius <= 0.0)
+                return 1.0;
+            vec3 oc = frame.eclipseSphere.xyz - point;
+            float tca = dot(oc, toSun);
+            if (tca <= 0.0)
+                return 1.0;
+            float offset = sqrt(max(dot(oc, oc) - (tca * tca), 0.0));
+            float penumbra = clamp(frame.postParams.w * tca, 1.0, radius * 0.5);
+            return smoothstep(radius - penumbra, radius + penumbra, offset);
         }
 
         float SampleShadow(vec3 worldPosition, float nDotL)
@@ -320,6 +386,401 @@ internal static partial class ShaderSources
             return lit / 25.0;
         }
 
+        // Mean linear albedo of the four Poly Haven detail maps (grass, rock, sand, snow), measured after sRGB
+        // decode. Dividing the sample by its material mean turns the real photograph into a texture-contrast
+        // multiplier around 1.0, so it adds real grain and hue variation without double-darkening the macro map.
+        const vec3 DetailAlbedoMean[4] = vec3[4](
+            vec3(0.15813, 0.11908, 0.04921),
+            vec3(0.25013, 0.21764, 0.17523),
+            vec3(0.22409, 0.17203, 0.10797),
+            vec3(0.37901, 0.37856, 0.38863)
+        );
+
+        // Anti-tiling detail sampling: the detail maps repeat every ~20 m, so one tap shows the same
+        // stone/grass pattern over any wide stretch of one biome. Each cell of a triangular lattice
+        // gets a hashed offset and 90-degree rotation; the three nearest cells are blended with a C1
+        // kernel (radius 1 in tile units), which breaks the tile grid without a new texture. Offsets
+        // are constant inside a cell, so textureGrad keeps mip selection continuous across cells.
+        const float HexHalfSqrt3 = 0.86602540378;
+        const float HexInvSqrt3 = 0.57735026919;
+        const float HexTwoInvSqrt3 = 1.15470053838;
+        const float DetailPlaneCutoff = 0.004;
+
+        uint DetailCellHash(ivec2 cell)
+        {
+            uint h = (uint(cell.x) * 374761393u) + (uint(cell.y) * 668265263u);
+            h = (h ^ (h >> 13)) * 1274126177u;
+            h ^= h >> 16;
+            h *= 2246822519u;
+            h ^= h >> 13;
+            return h;
+        }
+
+        // xy: random tile offset in [0, 1), z: random quarter-turn index 0..3.
+        vec3 DetailCellRandom(ivec2 cell)
+        {
+            uint h = DetailCellHash(cell);
+            return vec3(
+                float(h & 0xFFFu) * (1.0 / 4096.0),
+                float((h >> 12) & 0xFFFu) * (1.0 / 4096.0),
+                float((h >> 24) & 3u)
+            );
+        }
+
+        vec2 RotateQuarter(vec2 p, int quarter)
+        {
+            quarter &= 3;
+            if (quarter == 0) return p;
+            if (quarter == 1) return vec2(-p.y, p.x);
+            if (quarter == 2) return -p;
+            return vec2(p.y, -p.x);
+        }
+
+        // Blends the three nearest rotated/offset cells of one projected detail albedo map.
+        // Variance is restored around the measured layer mean so blending three unrelated
+        // crops does not wash out the detail contrast in the transition zones.
+        vec4 DetailAlbedoPlane(int index, vec2 uv, vec2 duvDx, vec2 duvDy, vec3 mean)
+        {
+            float s = uv.x - (uv.y * HexInvSqrt3);
+            float t = uv.y * HexTwoInvSqrt3;
+            float sf = floor(s);
+            float tf = floor(t);
+            vec2 rel = vec2(s - sf, t - tf);
+            vec2 relUv = vec2(rel.x + (0.5 * rel.y), rel.y * HexHalfSqrt3);
+
+            vec4 sum = vec4(0.0);
+            float weightSum = 0.0;
+            float weightSqSum = 0.0;
+            for (int dj = 0; dj <= 1; dj++)
+            {
+                for (int di = 0; di <= 1; di++)
+                {
+                    vec2 center = vec2(float(di) + (0.5 * float(dj)), float(dj) * HexHalfSqrt3);
+                    vec2 d = relUv - center;
+                    float r2 = dot(d, d);
+                    if (r2 >= 1.0) continue;
+                    float w = 1.0 - r2;
+                    w *= w;
+
+                    ivec2 cell = ivec2(int(sf) + di, int(tf) + dj);
+                    vec3 random = DetailCellRandom(cell);
+                    int quarter = int(random.z);
+                    vec2 sampleUv = RotateQuarter(uv + random.xy, quarter);
+                    sum += textureGrad(
+                        materialTextures[index],
+                        sampleUv,
+                        RotateQuarter(duvDx, quarter),
+                        RotateQuarter(duvDy, quarter)
+                    ) * w;
+                    weightSum += w;
+                    weightSqSum += w * w;
+                }
+            }
+
+            float safeSq = max(weightSqSum, 1.0e-5);
+            vec3 rgb = clamp(mean + ((sum.rgb - (mean * weightSum)) / sqrt(safeSq)), vec3(0.0), vec3(1.0));
+            return vec4(rgb, sum.a / max(weightSum, 1.0e-5));
+        }
+
+        // Blends the same three cells of one projected detail normal/roughness map. Sampled
+        // normals are rotated back into the projection's tangent frame before blending.
+        void DetailNormalPlane(
+            int index,
+            vec2 uv,
+            vec2 duvDx,
+            vec2 duvDy,
+            out vec2 normalXY,
+            out float roughness
+        )
+        {
+            float s = uv.x - (uv.y * HexInvSqrt3);
+            float t = uv.y * HexTwoInvSqrt3;
+            float sf = floor(s);
+            float tf = floor(t);
+            vec2 rel = vec2(s - sf, t - tf);
+            vec2 relUv = vec2(rel.x + (0.5 * rel.y), rel.y * HexHalfSqrt3);
+
+            vec2 normalSum = vec2(0.0);
+            float roughnessSum = 0.0;
+            float weightSum = 0.0;
+            float weightSqSum = 0.0;
+            for (int dj = 0; dj <= 1; dj++)
+            {
+                for (int di = 0; di <= 1; di++)
+                {
+                    vec2 center = vec2(float(di) + (0.5 * float(dj)), float(dj) * HexHalfSqrt3);
+                    vec2 d = relUv - center;
+                    float r2 = dot(d, d);
+                    if (r2 >= 1.0) continue;
+                    float w = 1.0 - r2;
+                    w *= w;
+
+                    ivec2 cell = ivec2(int(sf) + di, int(tf) + dj);
+                    vec3 random = DetailCellRandom(cell);
+                    int quarter = int(random.z);
+                    vec2 sampleUv = RotateQuarter(uv + random.xy, quarter);
+                    vec4 texel = textureGrad(
+                        materialTextures[index],
+                        sampleUv,
+                        RotateQuarter(duvDx, quarter),
+                        RotateQuarter(duvDy, quarter)
+                    );
+                    vec2 n = RotateQuarter((texel.xy * 2.0) - 1.0, (4 - quarter) & 3);
+                    normalSum += n * w;
+                    roughnessSum += texel.a * w;
+                    weightSum += w;
+                    weightSqSum += w * w;
+                }
+            }
+
+            // Normal maps average to zero, so dividing by the root of the squared weights restores the
+            // vector contrast instead of shrinking it where three cells overlap.
+            normalXY = normalSum / sqrt(max(weightSqSum, 1.0e-5));
+            roughness = roughnessSum / max(weightSum, 1.0e-5);
+        }
+
+        // Multi-level detail LOD. Level 0 is the 1024² CC0 photo detail (19.4 m period); level 1 is one
+        // continuous 512² procedural large-area PBR map covering 16×16 near tiles (~310 m period); level 2
+        // is one 512² map covering 64×64 near tiles (~1.24 km period). All three levels run through the
+        // same triangular-cell hash anti-tiling above: for the procedural far maps that only breaks their
+        // 310 m / 1.24 km repeat into smooth random mottling (there are no pasted photos or grid seams).
+        // Level 0 fades out over the 48..16 px band of its own tile; level 1 fades into level 2 when its
+        // 16x larger tile shrinks through 128..64 px; level 2 fades back to the macro map when its 64x tile
+        // shrinks through 128..32 px, so all hand-offs are smooth and far detail never repeats.
+        const float DetailLevelScale1 = 0.0625; // 1 / 16
+        const float DetailLevelScale2 = 0.015625; // 1 / 64
+        const float DetailFadeNear = 1.0 / 48.0;
+        const float DetailFadeFar = 1.0 / 16.0;
+
+        // rho: level-0 tiles per pixel (largest screen-space derivative of the projected detail uv).
+        // Returned weights sum to <= 1; the remainder is "no detail" (the macro planet map).
+        vec3 DetailLevelWeights(float rho)
+        {
+            float w0 = 1.0 - smoothstep(DetailFadeNear, DetailFadeFar, rho);
+            float toLevel2 = smoothstep(1.0 / 128.0, 1.0 / 64.0, rho * DetailLevelScale1);
+            float level2Out = 1.0 - smoothstep(1.0 / 128.0, 1.0 / 32.0, rho * DetailLevelScale2);
+            return vec3(
+                w0,
+                (1.0 - w0) * (1.0 - toLevel2),
+                (1.0 - w0) * toLevel2 * level2Out
+            );
+        }
+
+        // Materials authored before the multi-level maps existed only bind level 0. Fold the far weights
+        // back onto the highest available level instead of dropping detail (which would darken the tint).
+        vec3 DetailAvailableWeights(vec3 w, int first0, int first1, int first2)
+        {
+            if (first0 >= 0 && first1 >= 0 && first2 >= 0) return w;
+            if (first0 >= 0 && first1 >= 0) return vec3(w.x + w.z, w.y, 0.0);
+            if (first0 >= 0) return vec3(1.0, 0.0, 0.0);
+            if (first1 >= 0 && first2 >= 0) return vec3(0.0, w.x + w.y, w.z);
+            if (first1 >= 0) return vec3(0.0, 1.0, 0.0);
+            if (first2 >= 0) return vec3(0.0, 0.0, 1.0);
+            return vec3(0.0);
+        }
+
+        vec4 DetailAlbedoPlaneLevels(
+            int layer,
+            int first0,
+            int first1,
+            int first2,
+            vec2 uv,
+            vec2 duvDx,
+            vec2 duvDy,
+            vec3 mean
+        )
+        {
+            vec3 level = DetailAvailableWeights(
+                DetailLevelWeights(max(length(duvDx), length(duvDy))),
+                first0,
+                first1,
+                first2
+            );
+            vec4 sum = vec4(0.0);
+            float weights = 0.0;
+
+            if (first0 >= 0 && level.x > 0.0)
+            {
+                sum += DetailAlbedoPlane(first0 + layer, uv, duvDx, duvDy, mean) * level.x;
+                weights += level.x;
+            }
+            if (first1 >= 0 && level.y > 0.0)
+            {
+                sum += DetailAlbedoPlane(
+                    first1 + layer,
+                    uv * DetailLevelScale1,
+                    duvDx * DetailLevelScale1,
+                    duvDy * DetailLevelScale1,
+                    mean
+                ) * level.y;
+                weights += level.y;
+            }
+            if (first2 >= 0 && level.z > 0.0)
+            {
+                sum += DetailAlbedoPlane(
+                    first2 + layer,
+                    uv * DetailLevelScale2,
+                    duvDx * DetailLevelScale2,
+                    duvDy * DetailLevelScale2,
+                    mean
+                ) * level.z;
+                weights += level.z;
+            }
+
+            if (weights <= 0.0) return vec4(mean, 1.0);
+            // weights may sum to less than 1 during the far fade; the missing weight stays at the layer mean.
+            return vec4(clamp(sum.rgb + (mean * (1.0 - weights)), vec3(0.0), vec3(1.0)), 1.0);
+        }
+
+        void DetailNormalPlaneLevels(
+            int layer,
+            int first0,
+            int first1,
+            int first2,
+            vec2 uv,
+            vec2 duvDx,
+            vec2 duvDy,
+            out vec2 normalXY,
+            out float roughness
+        )
+        {
+            vec3 level = DetailAvailableWeights(
+                DetailLevelWeights(max(length(duvDx), length(duvDy))),
+                first0,
+                first1,
+                first2
+            );
+            vec2 normalSum = vec2(0.0);
+            float roughnessSum = 0.0;
+            float weights = 0.0;
+            vec2 planeNormal;
+            float planeRoughness;
+
+            if (first0 >= 0 && level.x > 0.0)
+            {
+                DetailNormalPlane(first0 + layer, uv, duvDx, duvDy, planeNormal, planeRoughness);
+                normalSum += planeNormal * level.x;
+                roughnessSum += planeRoughness * level.x;
+                weights += level.x;
+            }
+            if (first1 >= 0 && level.y > 0.0)
+            {
+                DetailNormalPlane(
+                    first1 + layer,
+                    uv * DetailLevelScale1,
+                    duvDx * DetailLevelScale1,
+                    duvDy * DetailLevelScale1,
+                    planeNormal,
+                    planeRoughness
+                );
+                normalSum += planeNormal * level.y;
+                roughnessSum += planeRoughness * level.y;
+                weights += level.y;
+            }
+            if (first2 >= 0 && level.z > 0.0)
+            {
+                DetailNormalPlane(
+                    first2 + layer,
+                    uv * DetailLevelScale2,
+                    duvDx * DetailLevelScale2,
+                    duvDy * DetailLevelScale2,
+                    planeNormal,
+                    planeRoughness
+                );
+                normalSum += planeNormal * level.z;
+                roughnessSum += planeRoughness * level.z;
+                weights += level.z;
+            }
+
+            if (weights <= 0.0)
+            {
+                normalXY = vec2(0.0);
+                roughness = 0.72;
+                return;
+            }
+            // weights sum to <= 1 during the far fade; residual roughness stays at the neutral default.
+            normalXY = normalSum;
+            roughness = roughnessSum + (0.72 * (1.0 - weights));
+        }
+
+        vec4 DetailAlbedoTriplanar(
+            int first0,
+            int first1,
+            int first2,
+            int layer,
+            vec3 p,
+            vec3 dpdx,
+            vec3 dpdy,
+            vec3 blend
+        )
+        {
+            vec3 mean = DetailAlbedoMean[layer];
+            vec4 sum = vec4(0.0);
+            float weightSum = 0.0;
+            if (blend.x > DetailPlaneCutoff)
+            {
+                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, p.yz, dpdx.yz, dpdy.yz, mean) * blend.x;
+                weightSum += blend.x;
+            }
+            if (blend.y > DetailPlaneCutoff)
+            {
+                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, p.xz, dpdx.xz, dpdy.xz, mean) * blend.y;
+                weightSum += blend.y;
+            }
+            if (blend.z > DetailPlaneCutoff)
+            {
+                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, p.xy, dpdx.xy, dpdy.xy, mean) * blend.z;
+                weightSum += blend.z;
+            }
+            return sum / max(weightSum, 1.0e-5);
+        }
+
+        void DetailNormalTriplanar(
+            int first0,
+            int first1,
+            int first2,
+            int layer,
+            vec3 p,
+            vec3 dpdx,
+            vec3 dpdy,
+            vec3 blend,
+            out vec3 perturb,
+            out float roughness
+        )
+        {
+            vec3 normalSum = vec3(0.0);
+            float roughnessSum = 0.0;
+            float weightSum = 0.0;
+            vec2 planeNormal;
+            float planeRoughness;
+
+            if (blend.x > DetailPlaneCutoff)
+            {
+                DetailNormalPlaneLevels(layer, first0, first1, first2, p.yz, dpdx.yz, dpdy.yz, planeNormal, planeRoughness);
+                normalSum += vec3(0.0, planeNormal.x, planeNormal.y) * blend.x;
+                roughnessSum += planeRoughness * blend.x;
+                weightSum += blend.x;
+            }
+            if (blend.y > DetailPlaneCutoff)
+            {
+                DetailNormalPlaneLevels(layer, first0, first1, first2, p.xz, dpdx.xz, dpdy.xz, planeNormal, planeRoughness);
+                normalSum += vec3(planeNormal.x, 0.0, planeNormal.y) * blend.y;
+                roughnessSum += planeRoughness * blend.y;
+                weightSum += blend.y;
+            }
+            if (blend.z > DetailPlaneCutoff)
+            {
+                DetailNormalPlaneLevels(layer, first0, first1, first2, p.xy, dpdx.xy, dpdy.xy, planeNormal, planeRoughness);
+                normalSum += vec3(planeNormal.x, planeNormal.y, 0.0) * blend.z;
+                roughnessSum += planeRoughness * blend.z;
+                weightSum += blend.z;
+            }
+
+            float inv = 1.0 / max(weightSum, 1.0e-5);
+            perturb = normalSum * inv;
+            roughness = roughnessSum * inv;
+        }
+
         void main()
         {
             // The mirror pass draws the scene from below the plane; anything at or under the plane would be
@@ -328,15 +789,152 @@ internal static partial class ShaderSources
                 discard;
 
             vec3 n = normalize(vNormal);
+            // Geometric normal before normal mapping: the planet-scale day/night terminator must come from
+            // the surface orientation, not from a bump-mapped micro normal.
+            vec3 nGeometry = n;
             vec3 v = normalize(frame.cameraPosition.xyz - vWorldPosition);
+
+            // Spherical (equirectangular) projection for planet textures: derive the uv and its gradients from
+            // the per-pixel surface direction around the model origin. Using analytic gradients keeps the wrap
+            // seam from taking a huge derivative and blurring a mip level along the meridian.
+            int materialFlags = pc.materialFlags;
+            bool spherical = (materialFlags & 32) != 0;
+            vec2 texUv = vUv;
+            vec2 texUvDx = dFdx(vUv);
+            vec2 texUvDy = dFdy(vUv);
+            vec3 sphereTangent = vec3(0.0);
+            vec3 sphereBitangent = vec3(0.0);
+
+            if (spherical)
+            {
+                vec3 ball = normalize(vLocalPosition);
+                float radiusXZ = max(length(ball.xz), 1.0e-5);
+                float longitude = atan(ball.z, ball.x);
+                float latitude = asin(clamp(ball.y, -1.0, 1.0));
+                texUv = vec2(longitude / (2.0 * PI), 0.5 - (latitude / PI));
+
+                float invR = 1.0 / (2.0 * PI * radiusXZ * radiusXZ);
+                vec3 dx = dFdx(ball);
+                vec3 dy = dFdy(ball);
+                float duDx = ((ball.x * dx.z) - (ball.z * dx.x)) * invR;
+                float duDy = ((ball.x * dy.z) - (ball.z * dy.x)) * invR;
+                float invLat = 1.0 / (PI * max(sqrt(max(1.0 - (ball.y * ball.y), 1.0e-5)), 1.0e-5));
+                float dvDx = -dx.y * invLat;
+                float dvDy = -dy.y * invLat;
+                texUvDx = vec2(duDx, dvDx);
+                texUvDy = vec2(duDy, dvDy);
+
+                sphereTangent = normalize(vec3(-ball.z, 0.0, ball.x));
+                sphereBitangent = cross(ball, sphereTangent);
+            }
 
             vec3 baseColor = pc.baseColor.rgb;
             float alpha = pc.baseColor.a;
+            vec3 albedoMap = vec3(1.0);
             if (pc.baseColorTexture >= 0)
             {
-                vec4 sampled = texture(materialTextures[pc.baseColorTexture], vUv);
+                vec4 sampled = textureGrad(materialTextures[pc.baseColorTexture], texUv, texUvDx, texUvDy);
                 baseColor *= sampled.rgb;
+                albedoMap = sampled.rgb;
                 alpha *= sampled.a;
+            }
+
+            // Real PBR ground detail for spherical worlds: four CC0 texture sets (grass, rock, sand, snow) with
+            // albedo and tangent normals. The macro albedo map is kilometres per texel, so this is what gives
+            // close terrain its actual grain, stones, cracks and micro-relief. Layers are weighted by the biome
+            // decoded from the macro albedo itself.
+            vec3 detailPerturb = vec3(0.0);
+            float detailRoughness = 0.72;
+            bool hasDetailAlbedo = pc.detailTexture >= 0 || pc.detailTextureLevel1 >= 0 || pc.detailTextureLevel2 >= 0;
+            bool hasDetailNormal = pc.detailNormalTexture >= 0 || pc.detailNormalTextureLevel1 >= 0 || pc.detailNormalTextureLevel2 >= 0;
+            if (spherical && hasDetailAlbedo &&
+                (pc.detailStrength > 0.0 || pc.detailNormalStrength > 0.0))
+            {
+                vec3 local = normalize(vLocalPosition);
+                vec3 detailPosition = local * pc.detailScale;
+                vec3 detailDx = dFdx(detailPosition);
+                vec3 detailDy = dFdy(detailPosition);
+                vec3 detailWeights = pow(abs(local), vec3(4.0));
+                detailWeights /= max(detailWeights.x + detailWeights.y + detailWeights.z, 1.0e-5);
+
+                float greenness = clamp((albedoMap.g - max(albedoMap.r, albedoMap.b)) * 5.0, 0.0, 1.0);
+                float whiteness = smoothstep(0.42, 0.72, min(min(albedoMap.r, albedoMap.g), albedoMap.b));
+                float sandness = clamp((albedoMap.r - albedoMap.b) * 2.5, 0.0, 1.0)
+                    * (1.0 - greenness) * (1.0 - whiteness);
+                float waterness = clamp((albedoMap.b - max(albedoMap.r, albedoMap.g)) * 5.0, 0.0, 1.0);
+                float rockness = clamp(1.0 - greenness - whiteness - sandness, 0.0, 1.0);
+
+                vec4 biome = vec4(greenness, rockness, sandness, whiteness) * (1.0 - waterness);
+                float biomeSum = biome.x + biome.y + biome.z + biome.w;
+                if (biomeSum > 1.0e-4)
+                {
+                    biome /= biomeSum;
+                    vec3 detailTint = vec3(0.0);
+                    float roughnessSum = 0.0;
+                    vec3 normalSum = vec3(0.0);
+
+                    if (biome.x > 0.01)
+                    {
+                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 0, detailPosition, detailDx, detailDy, detailWeights);
+                        detailTint += (a.rgb / DetailAlbedoMean[0]) * biome.x;
+                        if (hasDetailNormal)
+                        {
+                            vec3 layerNormal;
+                            float layerRough;
+                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 0, detailPosition, detailDx, detailDy, detailWeights,
+                                layerNormal, layerRough);
+                            normalSum += layerNormal * biome.x;
+                            roughnessSum += layerRough * biome.x;
+                        }
+                    }
+                    if (biome.y > 0.01)
+                    {
+                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 1, detailPosition, detailDx, detailDy, detailWeights);
+                        detailTint += (a.rgb / DetailAlbedoMean[1]) * biome.y;
+                        if (hasDetailNormal)
+                        {
+                            vec3 layerNormal;
+                            float layerRough;
+                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 1, detailPosition, detailDx, detailDy, detailWeights,
+                                layerNormal, layerRough);
+                            normalSum += layerNormal * biome.y;
+                            roughnessSum += layerRough * biome.y;
+                        }
+                    }
+                    if (biome.z > 0.01)
+                    {
+                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 2, detailPosition, detailDx, detailDy, detailWeights);
+                        detailTint += (a.rgb / DetailAlbedoMean[2]) * biome.z;
+                        if (hasDetailNormal)
+                        {
+                            vec3 layerNormal;
+                            float layerRough;
+                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 2, detailPosition, detailDx, detailDy, detailWeights,
+                                layerNormal, layerRough);
+                            normalSum += layerNormal * biome.z;
+                            roughnessSum += layerRough * biome.z;
+                        }
+                    }
+                    if (biome.w > 0.01)
+                    {
+                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 3, detailPosition, detailDx, detailDy, detailWeights);
+                        detailTint += (a.rgb / DetailAlbedoMean[3]) * biome.w;
+                        if (hasDetailNormal)
+                        {
+                            vec3 layerNormal;
+                            float layerRough;
+                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 3, detailPosition, detailDx, detailDy, detailWeights,
+                                layerNormal, layerRough);
+                            normalSum += layerNormal * biome.w;
+                            roughnessSum += layerRough * biome.w;
+                        }
+                    }
+
+                    detailTint = clamp(detailTint, vec3(0.25), vec3(3.0));
+                    baseColor *= mix(vec3(1.0), detailTint, pc.detailStrength);
+                    detailPerturb = normalSum;
+                    detailRoughness = roughnessSum;
+                }
             }
 
             // Procedural geometry bakes its albedo into the vertex stream; white leaves the material as authored.
@@ -344,7 +942,7 @@ internal static partial class ShaderSources
 
             // Masked materials keep depth writes but drop sub-cutoff coverage; blended materials are drawn by
             // the blend pipeline, which consumes the alpha written at the end.
-            int alphaMode = pc.materialFlags & 3;
+            int alphaMode = materialFlags & 3;
             if (alphaMode == 1 && alpha < pc.alphaCutoff)
                 discard;
 
@@ -353,7 +951,7 @@ internal static partial class ShaderSources
             if (pc.metallicRoughnessTexture >= 0)
             {
                 // glTF packs occlusion/roughness/metallic into one texture.
-                vec4 packed = texture(materialTextures[pc.metallicRoughnessTexture], vUv);
+                vec4 packed = textureGrad(materialTextures[pc.metallicRoughnessTexture], texUv, texUvDx, texUvDy);
                 roughness *= packed.g;
                 metallic *= packed.b;
             }
@@ -361,13 +959,23 @@ internal static partial class ShaderSources
             if (pc.normalTexture >= 0)
             {
                 // Gram-Schmidt the interpolated tangent against the normal, then rebuild the bitangent.
-                vec3 tangent = normalize(vTangent.xyz - (n * dot(n, vTangent.xyz)));
-                vec3 bitangent = cross(n, tangent) * vTangent.w;
+                vec3 tangent = spherical
+                    ? normalize(sphereTangent - (n * dot(n, sphereTangent)))
+                    : normalize(vTangent.xyz - (n * dot(n, vTangent.xyz)));
+                vec3 bitangent = spherical
+                    ? normalize(sphereBitangent - (n * dot(n, sphereBitangent)))
+                    : cross(n, tangent) * vTangent.w;
 
-                vec3 sampled = (texture(materialTextures[pc.normalTexture], vUv).xyz * 2.0) - 1.0;
+                vec3 sampled = (textureGrad(materialTextures[pc.normalTexture], texUv, texUvDx, texUvDy).xyz * 2.0) - 1.0;
                 sampled.xy *= pc.normalScale;
-                n = normalize(mat3(tangent, bitangent, n) * sampled);
+                n = normalize((tangent * sampled.x) + (bitangent * sampled.y) + (n * sampled.z));
             }
+
+            if (spherical && hasDetailNormal && pc.detailNormalStrength > 0.0)
+                n = normalize(n + (detailPerturb * pc.detailNormalStrength));
+
+            if (spherical && hasDetailAlbedo && hasDetailNormal)
+                roughness = clamp(roughness + ((detailRoughness - 0.72) * 0.45 * pc.detailStrength), 0.04, 1.0);
 
             metallic = clamp(metallic, 0.0, 1.0);
             roughness = clamp(roughness, 0.045, 1.0);
@@ -424,7 +1032,11 @@ internal static partial class ShaderSources
                 // at texel scale and eats holes into the shadow term.
                 float shadow = 1.0;
                 if (directional && i == 0)
+                {
                     shadow = SampleShadow(vWorldPosition, nDotL);
+                    // Planet umbra on vessels/objects: the sun does not shine through the planet at night.
+                    shadow *= PlanetEclipse(vWorldPosition, l);
+                }
                 else if (!directional && float(i) == frame.pointShadowParams.x && nDotL > 0.0)
                     shadow = SamplePointShadow(
                         vWorldPosition,
@@ -442,17 +1054,27 @@ internal static partial class ShaderSources
             // see IblMaps.IntegrateBrdf). Sampling it at nDotV = 0 lands on the LUT's zero column, which
             // shades a grazing metal edge almost black; the clamp keeps that edge on the first texel.
             vec3 reflection = reflect(-v, n);
-            vec3 irradiance = texture(irradianceMap, DirectionToEquirect(n)).rgb;
+            // Live sun direction (first directional light, same convention as the light loop).
+            bool hasDirectionalSun = frame.lightCount.x > 0.5 && frame.lights[0].positionAndType.w < 0.5;
+            vec3 liveSunDirection = hasDirectionalSun
+                ? normalize(-frame.lights[0].directionAndRange.xyz)
+                : vec3(0.0, 1.0, 0.0);
+            // Sample the startup-baked sky in the frame where its canonical sun lines up with the live sun.
+            // The mirror pass and the reflection probe are captured in world space and keep the unrotated
+            // reflection vector; only the baked sky/irradiance/prefiltered maps need the rotation.
+            vec3 bakedNormal = hasDirectionalSun ? IblBakedDirection(n, liveSunDirection) : n;
+            vec3 bakedReflection = hasDirectionalSun ? IblBakedDirection(reflection, liveSunDirection) : reflection;
+            vec3 irradiance = texture(irradianceMap, DirectionToEquirect(bakedNormal)).rgb;
             vec3 diffuseIbl = irradiance * baseColor * (1.0 - metallic);
 
             float maxLod = float(max(textureQueryLevels(prefilteredMap) - 1, 0));
-            vec3 prefiltered = textureLod(prefilteredMap, DirectionToEquirect(reflection), roughness * maxLod).rgb;
+            vec3 prefiltered = textureLod(prefilteredMap, DirectionToEquirect(bakedReflection), roughness * maxLod).rgb;
 
             // A polished metal is a mirror, and its reflections are only as sharp as the texture it reads. The
             // prefiltered chain's base level is deliberately small, so at low roughness the raw sky carries
             // more detail; fade it in there and keep the GGX chain for everything rougher.
             float mirrorMix = 1.0 - smoothstep(0.08, 0.35, roughness);
-            vec3 mirror = textureLod(skyMap, DirectionToEquirect(reflection), 0.0).rgb;
+            vec3 mirror = textureLod(skyMap, DirectionToEquirect(bakedReflection), 0.0).rgb;
             vec3 environment = mix(prefiltered, mirror, mirrorMix);
 
             // Planar reflection: the mirror pass rendered the scene from the camera reflected across the plane,
@@ -495,7 +1117,21 @@ internal static partial class ShaderSources
             vec2 environmentBrdf = texture(brdfLut, vec2(max(nDotV, 0.001), roughness)).rg;
             vec3 specularIbl = environment * ((f0 * environmentBrdf.x) + environmentBrdf.y);
 
-            color += diffuseIbl + specularIbl + (frame.ambient.rgb * baseColor * (1.0 - metallic));
+            // The image-based environment is baked from one daytime sky. That is skylight above the day side
+            // only: on the night side the local sky is dark, so the ambient terms must follow the geometric
+            // sun elevation or the night side stays daylight-bright regardless of the sun light. The band
+            // matches the atmosphere twilight cutoff so the terminator fades smoothly into night.
+            float sunElevation = -1.0;
+            if (hasDirectionalSun)
+                sunElevation = dot(nGeometry, liveSunDirection);
+            float skyDaylight = smoothstep(-0.10, 0.10, sunElevation);
+            // Objects behind the planet (night-side vessel, high orbit in umbra) see no daylight sky either:
+            // their vertical faces can still point toward the sun azimuth while the planet blocks it.
+            if (hasDirectionalSun)
+                skyDaylight *= PlanetEclipse(vWorldPosition, liveSunDirection);
+
+            color += ((diffuseIbl + specularIbl) * skyDaylight)
+                + (frame.ambient.rgb * baseColor * (1.0 - metallic));
 
             color += pc.emissive;
 
@@ -628,9 +1264,9 @@ internal static partial class ShaderSources
     public static readonly string FullscreenVertex =
         string.Join(Environment.NewLine + Environment.NewLine, FullscreenVertexHead, FullscreenVertexBody);
 
-    // The sky pass no longer samples the baked sky map: it evaluates the same analytic function per pixel and adds
-    // the star field, so there is nothing here to sample. The baked map stays bound for the PBR pass (IBL) and for
-    // the planar/probe passes' fallback; it is simply not this shader's input any more.
+    // The sky pass draws the celestial background only: the star field and the sun disc, with the stars dimmed
+    // by the local air density glare. The atmosphere itself is integrated in the composite pass, where the scene
+    // depth is available to cap each ray at geometry (aerial perspective and a planet's limb halo).
     private const string SkyFragmentHead = """
 
         layout(location = 0) in vec2 vNdc;
@@ -657,17 +1293,20 @@ internal static partial class ShaderSources
                 ? normalize(-frame.lights[0].directionAndRange.xyz)
                 : vec3(0.0, 1.0, 0.0);
 
-            float air = clamp(frame.skyParams.x, 0.0, 1.0);
-            vec3 skyUp = SkyUpVector(frame.skyParams.yzw);
+            // The sky pass draws only the celestial background here: the sun star and the procedural star field.
+            // The atmosphere is added in the composite pass, where it has the scene depth to integrate along each
+            // pixel's ray (sky blue, aerial perspective over terrain and the scattering halo on a planet's limb).
+            float airDensity = frame.atmosphereParams.z * exp(-max(frame.atmosphereParams.y, 0.0) / 8000.0);
+            float starVisibility = SkyStarVisibility(airDensity);
 
-            // Light scattered by the column of air, thinned by the altitude blend, plus the stars underneath it.
-            // The sun's disc is a star too, so it survives the thinning instead of fading with the sky. The blend is
-            // additive in linear radiance, which is what makes a half-thinned sky read as a darker blue rather than
-            // as a dimmed, washed-out one.
-            vec3 atmosphere = SkyGradient(direction, air, skyUp) + SkySunGlow(direction, sunDirection, air);
-            vec3 stars = SkyStars(direction, frame.postParams.z) * (1.0 - air);
+            // One pixel edge on the sun disc: d(fovY)/height = 2 tan(fovY/2) / ((1 + tan^2) height).
+            float pixelAngle = 2.0 * tanHalfFov * frame.postParams.z / (1.0 + (tanHalfFov * tanHalfFov));
 
-            outColor = vec4(atmosphere + SkySunDisc(direction, sunDirection) + stars, 1.0);
+            outColor = vec4(
+                SkySunDisc(direction, sunDirection, frame.postParams.w, pixelAngle * 0.75)
+                + (SkyStars(direction, frame.postParams.z) * starVisibility),
+                1.0
+            );
         }
         """;
 
@@ -711,12 +1350,30 @@ internal static partial class ShaderSources
                 ? normalize(-frame.lights[0].directionAndRange.xyz)
                 : vec3(0.0, 1.0, 0.0);
 
-            float air = clamp(frame.skyParams.x, 0.0, 1.0);
-            vec3 skyUp = SkyUpVector(frame.skyParams.yzw);
-            vec3 atmosphere = SkyGradient(direction, air, skyUp) + SkySunGlow(direction, sunDirection, air);
-            vec3 stars = SkyStars(direction, frame.postParams.z) * (1.0 - air);
+            float airDensity = frame.atmosphereParams.z * exp(-max(frame.atmosphereParams.y, 0.0) / 8000.0);
+            float starVisibility = SkyStarVisibility(airDensity);
 
-            outColor = vec4(atmosphere + SkySunDisc(direction, sunDirection) + stars, 1.0);
+            vec3 sunRadiance = frame.lightCount.x > 0.5
+                ? frame.lights[0].colorAndIntensity.rgb * frame.lights[0].colorAndIntensity.a
+                : vec3(1.0, 0.97, 0.92) * 3.0;
+            vec3 skyUp = SkyUpVector(frame.skyParams.yzw);
+            vec3 transmittance;
+            vec3 atmosphere = SkyAtmosphereScattering(
+                direction,
+                sunDirection,
+                sunRadiance,
+                skyUp,
+                frame.atmosphereParams.x,
+                frame.atmosphereParams.y,
+                frame.atmosphereParams.z,
+                -1.0,
+                transmittance
+            );
+            // Probe faces are 90 degrees over 256 texels; one texel edge keeps the disc antialiased in a reflection.
+            vec3 background = SkySunDisc(direction, sunDirection, frame.postParams.w, 0.0046)
+                + (SkyStars(direction, frame.postParams.z) * starVisibility);
+
+            outColor = vec4((background * transmittance) + atmosphere, 1.0);
         }
         """;
 
@@ -738,12 +1395,18 @@ internal static partial class ShaderSources
     );
 
     private const string CompositeFragmentHead = """
-        #version 450
 
         layout(location = 0) in vec2 vNdc;
 
         // Resolved linear HDR scene colour.
         layout(set = 0, binding = 8) uniform sampler2D sceneColor;
+
+        // Scene depth (MSAA or single sample) for the atmospheric integration distance.
+        #if MSAA_DEPTH
+        layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
+        #else
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+        #endif
 
         // Additive bloom chain, half resolution.
         layout(set = 1, binding = 0) uniform sampler2D bloomMap;
@@ -760,6 +1423,20 @@ internal static partial class ShaderSources
         """;
 
     private const string CompositeFragmentBody = """
+        // Reversed-Z scene depth: the nearest covered sample is the largest value; 0 is the far plane.
+        float CompositeSceneDepth()
+        {
+        #if MSAA_DEPTH
+            ivec2 pixel = ivec2(gl_FragCoord.xy);
+            return max(
+                max(texelFetch(sceneDepth, pixel, 0).r, texelFetch(sceneDepth, pixel, 1).r),
+                max(texelFetch(sceneDepth, pixel, 2).r, texelFetch(sceneDepth, pixel, 3).r)
+            );
+        #else
+            return texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
+        #endif
+        }
+
         // ACES fit, same curve the forward pass used before the HDR target existed.
         vec3 ToneMapAces(vec3 color)
         {
@@ -782,6 +1459,71 @@ internal static partial class ShaderSources
             {
                 vec4 ssr = textureLod(ssrMap, uv, 0.0);
                 hdr = mix(hdr, ssr.rgb, clamp(ssr.a * frame.effectParams.y, 0.0, 1.0));
+            }
+
+            // Atmospheric scattering: integrate the density column along this pixel's view ray, up to the scene
+            // depth when it hits geometry (aerial perspective + planet limb halo) or to the edge of the atmosphere
+            // for sky pixels. Additive in linear radiance over the extinguished background: the sky thins with
+            // altitude and pressure continuously instead of switching to a bare star field.
+            float atmosphereDensity = clamp(frame.atmosphereParams.z, 0.0, 1.0);
+            if (atmosphereDensity > 0.0)
+            {
+                float tanHalfFov = frame.cameraForward.w;
+                float aspect = frame.cameraRight.w;
+                vec3 direction = normalize(
+                    frame.cameraForward.xyz
+                    + (frame.cameraRight.xyz * (vNdc.x * tanHalfFov * aspect))
+                    + (frame.cameraUp.xyz * (-vNdc.y * tanHalfFov))
+                );
+
+                float depth = CompositeSceneDepth();
+                float maxDistance = -1.0;
+                if (depth > 0.0)
+                {
+                    vec4 world = frame.invViewProj * vec4(vNdc, depth, 1.0);
+                    vec3 worldPosition = world.xyz / world.w;
+                    float distance = length(worldPosition - frame.cameraPosition.xyz);
+
+                    // Reversed-Z keeps a roughly constant relative resolution (z·2⁻²³) across the scene, but
+                    // beyond the trusted range the analytic planet occluder is still the stable choice for
+                    // distant terrain and the limb halo: the optical path length must not depend on depth
+                    // quantisation of a sloped surface. Close geometry — the ship, the ground near the
+                    // observer — uses the depth buffer for its aerial perspective.
+                    if (distance <= frame.atmosphereParams.w)
+                    {
+                        maxDistance = distance;
+                    }
+                    else
+                    {
+                        vec3 planetUp = SkyUpVector(frame.skyParams.yzw);
+                        vec3 planetOrigin = planetUp * (frame.atmosphereParams.x + frame.atmosphereParams.y);
+                        float along = dot(planetOrigin, direction);
+                        maxDistance = along < 0.0 ? -along : distance;
+                    }
+                }
+
+                vec3 sunDirection = frame.lightCount.x > 0.5
+                    ? normalize(-frame.lights[0].directionAndRange.xyz)
+                    : vec3(0.0, 1.0, 0.0);
+                vec3 sunRadiance = frame.lightCount.x > 0.5
+                    ? frame.lights[0].colorAndIntensity.rgb * frame.lights[0].colorAndIntensity.a
+                    : vec3(1.0, 0.97, 0.92) * 3.0;
+                vec3 skyUp = SkyUpVector(frame.skyParams.yzw);
+
+                vec3 transmittance;
+                vec3 scattered = SkyAtmosphereScattering(
+                    direction,
+                    sunDirection,
+                    sunRadiance,
+                    skyUp,
+                    frame.atmosphereParams.x,
+                    frame.atmosphereParams.y,
+                    atmosphereDensity,
+                    maxDistance,
+                    transmittance
+                );
+
+                hdr = (hdr * transmittance) + scattered;
             }
 
             // Transparent surfaces rendered into their own target (they refract the resolved scene); the layer
@@ -809,27 +1551,38 @@ internal static partial class ShaderSources
         }
         """;
 
-    public static readonly string CompositeFragment = string.Join(
-        Environment.NewLine + Environment.NewLine,
-        CompositeFragmentHead,
-        FrameBlock,
-        CompositeFragmentBody
-    );
+    /// <summary>Composite stage for the scene's sample count (the atmosphere reads the depth attachment).</summary>
+    public static string CompositeFragment(bool multisampledDepth)
+    {
+        string prelude = SkyPrelude.Replace(
+            "#version 450",
+            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+        );
+
+        return string.Join(
+            Environment.NewLine + Environment.NewLine,
+            prelude,
+            CompositeFragmentHead,
+            FrameBlock,
+            CompositeFragmentBody
+        );
+    }
 
     /// <summary>
-    ///     The analytic sky and the star field, in one place, for every shader that draws the background or bakes
-    ///     it. Both the IBL bake (which convolves this function into the environment maps) and the sky pass (which
-    ///     draws it behind everything) include this block, so the background and every reflection of it can never
-    ///     drift apart. The direction towards the star is a parameter rather than a uniform because the bake
-    ///     receives it in its push constants and the pixel pass reads it off the first directional light.
+    ///     The atmospheric scattering model, the sun disc and the star field, in one place, for every shader that
+    ///     draws the background or bakes it. The IBL bake (which convolves this function into the environment
+    ///     maps), the sky pass (which draws the celestial background) and the composite pass (which integrates
+    ///     the air column along each pixel's ray) include this block, so the background and every reflection of
+    ///     it can never drift apart. The direction towards the star is a parameter rather than a uniform because
+    ///     the bake receives it in its push constants and the pixel passes read it off the first directional light.
     ///     <para>
     ///         It carries the <c>#version</c> line, so every shader built from it has to put this block first.
     ///     </para>
     ///     <para>
-    ///         The atmosphere is split into three terms on purpose: <c>SkyGradient</c> is the light scattered by the
-    ///         column of air, <c>SkySunGlow</c> is the same air lit by the sun, and <c>SkySunDisc</c> is a star.
-    ///         Only the star survives when the observer climbs out of the atmosphere; the other two are what
-    ///         <see cref="Scene.SkyAir" /> fades out to reveal <c>SkyStars</c>.
+    ///         The atmosphere is single-scattered Rayleigh + Mie light integrated against one exponential density
+    ///         column: the same 8 km scale height as <see cref="SkyModel.DensityRatio" />. Because the integrated
+    ///         radiance depends directly on that column, climbing thins the blue continuously with pressure;
+    ///         there is no second visibility curve that could snap to a star field at an altitude threshold.
     ///     </para>
     /// </summary>
     private const string SkyPrelude = """
@@ -854,53 +1607,241 @@ internal static partial class ShaderSources
             return length(packed) > 1.0e-4 ? normalize(packed) : vec3(0.0, 1.0, 0.0);
         }
 
-        // Horizon haze under a deep zenith and a dark ground bounce below the horizon. Pure atmosphere: this is the
-        // term that thins out with altitude, and it is a function of the air density because a linear dimming of a
-        // whitish gradient just turns grey. The horizon band is a grazing path through the densest layer, so it
-        // fades quadratically and is the first thing a climb removes; the saturated zenith blue is what survives to
-        // the top of the atmosphere, which is what keeps the sky blue until it is gone.
-        //
-        // The "up" of the sky is passed in rather than assumed to be +Y: the world is planet-centred, so the local
-        // vertical is a different direction at every point on the surface. A sky that used the world +Y drew its
-        // horizon in the wrong place as soon as the camera left the equator, and the whole background turned into the
-        // dark ground bounce of a hemisphere it was not in.
-        vec3 SkyGradient(vec3 direction, float air, vec3 skyUp)
+        // ── Atmospheric scattering ───────────────────────────────────────────────────────────────────────────
+        // Single-scattering Rayleigh + Mie model integrated along the view ray against an exponential density
+        // column. This is the same 8 km density profile the simulation's pressure curve uses (SkyModel), so the
+        // sky thins continuously as the camera climbs: there is no altitude threshold or cross-fade to space.
+        // The composite pass adds this in front of the resolved scene (aerial perspective and planet limb halo)
+        // and the IBL bake convolves the same function so reflections and background stay in sync.
+        const float SkyAtmosphereHeight = 100000.0;
+        const float SkyRayleighScaleHeight = 8000.0;
+        const float SkyMieScaleHeight = 1200.0;
+        const vec3 SkyRayleighCoefficient = vec3(5.8e-6, 13.5e-6, 33.1e-6);
+        const float SkyMieCoefficient = 21.0e-6;
+        const float SkyMieAnisotropy = 0.76;
+        const float SkyScatteringGain = 10.0;
+        // Samples per ray, split between the two sides of the closest-approach point. Cubic-warped around that
+        // point (see SkyAtmosphereScattering): 24 points keep the 8 km density layer resolved on limb rays whose
+        // chord is a thousand kilometres long, which 16 uniform steps did not (the halo shimmered with view).
+        const int SkyViewSteps = 24;
+
+        // Stars are point sources far behind the air column; the scattered daylight glare washes the faint ones
+        // out long before the geometric extinction would. Keyed on the local density so it fades continuously.
+        float SkyStarVisibility(float airDensity)
         {
-            float height = dot(direction, skyUp);
-            float upAmount = clamp(height, 0.0, 1.0);
-            vec3 horizon = vec3(0.62, 0.78, 0.98) * (air * air);
-            vec3 zenith = vec3(0.10, 0.28, 0.68) * air;
-            vec3 ground = vec3(0.32, 0.28, 0.24) * (air * air);
-
-            if (height >= 0.0)
-                return mix(horizon, zenith, pow(upAmount, 0.35));
-
-            return mix(horizon, ground, pow(-height, 0.5));
+            return exp(-6.0 * clamp(airDensity, 0.0, 1.0));
         }
 
-        // The sun's disc. It is a star, not atmosphere: a camera in space still sees it, so the altitude blend must
-        // not fade it. 60x luminance is what makes it bloom in the composite pass.
-        vec3 SkySunDisc(vec3 direction, vec3 sunDirection)
+        // Apparent angular radius the IBL bake assumes for the star's disc: Tolar seen from Tulth is ~0.00465 rad
+        // (~0.27 deg, the same as the Sun from Earth). Per-frame passes read the live value from postParams.w.
+        const float SkySunDefaultAngularRadius = 0.00465;
+
+        // The sun's disc. It is a star, not atmosphere: a camera in space still sees it, so the atmosphere only
+        // extinguishes it by its transmittance rather than replacing it. The disc is drawn at the star's true
+        // apparent angular radius with a soft one-pixel analytic edge — the previous pow(alignment, 300) gave a
+        // multi-degree white blob louder than the planet. 60x radiance keeps the small disc blooming.
+        vec3 SkySunDisc(vec3 direction, vec3 sunDirection, float angularRadius, float edgeAngle)
         {
-            float alignment = max(0.0, dot(direction, sunDirection));
-            return vec3(1.0, 0.93, 0.82) * (pow(alignment, 300.0) * 60.0);
+            float alignment = clamp(dot(direction, sunDirection), -1.0, 1.0);
+            float radius = max(angularRadius, 1.0e-5);
+            float edge = max(edgeAngle, 1.0e-5);
+            float inner = cos(min(radius + edge, 3.0));
+            float outer = cos(max(radius - edge, 0.0));
+            float coverage = smoothstep(inner, outer, alignment);
+            return vec3(1.0, 0.93, 0.82) * (coverage * 60.0);
         }
 
-        // Aerosol/Mie forward scatter around the disc. This belongs to the atmosphere and fades with it.
-        vec3 SkySunGlow(vec3 direction, vec3 sunDirection, float air)
+        // Single-scattering radiance along a ray from the observer towards `direction`.
+        //   direction:      unit view ray (world/render space)
+        //   sunDirection:   unit vector towards the sun
+        //   skyUp:          unit local vertical at the camera
+        //   planetRadius / altitude: metres, planet mean radius and camera height above it
+        //   densityScale:   surface atmosphere density multiplier (0 = airless)
+        //   maxDistance:    clamp the integration to scene geometry (metres, < 0 = infinite / sky)
+        //   transmittance:  outgoing transmittance of the air in front of the scene along the same ray
+        vec3 SkyAtmosphereScattering(
+            vec3 direction,
+            vec3 sunDirection,
+            vec3 sunRadiance,
+            vec3 skyUp,
+            float planetRadius,
+            float altitude,
+            float densityScale,
+            float maxDistance,
+            out vec3 transmittance
+        )
         {
-            float alignment = max(0.0, dot(direction, sunDirection));
-            return vec3(1.0, 0.93, 0.82) * (pow(alignment, 12.0) * 1.2 * air);
+            transmittance = vec3(1.0);
+            float densityScaleClamped = clamp(densityScale, 0.0, 1.0);
+            if (densityScaleClamped <= 0.0001)
+                return vec3(0.0);
+
+            float radius = max(planetRadius, 1.0);
+            float topRadius = radius + SkyAtmosphereHeight;
+            vec3 up = SkyUpVector(skyUp);
+            vec3 origin = up * (radius + max(altitude, 0.0));
+            vec3 dir = normalize(direction);
+            vec3 sun = normalize(sunDirection);
+
+            // Intersect the atmosphere shell; if the ray misses it there is nothing to integrate.
+            float b = dot(origin, dir);
+            float cTop = dot(origin, origin) - (topRadius * topRadius);
+            float discTop = (b * b) - cTop;
+            if (discTop <= 0.0)
+                return vec3(0.0);
+
+            float sqrtTop = sqrt(discTop);
+            float tStart = max(-b - sqrtTop, 0.0);
+            float tEnd = -b + sqrtTop;
+            if (tEnd <= tStart)
+                return vec3(0.0);
+
+            // Stop at the planet surface or at scene geometry, whichever comes first.
+            float cSurface = dot(origin, origin) - (radius * radius);
+            float discSurface = (b * b) - cSurface;
+            if (discSurface > 0.0)
+            {
+                float tPlanet = -b - sqrt(discSurface);
+                if (tPlanet > 0.0)
+                    tEnd = min(tEnd, tPlanet);
+            }
+
+            if (maxDistance >= 0.0)
+                tEnd = min(tEnd, maxDistance);
+
+            if (tEnd <= tStart + 1.0)
+                return vec3(0.0);
+
+            // Air density falls off exponentially over 8 km while the path can run for a thousand kilometres (limb
+            // rays, or a high orbit looking down). Uniform steps over that chord alias badly: neighbouring pixels
+            // put their one dense sample at different heights, so the halo shimmers and the optical depth jumps.
+            // Split the chord at the point of closest approach — the densest point, or the endpoint nearest the
+            // planet when the surface or scene depth clips the ray — and sample each side with a cubic warp that
+            // piles the samples up at that point. The step counts follow the two side lengths so a clipped ray
+            // spends its whole budget on the side that actually has air in it.
+            float tPeak = clamp(-b, tStart, tEnd);
+            float nearLength = tPeak - tStart;
+            float farLength = tEnd - tPeak;
+
+            int nearSteps;
+            if (nearLength <= 1.0)
+                nearSteps = 0;
+            else if (farLength <= 1.0)
+                nearSteps = SkyViewSteps;
+            else
+                nearSteps = clamp(
+                    int((float(SkyViewSteps) * (nearLength / (nearLength + farLength))) + 0.5),
+                    1,
+                    SkyViewSteps - 1
+                );
+            int farSteps = SkyViewSteps - nearSteps;
+
+            float viewTauRayleigh = 0.0;
+            float viewTauMie = 0.0;
+
+            float cosTheta = dot(dir, sun);
+            float phaseRayleigh = (3.0 / (16.0 * SkyPI)) * (1.0 + (cosTheta * cosTheta));
+            float g = SkyMieAnisotropy;
+            float phaseMieDenominator = max(1.0 + (g * g) - (2.0 * g * cosTheta), 1.0e-4);
+            float phaseMie = (1.0 - (g * g)) / (4.0 * SkyPI * pow(phaseMieDenominator, 1.5));
+
+            vec3 inscatter = vec3(0.0);
+
+            for (int i = 0; i < SkyViewSteps; i++)
+            {
+                // Sample index within its side, counted from the closest approach outwards; the near side is walked
+                // from its far end towards tPeak so both sides keep the loop in increasing path order and the view
+                // optical depth accumulates front to back.
+                float u;
+                float span;
+                float t;
+                float weight;
+
+                if (i < nearSteps)
+                {
+                    float count = float(nearSteps);
+                    float index = float(nearSteps - 1 - i);
+                    u = (index + 0.5) / count;
+                    span = nearLength;
+                    float u3 = u * u * u;
+                    t = tPeak - (span * u3);
+                    weight = span * 3.0 * u * u / count;
+                }
+                else
+                {
+                    float count = float(farSteps);
+                    float index = float(i - nearSteps);
+                    u = (index + 0.5) / count;
+                    span = farLength;
+                    float u3 = u * u * u;
+                    t = tPeak + (span * u3);
+                    weight = span * 3.0 * u * u / count;
+                }
+
+                vec3 point = origin + (dir * t);
+                float radiusHere = length(point);
+                float height = max(radiusHere - radius, 0.0);
+
+                float densityRayleigh = densityScaleClamped * exp(-height / SkyRayleighScaleHeight);
+                float densityMie = densityScaleClamped * exp(-height / SkyMieScaleHeight);
+
+                // Midpoint optical depth along the view ray up to this sample.
+                float sampleTauRayleigh = viewTauRayleigh + (densityRayleigh * weight * 0.5);
+                float sampleTauMie = viewTauMie + (densityMie * weight * 0.5);
+                vec3 viewTransmittance = exp(
+                    -((SkyRayleighCoefficient * sampleTauRayleigh) + vec3(SkyMieCoefficient * sampleTauMie))
+                );
+
+                // Sun transmittance from the sample: the vertical column above it is density * scale height; the
+                // slant air mass uses the usual secant approximation with a small horizon softener so the
+                // terminator turns orange instead of snapping to black.
+                float sunCosine = radiusHere > 1.0e-3
+                    ? dot(point / radiusHere, sun)
+                    : dot(up, sun);
+                float horizonFade = smoothstep(-0.10, 0.05, sunCosine);
+                float airMass = min(1.0 / max(sunCosine + 0.05, 0.05), 20.0);
+                float sunTauRayleigh = SkyRayleighScaleHeight * densityRayleigh * airMass;
+                float sunTauMie = SkyMieScaleHeight * densityMie * airMass;
+                vec3 sunTransmittance = exp(
+                    -((SkyRayleighCoefficient * sunTauRayleigh) + vec3(SkyMieCoefficient * sunTauMie))
+                ) * horizonFade;
+
+                vec3 scattering = (SkyRayleighCoefficient * (densityRayleigh * phaseRayleigh))
+                    + vec3(SkyMieCoefficient * densityMie * phaseMie);
+
+                inscatter += viewTransmittance * sunTransmittance * scattering * weight;
+
+                viewTauRayleigh += densityRayleigh * weight;
+                viewTauMie += densityMie * weight;
+            }
+
+            transmittance = exp(
+                -((SkyRayleighCoefficient * viewTauRayleigh) + vec3(SkyMieCoefficient * viewTauMie))
+            );
+
+            return inscatter * sunRadiance * SkyScatteringGain;
         }
 
-        // What the environment maps are baked from: a full sea-level atmosphere with a dense sun in it. Must stay in
-        // sync with what the sky pass draws at SkyAir = 1. The bake runs in its own canonical +Y-up frame, which is
-        // the one approximation left: the environment maps are not re-oriented to the local vertical.
+        // What the environment maps are baked from: a sea-level column of air around a canonical planet, with
+        // the sun in it. Must stay in sync with what the composite pass draws at altitude 0 and density 1.
         vec3 SkyAtmosphere(vec3 direction, vec3 sunDirection)
         {
-            return SkyGradient(direction, 1.0, vec3(0.0, 1.0, 0.0))
-                + SkySunDisc(direction, sunDirection)
-                + SkySunGlow(direction, sunDirection, 1.0);
+            vec3 transmittance;
+            vec3 sunRadiance = vec3(1.0, 0.97, 0.92) * 3.0;
+            vec3 scattered = SkyAtmosphereScattering(
+                direction,
+                sunDirection,
+                sunRadiance,
+                vec3(0.0, 1.0, 0.0),
+                6371000.0,
+                0.0,
+                1.0,
+                -1.0,
+                transmittance
+            );
+
+            return (SkySunDisc(direction, sunDirection, SkySunDefaultAngularRadius, 0.0012) * transmittance)
+                + scattered;
         }
 
         // ── Star field ───────────────────────────────────────────────────────────────────────────────────────
@@ -1167,7 +2108,7 @@ internal static partial class ShaderSources
             }
 
             float depth = FetchDepth(uv);
-            if (depth >= 1.0)
+            if (depth <= 0.0)
             {
                 outColor = vec4(0.0);
                 return;
@@ -1542,7 +2483,7 @@ internal static partial class ShaderSources
         layout(location = 0) in vec3 vShadowWorld;
         layout(location = 1) in vec2 vUv;
 
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[16];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[32];
         """;
 
     private const string ShadowMaskedFragmentBody = """
@@ -1615,18 +2556,20 @@ internal static partial class ShaderSources
             ivec2 pixel = ivec2(gl_FragCoord.xy);
 
         #if MSAA_DEPTH
-            // A line is hidden by the nearest covered sample, so the depth test uses the minimum of the four.
-            float sceneDepthValue = min(
-                min(texelFetch(sceneDepth, pixel, 0).r, texelFetch(sceneDepth, pixel, 1).r),
-                min(texelFetch(sceneDepth, pixel, 2).r, texelFetch(sceneDepth, pixel, 3).r)
+            // Reversed-Z: the nearest covered sample is the largest value.
+            float sceneDepthValue = max(
+                max(texelFetch(sceneDepth, pixel, 0).r, texelFetch(sceneDepth, pixel, 1).r),
+                max(texelFetch(sceneDepth, pixel, 2).r, texelFetch(sceneDepth, pixel, 3).r)
             );
         #else
             float sceneDepthValue = texelFetch(sceneDepth, pixel, 0).r;
         #endif
 
             // Occluded lines are dropped instead of blended: the overlay is used for orbit charts and markers,
-            // where a line that should be behind a planet must simply not be there.
-            if (vDepth > sceneDepthValue + 1e-6)
+            // where a line that should be behind a planet must simply not be there. Reversed-Z: larger depth is
+            // nearer, so the line is hidden when its value is the smaller one. The tolerance is relative — at
+            // orbit distances a depth value is ~1e-7, so an absolute 1e-6 epsilon would disable occlusion entirely.
+            if (vDepth < sceneDepthValue * 0.9999)
                 discard;
 
             outColor = vec4(vColor, 1.0);

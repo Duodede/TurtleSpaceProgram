@@ -116,6 +116,23 @@ public sealed class TerrainSurface
     /// <summary>该方向上的地表半径（m）。</summary>
     public double RadiusAt(Double3 direction) => MeanRadius + ElevationFromHeight(RawHeightAt(direction));
 
+    /// <summary>
+    /// 按顶点间距预滤波的原始高度（0..1）：<paramref name="footprintRadians"/> 是承载这个采样的
+    /// 网格顶点之间的角距。粗 LOD 的顶点相隔几十公里，直接点采样 4.5 km 的高度图会把山峰打成随机
+    /// 尖刺（星球边缘/山脊的锯齿）；按同尺度做区域平均后，粗网格只保留大尺度起伏，细节交给贴图。
+    /// 细 LOD（顶点间距不足一像素）与 <see cref="RawHeightAt" /> 完全一致。
+    /// </summary>
+    public double RawHeightFiltered(Double3 direction, double footprintRadians)
+    {
+        ToUv(direction, out float u, out float v);
+        float texels = (float)(footprintRadians * HeightMap.Width / (Math.PI * 2.0));
+        return HeightMap.SampleGrayFiltered(u, v, texels);
+    }
+
+    /// <summary><see cref="RadiusAt" /> 的预滤波版本，与 <see cref="RawHeightFiltered" /> 同一映射。</summary>
+    public double RadiusAtFiltered(Double3 direction, double footprintRadians) =>
+        MeanRadius + ElevationFromHeight(RawHeightFiltered(direction, footprintRadians));
+
     // ─────────────────────────────────────────────────────────
     // 配色
     // ─────────────────────────────────────────────────────────

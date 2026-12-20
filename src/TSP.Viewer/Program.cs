@@ -196,10 +196,112 @@ static unsafe void Run()
     StarSystem system = TolarSystem.Create();
     CelestialBody focus = system.Require("tulth");
 
+    // ── 地表数据 ──────────────────────────────────────────
+    // 三颗天体的地表全部生成/加载。
+    //
+    // 地图视图要用彩色图给每颗球贴图，飞船切 SOI 后碰撞也要换成新天体的高度场——
+    // 只做母星的话，飞到 Tunar 头顶看到的是一颗灰球、落地却按平均半径判定，
+    // 视觉与碰撞两套数。
+    //
+    // 参数统一走 TerrainPresets：生成器、地图视图、近地面地形、碰撞必须同一份。
+    //
+    // 皮肤贴图（albedo / normal / ORM）要在 RenderHost 建渲染器之前就准备好，因为纹理表在
+    // VulkanRenderer 构造时一次性上传；所以这一段从渲染宿主之后提前到了这里。
+    var terrainSurfaces = new Dictionary<string, TerrainSurface>(StringComparer.Ordinal);
+    var textureSources = new List<TSP.Render.TextureSource>();
+    var bodyTextureIndices = new Dictionary<string, BodyTextureIndices>(StringComparer.Ordinal);
+
+    foreach (CelestialBody body in system.All)
+    {
+        TerrainSettings bodySettings = TerrainPresets.For(body.Id, body.Radius);
+        string bodyDirectory = Path.Combine("data", "terrain", body.Id);
+
+        TerrainSurface loaded = TerrainAssets.LoadOrCreate(bodyDirectory, bodySettings, out bool bodyGenerated);
+        terrainSurfaces[body.Id] = loaded;
+
+        Log.Info($"[terrain] {body.Id}（{bodySettings.Style}）" +
+                 $"高度图 {loaded.HeightMap.Width}×{loaded.HeightMap.Height}，" +
+                 $"{(bodyGenerated ? "新生成并已写盘" : "从磁盘加载")}；" +
+                 $"半径 {loaded.MeanRadius / 1000.0:N0} km，起伏 {loaded.MaxElevation:N0} m");
+
+        // 母星 Tulth 的球面皮肤：真实感无缝贴图组（albedo / tangent normal / ORM）+ 多级细节贴图。其他天体
+        // 仍用顶点色，只有这里按天体 id 生成并上传；纹理表上限 32 个槽，皮肤 3 张 + 细节 24 张 = 27 个。
+        if (body.Id == "tulth")
+        {
+            TerrainTextureSet set = TerrainTextureAssets.LoadOrCreate(
+                bodyDirectory, bodySettings, loaded, out bool texturesGenerated);
+
+            Log.Info($"[terrain] {body.Id} 皮肤贴图 {set.Albedo.Width}×{set.Albedo.Height} " +
+                     $"albedo/normal/ORM，{(texturesGenerated ? "新生成并已写盘" : "从磁盘加载")}");
+
+            int albedoIndex = textureSources.Count;
+            textureSources.Add(new TSP.Render.TextureSource(
+                "tulth-albedo", set.Albedo.Width, set.Albedo.Height, set.Albedo.Rgba,
+                TSP.Render.TextureSampler.Equirectangular, srgb: true));
+
+            int normalIndex = textureSources.Count;
+            textureSources.Add(new TSP.Render.TextureSource(
+                "tulth-normal", set.Normal.Width, set.Normal.Height, set.Normal.Rgba,
+                TSP.Render.TextureSampler.Equirectangular, srgb: false));
+
+            int surfaceIndex = textureSources.Count;
+            textureSources.Add(new TSP.Render.TextureSource(
+                "tulth-surface", set.Surface.Width, set.Surface.Height, set.Surface.Rgba,
+                TSP.Render.TextureSampler.Equirectangular, srgb: false));
+
+            // 近地面真实 PBR 细节：四套 CC0 实拍材质（草/岩/沙/雪），每套 1024² albedo + normal+roughness。
+            // 远处用单张连续的大区域 PBR 贴图替代成片小瓦片：L1 512² 覆盖 16×16 个近景瓦片区域（~310 m
+            // 周期）、L2 512² 覆盖 64×64（~1.24 km 周期），由 TerrainDetailLodAssets 按各 biome 实测统计
+            // 程序化生成（不是马赛克拼贴）。每级 8 张连续槽位（albedo 基址 4 张 + normal 基址 4 张），
+            // 三级共 24 张 + 皮肤 3 张 = 27 槽，落在 32 槽纹理表内；着色器按 biome 权重三平面采样，
+            // 按屏幕足迹在三级之间平滑过渡，L1/L2 每级单次采样。
+            TerrainDetailPbrSet details = TerrainDetailPbrAssets.Load(Path.Combine("data", "terrain", "detail"));
+            TerrainDetailLodSet detailLevels = TerrainDetailLodAssets.Build(details);
+            var detailAlbedoBases = new int[TerrainDetailLodAssets.LevelCount];
+            var detailNormalBases = new int[TerrainDetailLodAssets.LevelCount];
+
+            for (int level = 0; level < TerrainDetailLodAssets.LevelCount; level++)
+            {
+                TerrainDetailLevel lod = detailLevels.Levels[level];
+                detailAlbedoBases[level] = textureSources.Count;
+                for (int layer = 0; layer < TerrainDetailPbrAssets.LayerCount; layer++)
+                {
+                    PngImage image = lod.Albedo[layer];
+                    textureSources.Add(new TSP.Render.TextureSource(
+                        $"detail-l{level}-{TerrainDetailPbrAssets.MaterialNames[layer]}-albedo",
+                        lod.TextureSize, lod.TextureSize, image.Rgba,
+                        TSP.Render.TextureSampler.Default, srgb: true));
+                }
+
+                detailNormalBases[level] = textureSources.Count;
+                for (int layer = 0; layer < TerrainDetailPbrAssets.LayerCount; layer++)
+                {
+                    PngImage image = lod.NormalRoughness[layer];
+                    textureSources.Add(new TSP.Render.TextureSource(
+                        $"detail-l{level}-{TerrainDetailPbrAssets.MaterialNames[layer]}-normal",
+                        lod.TextureSize, lod.TextureSize, image.Rgba,
+                        TSP.Render.TextureSampler.Default, srgb: false));
+                }
+            }
+
+            Log.Info($"[terrain] 细节 PBR 多级：L0 {detailLevels.Levels[0].TextureSize}²×4（1×1 瓦片）、" +
+                     $"L1 {detailLevels.Levels[1].TextureSize}²×4（{TerrainDetailLodAssets.LargeTileScale}×{TerrainDetailLodAssets.LargeTileScale} 瓦片）、" +
+                     $"L2 {detailLevels.Levels[2].TextureSize}²×4（{TerrainDetailLodAssets.FarTileScale}×{TerrainDetailLodAssets.FarTileScale} 瓦片），" +
+                     $"纹理槽 {detailAlbedoBases[0]}..{textureSources.Count - 1}/{TSP.Render.VulkanRenderer.MaxTextures}");
+
+            bodyTextureIndices[body.Id] = new BodyTextureIndices(
+                albedoIndex, normalIndex, surfaceIndex,
+                detailAlbedoBases[0], detailNormalBases[0],
+                detailAlbedoBases[1], detailNormalBases[1],
+                detailAlbedoBases[2], detailNormalBases[2]);
+        }
+    }
+
     // ── 渲染宿主 ────────────────────────────────────────────
     // 窗口、Vulkan 设备、交换链、管线、缓冲与 ImGui 后端全部由 RenderHost / TSP.Render
-    // 拥有。这里只交一个"主光方向"给启动时的 IBL 烘焙：天空里的日面要落在真实太阳的方向上。
-    // 光的方向取"传播方向"（从恒星指向母星），与 Light.Direction 的约定一致。
+    // 拥有。启动时的 IBL 烘焙在规范 +Y-up 帧里用高太阳烤物理天空（见 VulkanRenderer.Ibl.cs）：
+    // 默认起步在阳面，这样环境光与地表、飞船拿到的是白天蓝天而不是晨昏线下的暗天。
+    // 光的方向仍以"传播方向"（从恒星指向母星）计算，与 Light.Direction 的约定一致。
     Double3 sunTravelAtStart = (focus.AbsolutePositionAt(0.0) - system.Root.AbsolutePositionAt(0.0)).Normalized;
     var keyLightDirection = new float3(
         (float)sunTravelAtStart.X,
@@ -207,7 +309,11 @@ static unsafe void Run()
         (float)sunTravelAtStart.Z);
 
     Log.Stage("renderer init");
-    using var host = new RenderHost("TSP Viewer — Tolar System", new int2(windowWidth, windowHeight), keyLightDirection);
+    using var host = new RenderHost(
+        "TSP Viewer — Tolar System",
+        new int2(windowWidth, windowHeight),
+        keyLightDirection,
+        textureSources.ToArray());
     Log.Info($"[gpu] {host.Renderer.Summary}");
 
     Glfw.PInvoke.FocusWindow(host.Window);
@@ -271,6 +377,17 @@ static unsafe void Run()
     double flightPitch = 0.18;
     double flightDistance = 24.0;
 
+    // --distance <米>：目检用的相机视距。飞行视图里覆盖环绕半径；--inspect 里覆盖到天体的距离。
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int distanceIndex = Array.IndexOf(argv, "--distance");
+        if (distanceIndex >= 0 && distanceIndex + 1 < argv.Length &&
+            double.TryParse(argv[distanceIndex + 1], CultureInfo.InvariantCulture, out double parsedDistance))
+        {
+            flightDistance = parsedDistance;
+        }
+    }
+
     // --spin <度/秒>：飞行视图绕焦点匀速转。
     // 静止截图只能证明"不动时缓存有效"，真实使用一直在动——
     // 这个开关用来实测"镜头移动时"的命中率与单帧耗时。
@@ -293,6 +410,13 @@ static unsafe void Run()
             flightPitch = double.Parse(Environment.GetCommandLineArgs()[pitchIndex + 1], CultureInfo.InvariantCulture);
     }
 
+    // --yaw <弧度>：绕当地垂线转相机，目检沿箭体轴（尾焰正前/正后）的视角用。
+    {
+        int yawIndex = Array.IndexOf(Environment.GetCommandLineArgs(), "--yaw");
+        if (yawIndex >= 0 && yawIndex + 1 < Environment.GetCommandLineArgs().Length)
+            flightYaw = double.Parse(Environment.GetCommandLineArgs()[yawIndex + 1], CultureInfo.InvariantCulture);
+    }
+
     double simTime = 0.0;
 
     // 时间加速档位，键位对齐 KSP：, 降档 / . 升档 / / 暂停。
@@ -300,6 +424,20 @@ static unsafe void Run()
     double[] warpRates = [1.0, 10.0, 100.0, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7];
     int warpIndex = 0;
     double timeScale = warpRates[warpIndex];
+
+    // --warp <档位>：启动即进入指定时间加速（0=1x … 7=1e7x）。
+    // 无人值守复现"高轨道 + 时间加速"下的画面与性能问题。
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int warpArgIndex = Array.IndexOf(argv, "--warp");
+
+        if (warpArgIndex >= 0 && warpArgIndex + 1 < argv.Length &&
+            int.TryParse(argv[warpArgIndex + 1], CultureInfo.InvariantCulture, out int requestedWarp))
+        {
+            warpIndex = Math.Clamp(requestedWarp, 0, warpRates.Length - 1);
+            timeScale = warpRates[warpIndex];
+        }
+    }
 
     bool paused = false;
     double lastTime = Glfw.Time;
@@ -480,9 +618,9 @@ static unsafe void Run()
     // --alt <km>：把飞船放到指定高度的圆轨道上。目检地形时必须能换高度——
     // 30 km 看 LOD 细不细、2000 km 看整个星球有没有裂缝，两者都要看。
     double orbitAltitude = 200_000.0;
-    // 默认停在日照面：Tulth 在 +X、太阳在 −X，平近点角 180° 才看得到白天那一侧。
-    // 从夜面起步会让人第一眼以为"星球太暗"。
-    double orbitMeanAnomaly = Math.PI;
+    // 默认停在日照面：当前世界轴下日下方向约在 +Z 侧，平近点角 270° 的径向与太阳夹角约 14°
+    // （180° 是夜面：天空会按真实散射给出星空与晨昏线，不是缺省展示的白天视角）。
+    double orbitMeanAnomaly = 1.5 * Math.PI;
     double orbitInclination = TunarInclination;
     {
         string[] argv = Environment.GetCommandLineArgs();
@@ -598,30 +736,7 @@ static unsafe void Run()
     // RenderHost 只负责把窗口、渲染器与 ImGui 后端装到一起。
     // 这里往下只剩"把 Core 的状态提取成 Scene"所需的数据准备。
 
-    // ── 地表数据 ──────────────────────────────────────────
-    // 三颗天体的地表全部生成/加载。
-    //
-    // 地图视图要用彩色图给每颗球贴图，飞船切 SOI 后碰撞也要换成新天体的高度场——
-    // 只做母星的话，飞到 Tunar 头顶看到的是一颗灰球、落地却按平均半径判定，
-    // 视觉与碰撞两套数。
-    //
-    // 参数统一走 TerrainPresets：生成器、地图视图、近地面地形、碰撞必须同一份。
-    var terrainSurfaces = new Dictionary<string, TerrainSurface>(StringComparer.Ordinal);
-
-    foreach (CelestialBody body in system.All)
-    {
-        TerrainSettings bodySettings = TerrainPresets.For(body.Id, body.Radius);
-        string bodyDirectory = Path.Combine("data", "terrain", body.Id);
-
-        TerrainSurface loaded = TerrainAssets.LoadOrCreate(bodyDirectory, bodySettings, out bool bodyGenerated);
-        terrainSurfaces[body.Id] = loaded;
-
-        Log.Info($"[terrain] {body.Id}（{bodySettings.Style}）" +
-                 $"高度图 {loaded.HeightMap.Width}×{loaded.HeightMap.Height}，" +
-                 $"{(bodyGenerated ? "新生成并已写盘" : "从磁盘加载")}；" +
-                 $"半径 {loaded.MeanRadius / 1000.0:N0} km，起伏 {loaded.MaxElevation:N0} m");
-    }
-
+    // ── 地表数据已在渲染宿主之前加载 ──────────────────────
     // 当前渲染/碰撞用的天体。启动时就是飞船所在天体，之后随 SOI 切换更新（见主循环）。
     CelestialBody terrainBody = vessel.Body;
     TerrainSurface terrainSurface = terrainSurfaces[terrainBody.Id];
@@ -769,7 +884,7 @@ static unsafe void Run()
     // ── 渲染资源（一次性注册）──────────────────────────────
     // 以前这里是"把顶点按索引展开写进映射缓冲 + push constant 里带缩放"，现在每份几何都是一个
     // 渲染器网格句柄：天体球与飞船零件各注册一次，之后每帧只往 Scene 里塞变换。
-    var extract = new RenderExtract(host.Renderer, terrainLodSettings.PatchResolution);
+    var extract = new RenderExtract(host.Renderer, terrainLodSettings.PatchResolution, bodyTextureIndices);
 
     extract.RegisterBodies(system, terrainSurfaces);
     extract.RegisterVessel(assembly);
@@ -1343,17 +1458,33 @@ static unsafe void Run()
             Log.Stage("extract begin");
             extract.BeginFrame(camera, fovY, near, far, flightView);
 
-            // 贴地时头顶是大气，出大气层才是星空：背景模式按高度切，不影响玩法与光照。
+            // 大气散射按相机高度与天体表面密度连续积分，不再有"多少公里以下算大气"的开关：
+            // 上升时空气柱随密度指数变薄，蓝天渐暗、星光渐显，进入太空只是密度趋零的极限。
+            //
+            // 高度取**相机相对参考球面**的距离（|相机 − 天体中心| − 平均半径），不是 vessel.SurfaceAltitude：
+            // 后者是船底接触点相对**当地地形**的净空，绕行时山（15 km）与海面之间来回跳。8 km 标高的指数下
+            // 这是十几倍的密度变化，高空看天会随脚下地形明暗闪烁。参考球面与几何遮挡用的是同一个平均半径。
+            double skyRadius = vessel.HasTerrainForCurrentBody ? terrainSurface.MeanRadius : vessel.Body.Radius;
             if (flightView)
             {
-                extract.SetSkyFromAltitude(vessel.SurfaceAltitude);
+                Double3 skyOffset = camera.Eye - planetCenterNow;
+                float skyDensity = vessel.Body.Id == "tulth" ? 1.0f : 0.0f;
+                extract.SetSkyFromAltitude(skyOffset.Length - skyRadius, skyRadius, skyDensity);
                 // 天空的"上"是当地地垂线，不是世界 +Y：世界是行星中心的，+Y 只在极点朝上。
-                extract.SetSkyUp(radialNow);
+                extract.SetSkyUp(skyOffset);
+                // 行星本影：夜面/阴影里的飞船和物体不能继续被直射阳光（和天空环境项）照亮。
+                extract.SetEclipseOccluder(planetCenterNow, skyRadius, camera.Eye);
             }
 
             // 太阳方向每帧算一次，用飞船位置：飞船与它周围天体到恒星的距离差可以忽略。
+            // 恒星视半径同样按真实半径 / 距离算（Tolar 在 Tulth 处约 0.266°），天空里的日面按它画，
+            // 而不是一个固定角宽的大糊块。
             Double3 toSunNow = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Normalized;
-            extract.SetSun(toSunNow);
+            double distanceToStar = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Length;
+            double sunAngularRadius = distanceToStar > 1.0
+                ? Math.Asin(Math.Clamp(system.Root.Radius / distanceToStar, 0.0, 1.0))
+                : 0.00465;
+            extract.SetSun(toSunNow, sunAngularRadius);
 
             Log.Stage("build lines");
             LineOverlay lines = extract.Lines;
@@ -1673,7 +1804,9 @@ static unsafe void Run()
 
                 // 尾焰：只在这个视图里出现（地图视图里它只有亚像素大）。
                 // 时间喂墙钟，求解器/滚动噪声用它推动涡流，与游戏时间加速无关。
-                extract.SetVesselPlume(vessel, assembly, vesselWorld, shipAxis, camera.Eye, (float)now);
+                // 环境气压同样按参考球面高度算（与大气散射同一口径），不用相对当地地形的净空。
+                double radialAltitude = (vesselWorld - planetCenterNow).Length - skyRadius;
+                extract.SetVesselPlume(vessel, assembly, vesselWorld, shipAxis, camera.Eye, (float)now, radialAltitude);
             }
 
             extract.EndFrame();
@@ -2287,8 +2420,10 @@ static void DrawHud(
     float modeFontSize = 15f * scale;
 
     // ── 高度（顶部中心）──
+    // 按当前 simTime 求位置：解析滑行时 _position 停在最后一次点火，直接读
+    // SurfaceAltitude 会让高轨道读数一直卡在点火结束高度。
     double altitude = altitudeAgl
-        ? vessel.SurfaceAltitude
+        ? vessel.SurfaceAltitudeAt(simTime)
         : position.Length - vessel.Body.Radius;
 
     string altitudeText = FormatDistance(altitude);

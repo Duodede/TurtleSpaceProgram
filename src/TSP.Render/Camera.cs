@@ -47,5 +47,36 @@ public struct Camera
         return projection;
     }
 
+    /// <summary>
+    ///     Reversed-Z variant of <see cref="Projection" /> (near maps to 1, far to 0), used by the main scene.
+    ///     With a standard depth buffer the precision at distance z in front of a small near plane degrades as
+    ///     z²·2⁻²³/near: at 1000 km altitude with near = 0.24 m a terrain fragment's depth step is hundreds of
+    ///     kilometres, so every patch and back face z-fights and the surface flickers. Reversed-Z spends the float
+    ///     mantissa on the near range and gives a roughly constant relative error of z·2⁻²³ (order metres at
+    ///     planetary distances). The mirror and probe cameras keep the standard projection because they render
+    ///     into their own targets.
+    /// </summary>
+    public readonly float4x4 ProjectionReversed(float aspectRatio)
+    {
+        var tanHalf = MathF.Tan(FieldOfView * 0.5f);
+        var xScale = 1.0f / (tanHalf * aspectRatio);
+        // Vulkan's clip space has Y pointing down; negate the Y scale rather than flipping the row after.
+        var yScale = -1.0f / tanHalf;
+
+        // z_ndc = (near / (far - near)) * (far / z + 1) on a row-vector p * M with w_clip = -z_view
+        // (view space looks down -Z). near -> 1, far -> 0.
+        var range = Near / (Far - Near);
+        var zOffset = range * Far;
+
+        return new float4x4(
+            xScale, 0, 0, 0,
+            0, yScale, 0, 0,
+            0, 0, range, -1,
+            0, 0, zOffset, 0
+        );
+    }
+
     public readonly float4x4 ViewProjection(float aspectRatio) => View() * Projection(aspectRatio);
+
+    public readonly float4x4 ViewProjectionReversed(float aspectRatio) => View() * ProjectionReversed(aspectRatio);
 }

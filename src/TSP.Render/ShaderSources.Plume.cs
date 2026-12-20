@@ -556,16 +556,17 @@ internal static partial class ShaderSources
 
         // Distance to the first opaque surface along this pixel. With 4x MSAA the depth image has four samples per
         // pixel; taking only sample zero (as an earlier implementation did) clipped the plume against a quarter of
-        // the real surface and left a hard edge. The minimum is the nearest surface, which is what clipping wants.
+        // the real surface and left a hard edge. Scene depth is reversed-Z, so the largest value is the nearest
+        // surface and 0 is the far plane — which is what clipping against the scene wants.
         float PlumeSceneDistance(vec2 fragmentCoord)
         {
             vec2 resolution = PlumeResolution();
             ivec2 pixel = clamp(ivec2(fragmentCoord), ivec2(0), ivec2(resolution) - ivec2(1));
 
         #if MSAA_DEPTH
-            float rawDepth = 1.0;
+            float rawDepth = 0.0;
             for (int i = 0; i < 4; i++)
-                rawDepth = min(rawDepth, texelFetch(sceneDepth, pixel, i).r);
+                rawDepth = max(rawDepth, texelFetch(sceneDepth, pixel, i).r);
         #else
             float rawDepth = texelFetch(sceneDepth, pixel, 0).r;
         #endif

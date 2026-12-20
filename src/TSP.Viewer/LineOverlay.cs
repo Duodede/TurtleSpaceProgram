@@ -198,16 +198,17 @@ internal sealed class LineOverlay
             zb = near;
         }
 
-        // Vulkan depth compares "smaller is nearer". This has to be the same perspective mapping the geometry
-        // pass writes, not a linear distance ramp: with a linear scale, nearby terrain (perspective depth about
-        // 0.998) reads as farther than a distant orbit (linear 0.5) and every orbit line floats on top of the
-        // planet. That is exactly the bug the old shader was fixed for.
+        // Reversed-Z: the same perspective mapping the geometry pass writes, with near -> 1 and far -> 0
+        // (z_ndc = near/(far-near) * (far/z - 1)). Larger values are nearer, so a line hidden by a planet
+        // holds a smaller value than the surface depth; a linear distance ramp would make nearby terrain
+        // read as farther than a distant orbit and every orbit line would float on top of the planet.
         double span = Math.Max(far - near, 1.0);
-        double depthA = (far / span) * (1.0 - near / Math.Max(za, near));
-        double depthB = (far / span) * (1.0 - near / Math.Max(zb, near));
+        double range = near / span;
+        double depthA = range * ((far / Math.Max(za, near)) - 1.0);
+        double depthB = range * ((far / Math.Max(zb, near)) - 1.0);
 
-        da = (float)Math.Clamp(depthA, 0.0, 0.999);
-        db = (float)Math.Clamp(depthB, 0.0, 0.999);
+        da = (float)Math.Clamp(depthA, 0.0, 1.0);
+        db = (float)Math.Clamp(depthB, 0.0, 1.0);
 
         bool okA = Project(a, camera, aspect, out pa);
         bool okB = Project(b, camera, aspect, out pb);

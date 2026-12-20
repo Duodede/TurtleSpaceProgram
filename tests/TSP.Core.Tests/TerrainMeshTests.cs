@@ -467,6 +467,62 @@ public sealed class TerrainMeshTests
     // 辅助
     // ─────────────────────────────────────────────────────────
 
+    [Fact]
+    public void HeightFilter_ShouldBeExactAtSubTexelFootprints_AndAverageCoarseOnes()
+    {
+        // A one-texel checkerboard is the worst case for point-sampling: adjacent samples flip between the
+        // bottom (0 m) and the top (15 km) of the elevation range. A coarse patch vertex placed on this field
+        // would randomly land on peaks or troughs — the saw-toothed planet limb seen from orbit. Filtering to
+        // the vertex footprint has to shrink that swing towards the mean while leaving fine sampling exact.
+        const int width = 64;
+        const int height = 32;
+        var pixels = new byte[width * height * 4];
+
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                byte value = (byte)((((x + y) & 1) == 0) ? 0 : 255);
+                int offset = ((y * width) + x) * 4;
+                pixels[offset] = value;
+                pixels[offset + 1] = value;
+                pixels[offset + 2] = value;
+                pixels[offset + 3] = 255;
+            }
+        }
+
+        var surface = new TerrainSurface(
+            meanRadius: 1_000_000.0,
+            heightMap: new PngImage(width, height, pixels),
+            seaLevel: 0.0,
+            maxElevation: 15_000.0,
+            seaDepth: 0.0);
+
+        Double3 direction = CubeSphere.ToDirection(0, 0.1, -0.2);
+        double texelAngle = Math.PI * 2.0 / width;
+
+        // Sub-texel footprint must be identical to the unfiltered radius (ground/near LOD is untouched).
+        Assert.Equal(
+            surface.RadiusAt(direction),
+            surface.RadiusAtFiltered(direction, texelAngle * 0.25),
+            6);
+
+        // An 8-texel footprint averages the checkerboard: the raw radius is either 1,000,000 or 1,015,000,
+        // while the filtered one lands around the mean elevation 0.5^1.8 * 15 km ≈ 4.3 km — never a spike.
+        double filtered = surface.RadiusAtFiltered(direction, texelAngle * 8.0) - surface.MeanRadius;
+        Assert.InRange(filtered, 1_000.0, 8_000.0);
+
+        // Coarse patches use the same footprint as their vertex spacing, so a root patch (res 8) on this
+        // surface gets the filtered radius at every vertex rather than the raw alternating one.
+        var vertices = new MeshVertex[TerrainPatchMesh.VertexCount(8)];
+        TerrainPatchMesh.WriteVertices(surface, TerrainQuad.Root(0), 8, 0.03, vertices);
+        for (int i = 0; i < 81; i++)
+        {
+            double radius = ToDouble(vertices[i].Position).Length;
+            Assert.InRange(radius - surface.MeanRadius, 1_000.0, 8_000.0);
+        }
+    }
+
     private static TerrainSurface MakeFlatSurface()
     {
         // 常数高度 = 完全平坦的球。几何问题应当在"平球"上暴露：
@@ -619,9 +675,12 @@ public sealed class TerrainMeshTests
         var leaves = new[] { coarse, fine };
 
         const int res = 4;
+        const int stride = res + 1;
+        var coarseMesh = new MeshVertex[TerrainPatchMesh.VertexCount(res)];
         var unsnapped = new MeshVertex[TerrainPatchMesh.VertexCount(res)];
         var snapped = new MeshVertex[TerrainPatchMesh.VertexCount(res)];
 
+        TerrainPatchMesh.WriteVertices(surface, coarse, res, 0.03, coarseMesh);
         TerrainPatchMesh.WriteVertices(surface, fine, res, 0.03, unsnapped);
         TerrainPatchMesh.WriteVertices(surface, fine, res, 0.03, snapped, leaves);
 
@@ -637,33 +696,102 @@ public sealed class TerrainMeshTests
 
         Assert.True(maxMove > 1.0, $"细块边界没有吸附：最大位移 {maxMove:F3} m");
 
-        // 吸附后的点必须落在粗块东边的折线上（粗块 res=4 段）。
+        // 吸附后的点必须落在粗块东边的折线上（粗块 res=4 段）。粗边内部按它自己的顶点足迹
+        // 做了高度预滤波，所以要用实际生成的粗块网格，不能拿裸 RadiusAt 的 EdgePoint 当折线。
+        var coarseEdge = new Double3[stride];
+        for (int r = 0; r <= res; r++)
+            coarseEdge[r] = ToDouble(coarseMesh[(r * stride) + res].Position);
+
         for (int r = 0; r <= res; r++)
         {
-            Double3 point = ToDouble(snapped[r * (res + 1)].Position);
+            Double3 point = ToDouble(snapped[r * stride].Position);
             double distance = double.MaxValue;
 
             for (int k = 0; k < res; k++)
-            {
-                double v0 = -1.0 + 1.0 * k / res;
-                double v1 = -1.0 + 1.0 * (k + 1) / res;
+                distance = Math.Min(distance, PointSegmentDistance(point, coarseEdge[k], coarseEdge[k + 1]));
 
-                Double3 a = EdgePoint(surface, 0, 0.0, v0);
-                Double3 b = EdgePoint(surface, 0, 0.0, v1);
-                distance = Math.Min(distance, PointSegmentDistance(point, a, b));
-            }
-
-            // 角点可能被另一条更粗的邻边最后吸附（两边共用同一个粗角点），
-            // 允许厘米级偏差；非角点应几乎为 0。
+            // Both sides agree to sub-centimetre; leave room for the metre-space float vertex quantisation.
             Assert.True(distance < 0.05,
                 $"第 {r} 个边界点离粗边折线 {distance:F3} m");
         }
     }
 
-    private static Double3 EdgePoint(TerrainSurface surface, int face, double u, double v)
+    [Fact]
+    public void FinePatchOnFlippedFace_ShouldSnapThePhysicalEdge()
     {
-        Double3 direction = CubeSphere.ToDirection(face, u, v);
-        return direction * surface.RadiusAt(direction);
+        // Face 2 reverses u in the vertex grid. The coarse patch is immediately west of the fine patch, so
+        // the shared line is the fine patch's physical U1 edge (column 0 on this face) and the coarse patch's
+        // physical U0 edge (column res on this face). Snapping must follow those physical edges, not assume
+        // column 0 is always west.
+        const int size = 64;
+        var pixels = new byte[size * size * 4];
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                double dx = ((x + 0.5) / size) - 0.5;
+                double dy = ((y + 0.5) / size) - 0.62;
+                double bump = Math.Exp(-(dx * dx + dy * dy) * 900.0);
+                byte gray = (byte)Math.Clamp(40 + (bump * 200.0), 0, 255);
+                int offset = (y * size + x) * 4;
+                pixels[offset] = gray;
+                pixels[offset + 1] = gray;
+                pixels[offset + 2] = gray;
+                pixels[offset + 3] = 255;
+            }
+        }
+
+        var surface = new TerrainSurface(
+            1_000_000.0,
+            new PngImage(size, size, pixels),
+            seaLevel: 0.0,
+            maxElevation: 12_000.0);
+
+        var coarse = new TerrainQuad(2, 0.0, 0.0, 1.0, 1);
+        var fine = new TerrainQuad(2, -0.5, 0.0, 0.5, 2);
+        var leaves = new[] { coarse, fine };
+
+        const int res = 4;
+        const int stride = res + 1;
+        var coarseMesh = new MeshVertex[TerrainPatchMesh.VertexCount(res)];
+        var rawMesh = new MeshVertex[TerrainPatchMesh.VertexCount(res)];
+        var snappedMesh = new MeshVertex[TerrainPatchMesh.VertexCount(res)];
+
+        TerrainPatchMesh.WriteVertices(surface, coarse, res, 0.03, coarseMesh);
+        TerrainPatchMesh.WriteVertices(surface, fine, res, 0.03, rawMesh);
+        TerrainPatchMesh.WriteVertices(surface, fine, res, 0.03, snappedMesh, leaves);
+
+        var coarseEdge = new Double3[stride];
+        for (int r = 0; r <= res; r++)
+            coarseEdge[r] = ToDouble(coarseMesh[(r * stride) + res].Position);
+
+        double maxMove = 0.0;
+        for (int r = 0; r <= res; r++)
+        {
+            int index = r * stride;
+            Double3 before = ToDouble(rawMesh[index].Position);
+            Double3 after = ToDouble(snappedMesh[index].Position);
+            maxMove = Math.Max(maxMove, (after - before).Length);
+
+            double distance = double.MaxValue;
+            for (int k = 0; k < res; k++)
+                distance = Math.Min(distance, PointSegmentDistance(after, coarseEdge[k], coarseEdge[k + 1]));
+
+            Assert.True(distance < 0.05,
+                $"Flipped-face seam vertex {r} sits {distance:F3} m off the coarse boundary polyline.");
+        }
+
+        Assert.True(maxMove > 1.0, $"The shared flipped-face edge was not snapped (max move {maxMove:F3} m).");
+
+        // The world-space west edge (column res on this face) has no coarser neighbour and must stay put.
+        for (int r = 0; r <= res; r++)
+        {
+            int index = (r * stride) + res;
+            double untouched = (ToDouble(snappedMesh[index].Position) - ToDouble(rawMesh[index].Position)).Length;
+            Assert.True(untouched < 1.0e-4,
+                $"The opposite flipped-face edge moved by {untouched:F3} m.");
+        }
     }
 
     private static double PointSegmentDistance(Double3 point, Double3 a, Double3 b)

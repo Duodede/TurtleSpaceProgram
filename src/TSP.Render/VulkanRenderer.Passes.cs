@@ -34,8 +34,18 @@ public sealed partial class VulkanRenderer
             MaterialFlags = (int)material.AlphaMode
                 | (material.PlanarReflection ? 4 : 0)
                 | (material.ReflectionProbe ? 8 : 0)
-                | (material.ScreenSpaceReflection ? 16 : 0),
+                | (material.ScreenSpaceReflection ? 16 : 0)
+                | (material.SphericalMapping ? 32 : 0),
             AlphaCutoff = material.AlphaCutoff,
+            DetailTexture = material.DetailTexture,
+            DetailScale = material.DetailScale,
+            DetailStrength = material.DetailStrength,
+            DetailNormalTexture = material.DetailNormalTexture,
+            DetailNormalStrength = material.DetailNormalStrength,
+            DetailTextureLevel1 = material.DetailTextureLevel1,
+            DetailNormalTextureLevel1 = material.DetailNormalTextureLevel1,
+            DetailTextureLevel2 = material.DetailTextureLevel2,
+            DetailNormalTextureLevel2 = material.DetailNormalTextureLevel2,
         };
 
         _commandBuffer.PushConstants(
@@ -412,7 +422,8 @@ public sealed partial class VulkanRenderer
             ImageLayout = VkImageLayout.DepthAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Clear,
             StoreOp = VkAttachmentStoreOp.DontCare,
-            ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
+            // Reversed-Z: clear to the far plane (0), nearer fragments test GreaterOrEqual.
+            ClearValue = new VkClearDepthStencilValue { Depth = 0.0f },
         };
 
         _commandBuffer.BeginRendering(
@@ -1480,7 +1491,6 @@ public sealed partial class VulkanRenderer
             Math.Max(1, _extent.Height >> (level + 1))
         );
 }
-
 
 
 

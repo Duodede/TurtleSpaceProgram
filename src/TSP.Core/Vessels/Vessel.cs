@@ -350,6 +350,21 @@ public sealed class Vessel
         }
     }
 
+    /// <summary>
+    ///     给定时刻相对当前天体地表的最低接触点净空（m）。
+    ///     <para>
+    ///         滑行阶段解析轨道是权威，<see cref="_position" /> 只在点火/接触时更新；
+    ///         直接读 <see cref="SurfaceAltitude" /> 会停在最后一次点火结束时的旧高度，
+    ///         高轨道读数因此不是当前值。HUD 与需要跟随时间的地方用这个重载。
+    ///     </para>
+    /// </summary>
+    public double SurfaceAltitudeAt(double time)
+    {
+        OrbitState state = StateAt(time);
+        ProbeSurface(state.Position, Attitude, out double clearance, out _);
+        return clearance;
+    }
+
     /// <summary>本步真正压在地形上的接触点数。</summary>
     public int SurfaceContactCount => _surfaceContactCount;
 

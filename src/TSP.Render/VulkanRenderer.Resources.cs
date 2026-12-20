@@ -1108,7 +1108,7 @@ public sealed partial class VulkanRenderer
         // x: shadow-casting point light index (-1 when none), y: its range, z: debug selector.
         public float4 PointShadowParams;
 
-        // x: exposure applied by the tone mapping pass, y: 1/width, z: 1/height, w: unused.
+        // x: exposure applied by the tone mapping pass, y: 1/width, z: 1/height, w: sun disc angular radius (rad).
         public float4 PostParams;
 
         // x: bloom threshold, y: soft knee, z: bloom intensity, w: unused.
@@ -1130,8 +1130,15 @@ public sealed partial class VulkanRenderer
         // x: probe strength, y: 1 when a probe capture is available, z: probe range, w: reserved.
         public float4 ProbeParams;
 
-        // x: atmosphere amount in front of the star field (0 = space, 1 = sea-level sky), y/z/w: reserved.
+        // x: sky draw enable (1/0), y/z/w: local vertical vector for the atmosphere geometry.
         public float4 SkyParams;
+
+        // x: planet radius (m), y: camera altitude above the reference sphere (m), z: surface atmosphere density
+        // scale (0 = airless / Space / None), w: largest depth-buffer distance the atmosphere integration trusts.
+        public float4 AtmosphereParams;
+
+        // Planet occluder for the sun: xyz sphere centre in render space, w radius (m, <= 0 disables).
+        public float4 EclipseSphere;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
@@ -1152,6 +1159,24 @@ public sealed partial class VulkanRenderer
         public int MaterialFlags;
 
         public float AlphaCutoff;
+
+        public int DetailTexture;
+
+        public float DetailScale;
+
+        public float DetailStrength;
+
+        public int DetailNormalTexture;
+
+        public float DetailNormalStrength;
+
+        public int DetailTextureLevel1;
+
+        public int DetailNormalTextureLevel1;
+
+        public int DetailTextureLevel2;
+
+        public int DetailNormalTextureLevel2;
     }
 
     /// <summary>

@@ -382,6 +382,151 @@ public sealed class PngImage
         return (r + g + b) / 3f;
     }
 
+    // ─────────────────────────────────────────────────────────
+    // 带足迹的灰度采样（高度图 LOD 预滤波）
+    // ─────────────────────────────────────────────────────────
+
+    // 单通道盒式金字塔（2× 逐级平均，X 环绕、Y 夹紧）。第 0 级不存，直接用 SampleGray。
+    private byte[][]? _grayMips;
+    private readonly object _grayMipLock = new();
+
+    /// <summary>
+    /// 按足迹宽度预滤波后的灰度（0..1）。<paramref name="footprintTexels"/> 是一个采样点在源图里的
+    /// 覆盖宽度（texel 数）：0..1 等价于原来的双线性点采样；越大越接近该尺度上的区域平均。
+    /// 相邻级之间线性混合，所以顶点间距变化时高度不会跳档。
+    /// <para>
+    /// 为什么要它：高度图一像素在母星上约 4.5 km，而远处地形 patch 的顶点间距可达几十公里。
+    /// 按顶点直接点采样会把这几十公里内的山峰随机采成"有的顶点高 15 km、相邻的低 0 km"——
+    /// 星球边缘和山脉轮廓因此变成随机锯齿。先用与顶点间距同尺度的区域平均把高频削掉，粗网格才平滑。
+    /// </para>
+    /// </summary>
+    public float SampleGrayFiltered(float u, float v, float footprintTexels)
+    {
+        float level = MathF.Log2(MathF.Max(footprintTexels, 1.0f));
+        if (level <= 1.0e-4f)
+            return SampleGray(u, v);
+
+        byte[][] mips = EnsureGrayMips();
+        int maxLevel = mips.Length;
+
+        float clamped = MathF.Min(level, maxLevel);
+        int lo = (int)MathF.Floor(clamped);
+        int hi = Math.Min(lo + 1, maxLevel);
+        float t = clamped - lo;
+
+        float a = lo == 0 ? SampleGray(u, v) : SampleGrayLevel(mips[lo - 1], GrayMipSize(lo), u, v);
+        if (hi == lo)
+            return a;
+
+        float b = SampleGrayLevel(mips[hi - 1], GrayMipSize(hi), u, v);
+        return a + ((b - a) * t);
+    }
+
+    /// <summary>第 <paramref name="level"/> 级（≥1）单通道灰度金字塔；首次调用时构建。</summary>
+    private byte[][] EnsureGrayMips()
+    {
+        byte[][]? ready = _grayMips;
+        if (ready is not null)
+            return ready;
+
+        lock (_grayMipLock)
+        {
+            if (_grayMips is not null)
+                return _grayMips;
+
+            int levels = 0;
+            for (int w = Width, h = Height; w > 1 || h > 1;)
+            {
+                w = Math.Max(1, w / 2);
+                h = Math.Max(1, h / 2);
+                levels++;
+            }
+
+            var mips = new byte[levels][];
+
+            for (int level = 1; level <= levels; level++)
+            {
+                (int srcW, int srcH) = GrayMipSize(level - 1);
+                (int dstW, int dstH) = GrayMipSize(level);
+                byte[]? previous = level > 1 ? mips[level - 2] : null;
+                var target = new byte[dstW * dstH];
+
+                for (int y = 0; y < dstH; y++)
+                {
+                    int y0 = Math.Min(y * 2, srcH - 1);
+                    int y1 = Math.Min((y * 2) + 1, srcH - 1);
+
+                    for (int x = 0; x < dstW; x++)
+                    {
+                        int x0 = (x * 2) % srcW;
+                        int x1 = ((x * 2) + 1) % srcW;
+
+                        if (previous is not null)
+                        {
+                            int sum = previous[(y0 * srcW) + x0] + previous[(y0 * srcW) + x1]
+                                + previous[(y1 * srcW) + x0] + previous[(y1 * srcW) + x1];
+                            target[(y * dstW) + x] = (byte)((sum + 2) / 4);
+                        }
+                        else
+                        {
+                            int sum = GrayTexel(x0, y0) + GrayTexel(x1, y0) + GrayTexel(x0, y1) + GrayTexel(x1, y1);
+                            target[(y * dstW) + x] = (byte)((sum + 6) / 12);
+                        }
+                    }
+                }
+
+                mips[level - 1] = target;
+            }
+
+            _grayMips = mips;
+            return mips;
+        }
+    }
+
+    /// <summary>源图某 texel 的灰度（0..765，四次平均前用整数累加）。</summary>
+    private int GrayTexel(int x, int y)
+    {
+        int offset = ((y * Width) + x) * 4;
+        return Rgba[offset] + Rgba[offset + 1] + Rgba[offset + 2];
+    }
+
+    private (int Width, int Height) GrayMipSize(int level)
+    {
+        int w = Width;
+        int h = Height;
+        for (int i = 0; i < level; i++)
+        {
+            w = Math.Max(1, w / 2);
+            h = Math.Max(1, h / 2);
+        }
+
+        return (w, h);
+    }
+
+    private static float SampleGrayLevel(byte[] data, (int Width, int Height) size, float u, float v)
+    {
+        int w = size.Width;
+        int h = size.Height;
+        float fx = (u * w) - 0.5f;
+        float fy = (v * h) - 0.5f;
+        int x0 = (int)MathF.Floor(fx);
+        int y0 = (int)MathF.Floor(fy);
+        float tx = fx - x0;
+        float ty = fy - y0;
+
+        int x1 = x0 + 1;
+        int y1 = y0 + 1;
+
+        x0 = ((x0 % w) + w) % w;
+        x1 = ((x1 % w) + w) % w;
+        y0 = Clamp(y0, 0, h - 1);
+        y1 = Clamp(y1, 0, h - 1);
+
+        float top = (data[(y0 * w) + x0] * (1f - tx)) + (data[(y0 * w) + x1] * tx);
+        float bottom = (data[(y1 * w) + x0] * (1f - tx)) + (data[(y1 * w) + x1] * tx);
+        return ((top * (1f - ty)) + (bottom * ty)) / 255f;
+    }
+
     private int WrapX(int x)
     {
         int wrapped = x % Width;

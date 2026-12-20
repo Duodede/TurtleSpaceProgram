@@ -92,6 +92,47 @@ Check("camera projects its target to the centre of the screen", () =>
     return null;
 });
 
+Check("reversed scene projection keeps metre-level depth at orbit distances", () =>
+{
+    const float near = 0.24f;
+    const float far = 9.2e6f;
+    var camera = new Camera
+    {
+        Position = default,
+        Target = new float3(0, 0, -1),
+        Up = new float3(0, 1, 0),
+        FieldOfView = 1.0f,
+        Near = near,
+        Far = far,
+    };
+    var viewProjection = camera.ViewProjectionReversed(16.0f / 9.0f);
+
+    float DepthAt(float distance)
+    {
+        var clip = new float4(0, 0, -distance, 1) * viewProjection;
+        return clip.Z / clip.W;
+    }
+
+    float atNear = DepthAt(near);
+    float atFar = DepthAt(far);
+    if (MathF.Abs(atNear - 1.0f) > 1e-5f)
+        return $"near plane depth is {atNear}, expected 1 in reversed-Z";
+    if (MathF.Abs(atFar) > 1e-5f)
+        return $"far plane depth is {atFar}, expected 0 in reversed-Z";
+
+    // Old standard projection at 1000 km with near=0.24 m had a depth step worth hundreds of kilometres:
+    // terrain and back faces z-fought and the planet surface flickered from orbit.
+    const float orbitDistance = 1.0e6f;
+    float depth = DepthAt(orbitDistance);
+    float step = MathF.BitIncrement(depth) - depth;
+    double derivative = (double)near * far / ((double)(far - near) * orbitDistance * orbitDistance);
+    double metresPerStep = step / derivative;
+    if (!(depth > 0.0f) || !(metresPerStep < 1.0))
+        return $"reversed depth at {orbitDistance:F0} m holds {metresPerStep:F3} m per float step (depth {depth:E3})";
+
+    return null;
+});
+
 Check("scene picks the first directional light as the shadow caster", () =>
 {
     var scene = new Scene
@@ -235,57 +276,73 @@ Check("BRDF LUT carries energy and a grazing response", () =>
 });
 
 
-Check("the sky hands its blue over to the star field on the way up", () =>
+Check("the atmosphere thins continuously with the same exponential density as pressure", () =>
 {
-    // The two curves are deliberately different: pressure is the density exponential the plume reacts to, the sky
-    // is the slower visual fade of the scattered column. Confusing them blacked the sky out by 30 km.
-    if (MathF.Abs(SkyModel.AirFactor(0.0) - 1.0f) > 1.0e-6f)
-        return $"air factor at the surface is {SkyModel.AirFactor(0.0):F4}, expected 1";
+    // The sky is integrated from the same 8 km density column the plume reacts to, so there is no separate
+    // altitude gate (the old gaussian "air factor" was what made the sky snap to a star field on the climb).
+    if (MathF.Abs(SkyModel.DensityRatio(0.0) - 1.0f) > 1.0e-6f)
+        return $"density ratio at the surface is {SkyModel.DensityRatio(0.0):F4}, expected 1";
 
     if (MathF.Abs(SkyModel.PressureAtAltitude(0.0) - 1.0f) > 1.0e-6f)
         return $"sea-level pressure is {SkyModel.PressureAtAltitude(0.0):F4}, expected 1";
 
-    // Monotone, and never negative or above one, at planet scale (the callers feed the vessel's altitude).
-    var previousAir = 1.1f;
-    var previousPressure = 1.1f;
+    if (MathF.Abs(SkyModel.PressureAtAltitude(8_000.0) - MathF.Exp(-1.0f)) > 1.0e-5f)
+        return $"density at one scale height is {SkyModel.PressureAtAltitude(8_000.0):F5}, expected 1/e";
+
+    if (!(SkyModel.AtmosphereHeight >= 100_000.0) || !(SkyModel.DefaultPlanetRadius > 0.0))
+        return "the atmosphere shell or default planet radius is not a usable positive scale";
+
+    // Monotone, finite, and never above one: climbing can only thin the column, never step it.
+    var previousDensity = 1.1f;
     for (var altitude = 0.0; altitude <= 200_000.0; altitude += 500.0)
     {
-        var air = SkyModel.AirFactor(altitude);
-        var pressure = SkyModel.PressureAtAltitude(altitude);
+        var density = SkyModel.DensityRatio(altitude);
+        if (!float.IsFinite(density) || density < 0.0f || density > 1.0f)
+            return $"density ratio at {altitude:F0} m is {density}";
 
-        if (!float.IsFinite(air) || air < 0.0f || air > 1.0f)
-            return $"air factor at {altitude:F0} m is {air}";
+        if (density >= previousDensity)
+            return $"density ratio did not thin from {previousDensity:F6} to {density:F6} at {altitude:F0} m";
 
-        if (!float.IsFinite(pressure) || pressure < 0.0f || pressure > 1.0f)
-            return $"pressure at {altitude:F0} m is {pressure}";
-
-        if (air > previousAir + 1.0e-6f)
-            return $"air factor rose from {previousAir:F4} to {air:F4} at {altitude:F0} m";
-
-        if (pressure > previousPressure + 1.0e-6f)
-            return $"pressure rose from {previousPressure:F4} to {pressure:F4} at {altitude:F0} m";
-
-        previousAir = air;
-        previousPressure = pressure;
+        previousDensity = density;
     }
 
-    // The sky has to still be convincing where a launch is still climbing, and gone where orbit starts. 10 km is
-    // inside the blue, 20 km is thinning, 60 km is space with a faint glow.
-    if (!(SkyModel.AirFactor(10_000.0) > 0.85f))
-        return $"the sky is already {SkyModel.AirFactor(10_000.0):F3} atmosphere at 10 km";
+    // No threshold anywhere: one 500 m step changes density by at most exp(500/8000) ~ 6.5% at the surface.
+    var maxStep = MathF.Exp(500.0f / (float)SkyModel.DensityScaleHeight);
+    for (var altitude = 0.0; altitude <= 110_000.0; altitude += 2_000.0)
+    {
+        var low = SkyModel.DensityRatio(altitude);
+        var high = SkyModel.DensityRatio(altitude + 500.0);
+        if (low > 1.0e-7f && low / MathF.Max(high, 1.0e-12f) > maxStep * 1.001f)
+            return $"density jumped at {altitude:F0} m ({low:F6} -> {high:F6})";
+    }
 
-    if (!(SkyModel.AirFactor(20_000.0) > 0.6f))
-        return $"the sky is only {SkyModel.AirFactor(20_000.0):F3} atmosphere at 20 km";
+    // Sampled checkpoints from the same curve the shader integrates: 10 km is still a third of the air, 20 km is
+    // under a tenth, 50 km under 0.2%, and orbit is vacuum.
+    if (!(SkyModel.DensityRatio(10_000.0) > 0.25f))
+        return $"10 km still holds only {SkyModel.DensityRatio(10_000.0):F4} of sea-level density";
 
-    if (!(SkyModel.AirFactor(50_000.0) < 0.3f))
-        return $"the sky is still {SkyModel.AirFactor(50_000.0):F3} atmosphere at 50 km";
+    if (!(SkyModel.DensityRatio(20_000.0) < 0.10f))
+        return $"20 km holds {SkyModel.DensityRatio(20_000.0):F4} of sea-level density, expected < 0.1";
 
-    if (!(SkyModel.AirFactor(100_000.0) < 0.01f))
-        return $"the sky is still {SkyModel.AirFactor(100_000.0):F3} atmosphere at 100 km";
+    if (!(SkyModel.DensityRatio(50_000.0) < 0.01f))
+        return $"50 km still holds {SkyModel.DensityRatio(50_000.0):F5} of sea-level density";
 
-    // The pressure must be the thing that drives the plume, so it has to fall much faster than the blue does.
-    if (!(SkyModel.PressureAtAltitude(20_000.0) < 0.2f))
-        return $"20 km still has {SkyModel.PressureAtAltitude(20_000.0):F3} atmosphere of pressure";
+    if (!(SkyModel.DensityRatio(100_000.0) < 0.00001f))
+        return $"100 km still holds {SkyModel.DensityRatio(100_000.0):E2} of sea-level density";
+
+    // The pressure the plume reads is exactly this density ratio: two curves would let the sky and the jet disagree.
+    if (MathF.Abs(SkyModel.PressureAtAltitude(20_000.0) - SkyModel.DensityRatio(20_000.0)) > 1.0e-6f)
+        return "pressure and sky density use different altitude curves";
+
+    // The composite may only trust the 24-bit depth buffer up to the distance where its quantisation error stays
+    // under 0.1% of the distance. At the old 2% budget a 60 km downward view put the terrain in the depth-based
+    // branch until almost 80 km and those distance bands appeared as contour lines in the haze.
+    var trust = SkyModel.DepthTrustDistance(0.24f);
+    if (!(trust > 1_000.0f) || trust > 5_000.0f)
+        return $"atmosphere depth trust distance at near=0.24 is {trust:F0} m, expected a few kilometres";
+
+    if (!(SkyModel.DepthTrustDistance(10.0f) > trust) || !(SkyModel.DepthTrustFraction <= 0.002f))
+        return "atmosphere depth trust did not tighten with the contour-line regression fix";
 
     return null;
 });
@@ -1295,6 +1352,12 @@ Check("BuildDraws packs the physical outline and shock stations into the four la
 
             if (pressure >= 1.0f && layer.Name == "sheath" && !(constants.Head.W > 7.0f))
                 return $"the sea-level sheath is only {constants.Head.W:F3} m long, expected > 7 m";
+
+            // The end-on radial coordinate normalises by the widest ring the mesh draws: the spare Fresnel slot
+            // must carry that extent, and it can never be smaller than the exit ring the cone starts from.
+            if (!(constants.Fresnel.W >= constants.Dir.W) || !float.IsFinite(constants.Fresnel.W))
+                return $"p = {pressure} atm draw {i} ({layer.Name}) has end-on extent {constants.Fresnel.W:F3}, "
+                    + $"expected at least the exit radius {constants.Dir.W:F3}";
 
             // Outline.x is the signed physical amplitude scaled by the layer's share (core 1, sheath 0.8, haze 0.5,
             // glow 0), so the silhouette ripples without every layer moving by the same amount.

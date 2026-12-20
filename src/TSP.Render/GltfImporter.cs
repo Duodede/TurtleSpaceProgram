@@ -126,6 +126,12 @@ public static class GltfImporter
                 MetallicRoughnessTexture = pbr?.MetallicRoughnessTexture?.Index ?? -1,
                 NormalTexture = source.NormalTexture?.Index ?? -1,
                 NormalScale = source.NormalTexture?.Scale ?? 1.0f,
+                DetailTexture = -1,
+                DetailNormalTexture = -1,
+                DetailTextureLevel1 = -1,
+                DetailNormalTextureLevel1 = -1,
+                DetailTextureLevel2 = -1,
+                DetailNormalTextureLevel2 = -1,
                 AlphaMode = source.AlphaMode switch
                 {
                     Brutal.GltfApi.Material.AlphaModeEnum.Blend => AlphaMode.Blend,

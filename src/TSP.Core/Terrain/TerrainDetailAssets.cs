@@ -109,6 +109,30 @@ public static class TerrainDetailAssets
         return pixels;
     }
 
+    /// <summary>
+    ///     Loads or creates the four detail layers and packs them into one linear RGBA atlas: R = grass, G = rock,
+    ///     B = sand, A = snow. The PBR shader samples the single atlas with triplanar weights on spherical worlds,
+    ///     so the ground keeps metre-scale grain even where the planet-wide albedo texel is kilometres across.
+    /// </summary>
+    public static byte[] LoadOrCreateAtlas(string directory, out bool created)
+    {
+        byte[] layers = LoadOrCreate(directory, out created);
+        int size = TextureSize;
+        int texels = size * size;
+        var atlas = new byte[texels * 4];
+
+        for (int i = 0; i < texels; i++)
+        {
+            int destination = i * 4;
+            atlas[destination] = layers[i * 4];
+            atlas[destination + 1] = layers[(texels + i) * 4];
+            atlas[destination + 2] = layers[(2 * texels + i) * 4];
+            atlas[destination + 3] = layers[(3 * texels + i) * 4];
+        }
+
+        return atlas;
+    }
+
     private static void ReadInto(string directory, int layer, byte[] target)
     {
         string path = Path.Combine(directory, FileNames[layer]);

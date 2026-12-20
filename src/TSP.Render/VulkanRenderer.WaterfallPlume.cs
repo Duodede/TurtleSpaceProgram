@@ -134,11 +134,12 @@ public sealed partial class VulkanRenderer
             DepthAttachmentFormat = VkFormat.D32SFloat,
         };
 
+        // Rendered in the particle pass against the main (reversed-Z) depth buffer.
         var depthState = new VkPipelineDepthStencilStateCreateInfo
         {
             DepthTestEnable = true,
             DepthWriteEnable = false,
-            DepthCompareOp = VkCompareOp.LessOrEqual,
+            DepthCompareOp = VkCompareOp.GreaterOrEqual,
             StencilTestEnable = false,
             MinDepthBounds = 0,
             MaxDepthBounds = 1,

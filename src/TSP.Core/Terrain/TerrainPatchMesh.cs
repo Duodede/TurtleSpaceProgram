@@ -89,6 +89,10 @@ public static class TerrainPatchMesh
         // 只交换 u/v 会让法线翻正但绕序仍是背面，照样被剔除。
         bool flipU = quad.Face is 2 or 3;
 
+        // 顶点间距（弧度）。粗 LOD 用它预滤波高度：一像素 4.5 km 的高度图被 16 个顶点横跨几十公里
+        // 直接点采样，山峰会随机落在某些顶点上变成尖刺——远处球缘和山脊因此是锯齿。
+        double footprint = VertexFootprint(quad, res);
+
         for (int r = 0; r <= res; r++)
         {
             for (int c = 0; c <= res; c++)
@@ -101,8 +105,14 @@ public static class TerrainPatchMesh
 
                 Double3 direction = CubeSphere.ToDirection(quad.Face, u, v);
                 int i = r * stride + c;
+                bool corner = (r == 0 || r == res) && (c == 0 || c == res);
 
-                positions[i] = direction * surface.RadiusAt(direction);
+                // Corners stay unfiltered so the same corner has one position across every LOD that touches it.
+                // Filtering depends on a patch's vertex spacing, so a filtered corner would differ between the
+                // fine and coarse sides of a seam even though both sit on the same cube-sphere direction.
+                positions[i] = direction * (corner
+                    ? surface.RadiusAt(direction)
+                    : surface.RadiusAtFiltered(direction, footprint));
                 colors[i] = surface.ColorAt(direction);
             }
         }
@@ -122,12 +132,19 @@ public static class TerrainPatchMesh
                 // 画面上是一条贯穿地形的暗线/亮线，LOD 深度不同的边界尤其明显。
                 // NormalAt 只依赖方向，两侧算出来的是同一个法线，缝就消失了。
                 bool boundary = r == 0 || r == res || c == 0 || c == res;
+                bool corner = (r == 0 || r == res) && (c == 0 || c == res);
 
                 Double3 normal;
 
-                if (boundary)
+                if (corner)
                 {
+                    // Four patches at different LODs can share this corner. Its normal has to come from the raw
+                    // height field (not any patch's footprint-filtered gradient) for all four to agree.
                     normal = surface.NormalAt(positions[i].Normalized);
+                }
+                else if (boundary)
+                {
+                    normal = FilteredNormal(surface, positions[i].Normalized, footprint);
                 }
                 else
                 {
@@ -186,6 +203,34 @@ public static class TerrainPatchMesh
                     colors[boundary]);
             }
         }
+    }
+
+    /// <summary>一个网格顶点的角距（弧度）：patch 覆盖 Size·π/4 弧度，均分给 res 段。</summary>
+    private static double VertexFootprint(in TerrainQuad quad, int res) =>
+        Math.Max(quad.Size * (Math.PI * 0.25) / Math.Max(res, 1), 1.0e-7);
+
+    /// <summary>
+    /// 与 <see cref="TerrainPatchMesh.WriteVertices" /> 同口径的法线：高度和差分步长都按该 patch 的
+    /// 顶点足迹预滤波。边界顶点不能用裸 <see cref="TerrainSurface.NormalAt" />——粗 LOD 的边界会因此
+    /// 带上与内部（已预滤波的邻点差分）不一致的高频法线，公共边上出现一条亮/暗线。
+    /// </summary>
+    private static Double3 FilteredNormal(TerrainSurface surface, Double3 direction, double footprint)
+    {
+        Double3 d = direction.Normalized;
+        double texelAngle = Math.PI * 2.0 / surface.HeightMap.Width;
+        double epsilon = Math.Max(footprint * 0.75, texelAngle * 0.75);
+        (Double3 east, Double3 north) = TerrainSurface.TangentBasis(d);
+        double step = Math.Max(surface.MeanRadius * epsilon, 1.0e-3);
+
+        double radiusEast = surface.RadiusAtFiltered((d + (east * epsilon)).Normalized, footprint);
+        double radiusWest = surface.RadiusAtFiltered((d - (east * epsilon)).Normalized, footprint);
+        double radiusNorth = surface.RadiusAtFiltered((d + (north * epsilon)).Normalized, footprint);
+        double radiusSouth = surface.RadiusAtFiltered((d - (north * epsilon)).Normalized, footprint);
+
+        double slopeEast = (radiusEast - radiusWest) / (2.0 * step);
+        double slopeNorth = (radiusNorth - radiusSouth) / (2.0 * step);
+
+        return (d - (east * slopeEast) - (north * slopeNorth)).Normalized;
     }
 
     /// <summary>裙边法线取它对应边界顶点的法线（位置网格已写好，直接读）。</summary>
@@ -284,14 +329,22 @@ public static class TerrainPatchMesh
                 out Float3[] edgeColors,
                 out Double3[] edgeNormals);
 
+            // Face 2/3 reverse u in the vertex grid (flipU, see WriteVertices), so the physical U0 edge
+            // lives in column res there and U1 in column 0. EdgeEndpoints and the neighbour probe always
+            // use physical (u,v) directions; using fixed columns here moved the wrong boundary on half
+            // the planet and left the real one unsnapped.
+            bool flipU = quad.Face is 2 or 3;
+            int firstColumn = flipU ? res : 0;
+            int lastColumn = flipU ? 0 : res;
+
             for (int k = 0; k <= res; k++)
             {
                 int index = edge switch
                 {
                     0 => k,                        // 南：r=0
                     1 => res * (res + 1) + k,      // 北：r=res
-                    2 => k * (res + 1),            // 西：c=0
-                    _ => k * (res + 1) + res,      // 东：c=res
+                    2 => (k * (res + 1)) + firstColumn,   // 西：U0
+                    _ => (k * (res + 1)) + lastColumn,    // 东：U1
                 };
 
                 Double3 originalPosition = positions[index];
@@ -390,6 +443,8 @@ public static class TerrainPatchMesh
     {
         (double ou0, double ov0, double ou1, double ov1) = EdgeEndpoints(quad, quadEdge);
 
+        // This is only a proximity heuristic (an edge counts as facing when its endpoints are within half a
+        // patch arc), so raw radius is plenty; the mesh itself uses the footprint-filtered radius.
         Double3 d0 = CubeSphere.ToDirection(quad.Face, ou0, ov0);
         Double3 d1 = CubeSphere.ToDirection(quad.Face, ou1, ov1);
         Double3 ourA = d0 * surface.RadiusAt(d0);
@@ -450,6 +505,7 @@ public static class TerrainPatchMesh
         normals = new Double3[res + 1];
 
         (double au, double av, double bu, double bv) = EdgeEndpoints(neighbor, edge);
+        double footprint = VertexFootprint(neighbor, res);
 
         for (int k = 0; k <= res; k++)
         {
@@ -458,9 +514,14 @@ public static class TerrainPatchMesh
             double v = av + (bv - av) * t;
 
             Double3 direction = CubeSphere.ToDirection(neighbor.Face, u, v);
-            positions[k] = direction * surface.RadiusAt(direction);
+            bool corner = k == 0 || k == res;
+            positions[k] = direction * (corner
+                ? surface.RadiusAt(direction)
+                : surface.RadiusAtFiltered(direction, footprint));
             colors[k] = surface.ColorAt(direction);
-            normals[k] = surface.NormalAt(direction);
+            normals[k] = corner
+                ? surface.NormalAt(direction)
+                : FilteredNormal(surface, direction, footprint);
         }
     }
 

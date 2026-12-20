@@ -638,7 +638,7 @@ public struct WaterfallPlumeConstants
     /// <summary>falloff, falloffStart, tintFalloff, brightness.</summary>
     public float4 Optics;
 
-    /// <summary>fresnel, fresnelInvert, noise, spare.</summary>
+    /// <summary>fresnel, fresnelInvert, noise, max drawn radius (metres, for the end-on radial coordinate).</summary>
     public float4 Fresnel;
 
     /// <summary>fadeIn, fadeOut, symmetry, symmetryStrength.</summary>
@@ -782,11 +782,14 @@ public static class WaterfallPlume
         float3 cameraPosition,
         float brightness,
         in PlumeOutline outline
-    ) =>
-        new()
+    )
+    {
+        var radiusScale = layer.RadiusScale.Evaluate(density);
+
+        return new WaterfallPlumeConstants
         {
             Head = new float4(apex, layerLength),
-            Dir = new float4(axis, exitRadius * layer.RadiusScale.Evaluate(density)),
+            Dir = new float4(axis, exitRadius * radiusScale),
             Cam = new float4(cameraPosition, time),
             Shape = new float4(
                 layer.ExpandOffset.Evaluate(density),
@@ -804,7 +807,7 @@ public static class WaterfallPlume
                 layer.Fresnel.Evaluate(density),
                 layer.FresnelInvert.Evaluate(density),
                 layer.Noise.Evaluate(density),
-                0.0f
+                MaxDrawnRadius(density, radiusScale, layerLength, exitRadius, outline)
             ),
             Fade = new float4(
                 layer.FadeIn.Evaluate(density),
@@ -829,4 +832,57 @@ public static class WaterfallPlume
             ShockPositions = outline.ShockPositions,
             ShockStrengths = outline.ShockStrengths,
         };
+    }
+
+    /// <summary>
+    ///     Largest radius the drawn cone actually reaches, in metres: the scaled exit radius times the maximum
+    ///     envelope over the rings of the mesh (mean downstream growth plus the decaying boundary wave) with the
+    ///     turbulent widening's upper bound folded in. The fragment stage normalises the projected radial
+    ///     coordinate by it when the eye sits on the axis, so the outer silhouette fades out there exactly as it
+    ///     does from the side; reading the cone's true extent instead of guessing it from the tail station keeps
+    ///     an interior wave crest from leaving a hard rim.
+    /// </summary>
+    private static float MaxDrawnRadius(
+        float density,
+        float radiusScale,
+        float layerLength,
+        float exitRadius,
+        in PlumeOutline outline
+    )
+    {
+        _ = density;
+
+        var amplitude = MathF.Abs(outline.Amplitude);
+        var cellLength = MathF.Max(outline.CellLength, 1.0e-4f);
+        var decayLength = MathF.Max(outline.DecayLength, 1.0e-4f);
+        var waveNumber = (2.0f * MathF.PI) / cellLength;
+        var rampWidth = MathF.Max(cellLength * 0.08f, 1.0e-4f);
+
+        // The mesh draws 48 rings; sampling every ring finds the same maximum the vertex stage produces.
+        const int Rings = 48;
+        var maximum = 1.0f;
+        for (var ring = 0; ring <= Rings; ring++)
+        {
+            var x = (ring / (float)Rings) * layerLength;
+            var envelope = 1.0f + (outline.Growth * (x / exitRadius));
+            if (amplitude > 0.0f)
+            {
+                // Mirrors the shader's boundary wave: R/R_e = 1 + g*x/R_e + |A|*G(2*pi*x/lambda)*exp(-x/L_d)*ramp.
+                envelope += amplitude
+                    * PlumeOutline.NegativeGerstner(waveNumber * x, PlumeWaveSharpness)
+                    * MathF.Exp(-x / decayLength)
+                    * RocketPlume.SmoothStep(0.0f, rampWidth, x);
+            }
+
+            if (envelope > maximum)
+                maximum = envelope;
+        }
+
+        // The vertex stage multiplies by a turbulent lump of at most ±(0.5 * (0.02 + 0.06 * noise)) = ±4%.
+        maximum *= 1.04f;
+        return exitRadius * radiusScale * MathF.Max(maximum, 0.05f);
+    }
+
+    /// <summary>Gerstner sharpness shared by the shader's boundary wave and <see cref="PlumeOutline" />.</summary>
+    private const float PlumeWaveSharpness = 0.35f;
 }

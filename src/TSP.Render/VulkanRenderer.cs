@@ -31,7 +31,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private const float PointShadowNearPlane = 0.05f;
 
     /// <summary>Fixed size of the material texture descriptor array; -1 in a material means "no map".</summary>
-    public const int MaxTextures = 16;
+    public const int MaxTextures = 32;
 
     /// <summary>
     ///     Fixed particle capacity of the per-frame storage buffer. Scenes with more live particles than this
@@ -1248,12 +1248,25 @@ public sealed partial class VulkanRenderer : IDisposable
             MaxDepthBounds = 1,
         };
 
+        // Main scene depth is reversed-Z (see Camera.ProjectionReversed): nearer fragments hold larger values,
+        // and the scene clears depth to 0 instead of 1. Shadow / mirror / probe targets keep the standard
+        // projection and depthState above; only the pipelines that render into the main depth image use this.
+        var sceneDepthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = true,
+            DepthWriteEnable = true,
+            DepthCompareOp = VkCompareOp.GreaterOrEqual,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+
         // Transparent surfaces are depth tested against the opaque pass but must not occlude each other.
         var pbrBlendDepthState = new VkPipelineDepthStencilStateCreateInfo
         {
             DepthTestEnable = true,
             DepthWriteEnable = false,
-            DepthCompareOp = VkCompareOp.LessOrEqual,
+            DepthCompareOp = VkCompareOp.GreaterOrEqual,
             StencilTestEnable = false,
             MinDepthBounds = 0,
             MaxDepthBounds = 1,
@@ -1343,7 +1356,7 @@ public sealed partial class VulkanRenderer : IDisposable
             ViewportState = &viewportState,
             RasterizationState = &mainRaster,
             MultisampleState = &multisampleState,
-            DepthStencilState = &depthState,
+            DepthStencilState = &sceneDepthState,
             ColorBlendState = Presets.BlendState.BlendNone,
             Layout = _pipelineLayout,
         };
@@ -1403,6 +1416,8 @@ public sealed partial class VulkanRenderer : IDisposable
         pbrMirrorInfo.Next = &reflectionRendering;
         pbrMirrorInfo.RasterizationState = &mirrorRaster;
         pbrMirrorInfo.MultisampleState = Presets.Multisample.None;
+        // Mirror / probe targets keep the standard projection and depth range.
+        pbrMirrorInfo.DepthStencilState = &depthState;
         pbrMirrorPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrMirrorInfo, null);
 
         var shadowInfo = new VkGraphicsPipelineCreateInfo
@@ -1510,7 +1525,12 @@ public sealed partial class VulkanRenderer : IDisposable
             _device,
             [
                 Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
-                Presets.ShaderStage.Fragment(Compile(ShaderSources.CompositeFragment, ShaderKind.FragmentShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(
+                        ShaderSources.CompositeFragment(_sampleCount != VkSampleCountFlags._1Bit),
+                        ShaderKind.FragmentShader
+                    )
+                ),
             ],
             null
         );
@@ -1631,7 +1651,7 @@ public sealed partial class VulkanRenderer : IDisposable
         {
             DepthTestEnable = true,
             DepthWriteEnable = false,
-            DepthCompareOp = VkCompareOp.LessOrEqual,
+            DepthCompareOp = VkCompareOp.GreaterOrEqual,
             StencilTestEnable = false,
             MinDepthBounds = 0,
             MaxDepthBounds = 1,
@@ -1697,7 +1717,7 @@ public sealed partial class VulkanRenderer : IDisposable
         {
             DepthTestEnable = true,
             DepthWriteEnable = false,
-            DepthCompareOp = VkCompareOp.LessOrEqual,
+            DepthCompareOp = VkCompareOp.GreaterOrEqual,
             StencilTestEnable = false,
             MinDepthBounds = 0,
             MaxDepthBounds = 1,
@@ -2283,7 +2303,8 @@ public sealed partial class VulkanRenderer : IDisposable
         var up = float3.Cross(right, forward);
 
         // Soft particles rebuild world positions from the depth buffer, so the inverse is uploaded alongside.
-        var viewProjection = camera.ViewProjection(aspect);
+        // The main scene is reversed-Z (near = 1, far = 0) so distant terrain keeps metre-level depth precision.
+        var viewProjection = camera.ViewProjectionReversed(aspect);
         float4x4.Invert(viewProjection, out var invViewProjection);
 
         // Planar reflection camera: mirror position and target across the plane, keep the projection. The
@@ -2319,7 +2340,12 @@ public sealed partial class VulkanRenderer : IDisposable
             CameraForward = new float4(forward, MathF.Tan(camera.FieldOfView * 0.5f)),
             CameraRight = new float4(right, aspect),
             CameraUp = new float4(up, 0),
-            PostParams = new float4(scene.Exposure, 1.0f / _extent.Width, 1.0f / _extent.Height, 0),
+            PostParams = new float4(
+                scene.Exposure,
+                1.0f / _extent.Width,
+                1.0f / _extent.Height,
+                Math.Clamp(scene.SkySunAngularRadius, 1.0e-5f, 0.5f)
+            ),
             BloomParams = new float4(
                 MathF.Max(scene.BloomThreshold, 0),
                 MathF.Max(scene.BloomKnee, 0),
@@ -2346,15 +2372,22 @@ public sealed partial class VulkanRenderer : IDisposable
                 MathF.Max(scene.ReflectionProbeRange, 1),
                 ProbeLevels - 1
             ),
-            // The sky pass blends this much atmosphere in front of the star field; Space is the same pass
-            // forced to 0 so a scene cannot accidentally show a blue sky from orbit. yzw is the sky's local
-            // vertical, which orients the horizon and the ground bounce.
+            // The sky pass draws the star field and sun disc; the composite integrates the atmosphere along each
+            // pixel's ray from these scene-wide values. Space and None force the density to zero, while an
+            // Atmosphere scene thins continuously with SkyAltitude through the exponential column.
             SkyParams = new float4(
-                scene.Sky == SkyMode.Space ? 0.0f : Math.Clamp(scene.SkyAir, 0.0f, 1.0f),
+                scene.Sky == SkyMode.None ? 0.0f : 1.0f,
                 scene.SkyUp.X,
                 scene.SkyUp.Y,
                 scene.SkyUp.Z
             ),
+            AtmosphereParams = new float4(
+                MathF.Max(scene.SkyPlanetRadius, 1.0f),
+                MathF.Max(scene.SkyAltitude, 0.0f),
+                scene.Sky == SkyMode.Atmosphere ? Math.Clamp(scene.SkyDensityScale, 0.0f, 1.0f) : 0.0f,
+                SkyModel.DepthTrustDistance(scene.Camera.Near)
+            ),
+            EclipseSphere = scene.EclipseSphere,
         };
 
         // First point light owns the cube shadow map; the pass below renders it before the main pass.
@@ -2587,7 +2620,5 @@ public sealed partial class VulkanRenderer : IDisposable
     }
 
 }
-
-
 
 

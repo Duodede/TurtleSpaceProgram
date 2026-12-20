@@ -1,0 +1,154 @@
+using System;
+using System.IO;
+using TSP.Core.Terrain;
+using Xunit;
+
+namespace TSP.Core.Tests;
+
+public sealed class TerrainTextureAssetsTests
+{
+    private static TerrainSettings SmallSettings() => new(
+        "test",
+        Radius: 1_000_000.0,
+        Seed: 1234,
+        Width: 128,
+        Height: 64,
+        SeaLevel: 0.5,
+        MaxElevation: 2_000.0,
+        SeaDepth: 800.0,
+        Style: TerrainStyle.Terrestrial);
+
+    [Fact]
+    public void CreateProducesMatchingRgbaMapsWithFlatWaterAndUprightNormals()
+    {
+        TerrainSettings settings = SmallSettings();
+        TerrainSurface surface = TerrainAssets.Create(settings);
+        TerrainTextureSet set = TerrainTextureAssets.Create(settings, surface);
+
+        Assert.Equal(256, set.Albedo.Width);
+        Assert.Equal(128, set.Albedo.Height);
+        Assert.Equal(set.Albedo.Width, set.Normal.Width);
+        Assert.Equal(set.Albedo.Height, set.Surface.Height);
+
+        int waterTexels = 0;
+        int landTexels = 0;
+
+        for (int i = 0; i < set.Albedo.Width * set.Albedo.Height; i++)
+        {
+            int o = i * 4;
+            Assert.Equal(255, set.Albedo.Rgba[o + 3]);
+            Assert.Equal(255, set.Normal.Rgba[o + 3]);
+            Assert.Equal(255, set.Surface.Rgba[o + 3]);
+
+            // Normal map must stay in the upper hemisphere; a negative z would flip lighting.
+            Assert.True(set.Normal.Rgba[o + 2] >= 127);
+
+            float u = ((i % set.Albedo.Width) + 0.5f) / set.Albedo.Width;
+            float v = ((i / set.Albedo.Width) + 0.5f) / set.Albedo.Height;
+            // Undo the sphere's half-turn: the texture runs from +X while TerrainSurface centres there.
+            double directionU = u + 0.5;
+            if (directionU >= 1.0) directionU -= 1.0;
+            float raw = surface.HeightMap.SampleGray((float)directionU, v);
+
+            // Texels within one grey level of the shoreline may fall on either side after bilinear sampling,
+            // so only assert the water/land rules away from the coast.
+            if (raw < surface.SeaLevel - 0.03f)
+            {
+                waterTexels++;
+                // Water is flat; away from the polar caps it is also glossy.
+                Assert.Equal(128, set.Normal.Rgba[o]);
+                Assert.Equal(128, set.Normal.Rgba[o + 1]);
+                double latitudeDegrees = Math.Abs((0.5 - v) * 180.0);
+                if (latitudeDegrees < 60.0)
+                    Assert.True(set.Surface.Rgba[o + 1] < 110, $"water roughness byte {set.Surface.Rgba[o + 1]}");
+            }
+            else if (raw > surface.SeaLevel + 0.03f)
+            {
+                landTexels++;
+                Assert.True(set.Surface.Rgba[o + 1] > 70);
+            }
+
+            Assert.Equal(255, set.Surface.Rgba[o]);
+            Assert.Equal(0, set.Surface.Rgba[o + 2]);
+        }
+
+        Assert.True(waterTexels > 0 && landTexels > 0, "the test terrain should contain both sea and land");
+    }
+
+    [Fact]
+    public void ShorelineCoverage_ShouldBeContinuousInsteadOfBinary()
+    {
+        // The blurred mask crosses 0.5 at the sub-texel shoreline; the old hard threshold jumped from 0 to 1
+        // between adjacent texels. The sharpened blend must pass through 0.5 and stay bounded and monotone.
+        Assert.Equal(0.0f, TerrainTextureAssets.ShorelineLandFraction(0.30f));
+        Assert.Equal(1.0f, TerrainTextureAssets.ShorelineLandFraction(0.70f));
+        Assert.Equal(0.5f, TerrainTextureAssets.ShorelineLandFraction(0.5f), 5);
+
+        float previous = 0.0f;
+        for (int i = 0; i <= 100; i++)
+        {
+            float blurred = i / 100.0f;
+            float coverage = TerrainTextureAssets.ShorelineLandFraction(blurred);
+            Assert.InRange(coverage, 0.0f, 1.0f);
+            Assert.True(coverage >= previous, "shoreline coverage should not fall while crossing from sea to land");
+            previous = coverage;
+        }
+    }
+
+    [Fact]
+    public void CachedMapsRoundTripAndFingerprintChangesRebuild()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "tsp-texture-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            TerrainSettings settings = SmallSettings();
+            TerrainSurface surface = TerrainAssets.Create(settings);
+
+            TerrainTextureSet first = TerrainTextureAssets.LoadOrCreate(directory, settings, surface, out bool created);
+            Assert.True(created);
+
+            TerrainTextureSet second = TerrainTextureAssets.LoadOrCreate(directory, settings, surface, out bool createdAgain);
+            Assert.False(createdAgain);
+            Assert.Equal(first.Albedo.Rgba, second.Albedo.Rgba);
+            Assert.Equal(first.Normal.Rgba, second.Normal.Rgba);
+            Assert.Equal(first.Surface.Rgba, second.Surface.Rgba);
+
+            TerrainSettings changed = settings with { Seed = settings.Seed + 1 };
+            TerrainTextureAssets.LoadOrCreate(directory, changed, surface, out bool rebuilt);
+            Assert.True(rebuilt);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DetailAtlasPacksOneLayerPerChannel()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "tsp-detail-atlas-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            byte[] atlas = TerrainDetailAssets.LoadOrCreateAtlas(directory, out bool created);
+            Assert.True(created);
+            Assert.Equal(TerrainDetailAssets.TextureSize * TerrainDetailAssets.TextureSize * 4, atlas.Length);
+
+            byte[] layers = TerrainDetailAssets.LoadOrCreate(directory, out bool loadedAgain);
+            Assert.False(loadedAgain);
+            int texels = TerrainDetailAssets.TextureSize * TerrainDetailAssets.TextureSize;
+            for (int i = 0; i < texels; i++)
+            {
+                Assert.Equal(layers[i * 4], atlas[i * 4]);
+                Assert.Equal(layers[(texels + i) * 4], atlas[i * 4 + 1]);
+                Assert.Equal(layers[(2 * texels + i) * 4], atlas[i * 4 + 2]);
+                Assert.Equal(layers[(3 * texels + i) * 4], atlas[i * 4 + 3]);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
+    }
+}

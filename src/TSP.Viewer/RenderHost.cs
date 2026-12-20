@@ -54,9 +54,11 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     /// <param name="title">Window title.</param>
     /// <param name="size">Framebuffer size in pixels. The window is user-resizable and the UI scales with it.</param>
     /// <param name="keyLightDirection">
-    ///     Direction the key light travels, used once to bake the IBL sky so the sun disc sits where the sun is.
+    ///     Direction the key light travels. The physical sky IBL is baked in its canonical +Y-up frame with a
+    ///     high sun (see VulkanRenderer.Ibl.cs); the viewer still hands the direction through the host API.
     /// </param>
-    public RenderHost(string title, int2 size, float3 keyLightDirection)
+    /// <param name="textures">Material textures uploaded once into the renderer's fixed texture table.</param>
+    public RenderHost(string title, int2 size, float3 keyLightDirection, TextureSource[]? textures = null)
     {
         // The window hints have to be set before the window exists; GLFW_NO_API because Vulkan owns the surface.
         Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_NO_API);
@@ -65,8 +67,9 @@ internal sealed class RenderHost : IFrameUi, IDisposable
         _window = Glfw.CreateWindow(new GlfwWindow.CreateInfo { Title = title, Size = size });
 
         // The renderer creates its own instance, device, swapchain and presentation pass, and from here on it owns
-        // the frame. An empty texture table is deliberate: the viewer authors its colours into vertex colours.
-        _renderer = new VulkanRenderer(_window, [], keyLightDirection);
+        // the frame. An empty texture table seeds one white texel so material index -1 still behaves; textured
+        // bodies fill their slots from the table the viewer prepared.
+        _renderer = new VulkanRenderer(_window, textures ?? [], keyLightDirection);
 
         // The ImGui context must exist before either backend is built.
         ImGui.CreateContext();

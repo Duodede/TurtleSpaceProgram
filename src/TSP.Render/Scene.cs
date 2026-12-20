@@ -14,10 +14,10 @@ public struct SceneObject
 }
 
 /// <summary>
-///     What fills the background behind the geometry. Atmosphere is the blue analytic sky this renderer bakes its
-///     IBL from, blended over the procedural star field by <see cref="Scene.SkyAir" />; Space is the same star
-///     field with no atmosphere in front of it; None clears to <see cref="Scene.Background" /> so a flat 2D view
-///     (a map screen) can own the frame.
+///     What fills the background behind the geometry. Atmosphere draws the star field and the sun disc in the sky
+///     pass and then lets the composite add single-scattered atmosphere along each pixel's view ray (sky blue by
+///     day, sunset glow at the terminator, limb halo from orbit); Space is the same star field with no air in front
+///     of it; None clears to <see cref="Scene.Background" /> so a flat 2D view (a map screen) can own the frame.
 /// </summary>
 public enum SkyMode
 {
@@ -147,13 +147,22 @@ public sealed class Scene
     public float3 Background { get; set; } = new(0.015f, 0.02f, 0.045f);
 
     /// <summary>
-    ///     How much of the atmosphere sits in front of the star field, 0..1, used by
-    ///     <see cref="SkyMode.Atmosphere" />. 1 is a sea-level sky (blue above, the stars hidden), 0 is the vacuum
-    ///     of space (black, every star visible), and anything in between is the climb out: the blue thins and the
-    ///     stars come through. Callers derive it from the camera's altitude with <see cref="SkyModel.AirFactor" />;
-    ///     <see cref="SkyMode.Space" /> ignores it.
+    ///     Height of the camera above the planet's mean surface, metres. Drives the atmospheric density along the
+    ///     view ray: at 0 the column is sea level, and as the camera climbs the scattering thins continuously with
+    ///     <see cref="SkyModel.DensityRatio" /> instead of switching modes at an altitude threshold. Ignored when
+    ///     <see cref="Sky" /> is not <see cref="SkyMode.Atmosphere" />.
     /// </summary>
-    public float SkyAir { get; set; } = 1.0f;
+    public float SkyAltitude { get; set; }
+
+    /// <summary>Mean radius of the planet the sky belongs to, metres. Used for the atmosphere shell intersection.</summary>
+    public float SkyPlanetRadius { get; set; } = (float)SkyModel.DefaultPlanetRadius;
+
+    /// <summary>
+    ///     Surface atmosphere density multiplier: 1 for a breathable planet like Tulth, 0 for an airless body
+    ///     (Tunar) or a scene that wants space. Scales the density column, not an alpha blend, so the sky fades
+    ///     with pressure and the star field shows through the remaining air rather than replacing it.
+    /// </summary>
+    public float SkyDensityScale { get; set; } = 1.0f;
 
     /// <summary>
     ///     World-space "up" of the sky: the local vertical at the camera, i.e. the direction away from the planet's
@@ -162,6 +171,22 @@ public sealed class Scene
     ///     ground half of the gradient. Defaults to +Y for scenes whose world is already Y-up.
     /// </summary>
     public float3 SkyUp { get; set; } = new(0.0f, 1.0f, 0.0f);
+
+    /// <summary>
+    ///     Apparent angular radius of the star's disc seen from the scene, radians (half-angle). Tolar from Tulth
+    ///     is about 0.00465 rad (~0.27°, the same as the Sun from Earth). Drives the sun disc drawn by the sky pass
+    ///     and the reflection probe; the default is that solar value so scenes that never set it stay plausible.
+    /// </summary>
+    public float SkySunAngularRadius { get; set; } = 0.00465f;
+
+    /// <summary>
+    ///     Planet occluder for the sun: xyz is the sphere centre in render space (the same space as
+    ///     <see cref="SceneObject.Model" /> translation and the shader's vWorldPosition), w its radius in metres.
+    ///     Radius &lt;= 0 disables it. The PBR shader uses it to put a vessel/object behind the planet into the
+    ///     planet's umbra: both the directional sun light and the daylight sky environment fade there. This is
+    ///     what keeps a ship above the night side dark instead of being lit through the planet.
+    /// </summary>
+    public float4 EclipseSphere { get; set; }
 
     /// <summary>Screen-space lines drawn on top of the scene, depth-tested against it. See <see cref="SceneLine" />.</summary>
     public SceneLine[] Lines { get; set; } = [];

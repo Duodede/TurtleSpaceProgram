@@ -252,8 +252,13 @@ public sealed partial class VulkanRenderer
     /// <summary>Renders the sky, the irradiance map and every prefiltered level in one submitted batch.</summary>
     private unsafe void BakeIbl(float3 lightDirection)
     {
-        // The sky's sun sits opposite the direction the key light travels, as the CPU bake did.
-        var sunDirection = float3.Normalize(-lightDirection);
+        // The IBL is baked once in the canonical +Y-up frame and is never re-oriented to the local vertical.
+        // Putting the canonical sun at the horizon made the whole environment a dim twilight (the physical
+        // scattering model integrates the sun elevation), which blacked out ambient light on the planet and the
+        // ship. Start-up views sit near the subsolar point, so bake with a high sun instead; the light direction
+        // still reaches the CPU-side helpers for anything that needs the key direction itself.
+        _ = lightDirection;
+        var sunDirection = float3.Normalize(new float3(0.20f, 0.90f, 0.38f));
 
         var pool = _device.CreateCommandPool(
             new VkCommandPoolCreateInfo

@@ -220,4 +220,21 @@ public class VesselTests
             "bad", "Bad", tulth, orbitAroundTolar,
             dryMass: 500.0, propellantMass: 100.0, thrust: 10_000.0, exhaustVelocity: 3_000.0));
     }
+
+    [Fact]
+    public void 滑行段高度跟随解析轨道而不是停在旧物理位置()
+    {
+        Vessel vessel = CreateVessel();
+        double mu = vessel.Body.GravitationalParameter;
+        double a = vessel.Orbit.Elements.SemiMajorAxis;
+        double halfPeriod = Math.PI * Math.Sqrt(a * a * a / mu);
+
+        // 半个周期后到远点，半径比历元位置抬升 2ae ≈ 13 km。
+        double altitude = vessel.SurfaceAltitudeAt(halfPeriod);
+        double radial = vessel.PositionAt(halfPeriod).Length - vessel.Body.Radius;
+
+        Assert.InRange(Math.Abs(altitude - radial), 0.0, 20.0);
+        Assert.True(Math.Abs(altitude - vessel.SurfaceAltitude) > 1_000.0,
+            $"滑行段高度应随轨道变化，实际 {altitude:F1} m，旧缓存 {vessel.SurfaceAltitude:F1} m");
+    }
 }

@@ -29,7 +29,7 @@ tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
 tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，不在 slnx 里）
 scripts/                          启动脚本：play（不编译）/ test-window / build / run-viewer / run-tests / open-log
-data/terrain/                     地形素材（height/color 不入库，detail 四张灰度图入库）
+data/terrain/                     地形素材（height/color/planet-* 不入库；detail 的旧灰度图与真实 PBR 八图入库）
 docs/                             决策记录 + ADR + 计划（尾焰计划在 docs/plume/）
 artifacts/screenshots/            截图输出（gitignore）
 logs/                             viewer 的落盘日志与崩溃现场（gitignore）
@@ -73,12 +73,15 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 
 - `Scene`（`Scene.cs`）：扁平数组，无场景图。`Objects` + `ObjectCount`、`Camera`、`Lights`（≤ `MaxLights` = 8）、
   `Ambient`、`Exposure`（默认 0.7）、bloom 三参数、`Particles` + `ParticleCount`、`Plumes` + `PlumeCount` + `PlumeTime`、
-  `Lines` + `LineCount`、`Sky`、`Background`，以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
+  `Lines` + `LineCount`、`Sky`、`Background`、`EclipseSphere`（行星遮挡球：xyz 渲染空间球心、w 半径，
+  ≤0 关闭），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
 - `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）。
 - `Material`：金属度-粗糙度（glTF 2.0 参数化）。`BaseColorTexture` / `MetallicRoughnessTexture` / `NormalTexture`
-  是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 16（构造时传入 `TextureSource[]`）。
-  `AlphaMode`（Opaque / Mask / Blend）、`DoubleSided`、以及三个反射开关（`PlanarReflection` / `ReflectionProbe` /
-  `ScreenSpaceReflection`）。
+  是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 32（构造时传入 `TextureSource[]`）。
+  `AlphaMode`（Opaque / Mask / Blend）、`DoubleSided`、三个反射开关（`PlanarReflection` / `ReflectionProbe` /
+  `ScreenSpaceReflection`），以及球面贴图/多级细节字段（`SphericalMapping`、`DetailTexture`、`DetailScale`、
+  `DetailStrength`、`DetailNormalTexture`、`DetailNormalStrength`，以及远距大纹理基址 `DetailTextureLevel1` /
+  `DetailNormalTextureLevel1` / `DetailTextureLevel2` / `DetailNormalTextureLevel2`，-1 = 无，见 §3.9）。
 - `MeshVertex`：`Position`(0) `Normal`(1) `Uv`(2) `Tangent`(3, w=副切线手性) `Color`(4)。
   **字段顺序就是着色器 attribute location，是契约。** 顶点色与 `BaseColor` 相乘，是线性的，白色 = 无干预。
 - `SceneLine`：调用方已经投影好的 NDC（`-1..1`，y 向下）+ 深度 + 线性颜色。
@@ -124,7 +127,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - `RemoveMesh(handle)`：把槽置空，缓冲**在下一帧边界**（等过 fence 之后 `FlushPendingMeshFree`）才释放。
   因此"这一帧不再画"可以立刻调用它，不需要自己等 GPU。
 - **被 `RemoveMesh` 掉的 handle 不会被复用。** handle 数是单调增长的，别设计"回收再分配"。
-- 材质纹理、光源、粒子都有固定上限（16 / 8 / 4096）：超了是被截断，不是报错。
+- 材质纹理、光源、粒子都有固定上限（32 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/32 槽。
 
 ### 3.5 坐标、单位与浮点原点
 
@@ -134,6 +137,15 @@ solver plume ladder（仅 PlumeStyle.Solver）
   别处不许出现第二套坐标换算——浮点原点方案能审计，正是因为只有这一处。
 - `Camera`（`Camera.cs`）是右手系透视：`Position/Target/Up/FieldOfView/Near/Far`，行向量矩阵（`p * M`），
   投影里 `Y.Y = -Y.Y` 翻 Y 以匹配 Vulkan 裁剪空间。**翻 Y 只发生在投影矩阵里，顶点数据不跟着翻。**
+- **主场景深度是 reversed-Z**（`Camera.ProjectionReversed` / `ViewProjectionReversed`）：近平面 → 1、远平面 → 0，
+  主深度图清 0、主场景管线（PBR / 透明 / 粒子 / 尾焰 / 线）用 `GreaterOrEqual`。普通 `Projection`（near→0、far→1、
+  `LessOrEqual`、清 1）只留给镜像反射、反射探针、阴影贴图这些自有深度目标的 pass，不要混用。
+  所有手动读场景深度的着色器（合成、SSR、线 overlay、软粒子、透明折射、尾焰/Waterfall 软交）都按
+  **值越大越近、0 = 远平面** 取值：MSAA 取 `max`，线/SSR 的遮挡比较方向与标准相反。改投影或比较方向必须同步这些点。
+  原因：标准深度在 `near=0.24 m / far≈1e7 m` 下，1000 km 高度处的深度分辨率是几百公里，地形表面/背面/天体背面
+  会互相覆盖、随镜头运动闪烁（详见 decision-log §28）。
+- **船体高度读数必须用 `Vessel.SurfaceAltitudeAt(simTime)`**：滑行段 `_position` 停在最后一次点火/物理位置，
+  直接读 `SurfaceAltitude` 会让高度表一直卡在旧高度（例如 110 km），而飞船其实已在几千公里轨道。
 - 单位：米、秒、千克、弧度。时间用 `double` 秒；角度只在 UI 层出现。
 - 近/远平面**按视图分别算**（地图视图与飞行视图差几个数量级）：共用一套公式会把 10 m 级飞船裁掉，
   或让轨道线与星球分不开。经验公式与两次回归在 `docs/decision-log.md`「近远平面」两节。
@@ -143,10 +155,46 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 地形在 Core 里是 `CubeSphere` + 四叉树 + 高度图采样，**在渲染器里就是一堆普通网格**。
 
+- 高度场生成在 `TerrainAssets`（`GeneratorVersion = 10`，类地 `EvaluateTerrestrial`）：在原来的大陆/海岸、
+  纬度湿度/副热带沙漠带基础上分出地貌省：**平原**（低省噪声区，细粒起伏仅 ~0.003 raw）、**丘陵**
+  （`hillMask` 区的圆润 FBM，42 领域频率、±~0.075 raw）、**山脉**（`relief` 高省区里的 ridged 三尺度
+  山系，唯一能到雪线以上的地形）和**沙漠沙丘**（干旱带 + 低地 + 非山 + 沙海噪声的低地沙海；只在
+  raw .53–.72 展开、振幅 ±0.030 raw≈±320 m 以免把岸线挖进海里）。
+  - **沙丘不能用整片沙漠一个固定风向的正弦波列**（v8 两套固定风向 + 36 km 波列 + 弱扭曲 2 rad@6，
+    扭曲相位梯度只有波数的 ~3%，地图/轨道视角就是一片平行斜纹，已被否）。现在是**离散沙丘场拼块**：
+    低频分区噪声 `t = .5+.5·clamp(FBM(dir·2.45,2,seed+631)·1.6,±1)`，阈值 .30/.55/.78、过渡半宽 .025，
+    把沙漠划成四类不规则块（权重互补且和为 1）：①主风向长波沙垄（`DuneWindAxis`，40 km）；②中间走向
+    `DuneAxisC = normalize(A+B)`（约 45°）的**新月形沙丘群**（26 km，`patchGate = SmoothStep(-.08,.20,
+    FBM(dir·19))` 把垄切成断续弧段）；③次风向长波沙垄（`DuneWindAxisB`，与 A 夹角约 93°，33 km）；
+    ④**星状/杂乱沙丘**（`Ridged(dir·13)` 45% + `Ridged(dir·46)` 55%，无统一走向）。每块内走向固定
+    （局部平行是真实沙海形态），块与块走向不同、边界窄带交叉过渡；另有中尺度振幅 `duneAmp =
+    .12+.88·SmoothStep(-.34,.20, FBM(dir·8.5,seed+661))` 让部分沙海退成近平坦沙席。相位扭曲只加到
+    **中等幅度**（线状 A：9.5 rad@5.8 + 2.8 rad@15 + .55 rad@34；B：8.0@6.5 + 2.4@16；新月形：
+    4.2@8 + 1.6@21）使垄脊弯曲/分叉，不再绕成同心指纹环；A 另有 `lineGate .76+.24·SmoothStep` 打断部分
+    垄线。**不要再改成风向轴随噪声连续旋转或大幅相位扭曲（|∇warp| 接近/超过波数 k 或轴导数进入相位
+    梯度会在 k 尺度产生相位极值，地图上出现同心圆/指纹纹）**。剖面仍是 `DuneProfile = (sin φ +
+    .34·sin(2φ+skew))/1.34`（迎风缓/背风陡，skew 随低频噪声微调）。
+  - 每像素的 `TerrestrialFields` 同时喂给配色：沙海/砾漠分开、沙丘波峰波谷 ±5% 反照率（`DuneWave` 为
+    拼块混合后的值）、平原偏干草原、丘陵偏林、沙漠带沙强度阈值 30–220 m；类地 `Create` 按行
+    `Parallel.For`（每像素只依赖方向，确定性）。改高度/调色必须 bump `TerrainAssets.GeneratorVersion` 与
+    `TerrainTextureAssets.GeneratorVersion`（当前 10 / 23），否则旧缓存继续复用。高度图 4.5 km/纹素决定
+    可表达的沙丘波长下限约 15 km；我们取 26–40 km 是为了 4K 高度图和粗 LOD 预滤波都不混叠，更细的
+    沙丘不做（沙丘场形态分区/波长常量都在 `TerrainAssets.cs` 顶部）。
+
 - 每个可见 patch 一个 handle：首次出现 `AddMesh`，LOD 变化 `UpdateMesh`，视线外 `RemoveMesh`。
   **不要**每帧重建全部 patch，也不要每帧 Add/Remove（handle 不复用，会无限增长）。
 - patch 的连接方式与分辨率无关：索引表只按分辨率建一次（`TerrainPatchMesh.BuildIndices`）；
   顶点数 = `(res+1)² + 4(res+1)`（主体 + 四条裙边），索引数 = `res²·6 + 4·res·6`。
+- patch 的顶点半径用 **`TerrainSurface.RadiusAtFiltered(direction, footprint)`**（`footprint = quad.Size·π/4 / res`），
+  不是裸 `RadiusAt`：高度图一像素约 4.5 km，粗 LOD 的顶点间隔可达几十公里，直接点采样会把山峰随机采成尖刺，
+  远处球缘和山脊就成锯齿。`PngImage.SampleGrayFiltered` 在首次使用时建单通道 2× 盒式金字塔（X 环绕、Y 夹紧），
+  按足迹宽度做级间线性混合；足迹 < 1 texel 时退回原 `SampleGray`（贴地 LOD 与碰撞用的 `RadiusAt` 完全一致）。
+  边界法线用同足迹的 `FilteredNormal`，`SnapBoundaryToCoarserNeighbors` 的粗边（`BuildCoarseEdge`）也按粗邻居
+  自己的足迹求位置/法线，否则公共边会因滤波口径不同重新出现亮/暗线。`PickFacingEdge` 的距离只是粗判，
+  仍用裸半径。**视觉高度在远 LOD 略低于碰撞高度是有意的**（碰撞/落地判定始终读 `RawHeightAt` 原始高度图）。
+  四角（含粗边两端）统一用裸 `RadiusAt/NormalAt`，不随 patch 足迹滤波，保证跨 LOD 角点一致；
+  细侧边界吸附按**物理 U0/U1 边**映射顶点列：face 2/3 的 `WriteVertices` 做了 `flipU`，U0 在 `c=res`、U1 在 `c=0`，
+  不能固定用 `c=0/c=res`（否则半个星球的真正公共边不会吸附）。
 - **状态按天体分开存**：`TerrainLodState`（迟滞 `CollapseHysteresis = 1.8`）、`TerrainPatchCache`（容量 3072 / 天体，
   `staleFrames = 120`）。缓存键是 `(面, 深度, u, v)`，**键里不含天体 id**——共用会直接画出别人的地形。
 - 顶点暂存区、LOD 结果数组、patch 记录数组全部在循环外预分配。地形准备段是每帧最重的一步（命中缓存时仍约 20 ms），
@@ -154,8 +202,9 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - Core 的 `MeshData`（`TSP.Core.Rendering`，9 float 顶点：position/normal/color）与渲染器的
   `MeshData`（`TSP.Render`，`MeshVertex[]` + `uint[]`）**不是同一个类型**。转换在提取层做：
   UV 补 0、切线用 `MeshVertex.DefaultTangent`、颜色直接搬。
-- 地表细节贴图（四张 512² 灰度图，`data/terrain/detail/`）走渲染器的纹理表 + triplanar 采样，
-  **不要**为它新开描述符或第二套采样器。缺图/指纹不符时 Core 会自动生成（`TerrainDetailAssets.LoadOrCreate`）。
+- 地表细节使用 `data/terrain/detail/` 的八张真实 PBR 图（4 张 1024² albedo + 4 张 normal/roughness），
+  由 `TerrainDetailPbrAssets.Load` 读取并走渲染器纹理表 + 三平面采样；**不要**为细节另开描述符或第二套采样器。
+  缺失/尺寸错必须抛异常（旧 `TerrainDetailAssets` 的程序灰度图集不再被渲染路径使用）。
 
 ### 3.7 尾焰输入契约（`Scene.Plumes`）
 
@@ -176,36 +225,135 @@ solver plume ladder（仅 PlumeStyle.Solver）
   （`Throttle/ChamberScale/Combustion/ShockPhase`）。填充 60 ms、额定 250 ms、18 Hz 振铃、
   起动激波 120 ms 扫过全场；程序每帧按 `IgnitionTime` 求值写回，渲染器只读。
 - 上限 `Scene.MaxPlumes` = 8。`WaterfallPlume.BuildDraws` 在帧路径上**零分配**，不要在里面加 `new` / LINQ。
+- 端视（相机沿尾焰轴看，正前/正后）：锥壳投影成环，侧视的径向坐标会恒为 1、平面化 Fresnel 的 rim 恒为 0，
+  两者都会把整条尾焰擦掉。片元用 `abs(dot(V, axis))`（`smoothstep(0.55, 0.92)`）把径向坐标混合到
+  "环半径 / 最宽环半径"、并把 rim 换成 `1 - 该坐标`；最宽环半径由 CPU 在 `Pack` 里按网格实际 48 环求
+  包络最大值（含 4% 湍流上界）写入 `WaterfallPlumeConstants.Fresnel.W`（原备用槽）。改锥形/模板时要保持它有效。
 
 ### 3.8 天空、IBL 与反射
 
-- `Scene.Sky`：`Atmosphere`（程序化大气**叠在星空上**，与 IBL 烘焙共用同一天空函数）、`Space`（同一趟天空 pass，
-  大气权重强制为 0，只剩星空）、`None`（清成 `Scene.Background`）。
-  **当前实现：地图视图用 `None`（清成 `Background` + 线层星星），飞行视图用 `Atmosphere`，由 `Scene.SkyAir` 按高度决定
-  蓝色占多少。** 天空 pass **不再**只是贴一张烘焙好的天图：它每条像素现算大气渐变 + 太阳 + 星空，
-  所以 `SkyMode.Space` 也是"有星星的天空"，不需要调用方再画线。
-- `Scene.SkyAir`（0..1）是大气在星空前面的份额，`SkyMode.Space` 下被强制当 0；调用方用
-  `SkyModel.AirFactor(高度)` 求它（高斯，`AirFadeHeight = 40 km`：10 km ≈0.94、20 km ≈0.78、40 km ≈0.37、60 km ≈0.10）。
-  尾焰的 `PlumeInstance.AtmosphericPressure` 用的是**另一条**曲线 `SkyModel.PressureAtAltitude`
-  （密度指数，8 km）：可见的蓝天是整个气柱散射出来的，比喷管感受到的密度活得久得多，把两者混用会让天空在 30 km 就黑掉。
-- `Scene.SkyUp` 是天空的"上"：世界是行星中心的，**+Y 不是任何地方的地垂线**。提取层每帧传当地径向
-  （`RenderExtract.SetSkyUp`），否则地平线画错位置、整个背景变成渐变的下半球（那个半球是暗的）。
+- `Scene.Sky`：`Atmosphere`（物理大气散射叠在星空上）、`Space`（同一趟天空 pass，密度强制为 0，只剩星空与太阳盘）、
+  `None`（清成 `Scene.Background`，地图视图）。**当前实现：飞行视图用 `Atmosphere`，地图视图用 `None`；**
+  `SkyMode.Space` 也走同一趟天空 pass（有星星的天空），不需要调用方再画线。
+- **天空 pass 只画天体背景**（`ShaderSources.SkyFragment`：程序化星空 + 太阳盘，星星按当地空气密度压暗）；大气散射在
+  **合成 pass** 里现算（`ShaderSources.CompositeFragment`）：从 `frame.invViewProj` 与深度重建每条像素的视线/表面距离，
+  对空气柱做 Rayleigh + Mie 单次散射积分（24 步、解析太阳透射），得到白天的蓝天、晨昏线、地形气透视和轨道上看行星边缘的
+  蓝色光晕。**散射结果直接乘到场景色上**，所以地形/天体/飞船与背景同一天空函数，且没有"多少公里以下算大气"的开关。
+- 积分的 24 步不是均匀铺在弦上：8 km 标高的指数密度在 1000 km 级弦长上均匀采样会锯齿/闪烁。积分器在**最近地心点**
+  （或表面/场景深度截断的端点，`tPeak = clamp(-b, tStart, tEnd)`）把路径分成两段，按两段长度比例分配步数，
+  每段用 `u³` 曲率把采样堆到 `tPeak` 附近（`SkyAtmosphereScattering`）。行星命中像素全部步数给近侧，
+  掠射/天空像素两侧各占一半。
+- **场景深度重建的命中距离只在可靠范围内用**：深度现在是 reversed-Z（`near/z` 型映射，精度约 `z·2⁻²³`），
+  但 `AtmosphereParams.w` 仍用 `SkyModel.DepthTrustDistance(near)`（约 4 km）作为界：超出界面的远处地形一律走
+  解析行星球遮挡（命中面球用 `tPlanet`，命中行星边缘以上地形用最近点 `-b`），避免斜坡地形的深度量化进入散射
+  积分形成等高线。近处地形/飞船仍走深度做气透视（见 decision-log §19）。
+- 大气高度输入必须是**相机相对参考球面（平均半径）的高度**：`RenderExtract.SetSkyFromAltitude` 的 `altitude`
+  在 `Program.cs` 里由 `(camera.Eye - 天体中心).Length - MeanRadius` 算出，`SetSkyUp` 同传该径向。
+  **不要用 `vessel.SurfaceAltitude`**：那是船底接触点相对当地地形的净空，轨道上会随脚下 15 km 起伏的山与海面
+  来回跳，8 km 指数下密度差十几倍，会给天空亮度打出来自地形的闪烁。尾焰的 `AtmosphericPressure` 用同一口径
+  （`SetVesselPlume` 的 `radialAltitude` 参数），不再用相对地形的净空。
+- 大气输入在 `Scene`：`SkyAltitude`（相机离参考球面高度，m）、`SkyPlanetRadius`（行星平均半径，m）、`SkyDensityScale`
+  （表面大气密度系数：Tulth 1、气航天体 0；`Space` / `None` 在渲染器里强制为 0）。提取层每帧用
+  `RenderExtract.SetSkyFromAltitude(altitude, radius, density)` 写入。密度曲线只有一条：`SkyModel.DensityRatio(h)`
+  （指数，`DensityScaleHeight = 8 km`）——**气压与天空散射共用它**；`SkyModel.PressureAtAltitude` 是它的别名，给
+  `PlumeInstance.AtmosphericPressure` 用。旧的 `Scene.SkyAir` 高斯 40 km 曲线和 `SkyModel.AirFactor` 已删除。
+- 天空的"上"是 `Scene.SkyUp`：世界是行星中心的，**+Y 不是任何地方的地垂线**。提取层每帧传当地径向
+  （`RenderExtract.SetSkyUp`），大气壳的球心/相机位置由它与 `SkyAltitude/SkyPlanetRadius` 决定。
 - IBL 分两半：CPU 算 split-sum BRDF LUT（`IblMaps.CreateBrdfLut`，64²，128 采样，8 位数据贴图）；
   GPU 在启动时烘焙天空 1024×512、辐照度 32×16、预过滤镜面链 512×256 × 8 级，全是 RGBA16F
-  （`VulkanRenderer.Ibl.cs`，三个全屏 pass，参数走 push constant）。
-- 天空函数只在 `ShaderSources.SkyPrelude` 里写一份，烘焙着色器与天空 pass 都 include 它：
-  **改天空色只改这一处**，否则地面反射与背景对不上。`SkyPrelude` 带 `#version` 行，用它就得排在最前。
-  烘焙用的是规范 +Y-up 帧（环境贴图不按当地垂线重定向），这是唯一剩下的近似。
+  （`VulkanRenderer.Ibl.cs`，三个全屏 pass，参数走 push constant）。烘焙的规范帧是 +Y-up，太阳固定在高仰角
+  （`BakeIbl` 不再用 key light 的传播方向：物理散射下晨昏线太阳会把环境烤成暗天，默认起步在阳面）。
+  **PBR 采样烘焙天空时必须把方向按最短弧从实时太阳旋到烘焙太阳** `IblCanonicalSun = normalize(vec3(0.20,
+  0.90, 0.38))`（`IblBakedDirection(v, liveSunDirection)`；只旋 `irradianceMap` / `prefilteredMap` / `skyMap`
+  的查表方向，平面反射与探针是世界空间捕获不旋）；**这个常量必须与 `VulkanRenderer.Ibl.cs` `BakeIbl` 的
+  `sunDirection` 字面量同步**。**还要乘 `skyDaylight = smoothstep(-0.10, 0.10, sunElevation) *
+  PlanetEclipse(vWorldPosition, liveSunDirection)`**，其中 `sunElevation = dot(nGeometry, liveSunDirection)`
+  （法线贴图前的几何法线）。烘焙环境只是白昼天空；不按几何太阳高度/行星遮挡衰减，星球暗面与夜面船体会保持
+  白天亮度（decision-log §26/§27）。夜面只剩固定的 `Scene.Ambient`（viewer 0.02）。
+- **行星本影**（`Scene.EclipseSphere` → 帧常量 `eclipseSphere`；`Program` 每帧用飞行视图的
+  `planetCenterNow / skyRadius / camera.Eye` 调 `RenderExtract.SetEclipseOccluder`，渲染空间球心）：
+  PBR 方向光循环对第一盏方向光（太阳）乘 `PlanetEclipse(vWorldPosition, l)`（球遮挡：射线到太阳穿过球
+  即阴影；半影宽 `postParams.w·tca`，`smoothstep(R-penumbra, R+penumbra, 光轴到球心距离)`），并同样乘进
+  `skyDaylight`（夜面飞船的竖直面法线仍可能朝向太阳方位）。这是球近似，不含地形剪影/日食环；只影响 PBR
+  物体，尾焰/粒子是加性自发光不受本影影响（夜里仍发光）。IBL 旋转/本影不改任何纹理表、push 或 pass 顺序。
+- 太阳盘（`SkySunDisc`）按**真实视半径**画：`Scene.SkySunAngularRadius`（弧度，默认 0.00465 ≈ 太阳/母星比值）
+  经 `postParams.w` 传给天空 pass 与探针天空；提取层 `SetSun(toSunNow, sunAngularRadius)` 每帧由
+  `asin(恒星半径 / 飞船到恒星距离)` 写入（Tolar 在 Tulth 处 ≈0.266° 半径，太阳从地球看同量级）。盘面边缘是
+  按一个屏幕像素角宽（`SkyPixelAngle` 由 `cameraForward.w` 与 `postParams.z` 求）的解析 `smoothstep`，
+  `60×` 亮度让它在 bloom 里发亮。**不要再回到 `pow(alignment, 300)` 那类固定角宽公式**——它半亮半径好几度，
+  看起来是一块比行星还大的白斑。IBL 烘焙没有 per-frame uniform，用 `SkySunDefaultAngularRadius` 常量（同值）。
+- 天空函数只在 `ShaderSources.SkyPrelude` 里写一份（`SkyAtmosphereScattering` / `SkySunDisc` / `SkyStars` /
+  `SkyAtmosphere`），IBL 烘焙、天空 pass、探针、合成 pass 都 include 它：**改天空色/散射只改这一处**。
+  `SkyPrelude` 带 `#version` 行，用它就得排在最前。
 - 星空是程序化的：两层抖动网格（亮星 + 尘埃），星点半径按 `frame.postParams.z`（1/高度）换算成像素，
-  所以换分辨率不会变大变小；哈希里的 `sin(theta)` 用来抵消等距柱状投影在两极的密度堆积。
-  它只活在天空 pass 里，不参与深度；调用方的 `Scene.Lines` 星星只留给地图视图（飞行视图再画就重了）。
+  所以换分辨率不会变大变小；哈希里的 `sin(theta)` 用来抵消等距柱状投影在两极的密度堆积。星星能见度按当地空气密度
+  连续压暗（`SkyStarVisibility`），只活在天空 pass 里，不参与深度；调用方的 `Scene.Lines` 星星只留给地图视图。
 - 反射三件套各有开关与材质位：平面反射（`Scene.PlanarReflectionEnabled/Height/Strength` +
   `Material.PlanarReflection`，镜像相机的 up **不要取反**）、六面探针（`ReflectionProbeEnabled/Position/Range/Strength` +
   `Material.ReflectionProbe`，粗糙度走 blit 出来的 mip）、SSR（`ScreenSpaceReflectionEnabled/Strength` +
-  `Material.ScreenSpaceReflection`，掩码写在 PBR 输出的 alpha 里）。平面反射与探针的天空走同一个 `SkyPrelude`，
-  所以它们在轨道上反射的是星空。
-- **主深度图必须带 `SampledBit`**：软粒子与 SSR 都要采样它。漏掉时带样是 0（不报错），
+  `Material.ScreenSpaceReflection`，掩码写在 PBR 输出的 alpha 里）。探针天空走物理散射；平面反射的镜像天空 pass
+  仍只画星空/太阳盘（没有单独的合成大气，属已知限制）。
+- **主深度图必须带 `SampledBit`**：软粒子、SSR 与合成 pass 的大气距离重建都要采样它。漏掉时带样是 0（不报错），
   表现为"软粒子不淡出、SSR 一条命中都没有"。排查先看这里。
+
+### 3.9 星球贴图与地表细节
+
+- 母星 Tulth 的球体与地形 patch 使用同一套**程序生成、可缓存**的无缝贴图组（`TerrainTextureAssets`，核心层生成 PNG
+  到 `data/terrain/tulth/planet-*.png`，`planet.meta` 指纹不符自动重生成）：8192×4096 等距圆柱 albedo（sRGB）、
+  切线空间法线、glTF 打包的 ORM（R 遮蔽、G 粗糙度、B 金属度）。映射约定：u 从 +X 起向 +Z 为东，v 北极 0 → 南极 1。
+  三张图用满 **`MaxWidth = 8192`**（高度图 4096 宽的 2× 过采样，赤道约 2.2 km/纹素）；生成先读入 `rawGrid`，
+  逐行计算（`Parallel.For`，行间独立、结果确定）以控制首次生成时间。
+- **海岸线是抗锯齿生成的**：先生成 0/1 陆地 mask，用 5-tap 二项式核沿 X（环绕）/Y（夹紧）各做 4 个可分离 pass
+  （共 8 pass）得到平滑的子纹素 `coastalCoverage`，再用 `ShorelineLandFraction` 以 4× 斜率在 0.5 附近收窄颜色混合带
+  （保留约 1–2 纹素过渡同时不把海岸糊成宽带）。水侧纹素在混入陆地色时，`ColorMap` 的水蓝色必须改用上坡邻居的
+  陆地调色板（否则混合后半段仍是蓝色，台阶依旧）；配色/法线/ORM 的计算全部保持原有 biome 规则。
+  改动生成公式时 bump `GeneratorVersion`（当前 23）；首次启动重建 8192×4096 三张 PNG（本机约 8 s，之后读盘；
+  三张 RGBA8 + 完整 mip 链约占 536 MiB 显存）。
+- `Material.SphericalMapping`（push `materialFlags` bit 5）让 PBR 片元用 `vLocalPosition` 逐像素解析球面 uv 与梯度
+  （`textureGrad`，避免经线接缝取到巨大导数糊一 mip），不用改核心 `MeshVertex` 或复制接缝顶点。地形 patch 与球体共用它。
+  **真实 PBR 细节**由 `TerrainDetailPbrAssets.Load` 从 `data/terrain/detail` 读取（每层 1024²，缺失/尺寸错会抛异常，
+  不静默回退）：`grass / rock / sand / snow` 各一张 sRGB albedo（`*-albedo.png`）和一张 OpenGL 切线空间法线
+  （`*-normal.png`，RGB 法线、alpha 乘 roughness）。素材来自 Poly Haven CC0，来源与处理写在
+  `data/terrain/detail/CREDITS.md`。`Material.DetailTexture / DetailNormalTexture` 分别是 L0 的 4 张 albedo 与
+  4 张 normal 槽位基址，`DetailTextureLevel1 / DetailNormalTextureLevel1 / DetailTextureLevel2 /
+  DetailNormalTextureLevel2` 是 L1/L2 的基址（各 4 张连续槽位，默认 -1 = 无）；`DetailScale ≈ 150000`，
+  `DetailStrength = 0.75`，`DetailNormalStrength = 0.9`。
+  **细节是 3 级多级纹理**（`TerrainDetailLodAssets.Build` 确定性生成，不落新磁盘素材；`TileScale` 指一个瓦片
+  每边覆盖多少个 L0 瓦片）：L0 `1024²`、`TileScale = 1`（CC0 实拍源图，周期 = 均半径 / DetailScale ≈ 19.4 m，
+  名义 ~1.9 cm/纹素，斜投影方向更长）；L1 `512²`、`TileScale = 16`（覆盖 16×16 个 L0 瓦片 ≈ 310 m）；L2
+  `512²`、`TileScale = 64`（覆盖 64×64 个 L0 瓦片 ≈ 1.24 km）。L1/L2 是**单张连续的远距大区域 PBR 贴图**，
+  不是小图拼贴/马赛克；只有 L0 字段的旧材质在远处用 `DetailAvailableWeights` 把远权重折回 L0，不会掉细节。
+  - **远级内容**（`TerrainDetailLodAssets.cs` `BuildLayer`）：对每层源图实测线性 albedo 均值/各通道标准差、
+    归一化法线 xy RMS、roughness 均值/标准差；用周期梯度噪声 fBm（5 个八度、基频周期 4 → 4/8/16/32/64，
+    低频周期值噪声域扭曲 0.12）生成两张零均值单位方差场（height/hue），按实测均值/标准差合成 albedo
+    （线性空间、相关高度+hue 色差；大区域对比 0.55/0.42×源标准差，法线 xy 目标 RMS 0.32/0.22×源、
+    roughness ±0.4×源标准差；对比压低是为了低空不抢真实地形）。输出 sRGB albedo 与 OpenGL 法线+alpha，
+    随后把线性均值偏移回源均值。整张纹理周期无缝、可平铺、确定性（并行只写各自索引；gradSquare 等统计量
+    顺序汇总，禁止并行累加浮点）。实测生成约 0.4–0.55 s。**不要再烘焙多格源图马赛克，也不要把源图直接
+    拉伸**：前者/后者都会在远处明显看成小图拼贴/放大后源图自带的规则叶纹（草法线是斜向网格），用户已否决。
+  - **着色器**（`ShaderSources.cs`）：三平面投影；`rho = max(|dFdx(uv)|, |dFdy(uv)|)` 是 L0 瓦片/屏幕像素；
+    `DetailLevelWeights(rho)`：`w0 = 1 - smoothstep(1/48, 1/16, rho)`；`toL2 = smoothstep(1/128, 1/64,
+    rho/16)`；`L2out = 1 - smoothstep(1/128, 1/32, rho/64)`；权重 `(w0, (1-w0)(1-toL2), (1-w0)toL2·L2out)`，
+    权重和 ≤1，余量回到宏观图（≈>5.7 km 开始淡出、约 23 km 淡完；1600×900 下 L0→L1 约 240–720 m AGL、
+    L1→L2 约 1.4–2.9 km AGL）。L1/L2 的 uv/导数分别乘 `0.0625`、`0.015625`（与 `TileScale 16/64` 同步）。
+    **三级都走同一套三角格 3 格哈希抗平铺**（`DetailAlbedoPlane / DetailNormalPlane`）：远级是程序化连续
+    图，本身没有照片边缘，3 格混合不会产生“小图叠加”观感，只把 310 m / 1.24 km 的周期重复打散成平滑随机
+    起伏；**不要**图省事改成远级单次采样，1.24 km 周期在 8–40 km 高度会出现明显蛋托状重复纹（已踩过）。
+    级间线性混合、权重和 <1 时 albedo 回到层均值、法线回到 0、roughness 回到 0.72（连续淡出，不要再除以
+    权重和）。
+  - **三角格抗平铺**（`DetailAlbedoPlane / DetailNormalPlane`）：每个细节投影平面按该级三角格（间距 1 级
+    瓦片）取最近至多 3 格，每格整数哈希出 `[0,1)²` 随机偏移和 90° 旋转（0..3），权重 `(1-r²)²`（r<1）归一
+    混合；albedo/normal 共用格哈希、法线逆旋转回切空间；解析导数随象限旋转后走 `textureGrad`；偏离均值量
+    除以 `sqrt(Σw²)` 补方差，albedo 截断 [0,1]。三级都走它（L0 打散照片瓦片重复；L1/L2 打散程序化噪声的
+    周期重复）；三平面权重 `< 0.004` 投影跳过并归一化。不要删任何一级的抗平铺，也不要把 L1/L2 换回单次
+    `textureGrad`（会出现蛋托状周期纹），也不要换回源图拉伸/马赛克（会出现小图叠加/规则叶纹）。
+  - 着色器从宏观 albedo 判 biome 权重（草=绿占优、沙=偏红且不绿、雪=高亮、其余为岩，水/海冰跳过细节），
+    albedo 除以该层实测线性均值后作为纹理对比系数乘到宏颜色上，法线在宏观法线贴图之后扰动 `n`，roughness
+    从 normal 贴图 alpha 读入后调制 ORM 粗糙度。
+- 贴图上到渲染器固定的 32 槽纹理表（`RenderHost` 构造函数传入 `TextureSource[]`，`VulkanRenderer` 构造时上传）：
+  Tulth 占 27 槽（albedo / normal / ORM + 3 级 × (4 细节 albedo + 4 细节 normal)）；其余天体仍是顶点色球体。
+  旧的 `TerrainDetailAssets` 512² 灰度图集生成器保留为早期工具/测试，但渲染路径不再上传它。
+- 地形 patch 的顶点色在带贴图的天体上置白（避免贴图×顶点色双重着色），顶点位置仍是半径比（约 1.0）。
 
 ## 4. ImGui 与窗口
 
@@ -262,7 +410,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--demo` / `--demo --hold` | 自动规划并执行 Tulth→Tunar 转移；`--hold` 停在节点上目检 |
 | `--coast` | 只点火不捕获，一路滑行（复刻崩溃现场用） |
 | `--alt <km>` / `--ma <度>` / `--inc <度>` | 初始轨道高度 / 平近点角 / 倾角（目检地形、极轨） |
-| `--inspect <天体>` / `--distance <米>` | 把相机搬到某天体旁目检；`--distance` 覆盖视距 |
+| `--inspect <天体>` / `--distance <米>` | 把相机搬到某天体旁目检；`--distance` 覆盖视距（飞行视图里改环绕半径，默认 24 m；inspect 里改到天体的距离） |
 | `--spin <度/秒>` / `--pitch <弧度>` / `--stress` | 绕焦点匀速转 / 压向地面 / 相机与视图压力测试 |
 | `--side-velocity <m/s>` | 落地后给横向初速（贴地横飞、弹道线） |
 | `--trace-panel` | 面板每次数字格式化前落盘，定位"格式化里崩" |
@@ -340,10 +488,43 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 - 只有第一盏点光投射阴影；点光阴影是实心的（masked 镂空只对太阳生效）。
 - 粒子只支持加性混合（因此不排序）；透明物体每帧最多排序 256 个，超出按场景顺序画。
 - bloom 没有镜头污渍、色差、自动曝光。
-- 天空不是散射解：蓝-白渐变、地平线雾带、太阳盘与光晕都是手调常数，只按高度整体变薄；
-  没有日夜、没有日出日落、没有大气对太阳方向的响应（太阳在背面时天空照样亮）。
-  IBL 只在启动时烘一次，且烤在规范 +Y-up 帧里，不跟随当地垂地线与太阳方向；
-  所以"蓝天下的反射"和"蓝天下的背景"在轨道上会有偏差。
+- 大气是单次散射（Rayleigh + Mie，24 步曲率加密积分，解析太阳透射近似）；没有多次散射、臭氧吸收层、云层与
+  天气，也没有太阳盘被行星遮挡的软半影。太阳透射用 `H·rho·airmass` 的斜程近似，太阳在地平线附近
+  会平滑变红而不是解析 Chapman 函数。散射的发射项乘了 `SkyScatteringGain` 而消光用原系数（为了地面天空亮度
+  不把直射阳光染红），所以从高空斜看行星时积在这层空气中的蓝雾比"同消光"的物理值更厚。
+  地形气透视超过深度可靠距离后改用解析行星球遮挡（见 §3.8），透明层在散射之后合成。
+- IBL 只在启动时烘一次，烤在规范 +Y-up 帧里、太阳固定高仰角；现行做法是 PBR 查表时按最短弧把实时太阳旋到
+  烘焙太阳（`IblBakedDirection`），并按几何法线太阳高度 `skyDaylight` 淡入暮光/夜面（§3.8）。它仍不是每帧
+  重烤的当地天空：天顶方向不随当地垂线旋转，晨昏天空的色温分布是近似；平面反射的镜像天空 pass 仍只画
+  星空/太阳盘，没有合成大气。
+- 行星本影已覆盖 PBR 物体（`Scene.EclipseSphere` → 方向光 + `skyDaylight`，§3.8）：夜面飞船/部件不再被
+  直射阳光照亮，剩余极暗环境色/尾焰自发光；但本影用平均半径的球近似，不含山体/飞船自身投影，也不作用于
+  尾焰/粒子（有意保留夜间发光）；地形阴影仍只有相机附近 12 m 级局部阴影图（viewer `ShadowStrength = 0`）。
+- 星球皮肤贴图是程序生成的（4096×2048 高度/彩色图派生 8192×4096 albedo/normal/ORM，2× 过采样），
+  法线强度系数是目检调的手工值；近地面使用 4 套真实 CC0 PBR detail（草地/岩石/沙地/雪地，1024² albedo +
+  normal/roughness，三平面投影），不再是无颜色、无法线的程序灰度噪声。只有 Tulth 配了贴图，
+  Tolar/Tunar 仍是顶点色球体/地形；贴图没有云、城市灯光、水体法线波。8192 分辨率的海岸线来自
+  平滑过的 8 位高度场 + 抗锯齿覆盖率，低轨（约 120 km）放大时不再呈方格台阶，但走向仍受 8 位高度图
+  量化限制；极小海湾/岛礁在约 2.2 km/纹素下会被平滑掉，想恢复更细微岸线需要连续高度源或更高分辨率；
+  细节纹理已分 3 级：L0 `1024²` CC0 实拍瓦片（周期 ~19.4 m）；L1/L2 各一张 `512²` 连续程序化大区域
+  PBR 贴图（周期 ~310 m / ~1.24 km，按各 biome 实测均值/标准差/法线 RMS 生成，albedo/normal 对比已压到
+  0.55/0.42、0.32/0.22）。三级都走三角格 3 格哈希抗平铺（albedo/normal 共用格哈希、偏离均值按
+  `1/sqrt(Σw²)` 补方差，albedo 截断使亮度低约 1–3%）；远级是连续噪声场，叠 3 格只为打散 1.24 km 周期，
+  无照片边缘/小图叠加。按屏幕足迹 L0 淡向 L1（48→16 px 占屏带），L1 在自身占屏 128→64 px 淡向 L2，
+  L2 在其占屏 128→32 px 淡回宏观图（约 >5.7 km 开始淡、23 km 淡完）；权重和 ≤1，余量回到层均值/零扰动/
+  roughness 0.72，过渡连续。三级共 +21 MiB 显存（512² RGBA8 × 16 张含 mip），纹理表 27/32 槽；只有 Tulth 有，
+  Tolar/Tunar 无细节；远级是程序化大尺度变化（不是新实拍地貌，纹理细节频率受 512²/周期约束）；
+  四套细节的环境遮挡未单独使用（normal alpha 只装 roughness），水面/海冰不采样 detail；
+  低对比度的浓雾地表在 8 位输出上还会出现 1–3 级的量化等高线（dither 只部分打散）；
+  60 km 俯视时遍布地表的 1 px 细暗线不是这一项，而是大气深度反解的量化，已按 §3.8 收紧可信距离修复。
+- 地形粗 LOD 的视觉高度用了足迹预滤波（`RadiusAtFiltered`，见 §3.6），所以远处的可视地形与碰撞/落点
+  所依据的原始高度场在粗网格上有 ≤ 滤波尺度的高差；近地面 LOD（足迹 < 1 texel）两者逐点一致。
+- 类地地貌省（平原/丘陵/山地/沙丘）的颜色与法线来自 4K 高度图：沙丘波长取 26–40 km（4K 高度图 4.5 km/纹素
+  ≈6–9 texel）才能既被高度几何看见又不混叠，真实沙漠里百米级沙丘在这个分辨率下做不出来；丘陵/山脉是程序
+  噪声地貌省，不是地球板块/侵蚀模拟，海岸线与大陆形状仍由原低频大陆噪声决定；沙丘场是四类确定性地貌块
+  （两套近垂直走向长波沙垄 + 45° 新月形短垄 + 星状沙丘）按低频噪声拼块，不是风沙输运/流体模拟，局部块内
+  仍可读出一组平行垄脊（这是真实沙海形态）；旧缓存必须随 `GeneratorVersion` 失效（当前高度/配色 10、
+  星球贴图 23）。
 - 尾焰默认是分层锥壳（每台 4 次加性 draw）：体积感来自平面化 Fresnel + 径向衰减 + 层叠，
   不是体积积分；马赫盘是解析驻波 + 4 个显式站位软斑，不做真实激波求解；
   **没有尾焰照明、没有折射、没有热扰动**（求解器路径有屏幕空间热扰动与地形交互，但那是另一条路径）。
