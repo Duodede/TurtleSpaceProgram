@@ -260,11 +260,15 @@ solver plume ladder（仅 PlumeStyle.Solver）
   **不要用 `vessel.SurfaceAltitude`**：那是船底接触点相对当地地形的净空，轨道上会随脚下 15 km 起伏的山与海面
   来回跳，8 km 指数下密度差十几倍，会给天空亮度打出来自地形的闪烁。尾焰的 `AtmosphericPressure` 用同一口径
   （`SetVesselPlume` 的 `radialAltitude` 参数），不再用相对地形的净空。
+- **尾焰环境气压必须乘天体表面大气密度**（`SetVesselPlume(..., atmosphereDensityScale)`，Program 里与天空共用
+  同一个 `vessel.Body.Id == "tulth" ? 1 : 0`）：无大气天体（Tunar 等）任意高度都是真空 0，发动机只做单调扩张；
+  不能只按高度套 `SkyModel.PressureAtAltitude`，否则无大气的卫星低空也会出现大气里的收缩/激波节。
 - 大气输入在 `Scene`：`SkyAltitude`（相机离参考球面高度，m）、`SkyPlanetRadius`（行星平均半径，m）、`SkyDensityScale`
   （表面大气密度系数：Tulth 1、气航天体 0；`Space` / `None` 在渲染器里强制为 0）。提取层每帧用
   `RenderExtract.SetSkyFromAltitude(altitude, radius, density)` 写入。密度曲线只有一条：`SkyModel.DensityRatio(h)`
   （指数，`DensityScaleHeight = 8 km`）——**气压与天空散射共用它**；`SkyModel.PressureAtAltitude` 是它的别名，给
-  `PlumeInstance.AtmosphericPressure` 用。旧的 `Scene.SkyAir` 高斯 40 km 曲线和 `SkyModel.AirFactor` 已删除。
+  `PlumeInstance.AtmosphericPressure` 用（乘上述表面大气密度）。旧的 `Scene.SkyAir` 高斯 40 km 曲线和
+  `SkyModel.AirFactor` 已删除。
 - 天空的"上"是 `Scene.SkyUp`：世界是行星中心的，**+Y 不是任何地方的地垂线**。提取层每帧传当地径向
   （`RenderExtract.SetSkyUp`），大气壳的球心/相机位置由它与 `SkyAltitude/SkyPlanetRadius` 决定。
 - IBL 分两半：CPU 算 split-sum BRDF LUT（`IblMaps.CreateBrdfLut`，64²，128 采样，8 位数据贴图）；

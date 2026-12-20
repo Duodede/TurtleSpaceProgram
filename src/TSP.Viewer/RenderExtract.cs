@@ -443,6 +443,10 @@ internal sealed class RenderExtract
     ///     <paramref name="radialAltitude" /> — the height over the body's reference sphere, the same datum the
     ///     atmosphere scattering uses. It is deliberately not the clearance above the terrain under the vessel:
     ///     that jumps by the terrain relief every time the ship flies over a mountain or an ocean.
+    ///     <paramref name="atmosphereDensityScale" /> is the same surface atmosphere multiplier the sky pass
+    ///     receives: 1 for a breathable world like Tulth, 0 for an airless body like Tunar. In vacuum the
+    ///     ambient pressure is zero at every altitude, so the plume opens monotonically and never forms the
+    ///     atmosphere-driven shock cells.
     /// </remarks>
     public void SetVesselPlume(
         Vessel vessel,
@@ -451,7 +455,8 @@ internal sealed class RenderExtract
         Double3 shipAxis,
         Double3 eye,
         float plumeTime,
-        double radialAltitude)
+        double radialAltitude,
+        float atmosphereDensityScale)
     {
         ArgumentNullException.ThrowIfNull(vessel);
         ArgumentNullException.ThrowIfNull(assembly);
@@ -483,8 +488,11 @@ internal sealed class RenderExtract
         plume.IgnitionTime = -1.0f;
         plume.Ignition = EngineIgnitionState.Running;
         // The rocket physics wants the ambient pressure, which is the density exponential above the reference
-        // sphere rather than the clearance over the local terrain below the ship.
-        plume.AtmosphericPressure = SkyModel.PressureAtAltitude(radialAltitude);
+        // sphere rather than the clearance over the local terrain below the ship. Scale by the body's surface
+        // atmosphere: an airless body (Tunar) has zero ambient pressure at every altitude, so its plume cannot
+        // pick up the sea-level contraction/expansion curve just because the altitude happens to be low.
+        float atmosphereDensity = Math.Clamp(atmosphereDensityScale, 0.0f, 1.0f);
+        plume.AtmosphericPressure = SkyModel.PressureAtAltitude(radialAltitude) * atmosphereDensity;
         plume.EmissionScale = 2.0f;
 
         _scene.Plumes[0] = plume;

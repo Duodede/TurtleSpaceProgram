@@ -1525,11 +1525,13 @@ static unsafe void Run()
             // 后者是船底接触点相对**当地地形**的净空，绕行时山（15 km）与海面之间来回跳。8 km 标高的指数下
             // 这是十几倍的密度变化，高空看天会随脚下地形明暗闪烁。参考球面与几何遮挡用的是同一个平均半径。
             double skyRadius = vessel.HasTerrainForCurrentBody ? terrainSurface.MeanRadius : vessel.Body.Radius;
+            // 地表大气密度：Tulth 为 1，无大气天体（Tunar 等）为 0。天空散射与尾焰环境气压共用这一个值，
+            // 不能让无大气天体上的尾焰仅凭低海拔就读到 exp(-h/8km) 的收缩/扩张曲线。
+            float atmosphereDensity = vessel.Body.Id == "tulth" ? 1.0f : 0.0f;
             if (flightView)
             {
                 Double3 skyOffset = camera.Eye - planetCenterNow;
-                float skyDensity = vessel.Body.Id == "tulth" ? 1.0f : 0.0f;
-                extract.SetSkyFromAltitude(skyOffset.Length - skyRadius, skyRadius, skyDensity);
+                extract.SetSkyFromAltitude(skyOffset.Length - skyRadius, skyRadius, atmosphereDensity);
                 // 天空的"上"是当地地垂线，不是世界 +Y：世界是行星中心的，+Y 只在极点朝上。
                 extract.SetSkyUp(skyOffset);
                 // 行星本影：夜面/阴影里的飞船和物体不能继续被直射阳光（和天空环境项）照亮。
@@ -1903,9 +1905,11 @@ static unsafe void Run()
 
                 // 尾焰：只在这个视图里出现（地图视图里它只有亚像素大）。
                 // 时间喂墙钟，求解器/滚动噪声用它推动涡流，与游戏时间加速无关。
-                // 环境气压同样按参考球面高度算（与大气散射同一口径），不用相对当地地形的净空。
+                // 环境气压同样按参考球面高度算（与大气散射同一口径），并乘天体表面大气密度：
+                // 无大气天体（Tunar）恒为 0，发动机只做真空单调扩张、不出现大气里的收缩扩张。
                 double radialAltitude = (vesselWorld - planetCenterNow).Length - skyRadius;
-                extract.SetVesselPlume(vessel, assembly, vesselWorld, shipAxis, camera.Eye, (float)now, radialAltitude);
+                extract.SetVesselPlume(
+                    vessel, assembly, vesselWorld, shipAxis, camera.Eye, (float)now, radialAltitude, atmosphereDensity);
             }
 
             extract.EndFrame();

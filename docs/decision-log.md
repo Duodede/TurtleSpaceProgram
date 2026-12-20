@@ -1887,3 +1887,32 @@ Core 238/238、`TSP.Render.Smoke` PASS。
 断言 `dorsal·up > 0.9`（背朝上/腹朝下 → 导航球蓝在上橙在下）。
 （注意：贴地无接触求解器时姿态按设计冻结，测试需先抬离地面；不要把冻结当姿态没转。）
 全量 **256/256**。
+
+---
+
+## 30. 无大气天体（Tunar）尾焰不应出现收缩扩张（2026-12-20）
+
+**报的问题**：发动机的收缩/扩张（激波节）只该在大气星球出现，但 Tulth 的卫星 Tunar 上没有大气，尾焰仍会收缩。
+
+### 30.1 根因
+
+- `RenderExtract.SetVesselPlume` 把 `plume.AtmosphericPressure` 直接设成 `SkyModel.PressureAtAltitude(radialAltitude)`，
+  只按离参考球面的高度取 `exp(-h/8km)`，完全没乘天体的表面大气密度。Tunar 低空时这个值接近 1，
+  于是 Waterfall / 求解器尾焰的环境气压轴、激波节 confinement 与边界波都被当成"在 1 atm 空气里"来算。
+- 同一帧的天空散射已经用 `vessel.Body.Id == "tulth" ? 1 : 0` 作为表面大气密度（Tunar=0），两边口径不一致。
+
+### 30.2 修复
+
+- `Program.cs` 把表面大气密度提为每帧一个变量 `atmosphereDensity`，同时喂给 `SetSkyFromAltitude` 与
+  `SetVesselPlume(..., atmosphereDensity)`；`RenderExtract.SetVesselPlume` 用
+  `AtmosphericPressure = SkyModel.PressureAtAltitude(radialAltitude) * Clamp(atmosphereDensityScale, 0, 1)`。
+- 无大气天体的环境气压恒为 0：`WaterfallTemplates.AtmosphereDensity(0) = 0`、`PlumeOutline` 的 confinement=0、
+  growth=1，尾焰单调张开，不再出现大气中的收缩/激波节；求解器路径读同一个 `PlumeInstance.AtmosphericPressure` 同步生效。
+- Tulth 低空（density=1）行为逐位不变。
+
+### 30.3 验证
+
+- 构建 `TSP.slnx -c Release` 0 错误；`TSP.Render.Smoke` `SMOKE PASS`。
+- 代码路径核查：`PlumeInstance.AtmosphericPressure` 是尾焰形状的唯一气压输入（`WaterfallPlume.AtmosphereDensity`、
+  `PlumeOutline` 激波/扩张、`PlumeSim` 环境密度全部从它派生），Tunar 时为 0。
+- AGENTS §3.8 已记录约定。
