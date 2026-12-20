@@ -10,9 +10,9 @@ namespace TSP.Core.Vessels;
 /// 键鼠、手柄、触摸屏各自映射到这里。以后加触屏或手柄，Core 一行不用改。
 ///
 /// 轴映射（体坐标系：+Y = 前 / 推力轴，+X = 右，+Z = 背；右手系 X×Y=Z）：
-///   Pitch 绕 X（正 = 抬头：船头朝背部 +Z 转；飞机上就是拉杆抬头）
-///   Yaw   绕 Z（正 = 左偏：船头朝 −X 转；负 = 右偏 / D 键）
-///   Roll  绕 Y（正 = 从尾部朝前看顺时针，ω 沿 +Y；即 E 键）
+///   Pitch 绕 X（正 = 抬头：船头朝背部 +Z 转；S 键；W 键低头 = 负 Pitch）
+///   Yaw   绕 Z（正 = 左偏：船头朝 −X 转；A 键；D 键右偏 = 负 Yaw）
+///   Roll  绕 Y（正 = 从尾部朝前看顺时针，ω 沿 +Y；E 键；Q 键 = 负 Roll）
 /// 发射台上的姿态与 KSP 一致：前 +Y 朝上（当地天顶）、右 +X 朝东、背 +Z 朝南。
 /// </summary>
 public struct ControlInput
@@ -43,16 +43,33 @@ public struct ControlInput
 }
 
 /// <summary>
-/// 姿态保持模式。对应 KSP 的 SAS：
-///   Manual  完全听手动输入
-///   Hold    保持当前指向（把进入该模式那一刻的朝向记下来）
-///   Track   跟踪一个世界方向（顺行、目标天体、地面法线……）
+/// 姿态辅助（SAS）模式。对应 KSP 的 SAS：
+///   Manual         无 SAS：只有手动输入出力矩，松手不再发力（角速度靠惯性保持）
+///   Hold           稳定模式：保持完整姿态；按住方向键时跟着转，松开就停在松手处并刹住
+///   TrackDirection 跟踪一个外部给定的世界方向（节点点火自动对准用）
+///   Prograde       船头对准速度正向
+///   Retrograde     船头对准速度反向
+///   Normal         船头对准轨道法向正向（r × v）
+///   AntiNormal     船头对准轨道法向反向
+///   RadialOut      **轨道径向**向外（Prograde × Normal，不是地面上下）
+///   RadialIn       **轨道径向**向内（−Prograde × Normal）
+///
+/// Hold / 六个方向模式都是让船头（体 +Y）对准目标，差别在目标怎么来：
+///   · Hold 的目标是进入/松手那一刻的完整姿态，三轴（含滚转）都锁；
+///   · 方向模式的目标每步按当前状态（位置/速度）重算，所以会跟着轨道转，
+///     滚转不锁定，只靠 PD 的阻尼项刹住残余角速度。
 /// </summary>
 public enum SasMode
 {
     Manual,
     Hold,
     TrackDirection,
+    Prograde,
+    Retrograde,
+    Normal,
+    AntiNormal,
+    RadialOut,
+    RadialIn,
 }
 
 /// <summary>
@@ -202,7 +219,10 @@ public static class AttitudeController
         double cos = Math.Clamp(Double3.Dot(current, target), -1.0, 1.0);
         double angle = Math.Atan2(sin, cos);
 
-        if (angle < Deadband) return Double3.Zero;
+        // 死区只用来压掉"完全静止"时的噪声；角速度还很大时必须继续阻尼，
+        // 否则松手时目标刚好等于当前指向（角度误差≈0）会直接返回零力矩——
+        // 船带着残余角速度一直转下去，看起来就像 SAS 没刹住。
+        if (angle < Deadband && attitude.AngularVelocity.Length < Deadband) return Double3.Zero;
 
         Double3 axisBody = sin > 1e-12
             ? attitude.ToBody(axisWorld / sin)
@@ -212,6 +232,31 @@ public static class AttitudeController
         Double3 desiredAcceleration = axisBody * (ProportionalGain * angle)
                                      - attitude.AngularVelocity * DerivativeGain;
 
+        return inertia.Apply(desiredAcceleration);
+    }
+
+    /// <summary>
+    /// 把飞船的**完整姿态**（含滚转）锁到 <paramref name="targetOrientation"/>。
+    /// 稳定模式（Hold）用：松手时把目标记成当前姿态，PD 会把残余角速度刹住并拉回该姿态。
+    ///
+    /// 误差四元数用 当前⁻¹·目标，旋转向量自然落在体坐标系（右乘是局部旋转），
+    /// 直接乘增益再经惯量张量换成体轴力矩。
+    /// </summary>
+    public static Double3 TorqueToHoldOrientation(
+        in AttitudeState attitude,
+        in InertiaTensor inertia,
+        Quat targetOrientation)
+    {
+        if (!inertia.IsPositive) return Double3.Zero;
+
+        Double3 errorBody = (attitude.Orientation.Conjugate * targetOrientation.Normalized)
+            .ToRotationVector();
+        Double3 omega = attitude.AngularVelocity;
+
+        if (errorBody.Length < Deadband && omega.Length < Deadband)
+            return Double3.Zero;
+
+        Double3 desiredAcceleration = errorBody * ProportionalGain - omega * DerivativeGain;
         return inertia.Apply(desiredAcceleration);
     }
 

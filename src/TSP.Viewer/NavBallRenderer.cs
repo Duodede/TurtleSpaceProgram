@@ -21,9 +21,11 @@ namespace TSP.Viewer;
 ///         不会出现“网格转了、点没跟着走”的相对漂移。
 ///     </para>
 ///     <para>
-///         蓝色 = 天空半球（朝当地天顶，即径向向外），橙棕 = 地面半球（朝地表）。
-///         经纬网以当地径向为极轴（θ = 90° 正好是地平线，也是蓝/橙分界），
+///         蓝色 = 天空半球（朝当地天顶，即位置径向向外），橙棕 = 地面半球（朝地表）。
+///         经纬网以当地天顶为极轴（θ = 90° 正好是地平线，也是蓝/橙分界），
 ///         经度零点取世界 +Y 在赤道面上的投影；这些只依赖世界方向，与相机无关。
+///         六个矢量标记里，径向 ± 是**轨道径向**（Prograde × Normal），不是位置上下——
+///         地面上下已经由蓝/橙半球表达；无速度/纯径向运动时轨道径向无定义，四个方向点一起隐藏。
 ///     </para>
 ///     <para>
 ///         退化情况（船头与滚转参考平行、径向与世界轴重合、速度为零、纯径向速度）
@@ -82,8 +84,8 @@ internal static class NavBallRenderer
     /// <summary>
     ///     画导航球。所有方向参数都是世界方向（与相机无关）：
     ///     <paramref name="shipAxis" /> 是船头（体 +Y），<paramref name="rollAxis" /> 是滚转参考（体 +Z），
-    ///     <paramref name="radial" /> 是当地径向（朝外），<paramref name="velocity" /> 是航天器速度
-    ///     （不要求归一；小于 5 cm/s 视为静止，速度/法向标记不显示），
+    ///     <paramref name="radial" /> 是当地天顶（位置径向，朝外；只用于蓝/橙半球与经纬网），
+    ///     <paramref name="velocity" /> 是航天器速度（不要求归一；小于 5 cm/s 视为静止，速度/法向/轨道径向标记不显示），
     ///     <paramref name="nodeDirection" /> 是机动节点 Δv 或当前推力方向（可空），
     ///     <paramref name="spinAxis" /> 是天体自转轴（北极，当前为世界 +Y）：只用于经纬网的经度零点。
     ///     <para>
@@ -124,28 +126,29 @@ internal static class NavBallRenderer
         up = UnitOr(up, Double3.UnitY);
         Double3 right = Double3.Cross(forward, up);
 
-        // ── 经纬网参考：极轴 = 当地天顶（径向朝外），经度零点 = 自转轴在赤道面上的投影 ──
+        // ── 经纬网参考：极轴 = 当地天顶（位置径向朝外），经度零点 = 自转轴在赤道面上的投影 ──
         // 自转轴作为参数传入（默认世界 +Y，天体北极）：自转上线后经度网格可跟着天体参考系走，
         // 而所有点/网格仍共用同一投影，不会相对漂移。
-        Double3 north = UnitOr(radial, forward);
+        // 注意：天顶只决定球面配色/网格（蓝上橙下）；六个**矢量标记**里的径向是轨道径向，见下。
+        Double3 zenith = UnitOr(radial, forward);
         Double3 spin = UnitOr(spinAxis, Double3.UnitY);
-        Double3 reference = Math.Abs(Double3.Dot(north, spin)) > 0.9
-            ? (Math.Abs(Double3.Dot(north, Double3.UnitX)) > 0.9 ? Double3.UnitZ : Double3.UnitX)
+        Double3 reference = Math.Abs(Double3.Dot(zenith, spin)) > 0.9
+            ? (Math.Abs(Double3.Dot(zenith, Double3.UnitX)) > 0.9 ? Double3.UnitZ : Double3.UnitX)
             : spin;
-        Double3 e1 = UnitOr(reference - north * Double3.Dot(reference, north), Double3.UnitX);
-        Double3 e2 = Double3.Cross(north, e1);
+        Double3 e1 = UnitOr(reference - zenith * Double3.Dot(reference, zenith), Double3.UnitX);
+        Double3 e2 = Double3.Cross(zenith, e1);
 
         ImDrawListPtr list = ImGui.GetForegroundDrawList();
 
         // ── 1) 圆盘底 + 球面填充（只画朝向观察者的半球，逐三角形裁到 Z >= 0）──
         list.AddCircleFilled(center, radius, RimColor.ToIm(), 48);
-        FillSphere(list, center, radius, right, up, forward, north, e1, e2);
+        FillSphere(list, center, radius, right, up, forward, zenith, e1, e2);
 
         // ── 2) 经纬网与地平线（同一投影、同一世界参考）──
         for (int m = 0; m < GridMeridians; m++)
         {
             double phi = TwoPi * m / GridMeridians;
-            StrokeMeridian(list, center, radius, right, up, forward, north, e1, e2, phi, GridColor, 1.0f * scale);
+            StrokeMeridian(list, center, radius, right, up, forward, zenith, e1, e2, phi, GridColor, 1.0f * scale);
         }
 
         for (int p = 1; p < GridParallels; p++)
@@ -153,14 +156,17 @@ internal static class NavBallRenderer
             if (p == GridParallels / 2)
                 continue; // 地平线（θ = 90°）单独画
 
-            StrokeParallel(list, center, radius, right, up, forward, north, e1, e2,
+            StrokeParallel(list, center, radius, right, up, forward, zenith, e1, e2,
                 Math.PI * p / GridParallels, GridColor, 1.0f * scale);
         }
 
-        StrokeParallel(list, center, radius, right, up, forward, north, e1, e2,
+        StrokeParallel(list, center, radius, right, up, forward, zenith, e1, e2,
             Math.PI * 0.5, HorizonColor, 1.8f * scale);
 
-        // ── 3) 六个轨道矢量点（速度 ± / 径向 ± / 法向 ±）──
+        // ── 3) 六个轨道矢量点（速度 ± / 轨道径向 ± / 法向 ±）──
+        // 径向 = **轨道径向**（OrbitBasis.Radial = Prograde × Normal），不是地面上下：
+        // 蓝/橙半球已经把地面上下画出来了，不需要再用标记重复一遍；椭圆轨道上轨道径向
+        // 垂直于速度，和位置径向并不相同。无速度/纯径向运动时轨道平面无定义，四个点都不画。
         Double3 speed = UnitOrZero(velocity);
 
         if (speed.LengthSquared > 0.5)
@@ -169,24 +175,24 @@ internal static class NavBallRenderer
             DrawMarker(list, center, radius, right, up, forward, -speed, ProgradeColor, MarkerKind.Retrograde, scale);
 
             // 轨道法向 = (r × v) 方向；速度几乎纯径向时法向没有定义，不画（KSP 同样会消失）。
-            Double3 normal = Double3.Cross(north, speed);
+            Double3 orbitNormalRaw = Double3.Cross(zenith, speed);
 
-            if (normal.LengthSquared > 1e-4)
+            if (orbitNormalRaw.LengthSquared > 1e-4)
             {
-                normal = UnitOr(normal, Double3.UnitY);
-                DrawMarker(list, center, radius, right, up, forward, normal, NormalColor, MarkerKind.NormalPlus, scale);
-                DrawMarker(list, center, radius, right, up, forward, -normal, NormalColor, MarkerKind.NormalMinus, scale);
+                Double3 orbitNormal = UnitOr(orbitNormalRaw, Double3.UnitY);
+                Double3 orbitalRadial = UnitOr(Double3.Cross(speed, orbitNormal), zenith);
+
+                DrawMarker(list, center, radius, right, up, forward, orbitNormal, NormalColor, MarkerKind.NormalPlus, scale);
+                DrawMarker(list, center, radius, right, up, forward, -orbitNormal, NormalColor, MarkerKind.NormalMinus, scale);
+                DrawMarker(list, center, radius, right, up, forward, orbitalRadial, RadialColor, MarkerKind.RadialOut, scale);
+                DrawMarker(list, center, radius, right, up, forward, -orbitalRadial, RadialColor, MarkerKind.RadialIn, scale);
             }
         }
-
-        // 径向永远有定义（朝当地天顶/地心）。
-        DrawMarker(list, center, radius, right, up, forward, north, RadialColor, MarkerKind.RadialOut, scale);
-        DrawMarker(list, center, radius, right, up, forward, -north, RadialColor, MarkerKind.RadialIn, scale);
 
         // 机动节点 / 点火期间当前推力方向（沿用原来的标记语义，改由同一套可见性规则绘制）。
         if (nodeDirection is { } node)
         {
-            Double3 nodeUnit = UnitOr(node, north);
+            Double3 nodeUnit = UnitOr(node, zenith);
             DrawMarker(list, center, radius, right, up, forward, nodeUnit, NodeColor, MarkerKind.Node, scale);
         }
 

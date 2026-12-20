@@ -383,20 +383,27 @@ static unsafe void Run()
     host.Window.OnKey += (handle, key, _, action, _) =>
     {
         // 轴类按键（WASD/QE/Shift/Ctrl）要区分按下与松开；
-        // 其余按键只在 Press 时触发一次，否则会连发。
+        // **按住时 GLFW 会发 Repeat**：Repeat 必须继续视为"按住"，否则超过系统重复延迟（约 0.5 s）
+        // 键状态会被置 false——SAS 稳定模式里按住方向键转一小会儿力矩突然掉光就是这个原因。
+        // 其余按键只在真正的 Press 边沿触发一次，Repeat 不能重复触发开关（否则 T/M 会连发）。
+        bool down = action is GlfwKeyAction.Press or GlfwKeyAction.Repeat;
         bool pressed = action == GlfwKeyAction.Press;
         bool released = action == GlfwKeyAction.Release;
 
         switch (key)
         {
-            case GlfwKey.W: keyPitchUp = pressed; return;
-            case GlfwKey.S: keyPitchDown = pressed; return;
-            case GlfwKey.A: keyYawLeft = pressed; return;
-            case GlfwKey.D: keyYawRight = pressed; return;
-            case GlfwKey.Q: keyRollLeft = pressed; return;
-            case GlfwKey.E: keyRollRight = pressed; return;
-            case GlfwKey.LeftShift: keyThrottleUp = pressed; return;
-            case GlfwKey.LeftControl: keyThrottleDown = pressed; return;
+            // 俯仰键位与飞行习惯一致：W（推杆）= 低头（Control.Pitch = −1，朝腹部 −Z 转）；
+            // S（拉杆）= 抬头（+1，朝背部 +Z 转）。
+            // 之前把 W 写成 +Pitch：从发射台竖直姿态按 W 会朝背部倒扣过去，水平时背朝下/腹朝上
+            // （导航球蓝在下橙在上），与飞机"推杆低头后腹下背上"相反。
+            case GlfwKey.W: keyPitchDown = down; return;
+            case GlfwKey.S: keyPitchUp = down; return;
+            case GlfwKey.A: keyYawLeft = down; return;
+            case GlfwKey.D: keyYawRight = down; return;
+            case GlfwKey.Q: keyRollLeft = down; return;
+            case GlfwKey.E: keyRollRight = down; return;
+            case GlfwKey.LeftShift: keyThrottleUp = down; return;
+            case GlfwKey.LeftControl: keyThrottleDown = down; return;
         }
 
         if (released) return;
@@ -987,15 +994,16 @@ static unsafe void Run()
             {
                 toggleSasRequested = false;
 
-                if (vessel.Sas == SasMode.Hold)
-                {
-                    vessel.Sas = SasMode.Manual;
-                    ui.Say("sas off", simTime);
-                }
-                else
+                // T：SAS 总开关（任意模式按 T 都关掉；关着时按 T 进入稳定模式并按当前姿态锁住）。
+                if (vessel.Sas == SasMode.Manual)
                 {
                     vessel.EngageHold();
                     ui.Say("sas hold", simTime);
+                }
+                else
+                {
+                    vessel.Sas = SasMode.Manual;
+                    ui.Say("sas off", simTime);
                 }
             }
 
@@ -1007,7 +1015,7 @@ static unsafe void Run()
             }
 
             // 姿态控制（KSP 语义，见 AttitudeControl.cs 的体轴约定）：
-            //   W/S 朝背部/腹部转（飞机上的抬头/低头），A/D 朝左/右偏航，
+            //   W/S 低头/抬头（W = 朝腹部 −Z 转；S = 朝背部 +Z 转），A/D 朝左/右偏航，
             //   Q/E 从尾部朝前看逆时针/顺时针滚转（E = 绕体 +Y 正向）。
             vessel.Control.Pitch = (keyPitchUp ? 1.0 : 0.0) - (keyPitchDown ? 1.0 : 0.0);
             vessel.Control.Yaw = (keyYawLeft ? 1.0 : 0.0) - (keyYawRight ? 1.0 : 0.0);
@@ -1033,15 +1041,18 @@ static unsafe void Run()
                 ui.Say("placed on ground", simTime);
             }
 
-            // 有节点时自动对准：把船头指向点火方向。
-            // 这不是"辅助作弊"，是 KSP 里 SAS 的 hold-target 行为；
-            // 没有它，每次转移点火都得手动把船转到位，碎片时间玩不动。
+            // 有节点时自动对准：把船头指向点火方向（节点点火必须对准才会触发）。
+            // 只在 SAS 关闭或已经在跟踪节点时接管——玩家手动选了 Prograde 等方向模式就尊重玩家选择，
+            // 否则每帧都会被强行改回 TrackDirection（按下 V 切模式像没反应）。
             if (vessel.Node is { IsEmpty: false } burnNode)
             {
-                // 用 PendingBurnDirection（当前时刻的节点方向），
-                // 不是 DeltaVVector（历元时刻的向量）——见 Vessel 里的注释。
-                vessel.SasTargetDirection = vessel.PendingBurnDirection();
-                vessel.Sas = SasMode.TrackDirection;
+                if (vessel.Sas is SasMode.Manual or SasMode.TrackDirection)
+                {
+                    // 用 PendingBurnDirection（当前时刻的节点方向），
+                    // 不是 DeltaVVector（历元时刻的向量）——见 Vessel 里的注释。
+                    vessel.SasTargetDirection = vessel.PendingBurnDirection();
+                    vessel.Sas = SasMode.TrackDirection;
+                }
             }
             else if (vessel.Sas == SasMode.TrackDirection)
             {
@@ -1181,7 +1192,7 @@ static unsafe void Run()
                     $"burn={vessel.BurnPhase} rem={vessel.BurnRemainingDeltaV:F0} " +
                     $"prop={vessel.PropellantMass:F1} " +
                     $"aim={vessel.BurnAlignmentError() * 180.0 / Math.PI:F2}deg " +
-                    $"sas={vessel.Sas} w={vessel.Attitude.AngularVelocity.Length:F4} " +
+                    $"sas={FormatSasMode(vessel.Sas)} w={vessel.Attitude.AngularVelocity.Length:F4} " +
                     $"gim={vessel.Gimbal.Deflection.Length * 180.0 / Math.PI:F2}deg " +
                     $"tq={vessel.LastAttitudeTorque:F0}");
             }
@@ -1829,6 +1840,9 @@ static unsafe void Run()
                     host.Width,
                     host.Height,
                     uiScale);
+
+                // 导航球旁的八个独立 SAS 模式按钮（稳定、节点 + 六个方向）。
+                DrawSasButtons(vessel, host.Width, host.Height, uiScale);
             }
 
             Log.Stage("imgui render");
@@ -2040,7 +2054,8 @@ static void DrawPanel(
             ImGui.Text($"att  w {vessel.Attitude.AngularVelocity.Length,7:F3} rad/s");
             ImGui.Text($"wheel {wheelUsed * 100.0,6:F0}%   tq {vessel.LastAttitudeTorque,7:F0} N.m");
             ImGui.Text($"gim  {gimbal,6:F1} deg   aim {error,5:F1} deg");
-            ImGui.Text($"sas  {vessel.Sas}   rcs {(vessel.Control.RcsEnabled ? "ON" : "OFF")}");
+            ImGui.Text($"sas  {FormatSasMode(vessel.Sas)}   rcs {(vessel.Control.RcsEnabled ? "ON" : "OFF")}");
+            ImGui.TextDisabled("T sas on/off / mode buttons left of navball");
 
             // 油门的显示要把"真的在烧"和"只是把杆推上去了"分开：
             // 没有这个区分，玩家看到 100% 却不动，会以为是 bug（那确实是）。
@@ -2552,6 +2567,103 @@ static float3 FadeToBackground(float3 color, double alpha)
         color.X * a + bg.X * (1.0f - a),
         color.Y * a + bg.Y * (1.0f - a),
         color.Z * a + bg.Z * (1.0f - a));
+}
+
+/// <summary>SAS 模式的面板/日志显示名（英文，ImGui 默认字体没有中文字形）。</summary>
+static string FormatSasMode(SasMode mode) => mode switch
+{
+    SasMode.Manual => "OFF",
+    SasMode.Hold => "HOLD",
+    SasMode.TrackDirection => "NODE",
+    SasMode.Prograde => "PROGRADE",
+    SasMode.Retrograde => "RETROGRADE",
+    SasMode.Normal => "NORMAL+",
+    SasMode.AntiNormal => "NORMAL-",
+    SasMode.RadialOut => "RADIAL OUT",
+    SasMode.RadialIn => "RADIAL IN",
+    _ => mode.ToString().ToUpperInvariant(),
+};
+
+/// <summary>
+/// 导航球左侧的八个 SAS 模式按钮：稳定(Hold)、节点(TrackDirection) + 六个方向模式。
+/// 每个按钮独立直达该模式（不再用 V 循环，方便逐个点击测试）；当前生效模式高亮。
+/// </summary>
+static void DrawSasButtons(Vessel vessel, int width, int height, float scale)
+{
+    const float ButtonWidth = 108f;
+    const float ButtonHeight = 24f;
+    const float ButtonGap = 4f;
+    const float WindowPad = 16f;
+    const float BallGap = 10f;
+
+    float radius = NavBallRenderer.BallRadius * scale;
+    float margin = NavBallRenderer.BallMargin * scale;
+    float centerY = height - radius - margin;
+    float ballLeft = width - (2f * radius) - margin;
+
+    float buttonW = ButtonWidth * scale;
+    float buttonH = ButtonHeight * scale;
+    float gap = ButtonGap * scale;
+    float panelW = (2f * buttonW) + gap + (WindowPad * scale);
+    float panelH = (4f * buttonH) + (3f * gap) + (WindowPad * scale);
+
+    float x = MathF.Max(0f, ballLeft - (BallGap * scale) - panelW);
+    float y = Math.Clamp(centerY - (panelH * 0.5f), 0f, MathF.Max(0f, height - panelH));
+
+    ImGui.SetNextWindowPos(new float2(x, y), ImGuiCond.Always);
+    ImGui.SetNextWindowBgAlpha(0.78f);
+
+    var flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove |
+                ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.AlwaysAutoResize;
+
+    if (!ImGui.Begin("##SasModes"u8, flags))
+    {
+        ImGui.End();
+        return;
+    }
+
+    var size = new float2(buttonW, buttonH);
+
+    SasButton(vessel, SasMode.Hold, "Stability", size);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.TrackDirection, "Node", size);
+
+    SasButton(vessel, SasMode.Prograde, "Prograde", size);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.Retrograde, "Retrograde", size);
+
+    SasButton(vessel, SasMode.Normal, "Normal +", size);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.AntiNormal, "Normal -", size);
+
+    SasButton(vessel, SasMode.RadialOut, "Radial Out", size);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.RadialIn, "Radial In", size);
+
+    ImGui.End();
+}
+
+/// <summary>单个 SAS 模式按钮：点击直接设置模式；当前模式用高亮 + 前缀标记。</summary>
+static void SasButton(Vessel vessel, SasMode mode, string label, float2 size)
+{
+    bool active = vessel.Sas == mode;
+
+    if (active)
+        ImGui.PushStyleColor(ImGuiCol.Button, new ImColor8(36, 110, 190, 255));
+
+    string text = active ? $"> {label}" : $"  {label}";
+
+    if (ImGui.Button(text, size))
+    {
+        // 点"节点"时立即取当前节点方向，避免点下去那一帧目标还是旧值/零。
+        if (mode == SasMode.TrackDirection && vessel.Node is { IsEmpty: false })
+            vessel.SasTargetDirection = vessel.PendingBurnDirection();
+
+        vessel.Sas = mode;
+    }
+
+    if (active)
+        ImGui.PopStyleColor(1);
 }
 
 /// <summary>把时间倍率格式化成 1x / 100x / 1M 这样的短标签。</summary>

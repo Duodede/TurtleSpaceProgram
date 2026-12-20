@@ -258,8 +258,31 @@ solver plume ladder（仅 PlumeStyle.Solver）
     发射台（`PlaceOnSurface`）：前 +Y 朝上（地表法线）、右 +X 朝东、背 +Z 朝南（与 KSP 一致）。
   - `LocalFrame`：自转轴 = 世界 +Y（北极）；自西向东自转 / 公转 / 入轨都是绕 +Y 正方向，
     `EastAt(radial) = normalize(Y × radial)`、`NorthAt`。行星/卫星公转和 `--orbit` 低轨已经顺行（h·+Y > 0）。
-  - 键位：W/S = 朝背部/腹部（抬头/低头），A/D = 左/右偏航，Q/E = 从尾部朝前看逆时针/顺时针滚转（E = +Roll = 绕 +Y）。
+  - 键位：**W/S = 低头/抬头**（W → 朝腹部 −Z 转 = Control.Pitch −1；S → 朝背部 +Z 转 = +1）。
+    从发射台竖直姿态按 W 低头，水平时背朝上/腹朝下（导航球蓝在上橙在下）。
+    A/D = 左/右偏航，Q/E = 从尾部朝前看逆时针/顺时针滚转（E = +Roll = 绕 +Y）。
     力矩映射：Pitch → 绕 X，Roll → 绕 Y，Yaw → 绕 Z（`AttitudeController.ManualTorque`）。
+  - SAS（`SasMode`）：T = SAS 总开关（关着按 T 进入 Hold；任意模式按 T 关闭）；导航球左侧有**八个独立按钮**
+    `Stability / Node / Prograde / Retrograde / Normal + / Normal - / Radial Out / Radial In`，点击直接切模式
+    （当前模式高亮加 `> ` 前缀）；面板/日志用英文短名。不再用 V 循环。
+    - **Manual（无 SAS）**：按住方向键才有手动力矩，松开力矩归零——角速度靠惯性保持，不自动刹。
+    - **Hold（稳定模式）**：按住方向键旋转；**松开的那一刻把完整姿态（含滚转）记为目标**，
+      `AttitudeController.TorqueToHoldOrientation` 把残余角速度刹停并锁在松手处。不按键时保持不动。
+      （旧行为是松手飞回进入 SAS 时的旧方向，已被 `SAS稳定模式_松开按键停在松手位置并稳定` 推翻。）
+    - **六个方向模式**：Target 每步用 `StateAt(_syncTime)`（`SyncTo` 记下的当前时刻）重算——
+      Prograde = v̂、Retrograde = −v̂、Normal = (r×v)̂、AntiNormal = −(r×v)̂；
+      **RadialOut/In = 轨道径向 `±(Prograde × Normal)`（`OrbitBasis.Radial`，垂直于速度），不是地面上下**。
+      导航球蓝/橙半球已经表达地面上下；椭圆轨道上轨道径向与位置径向差一个飞行路径角。
+      由 `TorqueToAlign` 只控船头方向（阻尼项刹住滚转速度，但不锁滚转角度）。速度 < 0.05 m/s、
+      纯径向（r×v≈0）时目标无定义，退回当前指向不乱转。手动输入仍可临时接管，松手后继续跟踪方向。
+    - **TrackDirection（NODE）**：节点自动对准。节点存在时只在 SAS 为 Manual 或 TrackDirection 时接管，
+      玩家选了 Prograde 等方向模式不被每帧覆盖；节点消失后 TrackDirection 自动回 Manual。
+    - `TorqueToAlign` / `TorqueToHoldOrientation` 的死区只在"误差与角速度都小"时归零；
+      松手时目标≈当前指向仍有残余角速度，必须继续阻尼才能刹住。
+  - ⚠️ **GLFW 按键处理必须把 `GlfwKeyAction.Repeat` 当成"按住"**：轴类键（WASD/QE/Shift/Ctrl）用
+    `down = action is Press or Repeat`；一次性开关（T/M/R/G/Z/X/数字键等）只在真正的 `Press` 边沿触发。
+    以前把 Repeat 当松开，系统重复延迟（约 0.5 s）后键状态被置 false——按住方向键转一小会儿
+    力矩突然掉光/停止，就是这条导致的。
   - 初始/对齐姿态：`AlignThrustAxis` 让背部 +Z 朝当地天顶（轨道水平飞行 → 导航球地平线水平）；
     方向近径向时退化为"右朝东"。**别只构造 `PointingAlong(dir)` 不带滚转参考**——滚转任意会让地平线竖着。
 - **时间加速**：档位表 `[1, 5, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7]`，下标硬编码都跟着表走（加 5x 时整体右移过）。

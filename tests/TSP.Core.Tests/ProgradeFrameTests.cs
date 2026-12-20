@@ -14,7 +14,9 @@ namespace TSP.Core.Tests;
 /// 背景：导航球做出来之后，总师发现了一串“之前埋下的方向问题”——
 ///   1. 入轨、卫星公转、行星公转都要自西向东（自转轴约定为世界 +Y，暂不做自转）；
 ///   2. 发射台初始姿态要和 KSP 一致：前部朝上、右部朝东、背部朝南；
-///   3. 手动控制的 W（朝背部 = 抬头）/ D（右偏航）/ E（从尾部看顺时针滚转）符号要对。
+///   3. 手动控制的三轴符号要对：ControlInput 的 Pitch+/Yaw+/Roll+ 是体轴右手方向；
+///      Viewer 键位 S（抬头）/D（右偏航）/E（从尾部看顺时针滚转）与之一致，
+///      W = 低头（−Pitch，朝腹部 −Z 转）。
 /// 这些约定一旦写反，症状全是“导航球看着别扭/按键反了”，但都不会报错——
 /// 所以用测试逐条钉住。
 /// </summary>
@@ -135,7 +137,7 @@ public sealed class ProgradeFrameTests
 
         var inertia = new InertiaTensor(1.0, 1.0);
 
-        // W（Pitch +）= 抬头：船头朝背部 +Z 转。
+        // S（Pitch +）= 抬头：船头朝背部 +Z 转。（W = −Pitch 朝腹部，见下一个测试）
         AttitudeState pitchAttitude = AttitudeState.Identity;
         pitchAttitude.Integrate(new Double3(0.01, 0.0, 0.0), inertia, 0.1);
         Assert.True(pitchAttitude.ThrustAxisWorld.Z > 0.0,
@@ -152,6 +154,48 @@ public sealed class ProgradeFrameTests
         rollAttitude.Integrate(new Double3(0.0, 0.01, 0.0), inertia, 0.1);
         Assert.True(rollAttitude.AngularVelocity.Y > 0.0,
             $"Roll + 应绕 +Y 转：实际 ωy={rollAttitude.AngularVelocity.Y:F4}");
+    }
+
+    [Fact]
+    public void 发射台按低头从竖直压到水平后是背朝上腹朝下()
+    {
+        // 总师反馈：发射台（船头朝天顶、背朝南）按 W 应该低头到水平，
+        // 此时应像正常停放的飞机：腹部朝下、背部朝上（导航球蓝在上、橙在下）。
+        // 若 W 错映射成 +Pitch（朝背部 +Z 转），会从竖直倒扣成背朝下/腹朝上（橙上蓝下）。
+        // 这里锁物理结果：Pitch −1（W 低头）转约 90° 后 dorsal 指向天顶。
+        CelestialBody home = TolarSystem.Create().Require("tulth");
+        Vessel vessel = NewVessel(home);
+        Double3 up = new Double3(0.35, 0.82, -0.45).Normalized;
+
+        vessel.PlaceOnSurface(up, time: 0.0);
+        vessel.AttitudePhysicsEnabled = true;
+
+        Double3 radial = vessel.PositionAt(0.0).Normalized;
+        Quat launchOrientation = vessel.Attitude.Orientation;
+
+        Assert.True(Double3.Dot(vessel.Attitude.ThrustAxisWorld, radial) > 0.999999,
+            "发射台初始应船头朝天顶");
+
+        // 贴地且无接触求解器时姿态物理按设计停摆（避免凭空拧进地里）；
+        // 这里把同一初始姿态抬到离地 100 m，让姿态积分独立运行来检验旋转方向。
+        vessel.SetStateForTest(radial * (home.Radius + 100.0), Double3.Zero, launchOrientation);
+
+        // Viewer 中 W 低头 → Control.Pitch = −1。
+        vessel.Control.Pitch = -1.0;
+
+        int steps = 0;
+        while (steps++ < 4_000 && Double3.Dot(vessel.Attitude.ThrustAxisWorld, radial) > 0.02)
+            vessel.StepAttitude(0.005);
+
+        vessel.Control.Pitch = 0.0;
+
+        Double3 nose = vessel.Attitude.ThrustAxisWorld;
+        Double3 dorsal = vessel.Attitude.ToWorld(Double3.UnitZ);   // 体 +Z = 背部
+
+        Assert.True(Double3.Dot(nose, radial) < 0.05,
+            $"按低头没能把船头压到水平：nose·up={Double3.Dot(nose, radial):F3}（{steps} 步）");
+        Assert.True(Double3.Dot(dorsal, radial) > 0.9,
+            $"低头到水平后应背部朝上（导航球蓝在上）：dorsal·up={Double3.Dot(dorsal, radial):F3}");
     }
 
     [Fact]

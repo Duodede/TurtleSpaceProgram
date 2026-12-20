@@ -1068,3 +1068,86 @@ Core 238/238、`TSP.Render.Smoke` PASS。
 **验证**：`--map --orbit --alt 2000 --ma 180 --inspect tulth --distance 12e6`（远侧，alt=2000）：
 背面段在轮廓中断、正面段横穿；`alt 200 --ma 180`：飞船标记不可见；`--ma 0`：标记在前景可见。
 （调试期临时把线着色器改成深度染色确认 `sceneDepth` 读回 1.0 / 钳位饱和，已恢复。）
+
+### SAS 稳定模式手感与六个方向模式（2026-12-20）
+
+**需求**：
+- 无 SAS 时按住方向键才出力矩，松开不发力；
+- SAS 稳定（Hold）模式按住键可旋转，**松开就停在松手处**并刹住稳定，不按键则稳定不变；
+- 增加六个方向稳定模式：Prograde / Retrograde / Normal / AntiNormal / RadialOut / RadialIn。
+
+**旧实现的问题**：
+- Hold 只在 `EngageHold` 那一刻记 `_holdDirection`；松手后 `TorqueToAlign` 会把船拉回旧方向
+  （稳定模式里按键只能"探头再弹回"）。
+- `TorqueToAlign` 在角度误差小于 `Deadband` 时直接返回零力矩；若把 Hold 目标改为松手时的方向，
+  松手瞬间角度≈0 会立刻切断力矩，残余角速度永远刹不住——必须让死区只在"误差小且角速度也小"时生效。
+- 原来只有 `TrackDirection` 一个跟踪模式；速度/径向/法向目标不存在。
+- Viewer 在有节点时每帧无条件把 `Sas` 强设为 `TrackDirection`，会覆盖玩家选的任何 SAS 模式。
+
+**实现**：
+- `SasMode` 扩展为 `Manual / Hold / TrackDirection / Prograde / Retrograde / Normal / AntiNormal / RadialOut / RadialIn`。
+- `Vessel.Sas` 改属性 setter：切入 `Hold` 时捕获当前**完整姿态** `_holdOrientation`（`EngageHold` 同理）。
+- `IntegrateAttitude`：
+  - `Hold` + 手动输入：每步把 `_holdOrientation` 跟到当前姿态；松开的那一步（`_holdPiloted` 由真变假）
+    把目标锁在松手姿态 → 交给 `TorqueToHoldOrientation`（误差四元数 `当前⁻¹·目标` → 体坐标旋转向量 PD），
+    三轴含滚转都刹停锁定。
+  - `Manual` / 任意模式的手动输入：只施加 `ManualTorque`，松手 demand=0（不制动）。
+  - 六个方向模式：`ResolveSasTargetDirection()` 用 `StateAt(_syncTime)` 重算
+    `v̂ / −v̂ / (r×v)̂ / −(r×v)̂ / r̂ / −r̂`；速度 < 0.05 m/s 或 r×v≈0 时退回当前船头指向。
+- `SyncTo` 开头记录 `_syncTime = time`（方向模式按"此刻"状态）；`AdvanceBurn` 的内部步用物理状态。
+- Viewer：`T` 改为任意模式按即关、关着按进 Hold；新增 `V` 循环六方向模式；
+  面板/日志用 `FormatSasMode`；节点自动对准只在 `Sas is Manual or TrackDirection` 时接管。
+
+**测试**（`AttitudeTests` 重写稳定模式用例 + 新增 `SasModeTests`，全量 254）：
+- 无 SAS：按住 Pitch 产生力矩与角速度；松开首步力矩=0，之后 ω 保持、姿态继续匀速转。
+- SAS Hold：按住 Pitch 真转、真偏；松开 600 步后停在松手方向与松手完整姿态（残差 < 0.02 rad）、
+  角速度 < 0.02，且没有弹回旧方向；Roll 输入同理停在松手滚转角。
+- 六个方向模式参数化：从明显偏离的初始姿态收敛到目标方向（误差 < 0.03 rad、ω < 0.03）。
+- 轨道前进 900 s 后再对齐 Prograde：目标跟到新时刻顺行，而非旧时刻方向。
+- 静止且速度为 0 时选 Prograde：退回保持，不产生力矩。
+
+### SAS 按住衰减、轨道径向与按钮面板修正（2026-12-20 下午）
+
+**1. 按住方向键一小段时间力矩骤降（真 bug：GLFW 按键重复）**
+- `OnKey` 原来写 `pressed = action == GlfwKeyAction.Press`，轴类键直接 `keyX = pressed`。
+  GLFW 按住键超过系统重复延迟（约 0.5 s）会发 `Repeat` 事件，`pressed` 变成 false → 键状态被置为松开。
+  SAS 稳定模式下 `pilotInput` 变 false、SAS 的 Hold PD 立即接管刹停，面板 `tq` 从满力矩骤降到接近 0。
+- 修法：轴类键 `down = action is Press or Repeat`；一次性按键（T/M/R/G/Z/X/数字键等）仍只在 `Press` 边沿触发。
+- 注：按住期间反作用轮动量按模型积累（5000 N·m·s→4000 饱和，约 0.8 s），
+  饱和后剩 RCS 2000 N·m；这是既定的轮子饱和模型，不再当 bug 改。
+
+**2. 径向 ± 改为轨道径向（不是地面上下）**
+- 定义取齐 `OrbitBasis.Radial = Prograde × Normal`（垂直于速度、在轨道面内向外）：
+  - `Vessel.ResolveSasTargetDirection`：RadialOut/In 用 `Cross(prograde, normal)`，无速度或 `r×v≈0` 时退回当前指向；
+  - `NavBallRenderer`：蓝/橙半球与经纬网仍用当地天顶（位置径向，表达地面上下）；
+    六个矢量标记中的径向 ± 改用 `Cross(speed, orbitNormal)`，与法向 ± 一起只在轨道平面有定义时绘制
+    （静止落地时不再画一对跟蓝/橙半球重复的径向标记）。
+- 测试：`SasModeTests.径向模式按轨道径向而不是地面上下` 用 e=0.4、M=1 的椭圆轨道（轨道径向与位置径向夹角 > 0.05），
+  断言 RadialOut 对准 `OrbitBasis.Radial` 而不是位置径向。
+
+**3. SAS 模式选择从 V 循环改为导航球左侧八个独立按钮**
+- 删除 V 键循环与 `NextSasMode`；`DrawSasButtons` 在导航球左侧画 2×4 按钮：
+  `Stability / Node / Prograde / Retrograde / Normal + / Normal - / Radial Out / Radial In`；
+  当前生效模式高亮（蓝色按钮 + `> ` 前缀），点击直接设置 `vessel.Sas`；点 Node 时立即用当前节点方向刷新目标。
+- 保留 T 总开关。按钮窗口 `NoTitleBar/NoResize/NoMove/NoSavedSettings/AlwaysAutoResize`，随窗口尺寸与 uiScale 定位在球左侧 10px 处。
+- 面板提示改为 `T sas on/off / mode buttons left of navball`。
+
+验证：Core **255/255**、`TSP.Render.Smoke` PASS；截图确认八个按钮排布完整无重叠（1920×1080 贴地与轨道视图各一张）。
+
+### W/S 俯仰键方向修正（2026-12-20 傍晚）
+
+**现象**：发射台（船头朝天顶、背朝南）按住 W，导航球从全蓝变成**蓝在下、橙在上**；
+按飞机理解，初始向上飞时按 W 应"低头"到水平，落地停放姿态应为腹部朝下、背部朝上（蓝在上、橙在下）。
+
+**根因**：Viewer 把 W 映射成 `Control.Pitch = +1`，即绕体 +X 正转、船头朝背部 +Z（南）倒；
+从竖直姿态继续朝背部转会倒扣成背朝下/腹朝上（橙上蓝下）。yaw/roll 映射无问题，未动。
+`ControlInput` 的轴语义保持右手体轴不变：Pitch+ = 抬头（朝背部 +Z，S 键），Pitch− = 低头（朝腹部 −Z，W 键）。
+
+**修法**：`Program.cs` 按键回调对调：
+`W → keyPitchDown`、`S → keyPitchUp`，`Control.Pitch = (keyPitchUp ? 1 : 0) − (keyPitchDown ? 1 : 0)`。
+
+**测试**：`ProgradeFrameTests.发射台按低头从竖直压到水平后是背朝上腹朝下`：
+用发射台姿态（船头朝天顶）离地 100 m 积分，施加 `Control.Pitch = −1`（W 低头）直到船头水平，
+断言 `dorsal·up > 0.9`（背朝上/腹朝下 → 导航球蓝在上橙在下）。
+（注意：贴地无接触求解器时姿态按设计冻结，测试需先抬离地面；不要把冻结当姿态没转。）
+全量 **256/256**。
