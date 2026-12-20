@@ -1916,3 +1916,27 @@ Core 238/238、`TSP.Render.Smoke` PASS。
 - 代码路径核查：`PlumeInstance.AtmosphericPressure` 是尾焰形状的唯一气压输入（`WaterfallPlume.AtmosphereDensity`、
   `PlumeOutline` 激波/扩张、`PlumeSim` 环境密度全部从它派生），Tunar 时为 0。
 - AGENTS §3.8 已记录约定。
+
+---
+
+## 31. 大气内尾焰长度加倍（2026-12-20）
+
+**报的问题**：大气内（低空/地面）尾焰偏短，应比现在再长一倍。
+
+### 31.1 实现
+
+- `WaterfallPlume.AtmosphereLengthGain(pressureAtm) = 1 + clamp(pressureAtm, 0, 1)`：
+  海平面 1 atm → 2.0（相对当前再 ×2），随气压线性淡出，真空 → 1.0（真空尾焰长度保持原样）。
+- 抽出 `WaterfallPlume.DisplayLength(plume, shape) = max(shape.PlumeLength, plume.Length) ×
+  DisplayLengthGain(1.6) × AtmosphereLengthGain`，`BuildDraws` 统一用它；core/sheath/haze/glow 四层
+  各自的 `LengthScale` 同比例延长，激波节点 reach（`displayLength × 1.35`）也随之覆盖更长的尾焰。
+- 物理形状 `RocketPlume.ComputeShape` 的 `PlumeLength`（混合长度夹紧）不改：它仍是真空最长、
+  海平面最短的单调曲线；加倍只作用在显示层。
+
+### 31.2 验证
+
+- 构建 0 错误；`TSP.Render.Smoke` `SMOKE PASS`，新增断言 `the in-atmosphere plume doubles its display length at sea level`
+  （1 atm ×2、真空 ×1），既有层长度/激波落点断言改用 `DisplayLength` 后全过。
+- 目检 `artifacts/screenshots/plume-ground-atmo.png` → `plume-ground-longer.png`
+  （0 m 地面满油门，同机位附近）：尾焰亮区明显向下延长；`plume-old-zoom.png` / `plume-new-zoom.png` 裁切对照。
+- Tunar 无大气时 `AtmosphericPressure = 0` → 增益 1.0 且仍是单调真空尾焰（§30）。

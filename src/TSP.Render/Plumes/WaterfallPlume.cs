@@ -681,6 +681,23 @@ public static class WaterfallPlume
     public const float DisplayLengthGain = 1.60f;
 
     /// <summary>
+    ///     Extra visible-length gain for an engine burning in air. Sea-level plumes read too stubby against the
+    ///     bell, so the in-atmosphere flame is doubled (1 atm → 2.0); the gain fades linearly to 1.0 in vacuum,
+    ///     where the mixing-length envelope already gives the longest plume.
+    /// </summary>
+    public static float AtmosphereLengthGain(float pressureAtm) =>
+        1.0f + Math.Clamp(pressureAtm, 0.0f, 1.0f);
+
+    /// <summary>
+    ///     Visible display length (metres) before per-layer LengthScale: max(analytic mixing length, authored
+    ///     vacuum reference) × <see cref="DisplayLengthGain" /> × <see cref="AtmosphereLengthGain" />.
+    /// </summary>
+    public static float DisplayLength(in PlumeInstance plume, in PlumeShape shape) =>
+        MathF.Max(shape.PlumeLength, MathF.Max(plume.Length, 0.05f))
+        * DisplayLengthGain
+        * AtmosphereLengthGain(plume.AtmosphericPressure);
+
+    /// <summary>
     ///     Maximum draws one engine can emit: the four drawn layers (core, sheath, haze, glow). The shock train is a
     ///     deformation of those cones now, so it costs no extra draw; the template's shock entry is not drawn.
     /// </summary>
@@ -727,8 +744,7 @@ public static class WaterfallPlume
             * MathF.Max(plume.EmissionScale, 0.0f);
 
         var exitRadius = MathF.Max(plume.ExitRadius, 1.0e-3f);
-        var authoredLength = MathF.Max(plume.Length, 0.05f);
-        var displayLength = MathF.Max(shape.PlumeLength, authoredLength) * DisplayLengthGain;
+        var displayLength = DisplayLength(plume, shape);
 
         // One physical boundary wave and one set of shock stations per engine per frame. Every drawn layer gets the
         // same wavelength, spreading rate, decay and station positions - so the layers stay in phase in physical

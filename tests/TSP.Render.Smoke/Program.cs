@@ -961,6 +961,29 @@ Check("the plume reaches its established length inside one second", () =>
     return null;
 });
 
+Check("the in-atmosphere plume doubles its display length at sea level", () =>
+{
+    var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1));
+    var gainVacuum = WaterfallPlume.AtmosphereLengthGain(0.0f);
+    var gainSea = WaterfallPlume.AtmosphereLengthGain(1.0f);
+    if (MathF.Abs(gainVacuum - 1.0f) > 1e-6f || MathF.Abs(gainSea - 2.0f) > 1e-6f)
+        return $"atmosphere length gain is {gainSea} at sea level and {gainVacuum} in vacuum, expected 2 / 1";
+
+    plume.AtmosphericPressure = 1.0f;
+    var seaShape = RocketPlume.ComputeShape(plume);
+    var baseSea = MathF.Max(seaShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+    if (MathF.Abs(WaterfallPlume.DisplayLength(plume, seaShape) - (2.0f * baseSea)) > 1e-4f)
+        return $"sea-level display length is {WaterfallPlume.DisplayLength(plume, seaShape):F3}, expected twice {baseSea:F3}";
+
+    plume.AtmosphericPressure = 0.0f;
+    var vacuumShape = RocketPlume.ComputeShape(plume);
+    var baseVacuum = MathF.Max(vacuumShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+    if (MathF.Abs(WaterfallPlume.DisplayLength(plume, vacuumShape) - baseVacuum) > 1e-4f)
+        return $"vacuum display length changed to {WaterfallPlume.DisplayLength(plume, vacuumShape):F3}, expected {baseVacuum:F3}";
+
+    return null;
+});
+
 Check("the sea-level plume has room for its tail and a shock-cell phase", () =>
 {
     // Sea level is where the old box drew the line: 16 diameters with the axial sponge at 0.86 of it cut the flame at
@@ -1323,7 +1346,7 @@ Check("BuildDraws packs the physical outline and shock stations into the four la
         plume.AtmosphericPressure = pressure;
         var shape = RocketPlume.ComputeShape(plume);
         var density = WaterfallTemplates.AtmosphereDensity(pressure);
-        var displayLength = MathF.Max(shape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+        var displayLength = WaterfallPlume.DisplayLength(plume, shape);
         var reach = displayLength * 1.35f;
         var outline = PlumeOutline.Compute(plume, shape, reach);
         var draws = WaterfallPlume.BuildDraws(plume, shape, 0.0f, 0.05f, new float3(10, 20, 30), destination);
@@ -1444,7 +1467,7 @@ Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
     {
         plume.AtmosphericPressure = pressures[i];
         var shape = RocketPlume.ComputeShape(plume);
-        var displayLength = MathF.Max(shape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+        var displayLength = WaterfallPlume.DisplayLength(plume, shape);
         var reach = displayLength * 1.35f;
         var outline = PlumeOutline.Compute(plume, shape, reach);
 
@@ -1535,7 +1558,7 @@ Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
     {
         plume.AtmosphericPressure = pressure;
         var shape = RocketPlume.ComputeShape(plume);
-        var display = MathF.Max(shape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+        var display = WaterfallPlume.DisplayLength(plume, shape);
         var outline = PlumeOutline.Compute(plume, shape, display * 1.35f);
         if (outline.Growth < previousGrowth - 1.0e-6f)
             return $"g fell from {previousGrowth:F4} to {outline.Growth:F4} at p = {pressure}";
@@ -1567,7 +1590,7 @@ Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
     {
         plume.AtmosphericPressure = stationPressures[i];
         var shape = RocketPlume.ComputeShape(plume);
-        var display = MathF.Max(shape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+        var display = WaterfallPlume.DisplayLength(plume, shape);
         var outline = PlumeOutline.Compute(plume, shape, display * 1.35f);
         stationStrength[i] = outline.ShockStrengths.X;
     }
@@ -1603,7 +1626,7 @@ Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
     // Vacuum radius must not pinch anywhere: sample the drawn boundary wave over the visible length.
     plume.AtmosphericPressure = 0.0f;
     var vacuumShape = RocketPlume.ComputeShape(plume);
-    var vacuumDisplay = MathF.Max(vacuumShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+    var vacuumDisplay = WaterfallPlume.DisplayLength(plume, vacuumShape);
     var vacuumReach = vacuumDisplay * 1.35f;
     var vacuum = PlumeOutline.Compute(plume, vacuumShape, vacuumReach);
     var allStrengths = new[]
@@ -1725,7 +1748,7 @@ Check("the sea-level boundary wave is damped without touching lower pressures", 
 
     plume.AtmosphericPressure = 1.0f;
     var seaShape = RocketPlume.ComputeShape(plume);
-    var seaDisplay = MathF.Max(seaShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+    var seaDisplay = WaterfallPlume.DisplayLength(plume, seaShape);
     var sea = PlumeOutline.Compute(plume, seaShape, seaDisplay * 1.35f);
     var seaUndamped = UndampedAmplitude(seaShape, sea.Confinement);
 
@@ -1742,7 +1765,7 @@ Check("the sea-level boundary wave is damped without touching lower pressures", 
     // 0.3 atm is below the damping window and must match the undamped formula.
     plume.AtmosphericPressure = 0.3f;
     var midShape = RocketPlume.ComputeShape(plume);
-    var midDisplay = MathF.Max(midShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+    var midDisplay = WaterfallPlume.DisplayLength(plume, midShape);
     var mid = PlumeOutline.Compute(plume, midShape, midDisplay * 1.35f);
     var midUndamped = UndampedAmplitude(midShape, mid.Confinement);
     if (MathF.Abs(mid.Amplitude - midUndamped) > 0.06f)
@@ -1751,7 +1774,7 @@ Check("the sea-level boundary wave is damped without touching lower pressures", 
     // The low-pressure end is untouched: under-expanded A stays positive, vacuum has no wave.
     plume.AtmosphericPressure = 0.1f;
     var highShape = RocketPlume.ComputeShape(plume);
-    var highDisplay = MathF.Max(highShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
+    var highDisplay = WaterfallPlume.DisplayLength(plume, highShape);
     var high = PlumeOutline.Compute(plume, highShape, highDisplay * 1.35f);
     if (!(high.Amplitude > 0.0f))
         return $"0.1 atm is under-expanded but A = {high.Amplitude:F4}, expected positive";

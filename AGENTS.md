@@ -233,6 +233,10 @@ solver plume ladder（仅 PlumeStyle.Solver）
   （`Throttle/ChamberScale/Combustion/ShockPhase`）。填充 60 ms、额定 250 ms、18 Hz 振铃、
   起动激波 120 ms 扫过全场；程序每帧按 `IgnitionTime` 求值写回，渲染器只读。
 - 上限 `Scene.MaxPlumes` = 8。`WaterfallPlume.BuildDraws` 在帧路径上**零分配**，不要在里面加 `new` / LINQ。
+- 可见长度统一走 `WaterfallPlume.DisplayLength(plume, shape)`：`max(混合长度, Length) × DisplayLengthGain(1.6) ×
+  AtmosphereLengthGain(pressure)`。`AtmosphereLengthGain = 1 + clamp(pressureAtm, 0, 1)`：海平面 1 atm 是 2.0，
+  即大气内尾焰比原来的 1.6 倍基准再长一倍；真空 0 时回到 1.0（真空尾焰长度不变）。改长度只改这里，
+  所有层（core/sheath/haze/glow）按各自的 `LengthScale` 同比例延长。
 - 端视（相机沿尾焰轴看，正前/正后）：锥壳投影成环，侧视的径向坐标会恒为 1、平面化 Fresnel 的 rim 恒为 0，
   两者都会把整条尾焰擦掉。片元用 `abs(dot(V, axis))`（`smoothstep(0.55, 0.92)`）把径向坐标混合到
   "环半径 / 最宽环半径"、并把 rim 换成 `1 - 该坐标`；最宽环半径由 CPU 在 `Pack` 里按网格实际 48 环求
