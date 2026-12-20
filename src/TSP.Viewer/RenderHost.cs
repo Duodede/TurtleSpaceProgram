@@ -57,7 +57,7 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     ///     Direction the key light travels. The physical sky IBL is baked in its canonical +Y-up frame with a
     ///     high sun (see VulkanRenderer.Ibl.cs); the viewer still hands the direction through the host API.
     /// </param>
-    /// <param name="textures">Material textures uploaded once into the renderer's fixed texture table.</param>
+    /// <param name="textures">The texture table scene materials index into (planet skins + PBR detail sets).</param>
     public RenderHost(string title, int2 size, float3 keyLightDirection, TextureSource[]? textures = null)
     {
         // The window hints have to be set before the window exists; GLFW_NO_API because Vulkan owns the surface.
@@ -68,7 +68,7 @@ internal sealed class RenderHost : IFrameUi, IDisposable
 
         // The renderer creates its own instance, device, swapchain and presentation pass, and from here on it owns
         // the frame. An empty texture table seeds one white texel so material index -1 still behaves; textured
-        // bodies fill their slots from the table the viewer prepared.
+        // bodies and terrain fill their slots from the table the viewer prepared.
         _renderer = new VulkanRenderer(_window, textures ?? [], keyLightDirection);
 
         // The ImGui context must exist before either backend is built.

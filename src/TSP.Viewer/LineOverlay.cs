@@ -14,9 +14,9 @@ namespace TSP.Viewer;
 ///     </para>
 ///     <para>
 ///         The projected value is computed here and nowhere else. The depth formula is deliberately the same
-///         perspective mapping the renderer's camera matrix produces (near maps to 0, far to 1) instead of a
-///         linear distance ramp: the old line shader relied on it to decide whether a segment is hidden behind
-///         a planet, and a linear ramp puts distant orbit lines in front of nearby terrain.
+///         reversed-Z perspective mapping the renderer's camera matrix produces (near maps to 1, far to 0)
+///         instead of a linear distance ramp: the line shader relies on it to decide whether a segment is
+///         hidden behind a planet, and a linear ramp puts distant orbit lines in front of nearby terrain.
 ///     </para>
 /// </summary>
 internal sealed class LineOverlay
@@ -91,24 +91,23 @@ internal sealed class LineOverlay
             Segment(offset + points[i], offset + points[i + 1], camera, aspect, near, far, color);
     }
 
-    /// <summary>
-    ///     Emits an already-projected vertex. Screen-space markers carry no real distance, so they are pinned to
-    ///     the near plane: a body that is only a few pixels across must never be hidden by whatever happens to
-    ///     sit in front of it.
-    /// </summary>
-    public void Ndc(float x, float y, float3 color)
+    /// <summary>Stores an already-projected vertex. The default depth 1 (reversed-Z near plane) pins screen-space
+    ///     markers on top: body markers that are only a few pixels across must never be hidden behind whatever
+    ///     sits in front. Markers that represent a real world position (vessel / maneuver node) pass the world
+    ///     depth from <see cref="DepthAt" /> instead, so a planet hides them when they are on its far side.</summary>
+    public void Ndc(float x, float y, float3 color, float depth = 1.0f)
     {
         if (_count >= MaxLines)
             return;
 
-        if (!float.IsFinite(x) || !float.IsFinite(y))
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(depth))
             return;
 
-        _lines[_count++] = new SceneLine { Position = new float2(x, y), Depth = 0.0f, Color = ToLinear(color) };
+        _lines[_count++] = new SceneLine { Position = new float2(x, y), Depth = depth, Color = ToLinear(color) };
     }
 
     /// <summary>Circle marker, optionally with a cross through it, sized in pixels.</summary>
-    public void Marker(float2 center, float radiusPixels, int width, int height, float3 color, bool withCross)
+    public void Marker(float2 center, float radiusPixels, int width, int height, float3 color, bool withCross, float depth = 1.0f)
     {
         float rx = 2.0f * radiusPixels / width;
         float ry = 2.0f * radiusPixels / height;
@@ -120,8 +119,8 @@ internal sealed class LineOverlay
             float a1 = MathF.Tau * i / segments;
             float a2 = MathF.Tau * (i + 1) / segments;
 
-            Ndc(center.X + MathF.Cos(a1) * rx, center.Y + MathF.Sin(a1) * ry, color);
-            Ndc(center.X + MathF.Cos(a2) * rx, center.Y + MathF.Sin(a2) * ry, color);
+            Ndc(center.X + MathF.Cos(a1) * rx, center.Y + MathF.Sin(a1) * ry, color, depth);
+            Ndc(center.X + MathF.Cos(a2) * rx, center.Y + MathF.Sin(a2) * ry, color, depth);
         }
 
         if (!withCross)
@@ -130,10 +129,27 @@ internal sealed class LineOverlay
         float cx = rx * 1.8f;
         float cy = ry * 1.8f;
 
-        Ndc(center.X - cx, center.Y, color);
-        Ndc(center.X + cx, center.Y, color);
-        Ndc(center.X, center.Y - cy, color);
-        Ndc(center.X, center.Y + cy, color);
+        Ndc(center.X - cx, center.Y, color, depth);
+        Ndc(center.X + cx, center.Y, color, depth);
+        Ndc(center.X, center.Y - cy, color, depth);
+        Ndc(center.X, center.Y + cy, color, depth);
+    }
+
+    /// <summary>
+    ///     Depth-buffer value of one world point, using the same reversed-Z perspective mapping the scene pass
+    ///     writes and <see cref="ClipSegment" /> uses for lines (larger is nearer; 0 is the far plane). Used by
+    ///     markers that must be occluded by planets (vessel / node) without changing tiny body markers that stay
+    ///     pinned on top.
+    /// </summary>
+    public static float DepthAt(Double3 world, in ViewerCamera camera, double near, double far)
+    {
+        double z = Math.Max(Double3.Dot(world - camera.Eye, camera.Forward), near);
+        double span = Math.Max(far - near, 1.0);
+        // z_ndc = near/(far-near) * (far/z - 1): near -> 1, far -> 0. No tiny-sub-1 clamp is needed any more:
+        // the near/far span lives in the reversed mapping itself, so the old standard-depth problem where all
+        // real depths squeezed into [0.999, 1] (and clamping to 0.999 put every marker in front of the planet)
+        // cannot happen. The sky/far plane is 0, which is exactly where a point at/after `far` belongs.
+        return (float)Math.Clamp((near / span) * ((far / z) - 1.0), 0.0, 1.0);
     }
 
     /// <summary>

@@ -146,9 +146,10 @@ static unsafe void Run()
     // 与 --shot 的区别：不读回像素、不需要写文件，只验证窗口/渲染能正常出帧。
     int framesToRun = 0;
 
-    // 窗口默认 2560×1440，可用 --size WxH 覆盖。窗口可缩放，UI 按高度等比例缩放。
-    int windowWidth = 2560;
-    int windowHeight = 1440;
+    // 窗口默认 1920×1080（2560×1440 在多数笔记本/显示器上太占屏），可用 --size WxH 覆盖。
+    // 窗口可缩放，UI 按高度等比例缩放。
+    int windowWidth = 1920;
+    int windowHeight = 1080;
 
     double sideVelocity = double.NaN;
 
@@ -318,6 +319,13 @@ static unsafe void Run()
 
     Glfw.PInvoke.FocusWindow(host.Window);
 
+    // 地图视图相机锁在北侧（世界 +Y 一侧）：
+    //   · `ViewerCamera.FromOrbit` 的 up 取 +Y 在屏幕上的投影 → 北极始终朝屏幕上方；
+    //   · pitch 必须 > 0（相机在轨道面/赤道面北侧上方俯视）→ 顺行（自西向东，h=+Y）
+    //     在屏幕上是逆时针（近侧左→右）。旧下限 −1.45 能拖到南侧，从南看顺行是顺时针，
+    //     结合"标记总在最前"会看成朝左飞/东西颠倒。下界留一点仰角，避免正侧视时 right 退化。
+    const double MapPitchMin = 0.06;
+    const double MapPitchMax = 1.45;
     double yaw = 0.6;
     double pitch = 0.45;
     double distance = SuggestedViewDistance(focus, system);
@@ -421,11 +429,17 @@ static unsafe void Run()
 
     // 时间加速档位，键位对齐 KSP：, 降档 / . 升档 / / 暂停。
     // 默认 1x（正常速度），玩家自己按 . 提升。
-    double[] warpRates = [1.0, 10.0, 100.0, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7];
+    // 5x 单独占一挡：发动机开启时最高只允许 5x（见 EngineWarpCapIndex），
+    // 旧表是 [1,10,100,...]，1x 的下一挡就是 10x，调不到 5x。
+    double[] warpRates = [1.0, 5.0, 10.0, 100.0, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7];
+
+    // 发动机开启（节点点火 / 手动推力）时允许的最高档位：warpRates 里 5x 的下标。
+    // 其它硬编码挡位别写裸数字（加 5x 时全表右移过一次）。
+    int engineWarpMaxIndex = EngineWarpCapIndex(warpRates);
     int warpIndex = 0;
     double timeScale = warpRates[warpIndex];
 
-    // --warp <档位>：启动即进入指定时间加速（0=1x … 7=1e7x）。
+    // --warp <档位>：启动即进入指定时间加速（0=1x、1=5x … 8=1e7x）。
     // 无人值守复现"高轨道 + 时间加速"下的画面与性能问题。
     {
         string[] argv = Environment.GetCommandLineArgs();
@@ -476,20 +490,27 @@ static unsafe void Run()
     host.Window.OnKey += (handle, key, _, action, _) =>
     {
         // 轴类按键（WASD/QE/Shift/Ctrl）要区分按下与松开；
-        // 其余按键只在 Press 时触发一次，否则会连发。
+        // **按住时 GLFW 会发 Repeat**：Repeat 必须继续视为"按住"，否则超过系统重复延迟（约 0.5 s）
+        // 键状态会被置 false——SAS 稳定模式里按住方向键转一小会儿力矩突然掉光就是这个原因。
+        // 其余按键只在真正的 Press 边沿触发一次，Repeat 不能重复触发开关（否则 T/M 会连发）。
+        bool down = action is GlfwKeyAction.Press or GlfwKeyAction.Repeat;
         bool pressed = action == GlfwKeyAction.Press;
         bool released = action == GlfwKeyAction.Release;
 
         switch (key)
         {
-            case GlfwKey.W: keyPitchUp = pressed; return;
-            case GlfwKey.S: keyPitchDown = pressed; return;
-            case GlfwKey.A: keyYawLeft = pressed; return;
-            case GlfwKey.D: keyYawRight = pressed; return;
-            case GlfwKey.Q: keyRollLeft = pressed; return;
-            case GlfwKey.E: keyRollRight = pressed; return;
-            case GlfwKey.LeftShift: keyThrottleUp = pressed; return;
-            case GlfwKey.LeftControl: keyThrottleDown = pressed; return;
+            // 俯仰键位与飞行习惯一致：W（推杆）= 低头（Control.Pitch = −1，朝腹部 −Z 转）；
+            // S（拉杆）= 抬头（+1，朝背部 +Z 转）。
+            // 之前把 W 写成 +Pitch：从发射台竖直姿态按 W 会朝背部倒扣过去，水平时背朝下/腹朝上
+            // （导航球蓝在下橙在上），与飞机"推杆低头后腹下背上"相反。
+            case GlfwKey.W: keyPitchDown = down; return;
+            case GlfwKey.S: keyPitchUp = down; return;
+            case GlfwKey.A: keyYawLeft = down; return;
+            case GlfwKey.D: keyYawRight = down; return;
+            case GlfwKey.Q: keyRollLeft = down; return;
+            case GlfwKey.E: keyRollRight = down; return;
+            case GlfwKey.LeftShift: keyThrottleUp = down; return;
+            case GlfwKey.LeftControl: keyThrottleDown = down; return;
         }
 
         if (released) return;
@@ -584,7 +605,7 @@ static unsafe void Run()
             else
             {
                 yaw -= (pos.X - lastX) * 0.006;
-                pitch = Math.Clamp(pitch + (pos.Y - lastY) * 0.006, -1.45, 1.45);
+                pitch = Math.Clamp(pitch + (pos.Y - lastY) * 0.006, MapPitchMin, MapPitchMax);
             }
         }
         lastX = pos.X;
@@ -660,9 +681,23 @@ static unsafe void Run()
     vessel.AttitudePhysicsEnabled = !Environment.GetCommandLineArgs().Contains("--no-attitude");
     vessel.Control.RcsEnabled = true;
 
-    // 初始姿态：船头朝当前速度方向。不这么做的话，第一次点火前要先转 90°，
-    // 玩家一上来就看见火箭横着飞。
+    // 初始姿态：船头朝当前速度方向（背朝天顶，导航球地平线水平）。
+    // 不这么做的话，第一次点火前要先转 90°，玩家一上来就看见火箭横着飞。
     vessel.AlignThrustAxis(vessel.Orbit.StateAt(simTime).Velocity.Normalized);
+
+    // 发动机工作期间（节点点火 / 手动推力）最高 5x，并**把选择的挡位本身写回 5x**：
+    // 只做局部限速会让 timeScale 停在旧高挡（例如 1e5x），屏幕显示 1e5x、实际按 1x 跑；
+    // 发动机一关，局部限速撤掉，瞬间跳到 1e5x，把后续滑行/测试直接冲过去。
+    // 写回之后：显示 = 实际 = 关机后停住的值（5x），不会再弹回旧高挡。
+    // 幂等；每帧推进前后各调一次——点火可能就在 SyncTo 里开始，只调帧首会有一帧显示没收紧。
+    void ClampEngineWarp()
+    {
+        if (vessel.IsBurning && warpIndex > engineWarpMaxIndex)
+        {
+            warpIndex = engineWarpMaxIndex;
+            timeScale = warpRates[warpIndex];
+        }
+    }
 
     // ── 命令行自检 ──────────────────────────────────────────
     // --demo：启动即规划一次 Tulth → Tunar 转移并执行点火。
@@ -684,7 +719,7 @@ static unsafe void Run()
         {
             vessel.SetManeuverNode(p.ToManeuverNode(vessel.Orbit));
             simTime = Math.Max(0.0, p.DepartureTime - 120.0);
-            warpIndex = 5;
+            warpIndex = 6;   // 1e5x：飞到节点前 2 分钟，由限挡逻辑降到对准挡
             timeScale = warpRates[warpIndex];
             ui.Plan = p;
             ui.PlanTime = simTime;
@@ -867,6 +902,16 @@ static unsafe void Run()
 
     var terrainPatchCache = CacheFor(terrainBody.Id);
 
+    // 远距简化状态（带迟滞）：
+    // 相机离地表超过 1.5×天体半径时，地形起伏在屏幕上只剩约 2 px（Tulth 的 15 km
+    // 在 1440p 下），却还要为整颗星球跑地形 LOD/缓存/generation；而且天体尺度下
+    // 统一深度缓冲的分辨率跟不上，多层地形/背面会互相抢深度而闪。
+    // 远距直接改画**启动时烘好顶点色的天体球**（单位球 + 半径 scale）：
+    // 简洁、稳定、没有 LOD 切换；落回 1.3×半径内再恢复地形 patch 壳（迟滞防边界抖动）。
+    const double TerrainSimplifyEnterMultiple = 1.5;
+    const double TerrainSimplifyExitMultiple = 1.3;
+    bool terrainFarSimplified = false;
+
     // 地形准备段（LOD 选择 + 缓存判定 + 顶点转换）的耗时统计。
     // 缓存有没有用，只看帧率会被垂直同步与别的阶段掩盖，必须单独计时。
     var terrainPrepareWatch = System.Diagnostics.Stopwatch.StartNew();
@@ -900,6 +945,10 @@ static unsafe void Run()
 
     // Wall clock at loop start; --frames reports the achieved frame rate on close.
     double runStartTime = Glfw.Time;
+
+    // 实际生效的时间倍率（含发动机限挡、对准降挡、地面 1x 等局部限速）。
+    // 面板与状态日志都显示它，不再让"选择的挡位"冒充实际速度。
+    double effectiveScaleNow = timeScale;
 
     while (!host.Window.ShouldClose)
     {
@@ -939,7 +988,8 @@ static unsafe void Run()
                 flightDistance = 10.0 + 49_990.0 * (0.5 + 0.5 * Math.Sin(now * 1.3));
 
                 yaw = now * 2.0;
-                pitch = Math.Sin(now * 1.7) * 1.45;
+                // 地图 pitch 仍在合法区间内来回扫，但不越过赤道面（见 MapPitchMin/Max）。
+                pitch = MapPitchMin + ((Math.Sin(now * 1.7) * 0.5) + 0.5) * (MapPitchMax - MapPitchMin);
                 distance = 1.0e5 + (3.0e12 - 1.0e5) * (0.5 + 0.5 * Math.Sin(now * 0.7));
 
                 flightView = ((int)(now * 2.0) & 1) == 0;
@@ -954,10 +1004,10 @@ static unsafe void Run()
                     (now - flightSpinStartTime) * flightSpinRate * (Math.PI / 180.0);
             }
 
-            // 点火期间把时间加速压到 60x。
+            // 点火期间把时间加速压到 5x 并写回挡位（见下）。
             // 理由：有限推力积分是步进的，warp 到 1e5 意味着一帧要积 1600 秒，
-            // 既算不动也没有意义（燃烧本身只有几分钟）。60x 下 182 秒的点火约 3 秒真实时间，
-            // 刚好能看清"远点一点点抬起来"的过程。
+            // 既算不动也没有意义（燃烧本身只有几分钟）。5x 是"带发动机的物理加速档"，
+            // 既看得清远点一点点抬起来，又不让显示挡位和实际速率脱节。
             // 接近节点时把 warp 压下来。
             // 理由：姿态用真实时间积分，warp 1e5 下"120 秒后点火"只有 1 毫秒真实时间，
             // 飞船根本来不及转过去——点火方向就歪了。KSP 玩家本来也是提前降速对准的，
@@ -981,14 +1031,10 @@ static unsafe void Run()
                     effectiveScale = Math.Min(effectiveScale, 1.0);
             }
 
+            // 发动机工作期间最高 5x（写回挡位，含义见 ClampEngineWarp）。
+            ClampEngineWarp();
             if (vessel.IsBurning)
-                effectiveScale = Math.Min(effectiveScale, 60.0);
-
-            // 手动油门点火只准 1x。理由不是性能，是**操作**：
-            // 手动飞行是"看着高度速度一点点动、随时修"的活，
-            // 时间一加速就变成盲飞。KSP 也是推油门就禁 warp。
-            if (vessel.IsManualThrusting)
-                effectiveScale = 1.0;
+                effectiveScale = Math.Min(effectiveScale, warpRates[engineWarpMaxIndex]);
 
             // 物理模式锁 1x：接触求解是固定步长的，高 warp 下一帧跨过几十秒
             // 会让“落地/弹起”直接跳过整个接触过程。
@@ -998,6 +1044,8 @@ static unsafe void Run()
             // 否则一帧几百步会把弹起过程整段糊掉。
             if (vessel.IsOnGround)
                 effectiveScale = Math.Min(effectiveScale, 1.0);
+
+            effectiveScaleNow = effectiveScale;
 
             // ── 不越过节点 ──
             // 高 warp 下一步就能跨过整个转移（1e5 × 0.1 s = 1e4 s 游戏时间），
@@ -1030,15 +1078,16 @@ static unsafe void Run()
             {
                 toggleSasRequested = false;
 
-                if (vessel.Sas == SasMode.Hold)
-                {
-                    vessel.Sas = SasMode.Manual;
-                    ui.Say("sas off", simTime);
-                }
-                else
+                // T：SAS 总开关（任意模式按 T 都关掉；关着时按 T 进入稳定模式并按当前姿态锁住）。
+                if (vessel.Sas == SasMode.Manual)
                 {
                     vessel.EngageHold();
                     ui.Say("sas hold", simTime);
+                }
+                else
+                {
+                    vessel.Sas = SasMode.Manual;
+                    ui.Say("sas off", simTime);
                 }
             }
 
@@ -1049,10 +1098,12 @@ static unsafe void Run()
                 ui.Say(vessel.Control.RcsEnabled ? "rcs on" : "rcs off", simTime);
             }
 
-            // 姿态控制：W/S 俯仰，A/D 偏航，Q/E 滚转。
+            // 姿态控制（KSP 语义，见 AttitudeControl.cs 的体轴约定）：
+            //   W/S 低头/抬头（W = 朝腹部 −Z 转；S = 朝背部 +Z 转），A/D 朝左/右偏航，
+            //   Q/E 从尾部朝前看逆时针/顺时针滚转（E = 绕体 +Y 正向）。
             vessel.Control.Pitch = (keyPitchUp ? 1.0 : 0.0) - (keyPitchDown ? 1.0 : 0.0);
             vessel.Control.Yaw = (keyYawLeft ? 1.0 : 0.0) - (keyYawRight ? 1.0 : 0.0);
-            vessel.Control.Roll = (keyRollLeft ? 1.0 : 0.0) - (keyRollRight ? 1.0 : 0.0);
+            vessel.Control.Roll = (keyRollRight ? 1.0 : 0.0) - (keyRollLeft ? 1.0 : 0.0);
             vessel.Control.Throttle = throttle;
 
             if (placeOnGroundRequested)
@@ -1074,15 +1125,18 @@ static unsafe void Run()
                 ui.Say("placed on ground", simTime);
             }
 
-            // 有节点时自动对准：把船头指向点火方向。
-            // 这不是"辅助作弊"，是 KSP 里 SAS 的 hold-target 行为；
-            // 没有它，每次转移点火都得手动把船转到位，碎片时间玩不动。
+            // 有节点时自动对准：把船头指向点火方向（节点点火必须对准才会触发）。
+            // 只在 SAS 关闭或已经在跟踪节点时接管——玩家手动选了 Prograde 等方向模式就尊重玩家选择，
+            // 否则每帧都会被强行改回 TrackDirection（按下 V 切模式像没反应）。
             if (vessel.Node is { IsEmpty: false } burnNode)
             {
-                // 用 PendingBurnDirection（当前时刻的节点方向），
-                // 不是 DeltaVVector（历元时刻的向量）——见 Vessel 里的注释。
-                vessel.SasTargetDirection = vessel.PendingBurnDirection();
-                vessel.Sas = SasMode.TrackDirection;
+                if (vessel.Sas is SasMode.Manual or SasMode.TrackDirection)
+                {
+                    // 用 PendingBurnDirection（当前时刻的节点方向），
+                    // 不是 DeltaVVector（历元时刻的向量）——见 Vessel 里的注释。
+                    vessel.SasTargetDirection = vessel.PendingBurnDirection();
+                    vessel.Sas = SasMode.TrackDirection;
+                }
             }
             else if (vessel.Sas == SasMode.TrackDirection)
             {
@@ -1096,6 +1150,11 @@ static unsafe void Run()
                 vessel.Control.Throttle = simTime < burnSeconds ? 1.0 : 0.0;
 
             vessel.SyncTo(system, simTime);
+
+            // 点火可能就在 SyncTo 里开始：马上把挡位和"实际倍率"都收紧，后面的状态日志/面板同一帧就一致。
+            ClampEngineWarp();
+            if (vessel.IsBurning)
+                effectiveScaleNow = Math.Min(effectiveScaleNow, warpRates[engineWarpMaxIndex]);
 
             // 姿态积分用**真实时间**（不是游戏时间）：转两秒就是转两秒，
             // 与时间加速无关。这不是偷懒——KSP 在高时间加速下直接禁止姿控，
@@ -1170,7 +1229,7 @@ static unsafe void Run()
                 $"body={vessel.Body.Id} burn={vessel.BurnPhase} " +
                 $"node={(vessel.Node is null ? "no" : "yes")} " +
                 $"view={(flightView ? "flight" : "map")} cam={(chaseCamera ? "chase" : "free")} " +
-                $"warp={warpIndex}{(paused ? " paused" : "")}";
+                $"warp={warpIndex} scale={FormatWarp(effectiveScaleNow)}x{(paused ? " paused" : "")}";
 
             if (signature != lastStateSignature)
             {
@@ -1217,7 +1276,7 @@ static unsafe void Run()
                     $"burn={vessel.BurnPhase} rem={vessel.BurnRemainingDeltaV:F0} " +
                     $"prop={vessel.PropellantMass:F1} " +
                     $"aim={vessel.BurnAlignmentError() * 180.0 / Math.PI:F2}deg " +
-                    $"sas={vessel.Sas} w={vessel.Attitude.AngularVelocity.Length:F4} " +
+                    $"sas={FormatSasMode(vessel.Sas)} w={vessel.Attitude.AngularVelocity.Length:F4} " +
                     $"gim={vessel.Gimbal.Deflection.Length * 180.0 / Math.PI:F2}deg " +
                     $"tq={vessel.LastAttitudeTorque:F0}");
             }
@@ -1231,7 +1290,7 @@ static unsafe void Run()
 
                     // 上一步的通用逻辑已经把 warp 拉回 1x 了；自检要跑完整任务，
                     // 这里自己再提速（真实玩家此时会按 . 手动加速）。
-                    warpIndex = coast ? 4 : 5;
+                    warpIndex = coast ? 5 : 6;   // 1e4x / 1e5x（下标：0=1,1=5,2=10,3=100,4=1e3,5=1e4,6=1e5…）
                     timeScale = warpRates[warpIndex];
 
                     Log.Info(coast
@@ -1278,7 +1337,7 @@ static unsafe void Run()
                     {
                         vessel.SetManeuverNode(capture);
                         demoStage = 2;
-                        warpIndex = 5;
+                        warpIndex = 6;   // 1e5x 飞到捕获节点；进入对准/点火后由限挡逻辑降回
                         timeScale = warpRates[warpIndex];
                         Log.Info($"[demo] capture node dv={capture.Prograde:F0} at t={capture.Time:F0}");
                     }
@@ -1331,6 +1390,7 @@ static unsafe void Run()
                 terrainSurface = terrainSurfaces[terrainBody.Id];
                 terrainLodState = LodStateFor(terrainBody.Id);
                 terrainPatchCache = CacheFor(terrainBody.Id);
+                terrainFarSimplified = false;
 
                 vessel.AttachSurface(terrainSurface);
 
@@ -1492,8 +1552,11 @@ static unsafe void Run()
             void EmitSegment(Double3 a, Double3 b, float3 color) =>
                 lines.Segment(a, b, camera, aspect, near, far, color);
 
-            void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross) =>
-                lines.Marker(center, radiusPixels * uiScale, host.Width, host.Height, color, withCross);
+    // depth 默认 1（reversed-Z 近平面 = 1，钉在最近处）：小到只剩几个像素的天体标记不能被前面任何东西挡住。
+    // 代表真实世界位置的标记（飞船、机动节点）传世界深度，让星球背面那半圈被正常遮住——
+    // 否则背面那半圈顺行会画在星球盘面上自右向左滑，看着像"朝左/逆行飞"（总师反馈）。
+    void EmitScreenMarker(float2 center, float radiusPixels, float3 color, bool withCross, float depth = 1f) =>
+        lines.Marker(center, radiusPixels * uiScale, host.Width, host.Height, color, withCross, depth);
 
             // 星空是"无限远"的背景。飞行视图的天空由渲染器的星空 pass 负责（大气随高度变薄后露出来的就是它），
             // 所以这里只在**地图视图**画线层星空——那张图上没有真正的天空，只有清屏色。
@@ -1614,7 +1677,8 @@ static unsafe void Run()
                 Double3 nodeWorld = vesselParent + nodeLocal;
 
                 if (LineOverlay.Project(nodeWorld, camera, aspect, out var nodeNdc))
-                    EmitScreenMarker(nodeNdc, node.DeltaV > 1e-9 ? 7.0f : 5.0f, nodeColor, withCross: true);
+                    EmitScreenMarker(nodeNdc, node.DeltaV > 1e-9 ? 7.0f : 5.0f, nodeColor, withCross: true,
+                        depth: LineOverlay.DepthAt(nodeWorld, camera, near, far));
 
                 // Δv 箭头：方向真实，长度按轨道尺度缩放，否则 3000 m/s 会画到屏幕外
                 Double3 deltaV = node.DeltaVVector(vessel.Orbit);
@@ -1633,7 +1697,8 @@ static unsafe void Run()
                     vesselNdc,
                     burning ? 9.0f : 6.0f,
                     burning ? new float3(1.0f, 0.65f, 0.25f) : new float3(1.0f, 1.0f, 1.0f),
-                    withCross: true);
+                    withCross: true,
+                    depth: LineOverlay.DepthAt(vesselWorld, camera, near, far));
             }
             }
 
@@ -1664,9 +1729,40 @@ static unsafe void Run()
             // 只有飞行视图才跳过当前地形天体：地形壳由六个立方球面完整覆盖，
             // 底球会在它边缘多露出一圈（球越小，地平线越远）。
             // 地图视图不画地形壳，必须保留底球，否则"看自己的星球"是一片空白。
+            // 远距简化判定：相机离地表超过 2×半径 → 不再生成地形 patch，改画预烘焙贴图球。
+            // 落回 1.8×半径内恢复（迟滞），避免在阈值附近来回切换。
+            bool terrainFarNow = false;
+
+            if (flightView)
+            {
+                double cameraAltitude = (camera.Eye - terrainCenterNow).Length - terrainSurface.MeanRadius;
+                double radius = terrainSurface.MeanRadius;
+                bool wasFar = terrainFarSimplified;
+
+                terrainFarSimplified = terrainFarSimplified
+                    ? cameraAltitude > radius * TerrainSimplifyExitMultiple
+                    : cameraAltitude > radius * TerrainSimplifyEnterMultiple;
+
+                terrainFarNow = terrainFarSimplified;
+
+                if (wasFar != terrainFarSimplified)
+                {
+                    Log.Info(terrainFarSimplified
+                        ? $"[terrain] 远距简化：alt={cameraAltitude / 1000.0:F0}km（{cameraAltitude / radius:F1}×半径），改画预烘焙贴图球"
+                        : $"[terrain] 恢复地形壳：alt={cameraAltitude / 1000.0:F0}km（{cameraAltitude / radius:F1}×半径）");
+                }
+            }
+
+            // 天体球：两种视图都画，全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到
+            // Tunar 升起，那是飞行视图最有说服力的画面。
+            // 不再需要"从远到近"排序：渲染器的不透明 pass 有深度测试，绘制顺序不影响遮挡。
+            //
+            // 只有飞行视图**近距**才跳过当前地形天体：地形壳由六个立方球面完整覆盖，
+            // 底球会在它边缘多露出一圈。远距简化时反过来：不画地形壳，只画这个贴图球。
+            // 地图视图不画地形壳，必须保留底球，否则"看自己的星球"是一片空白。
             foreach (CelestialBody body in system.All)
             {
-                if (flightView && ReferenceEquals(body, terrainBody))
+                if (flightView && !terrainFarNow && ReferenceEquals(body, terrainBody))
                     continue;
 
                 extract.AddBody(body.Id, body.AbsolutePositionAt(simTime), camera.Eye);
@@ -1679,8 +1775,11 @@ static unsafe void Run()
                 // LOD 选择与缓存判定一如既往，区别只在出口：以前是把顶点写进映射缓冲再记一段
                 // 偏移，现在把顶点交给渲染器、拿回一个网格句柄。句柄按 patch key 存在
                 // RenderExtract 里，缓存命中时只重挂 draw，不重传几何。
+                //
+                // 远距简化时不跑这一段：既不选 LOD、也不传 mesh，直接交给上面的贴图球。
                 int terrainPatchCount = 0;
                 int terrainVertexCount = 0;
+                if (!terrainFarNow)
                 {
                     Double3 observerRelative = camera.Eye - terrainCenterNow;
                     terrainSelectWatch.Restart();
@@ -1815,7 +1914,7 @@ static unsafe void Run()
             Log.Stage("imgui panel");
             host.BeginUiFrame();
 
-            DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, paused, warpRates, flightView, chaseCamera, uiScale);
+            DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, effectiveScaleNow, paused, warpRates, flightView, chaseCamera, uiScale);
 
             // 导航球只在飞行视图里出现——地图视图已经有轨道线提供方位信息了。
             // 它显示飞船自身的姿态，与相机无关，所以拖动视角不会让它转动。
@@ -1831,7 +1930,21 @@ static unsafe void Run()
                 DrawHud(vessel, simTime, ref altitudeAgl, ref speedFrame, host.Width, host.Height, uiScale);
 
                 Log.Stage("navball");
-                DrawNavBall(shipAxis, shipRollAxis, radialNow, velocityNow, nodeDirection, host.Width, host.Height, uiScale);
+                // 速度传真实状态（地面接触/点火时解析轨道已经不可信）；导航球内部按 5 cm/s 判静止。
+                NavBallRenderer.Draw(
+                    shipAxis,
+                    shipRollAxis,
+                    radialNow,
+                    vessel.VelocityAt(simTime),
+                    nodeDirection,
+                    // 自转轴：当前所有天体绕世界 +Y 自西向东自转（未来接入自转参考系时改传参考系里的北极）。
+                    Double3.UnitY,
+                    host.Width,
+                    host.Height,
+                    uiScale);
+
+                // 导航球旁的八个独立 SAS 模式按钮（稳定、节点 + 六个方向）。
+                DrawSasButtons(vessel, host.Width, host.Height, uiScale);
             }
 
             Log.Stage("imgui render");
@@ -1910,6 +2023,7 @@ static void DrawPanel(
     ref double simTime,
     ref int warpIndex,
     ref double timeScale,
+    double effectiveScale,
     bool paused,
     double[] warpRates,
     bool flightView,
@@ -1946,7 +2060,12 @@ static void DrawPanel(
     if (ImGui.Begin("TSP"u8))
     {
         ImGui.Text($"T+ {Num(simTime / SecondsPerDay, "F3"),10} d");
-        ImGui.Text($"warp  {FormatWarp(timeScale)}x  [{warpIndex + 1}/{warpRates.Length}]{(paused ? "  PAUSED" : "")}");
+        // 显示**实际生效**的倍率；选了更高挡但被局部限速（发动机 5x / 对准 1x / 地面 1x）时，
+        // 把选择的挡位放括号里，避免"显示 1e5x 其实只跑 1x"这种与实际不符的读数。
+        string warpLine = Math.Abs(effectiveScale - timeScale) < 1e-9
+            ? $"warp  {FormatWarp(timeScale)}x  [{warpIndex + 1}/{warpRates.Length}]"
+            : $"warp  {FormatWarp(effectiveScale)}x (set {FormatWarp(timeScale)})  [{warpIndex + 1}/{warpRates.Length}]";
+        ImGui.Text($"{warpLine}{(paused ? "  PAUSED" : "")}");
         ImGui.Text($"view  {(flightView ? "Flight" : "Map")}    (M to toggle)");
 
         if (flightView)
@@ -2037,7 +2156,8 @@ static void DrawPanel(
             ImGui.Text($"att  w {vessel.Attitude.AngularVelocity.Length,7:F3} rad/s");
             ImGui.Text($"wheel {wheelUsed * 100.0,6:F0}%   tq {vessel.LastAttitudeTorque,7:F0} N.m");
             ImGui.Text($"gim  {gimbal,6:F1} deg   aim {error,5:F1} deg");
-            ImGui.Text($"sas  {vessel.Sas}   rcs {(vessel.Control.RcsEnabled ? "ON" : "OFF")}");
+            ImGui.Text($"sas  {FormatSasMode(vessel.Sas)}   rcs {(vessel.Control.RcsEnabled ? "ON" : "OFF")}");
+            ImGui.TextDisabled("T sas on/off / mode buttons left of navball");
 
             // 油门的显示要把"真的在烧"和"只是把杆推上去了"分开：
             // 没有这个区分，玩家看到 100% 却不动，会以为是 bug（那确实是）。
@@ -2131,10 +2251,10 @@ static void DrawPanel(
                 // 这里要写 ref 参数，不能用 lambda，只能显式 try/catch。
                 try
                 {
-                    // 直接跳到点火起点：点火会自动触发，warp 同时抬到 100x，
-                    // 否则 182 秒的燃烧在 1x 下要看三分钟。
+                    // 直接跳到点火起点：点火会自动触发，warp 同时抬到发动机允许的最高档 5x，
+                    // 否则 182 秒的燃烧在 1x 下要看三分钟；也别想更快（点火期间限挡 5x）。
                     simTime = Math.Max(simTime, node.Time - burnDuration * 0.5);
-                    warpIndex = Math.Max(warpIndex, 2);
+                    warpIndex = Math.Max(warpIndex, EngineWarpCapIndex(warpRates));
                     timeScale = warpRates[warpIndex];
                     ui.Say("burn started", simTime);
                 }
@@ -2342,50 +2462,6 @@ static string FormatDeltaV(double metersPerSecond)
         : $"{metersPerSecond:N0} m/s";
 }
 
-/// <summary>
-/// 把一个方向投影到导航球的圆盘上。返回 false 表示这个方向在船头后方
-/// （此时它被钉在圆周上，告诉你"它在那边，但看不到"）。
-/// </summary>
-static bool ProjectToNavBall(
-    Double3 direction,
-    Double3 right,
-    Double3 up,
-    Double3 forward,
-    float radius,
-    out float2 offset)
-{
-    double x = Double3.Dot(direction, right);
-    double y = Double3.Dot(direction, up);
-    double z = Double3.Dot(direction, forward);
-
-    double planar = Math.Sqrt(x * x + y * y);
-
-    if (planar < 1e-6)
-    {
-        // 方向正好沿着船头轴：正前方就是圆盘正中心，正后方钉到圆周底部。
-        // （注意不能一律钉到底部——滑行时船头本来就等于 prograde，
-        //   那样会把前进方向标记画到最下面去。）
-        if (z >= 0.0)
-        {
-            offset = new float2(0f, 0f);
-            return true;
-        }
-
-        offset = new float2(0f, radius);
-        return false;
-    }
-
-    if (z >= 0.0)
-    {
-        offset = new float2((float)(x * radius), (float)(-y * radius));
-        return true;
-    }
-
-    double scale = radius / planar;
-    offset = new float2((float)(x * scale), (float)(-y * scale));
-    return false;
-}
-
 // ─────────────────────────────────────────────────────────
 // HUD：高度与速度
 // ─────────────────────────────────────────────────────────
@@ -2453,9 +2529,11 @@ static void DrawHud(
         altitudeAgl = !altitudeAgl;
 
     // ── 速度（导航球正上方）──
-    // 与 DrawNavBall 用同一组常量；改一处必须改另一处。
-    float navRadius = 84f * scale;
-    var navCenter = new float2(width - navRadius - (40f * scale), height - navRadius - (40f * scale));
+    // 位置/半径与 NavBallRenderer 共用常量：速度读数压在导航球正上方，不能两处各写一份。
+    float navRadius = NavBallRenderer.BallRadius * scale;
+    var navCenter = new float2(
+        width - navRadius - (NavBallRenderer.BallMargin * scale),
+        height - navRadius - (NavBallRenderer.BallMargin * scale));
 
     // 两种口径：
     //   SURFACE  = 相对地表（地形坐标系）。地形当前不自转，所以它就等于相对天体中心；
@@ -2571,146 +2649,6 @@ static string FormatSpeed(double metersPerSecond)
     return metersPerSecond.ToString("F0", CultureInfo.InvariantCulture) + " m/s";
 }
 
-/// <summary>
-/// 导航球（KSP 的核心 HUD）。
-///
-/// **它是固定仪表，显示的是飞船自身的姿态，与相机无关。** 拖动视角、
-/// 切到追尾相机都不该让它动——它回答的是"我的船头相对地面、前进方向、
-/// 节点方向偏了多少"，这个问题和观察者站在哪没关系。
-/// 上一版用相机的朝向做投影，结果拖动视角时整个球跟着转，那是错的。
-///
-/// 投影基：
-///   forward = 船头方向（圆盘正中心）
-///   up      = 飞船的滚转参考（径向在垂直于船头的平面上的投影）
-///   right   = forward × up
-/// </summary>
-static void DrawNavBall(
-    Double3 shipAxis,
-    Double3 rollAxis,
-    Double3 radial,
-    Double3 prograde,
-    Double3? nodeDirection,
-    int width,
-    int height,
-    float scale)
-{
-    float radius = 84f * scale;
-    var center = new float2(width - radius - (40f * scale), height - radius - (40f * scale));
-
-    Double3 forward = shipAxis.Normalized;
-    if (forward.LengthSquared < 1e-12) forward = Double3.UnitY;
-
-    // up = 飞船自己的滚转参考（体 +Z）去掉船头分量。
-    // 这比用"地面径向"正确：导航球是仪表，显示的是飞船姿态，
-    // 飞船滚转时球上的地平线应当跟着转，用径向就永远不转。
-    Double3 up = rollAxis - forward * Double3.Dot(rollAxis, forward);
-    if (up.LengthSquared < 1e-8)
-    {
-        Double3 fallback = Math.Abs(forward.Y) > 0.9 ? Double3.UnitZ : Double3.UnitY;
-        up = fallback - forward * Double3.Dot(fallback, forward);
-    }
-
-    up = up.Normalized;
-    Double3 right = Double3.Cross(forward, up);
-
-    ImDrawListPtr list = ImGui.GetForegroundDrawList();
-
-    var ring = new ImColor8(150, 165, 190, 255);
-    var sky = new ImColor8(22, 34, 64, 230);
-    var horizon = new ImColor8(235, 240, 250, 255);
-    var groundMark = new ImColor8(196, 150, 96, 255);
-    var progradeColor = new ImColor8(90, 235, 120, 255);
-    var nodeColor = new ImColor8(245, 120, 250, 255);
-    var shipColor = new ImColor8(250, 205, 70, 255);
-
-    list.AddCircleFilled(center, radius, sky, 48);
-    list.AddCircle(center, radius, ring, 48, 1.5f);
-
-    // ── 地平线：把"地面方向"投影出来，地平线就是垂直于它的那条线 ──
-    bool downVisible = ProjectToNavBall(-radial, right, up, forward, radius, out var downOffset);
-    double downPlanar = Math.Sqrt(downOffset.X * downOffset.X + downOffset.Y * downOffset.Y) / radius;
-
-    if (downPlanar > 0.06)
-    {
-        float perpX = -downOffset.Y;
-        float perpY = downOffset.X;
-        float perpLength = MathF.Sqrt(perpX * perpX + perpY * perpY);
-
-        if (perpLength > 1e-6f)
-        {
-            float ux = perpX / perpLength * radius;
-            float uy = perpY / perpLength * radius;
-
-            list.AddLine(
-                new float2(center.X - ux, center.Y - uy),
-                new float2(center.X + ux, center.Y + uy),
-                horizon,
-                1.5f);
-        }
-    }
-    else
-    {
-        list.AddText(
-            new float2(center.X - (22f * scale), center.Y - (6f * scale)),
-            groundMark,
-            downVisible ? "DOWN"u8 : "UP"u8);
-    }
-
-    if (downVisible)
-    {
-        var downPoint = new float2(center.X + downOffset.X * 0.86f, center.Y + downOffset.Y * 0.86f);
-        list.AddCircleFilled(downPoint, 4.5f, groundMark, 12);
-    }
-
-    // ── 前进方向；船头已经在中心，所以在背后时画成叉并钉到圆周 ──
-    bool progradeVisible = ProjectToNavBall(prograde, right, up, forward, radius, out var progradeOffset);
-    var progradePoint = new float2(center.X + progradeOffset.X, center.Y + progradeOffset.Y);
-
-    if (progradeVisible)
-    {
-        list.AddCircle(progradePoint, 7.5f, progradeColor, 20, 1.8f);
-        list.AddCircleFilled(progradePoint, 1.8f, progradeColor, 8);
-    }
-    else
-    {
-        list.AddCircle(progradePoint, 6f, progradeColor, 20, 1.5f);
-        list.AddLine(
-            new float2(progradePoint.X - 4f, progradePoint.Y - 4f),
-            new float2(progradePoint.X + 4f, progradePoint.Y + 4f),
-            progradeColor,
-            1.5f);
-        list.AddLine(
-            new float2(progradePoint.X - 4f, progradePoint.Y + 4f),
-            new float2(progradePoint.X + 4f, progradePoint.Y - 4f),
-            progradeColor,
-            1.5f);
-    }
-
-    // ── 节点方向：点火前把船头对准它，点火期间它会一直停在正中心 ──
-    if (nodeDirection is { } node && node.LengthSquared > 1e-12)
-    {
-        bool nodeVisible = ProjectToNavBall(node.Normalized, right, up, forward, radius, out var nodeOffset);
-        var nodePoint = new float2(center.X + nodeOffset.X, center.Y + nodeOffset.Y);
-
-        if (nodeVisible)
-        {
-            list.AddCircle(nodePoint, 5.5f, nodeColor, 4, 2.0f);
-            list.AddCircleFilled(nodePoint, 1.6f, nodeColor, 8);
-        }
-        else
-        {
-            list.AddCircle(nodePoint, 5f, nodeColor, 4, 1.6f);
-        }
-    }
-
-    // ── 船头：圆盘正中心固定不动 ──
-    list.AddCircleFilled(center, 3.2f, shipColor, 12);
-    list.AddLine(new float2(center.X - 9f, center.Y), new float2(center.X + 9f, center.Y), shipColor, 1.2f);
-    list.AddLine(new float2(center.X, center.Y - 9f), new float2(center.X, center.Y + 9f), shipColor, 1.2f);
-
-    list.AddText(new float2(center.X - 26f, center.Y + radius + 6f), ring, "NAVBALL"u8);
-}
-
 static float3 BackgroundColor() => new(0.015f, 0.02f, 0.045f);
 
 /// <summary>平滑阶跃：x 从 edge0 到 edge1 时返回值从 0 平滑过渡到 1。</summary>
@@ -2735,7 +2673,107 @@ static float3 FadeToBackground(float3 color, double alpha)
         color.Z * a + bg.Z * (1.0f - a));
 }
 
+/// <summary>SAS 模式的面板/日志显示名（英文，ImGui 默认字体没有中文字形）。</summary>
+static string FormatSasMode(SasMode mode) => mode switch
+{
+    SasMode.Manual => "OFF",
+    SasMode.Hold => "HOLD",
+    SasMode.TrackDirection => "NODE",
+    SasMode.Prograde => "PROGRADE",
+    SasMode.Retrograde => "RETROGRADE",
+    SasMode.Normal => "NORMAL+",
+    SasMode.AntiNormal => "NORMAL-",
+    SasMode.RadialOut => "RADIAL OUT",
+    SasMode.RadialIn => "RADIAL IN",
+    _ => mode.ToString().ToUpperInvariant(),
+};
+
+/// <summary>
+/// 导航球左侧的八个 SAS 模式按钮：稳定(Hold)、节点(TrackDirection) + 六个方向模式。
+/// 每个按钮独立直达该模式（不再用 V 循环，方便逐个点击测试）；当前生效模式高亮。
+/// </summary>
+static void DrawSasButtons(Vessel vessel, int width, int height, float scale)
+{
+    const float ButtonWidth = 108f;
+    const float ButtonHeight = 24f;
+    const float ButtonGap = 4f;
+    const float WindowPad = 16f;
+    const float BallGap = 10f;
+
+    float radius = NavBallRenderer.BallRadius * scale;
+    float margin = NavBallRenderer.BallMargin * scale;
+    float centerY = height - radius - margin;
+    float ballLeft = width - (2f * radius) - margin;
+
+    float buttonW = ButtonWidth * scale;
+    float buttonH = ButtonHeight * scale;
+    float gap = ButtonGap * scale;
+    float panelW = (2f * buttonW) + gap + (WindowPad * scale);
+    float panelH = (4f * buttonH) + (3f * gap) + (WindowPad * scale);
+
+    float x = MathF.Max(0f, ballLeft - (BallGap * scale) - panelW);
+    float y = Math.Clamp(centerY - (panelH * 0.5f), 0f, MathF.Max(0f, height - panelH));
+
+    ImGui.SetNextWindowPos(new float2(x, y), ImGuiCond.Always);
+    ImGui.SetNextWindowBgAlpha(0.78f);
+
+    var flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove |
+                ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.AlwaysAutoResize;
+
+    if (!ImGui.Begin("##SasModes"u8, flags))
+    {
+        ImGui.End();
+        return;
+    }
+
+    var size = new float2(buttonW, buttonH);
+
+    SasButton(vessel, SasMode.Hold, "Stability", size);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.TrackDirection, "Node", size);
+
+    SasButton(vessel, SasMode.Prograde, "Prograde", size);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.Retrograde, "Retrograde", size);
+
+    SasButton(vessel, SasMode.Normal, "Normal +", size);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.AntiNormal, "Normal -", size);
+
+    SasButton(vessel, SasMode.RadialOut, "Radial Out", size);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.RadialIn, "Radial In", size);
+
+    ImGui.End();
+}
+
+/// <summary>单个 SAS 模式按钮：点击直接设置模式；当前模式用高亮 + 前缀标记。</summary>
+static void SasButton(Vessel vessel, SasMode mode, string label, float2 size)
+{
+    bool active = vessel.Sas == mode;
+
+    if (active)
+        ImGui.PushStyleColor(ImGuiCol.Button, new ImColor8(36, 110, 190, 255));
+
+    string text = active ? $"> {label}" : $"  {label}";
+
+    if (ImGui.Button(text, size))
+    {
+        // 点"节点"时立即取当前节点方向，避免点下去那一帧目标还是旧值/零。
+        if (mode == SasMode.TrackDirection && vessel.Node is { IsEmpty: false })
+            vessel.SasTargetDirection = vessel.PendingBurnDirection();
+
+        vessel.Sas = mode;
+    }
+
+    if (active)
+        ImGui.PopStyleColor(1);
+}
+
 /// <summary>把时间倍率格式化成 1x / 100x / 1M 这样的短标签。</summary>
+// 发动机开启时的最高挡位：warpRates 中 5x 的下标（v1 表 [1,5,10,...] 时是 1）。
+static int EngineWarpCapIndex(double[] warpRates) => Array.IndexOf(warpRates, 5.0);
+
 static string FormatWarp(double rate)
 {
     if (Program.TracePanel) Log.Info($"[warp] {rate:R}");

@@ -308,6 +308,7 @@ public sealed class Vessel
         RebuildContactPoints();
 
         _clock = orbit.Epoch;
+        _syncTime = orbit.Epoch;
         _position = orbit.StateAt(_clock).Position;
         _velocity = orbit.StateAt(_clock).Velocity;
     }
@@ -427,12 +428,15 @@ public sealed class Vessel
             AttachSurface(surface);
 
         // 船体轴对齐**当地地表法线**，不是径向：坡地上径向会让船底一侧
-        // 埋进山里，看起来像半个发动机插在土里。滚转参考取世界 +Z，
-        // 保证每次放置姿态一致。
+        // 埋进山里，看起来像半个发动机插在土里。
+        //
+        // 姿态与 KSP 发射台一致：前部（+Y）朝上（地表法线）、右部（+X）朝当地东向、
+        // 背（+Z = X×Y）朝当地南向。滚转参考传的是"体 +X 要对准的世界方向"（见 PointingAlong），
+        // 所以传东向。这样自西向东发射时按 D（朝右偏航）就是把船头往东压。
         Double3 surfaceNormal = surface?.NormalAt(up) ?? up;
-        Double radiusHere = surface?.RadiusAt(up) ?? Body.Radius;
+        double radiusHere = surface?.RadiusAt(up) ?? Body.Radius;
 
-        Attitude = AttitudeState.PointingAlong(surfaceNormal, Double3.UnitZ);
+        Attitude = AttitudeState.PointingAlong(surfaceNormal, LocalFrame.EastAt(up));
 
         // 船体原点在质心，底环在质心下方 CenterOfMassHeight。
         // 初始留 5 cm 净空，让接触求解器自己压实，不靠“硬塞进地面”获得支撑。
@@ -440,6 +444,7 @@ public sealed class Vessel
         _position = up * (radiusHere + 0.05) + surfaceNormal * centerOfMassHeight;
         _velocity = Double3.Zero;
         _clock = time;
+        _syncTime = time;
 
         _onSurface = true;
         _stateAuthoritative = false;
@@ -490,8 +495,33 @@ public sealed class Vessel
     /// <summary>手动控制输入。可以由键盘、手柄或自动驾驶写入。</summary>
     public ControlInput Control = ControlInput.Neutral;
 
-    /// <summary>SAS 模式。默认 Manual —— 不接管输入。</summary>
-    public SasMode Sas { get; set; } = SasMode.Manual;
+    /// <summary>
+    /// SAS 模式。默认 Manual —— 不接管输入。
+    ///
+    /// 写成属性而不是自动属性：切入 <see cref="SasMode.Hold"/> 的瞬间要把**进入时的完整姿态**
+    /// 记成保持目标（不管是从 Manual 按 T，还是 V 循环到 Hold）。
+    /// </summary>
+    public SasMode Sas
+    {
+        get => _sas;
+        set
+        {
+            if (value == SasMode.Hold && _sas != SasMode.Hold)
+            {
+                _holdOrientation = Attitude.Orientation;
+                _holdDirection = Attitude.ThrustAxisWorld;
+                _holdPiloted = false;
+            }
+            else if (value != SasMode.Hold)
+            {
+                _holdPiloted = false;
+            }
+
+            _sas = value;
+        }
+    }
+
+    private SasMode _sas = SasMode.Manual;
 
     /// <summary>TrackDirection 模式下要跟踪的世界方向（单位向量）。</summary>
     public Double3 SasTargetDirection { get; set; }
@@ -527,12 +557,85 @@ public sealed class Vessel
     public InertiaTensor Inertia => Assembly?.MomentOfInertia(PropellantMass) ?? InertiaTensor.Zero;
 
     private Double3 _holdDirection;
+    private Quat _holdOrientation = Quat.Identity;
 
-    /// <summary>把当前指向记为保持目标（对应 KSP 的 SAS 稳定模式）。</summary>
+    /// <summary>
+    /// Hold 模式里玩家正按着姿态键：此时按住键旋转不算"偏离目标"，
+    /// 松手的那一步才把目标记到松手位置（KSP 的稳定性辅助手感）。
+    /// </summary>
+    private bool _holdPiloted;
+
+    /// <summary>最近一次 SyncTo 传入的游戏时间。方向类 SAS 模式要按"此刻"的位置/速度重算目标。</summary>
+    private double _syncTime;
+
+    /// <summary>
+    /// 把当前完整姿态记为保持目标（对应 KSP 的 SAS 稳定模式）。
+    /// 按 T 开 SAS / 在数列里循环回 Hold 都走这里（属性 setter 也会捕获一次）。
+    /// </summary>
     public void EngageHold()
     {
+        _holdOrientation = Attitude.Orientation;
         _holdDirection = Attitude.ThrustAxisWorld;
-        Sas = SasMode.Hold;
+        _holdPiloted = false;
+        _sas = SasMode.Hold;
+    }
+
+    /// <summary>速度小于它时"顺行/逆行"没有意义，方向类 SAS 按保持处理（与导航球的静止判据一致）。</summary>
+    private const double SasMinSpeed = 0.05;
+
+    /// <summary>
+    /// 按当前 SAS 模式解析这一刻要指向的世界方向（Prograde/Normal/Radial 六个轴的稳定模式）。
+    /// 速度或角动量不足时退回当前船头指向，避免朝着随机方向猛转。
+    ///
+    /// 径向是**轨道径向**（`OrbitBasis.Radial = Prograde × Normal`，与导航球标记同一定义），
+    /// 不是地面上下（位置径向）：圆轨道两者重合，椭圆轨道上轨道径向垂直于速度，
+    /// 而位置径向与速度有夹角；地面上下本身已经由导航球蓝/橙半球显示，不再重复做标记。
+    /// </summary>
+    private Double3 ResolveSasTargetDirection()
+    {
+        switch (Sas)
+        {
+            case SasMode.TrackDirection:
+                return SasTargetDirection;
+            case SasMode.Prograde:
+            case SasMode.Retrograde:
+            case SasMode.Normal:
+            case SasMode.AntiNormal:
+            case SasMode.RadialOut:
+            case SasMode.RadialIn:
+                break;
+            default:
+                return _holdDirection;
+        }
+
+        OrbitState now = StateAt(_syncTime);
+        Double3 fallback = Attitude.ThrustAxisWorld;
+
+        double speed = now.Velocity.Length;
+        if (speed <= SasMinSpeed)
+            return fallback;
+
+        Double3 prograde = now.Velocity / speed;
+        if (Sas is SasMode.Prograde or SasMode.Retrograde)
+            return Sas == SasMode.Prograde ? prograde : -prograde;
+
+        Double3 positionUp = now.Position.LengthSquared > 1e-12
+            ? now.Position.Normalized
+            : Double3.UnitY;
+        Double3 orbitNormal = Double3.Cross(positionUp, prograde);
+        double sinInclination = orbitNormal.Length;
+
+        // 纯径向运动（垂直起飞/下落）时 r×v≈0，轨道平面没有定义，法向与轨道径向都没有意义。
+        if (sinInclination < 1e-4)
+            return fallback;
+
+        Double3 normal = orbitNormal / sinInclination;
+        if (Sas is SasMode.Normal or SasMode.AntiNormal)
+            return Sas == SasMode.Normal ? normal : -normal;
+
+        // 轨道径向 = Prograde × Normal（向外；圆轨道上与位置径向重合）。
+        Double3 orbitalRadial = Double3.Cross(prograde, normal);
+        return Sas == SasMode.RadialOut ? orbitalRadial : -orbitalRadial;
     }
 
     /// <summary>
@@ -595,25 +698,48 @@ public sealed class Vessel
 
         // ── 力矩需求 ──
         Double3 demand;
-
-        // SAS 开着也必须能手动掰 —— 这是 KSP 一直以来的行为，也是唯一合理的行为：
-        // 辅助系统不该抢操纵权。
-        //
-        // 优先级是"按下即接管，松手交还"：
-        //   · 有输入 → 手动力矩，SAS 完全不参与；
-        //   · 没输入 → SAS 按当前模式（保持 / 跟目标）把船掰回去。
-        // 注意这里判的是 Control.IsNeutral（只看三轴），不看油门：
-        // 一边推油门一边保持姿态是最常见的操作。
         bool pilotInput = !Control.IsNeutral;
 
+        // 稳定模式（Hold）：按住方向键时玩家在操纵旋转，不跟 SAS 抢；
+        // **松手的那一刻**把保持目标记到"松手时的姿态"，之后 PD 把它刹住并锁在那里。
+        // 旧行为是松手后飞回进入 SAS 时的旧方向——那样按着键在稳定模式里只能"探头"再弹回去。
+        if (Sas == SasMode.Hold)
+        {
+            if (pilotInput)
+            {
+                _holdOrientation = Attitude.Orientation;
+                _holdDirection = Attitude.ThrustAxisWorld;
+                _holdPiloted = true;
+            }
+            else if (_holdPiloted)
+            {
+                _holdOrientation = Attitude.Orientation;
+                _holdDirection = Attitude.ThrustAxisWorld;
+                _holdPiloted = false;
+            }
+        }
+        else
+        {
+            _holdPiloted = false;
+        }
+
+        // SAS 辅助不该抢走玩家的手动操纵：手动模式与任何有输入的时刻都走手动。
+        // 方向模式（Prograde 等）松手后会继续跟踪该方向；Hold 松手停在松手处（见上）。
         if (Sas == SasMode.Manual || pilotInput)
         {
             demand = AttitudeController.ManualTorque(Control, wheelAvailable + rcsAvailable);
         }
+        else if (Sas == SasMode.Hold)
+        {
+            // 稳定模式锁完整姿态（含滚转）：松开后角速度刹到零、停在松手处。
+            demand = AttitudeController.TorqueToHoldOrientation(Attitude, inertia, _holdOrientation);
+        }
         else
         {
-            Double3 target = Sas == SasMode.Hold ? _holdDirection : SasTargetDirection;
-            demand = AttitudeController.TorqueToAlign(Attitude, inertia, target);
+            // TrackDirection / Prograde / Retrograde / Normal / AntiNormal / RadialOut / RadialIn：
+            // 目标每步重算，因此会跟着轨道/速度方向变化。
+            demand = AttitudeController.TorqueToAlign(
+                Attitude, inertia, ResolveSasTargetDirection());
         }
 
         // ── 反作用轮 ──
@@ -934,6 +1060,9 @@ public sealed class Vessel
     public void SyncTo(StarSystem system, double time)
     {
         ArgumentNullException.ThrowIfNull(system);
+
+        // 方向类 SAS（Prograde/Normal/Radial…）与导航球都用"此刻"的轨道状态。
+        _syncTime = time;
 
         // 物理模式：不走解析轨道、不切 SOI，接触求解器是唯一的时间推进者。
         //
@@ -1861,8 +1990,30 @@ public sealed class Vessel
     }
 
     /// <summary>把船体推力轴摆到指定方向（初始化与自动驾驶用）。</summary>
-    public void AlignThrustAxis(Double3 worldDirection) =>
-        Attitude = AttitudeState.PointingAlong(worldDirection);
+    /// <summary>
+    /// 把船头（体 +Y）对准世界方向，并把背部（体 +Z）对齐当地天顶（径向）——即轨道上的
+    /// "水平飞行"：导航球地平线水平、蓝色朝天顶。
+    ///
+    /// 方向与径向几乎平行（竖直上下）时改用发射台约定：右（体 +X）朝当地东向、背朝南。
+    /// 只对准推力轴、不控制滚转会让初始姿态的滚转任意，导航球地平线是竖的（不是仪表坏了）。
+    /// </summary>
+    public void AlignThrustAxis(Double3 worldDirection)
+    {
+        Double3 direction = worldDirection.Normalized;
+        if (direction.LengthSquared < 0.5)
+            return;
+
+        Double3 radial = _position.LengthSquared > 1e-12 ? _position.Normalized : Double3.UnitY;
+
+        // PointingAlong 的第二个参数是"体 +X 要对准的世界方向"。
+        // 想让体 +Z（背）→ dorsal，需要 X = Y × Z = direction × dorsal。
+        Double3 dorsal = radial - direction * Double3.Dot(radial, direction);
+        Double3 rollReference = dorsal.LengthSquared > 1e-8
+            ? Double3.Cross(direction, dorsal.Normalized)
+            : LocalFrame.EastAt(radial);
+
+        Attitude = AttitudeState.PointingAlong(direction, rollReference);
+    }
 
     /// <summary>烧掉 dv 需要多少时间（s）。</summary>
     private double RemainingBurnTime(double dv)

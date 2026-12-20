@@ -147,8 +147,14 @@ internal sealed class RenderExtract
         _renderer = renderer;
         _bodyTextures = bodyTextures;
 
+        // Planet-scale geometry must be single-sided: the flight view's depth range spans
+        // ship metres to a planet many thousands of km away, so a front-facing triangle and
+        // the back of the same sphere/terrain can quantise to the same depth. With both sides
+        // drawn, whichever triangle happens to come later wins those pixels, which reads as
+        // whole-planet texture flicker (distant) and rim flicker (near). Culling the back
+        // faces leaves exactly one layer per pixel. Core winding is CCW seen from outside.
         Material bodyMaterial = Material.Dielectric(new float3(1, 1, 1), 0.92f);
-        bodyMaterial.DoubleSided = true;
+        bodyMaterial.DoubleSided = false;
         _bodyMaterial = bodyMaterial;
 
         Material partMaterial = Material.Dielectric(new float3(1, 1, 1), 0.55f);
@@ -156,7 +162,7 @@ internal sealed class RenderExtract
         _partMaterial = partMaterial;
 
         Material terrainMaterial = Material.Dielectric(new float3(1, 1, 1), 0.96f);
-        terrainMaterial.DoubleSided = true;
+        terrainMaterial.DoubleSided = false;
         _terrainMaterial = terrainMaterial;
 
         // Every terrain patch shares one index table (the topology depends only on the resolution) and one vertex
@@ -258,7 +264,9 @@ internal sealed class RenderExtract
         material.Metallic = 0.0f;
         material.Roughness = 1.0f;
         material.SphericalMapping = true;
-        material.DoubleSided = true;
+        // Planet-scale geometry is single-sided: back faces would only fight the front in the
+        // far depth range (Core winding is CCW seen from outside).
+        material.DoubleSided = false;
         material.MetallicRoughnessTexture = textures.Surface;
         material.NormalTexture = textures.Normal;
         material.DetailTexture = textures.DetailAlbedo;

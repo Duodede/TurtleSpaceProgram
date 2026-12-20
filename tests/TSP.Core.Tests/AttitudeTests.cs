@@ -291,13 +291,47 @@ public class AttitudeTests
     }
 
     [Fact]
-    public void SAS开着时手动输入仍然有效()
+    public void 无SAS时按住才发力_松开不制动()
     {
-        // KSP 一直以来的行为：SAS 是辅助，不是接管。
-        // 推杆时玩家优先，松手后 SAS 把船掰回它记住的方向。
-        //
-        // 这个 bug 的形态很坏：不崩、不报错，只是推杆没反应——
-        // 玩家会以为键盘没接上，或者干脆以为"SAS 就该这样"。
+        // Manual（SAS 关）：按住方向键才产生力矩；松开后力矩为 0，角速度按惯性保持——
+        // 不是"松手自动刹停"（那是 SAS 稳定模式的行为）。
+        Vessel vessel = CreateVessel();
+        vessel.AttitudePhysicsEnabled = true;
+        vessel.AlignThrustAxis(Double3.UnitY);
+        Assert.Equal(SasMode.Manual, vessel.Sas);
+
+        vessel.Control.Pitch = 1.0;
+        for (int i = 0; i < 20; i++)
+            vessel.StepAttitude(0.01);
+
+        Assert.True(vessel.LastAttitudeTorque > 1.0,
+            $"按住 Pitch 没有出力矩：{vessel.LastAttitudeTorque:F2} N·m");
+        Assert.True(vessel.Attitude.AngularVelocity.X > 1e-3,
+            $"按住 Pitch 角速度没有起来：ωx={vessel.Attitude.AngularVelocity.X:E3}");
+
+        vessel.Control.Pitch = 0.0;
+        double torqueAfterRelease = vessel.StepAttitude(0.01);
+        double omegaAfterRelease = vessel.Attitude.AngularVelocity.X;
+        Double3 directionAfterRelease = vessel.Attitude.ThrustAxisWorld;
+
+        Assert.True(torqueAfterRelease < 1e-6,
+            $"松开后仍施加力矩：{torqueAfterRelease:F3} N·m");
+
+        for (int i = 0; i < 100; i++)
+            vessel.StepAttitude(0.01);
+
+        Assert.Equal(omegaAfterRelease, vessel.Attitude.AngularVelocity.X, 6);
+        Assert.True(AngleBetween(directionAfterRelease, vessel.Attitude.ThrustAxisWorld) > 0.05,
+            "松开后没有力矩，船应靠惯性继续匀速转");
+    }
+
+    [Fact]
+    public void SAS稳定模式_松开按键停在松手位置并稳定()
+    {
+        // KSP 的 Stability Assist 手感：
+        //   · 不按键 → 稳定不动；
+        //   · 按住键 → 往该方向旋转（不被 SAS 抢走）；
+        //   · 松开 → 在**松手时的姿态**刹住并保持，不是弹回进入 SAS 时的旧方向。
         Vessel vessel = CreateVessel();
         vessel.AttitudePhysicsEnabled = true;
         vessel.AlignThrustAxis(Double3.UnitY);
@@ -305,14 +339,14 @@ public class AttitudeTests
 
         Double3 held = vessel.Attitude.ThrustAxisWorld;
 
-        // 先确认 SAS 真的咬住了：没有输入时不该自己转
+        // 没有输入时不该自己转
         for (int i = 0; i < 100; i++)
             vessel.StepAttitude(0.01);
 
         Assert.True(vessel.Attitude.AngularVelocity.Length < 1e-6,
             $"没有输入时 SAS 自己转起来了：ω={vessel.Attitude.AngularVelocity.Length:E3}");
 
-        // ── 推杆：SAS 开着也必须掰得动 ──
+        // 按住 Pitch：船要真的转起来
         vessel.Control.Pitch = 1.0;
         for (int i = 0; i < 50; i++)
             vessel.StepAttitude(0.01);
@@ -321,20 +355,65 @@ public class AttitudeTests
         double deflected = AngleBetween(held, vessel.Attitude.ThrustAxisWorld);
 
         Assert.True(nudged > 0.05,
-            $"SAS 开着时推杆无效：ωx = {nudged:E3}");
+            $"SAS 稳定模式按住 Pitch 无效：ωx={nudged:E3}");
         Assert.True(deflected > 0.02,
             $"姿态没有被掰动：偏了 {deflected * 180.0 / Math.PI:F3}°");
 
-        // ── 松手：SAS 接手，把船掰回去 ──
+        // 松手：在松手位置刹住并保持
+        Double3 releasedDirection = vessel.Attitude.ThrustAxisWorld;
+        Quat releasedOrientation = vessel.Attitude.Orientation;
         vessel.Control.Pitch = 0.0;
+
         for (int i = 0; i < 600; i++)
             vessel.StepAttitude(0.01);
 
-        double residual = AngleBetween(held, vessel.Attitude.ThrustAxisWorld);
+        double residual = AngleBetween(releasedDirection, vessel.Attitude.ThrustAxisWorld);
+        double orientationResidual = AngleBetweenQuat(releasedOrientation, vessel.Attitude.Orientation);
+        double driftFromOriginal = AngleBetween(held, vessel.Attitude.ThrustAxisWorld);
+
         Assert.True(residual < 0.02,
-            $"松手后 SAS 没有把船掰回去：残差 {residual * 180.0 / Math.PI:F2}°");
+            $"松手后没有停在松手方向：残差 {residual * 180.0 / Math.PI:F2}°");
+        Assert.True(orientationResidual < 0.02,
+            $"松手后完整姿态没有锁住（滚转漂了）：残差 {orientationResidual * 180.0 / Math.PI:F2}°");
         Assert.True(vessel.Attitude.AngularVelocity.Length < 0.02,
             $"松手后角速度没有刹住：{vessel.Attitude.AngularVelocity.Length:F4} rad/s");
+        Assert.True(driftFromOriginal > deflected * 0.5,
+            "松手后弹回了进入 SAS 时的旧方向（应停在松手位置）");
+    }
+
+    [Fact]
+    public void SAS稳定模式_锁定滚转且松开后停在松手角度()
+    {
+        Vessel vessel = CreateVessel();
+        vessel.AttitudePhysicsEnabled = true;
+        vessel.AlignThrustAxis(Double3.UnitY);
+        vessel.EngageHold();
+        Quat initialOrientation = vessel.Attitude.Orientation;
+
+        vessel.Control.Roll = 1.0;
+        for (int i = 0; i < 30; i++)
+            vessel.StepAttitude(0.01);
+
+        Quat releasedOrientation = vessel.Attitude.Orientation;
+        Assert.True(AngleBetweenQuat(releasedOrientation, initialOrientation) > 0.01,
+            "Roll 输入没有让船滚转");
+
+        vessel.Control.Roll = 0.0;
+        for (int i = 0; i < 600; i++)
+            vessel.StepAttitude(0.01);
+
+        double residual = AngleBetweenQuat(releasedOrientation, vessel.Attitude.Orientation);
+        Assert.True(residual < 0.02,
+            $"松开 Roll 后姿态没有停在松手角度：残差 {residual * 180.0 / Math.PI:F2}°");
+        Assert.True(vessel.Attitude.AngularVelocity.Length < 0.02,
+            $"松开 Roll 后滚转没有刹住：ω={vessel.Attitude.AngularVelocity.Length:F4}");
+    }
+
+    /// <summary>两个完整姿态之间的夹角（rad，含滚转）。</summary>
+    private static double AngleBetweenQuat(Quat a, Quat b)
+    {
+        Quat d = (a.Conjugate * b).Normalized;
+        return 2.0 * Math.Acos(Math.Clamp(Math.Abs(d.W), -1.0, 1.0));
     }
 
     [Fact]

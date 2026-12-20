@@ -1597,3 +1597,293 @@ Tulth 距 1.496e11×Scale，`asin(R/d) ≈ 0.00465 rad`（0.266° 半径，与�
   LOD 切换/地平线剔除的无迟滞弹出（`TerrainLodState` 只对细分做迟滞，且 `HorizonMargin = 0.05 rad`），
   高 warp 下若仍觉得刺眼，下一步给地平线剔除加滞回或在高 warp 锁定相机到焦点天体，而不是再动深度。
 
+---
+
+## 29. 并行分支的渲染/导航/SAS 修复（合并记录，2026-12-20）
+
+以下来自 `origin/main` 的并行提交（b40811a / 51631fa / fb85122 / d66cf62），合并进本分支时保留在此备查。
+- 单面剔除（`DoubleSided = false`）、远距简化（>1.5R 改画预烘焙天体球）与地图深度 StoreOp=Store 已合入；
+  reversed-Z 主深度（§28）仍是主场景的深度基准，二者叠加。
+- 旧的 4 层灰度 triplanar 细节（§29 中段）已被 §21–23 的多级 PBR 细节替换；`DetailTextureBase` 管线不再存在。
+
+### 行星尺度：单面剔除 + 远距简化贴图球（2026-12-18）
+
+**症状**：合并新渲染器后，飞行视图稍远处看星球，贴图整片闪烁；较近位置的星球边缘
+也有一圈少部分闪烁。
+
+**根因有两条，叠在一起**：
+
+1. `RenderExtract` 给天体球/地形材质都开了 `DoubleSided = true`（`CullNone`）。
+   飞行视图的深度范围从飞船尺度（near ≈ 0.24 m）一直到行星（far ~ 10⁷ m），
+   统一深度缓冲在行星尺度上的量化误差达数十~数千公里：球/地形正面与背面、
+   相邻 patch 在同一像素深度相等，后画的三角形覆盖先画的。相机一动，"谁后画"
+   就不稳定 → 整片贴图闪烁（远）与轮廓一圈闪烁（近）。
+   Core 绕序本来就是"从外看逆时针"，与渲染器 `FrontFace = CounterClockwise` 匹配——
+   双面是多余的，而且正是 z-fighting 的来源。飞船零件保持双面（小尺度无害）。
+2. 远距仍跑完整地形 LOD：相机离地表 > 1.5R 时，地形起伏在屏幕上只剩约 2 px，
+   但 LOD 仍按距离切块、切缓存，粗网格顶点色/LOD 跳变继续制造闪烁，还白耗
+   地形选择/上传时间。
+
+**修法**：
+
+- `Material.DoubleSided = false`（`_bodyMaterial`、`_terrainMaterial`）；实测球/地形/
+  卫星/地面视图均正常显示（没有消失、没有裂缝）。
+- 飞行视图加**远距简化状态**（`TerrainSimplifyEnterMultiple = 1.5`，
+  `ExitMultiple = 1.3` 迟滞）：
+  - 相机在地表上方 > 1.5×天体半径：**不跑地形 LOD/缓存/patch 上传**，
+    改画启动时预烘焙顶点色的天体球（192×384，单位球 + 半径 scale，1.002 膨胀）；
+  - 落回 < 1.3×半径：恢复地形 patch 壳；
+  - 切换天体（SOI）时重置该状态。
+
+**验证**：
+
+| 视角 | 结果 |
+| --- | --- |
+| 地面起步（alt 0） | 地形 330 patch，deepest 9，画面完整（单面剔除后无缺失） |
+| 低轨 200 km | 地形 320 patch，deepest 7，正常 |
+| 高轨 4000 km（1.37R） | 仍走地形（48 patch，deepest 2） |
+| 高轨 5000 km（1.72R） | 不生成地形，改画贴图球 |
+| `--inspect tulth --distance 15000000` | 贴图球完整，海陆/云/极地清晰，无网格碎片 |
+| 地图视图 `--inspect tunar` | 卫星球仍正常（单面剔除无影响） |
+
+全量 xunit 238/238，`TSP.Render.Smoke` SMOKE PASS。
+
+**注意**：不要把 `DoubleSided` 改回 true；若将来要换 SSAA/深度方案，先读本节。
+远距阈值是按"地形起伏 ≤ 约 2 px"（Tulth 15 km @ 1440p）定的，改天体半径/起伏要重估。
+
+### 贴地后地面没有细节纹理：合并时渲染链路丢失（2026-12-19）
+
+**症状**：航天器贴地后地面是一整片均匀的顶点色，近距离看不到草/岩/沙/雪颗粒。
+
+**根因（不是光影）**：合并新渲染器时，旧 Viewer 的 `sampler2DArray detailTextures` +
+triplanar 采样被替换掉了，新链路里细节贴图**完全没有接上**：
+
+- `RenderHost` 构造 `VulkanRenderer` 时传的是空纹理表 `[]`（注释还写着"颜色全烘进顶点色"）；
+- `RenderExtract` 的 `_terrainMaterial` 是纯白 `Dielectric`，没有任何纹理；
+- 着色器没有 triplanar 采样；`TerrainDetailAssets` 在 Viewer/Render 里零引用
+  （只在 Core 与测试中，四张 PNG 和 `detail.meta` 仍在 `data/terrain/detail/` 里）。
+
+**修法**（落实 AGENTS.md 3.6 的既定约定，不开新描述符/采样器）：
+
+| 层 | 改动 |
+| --- | --- |
+| `TSP.Viewer/Program.cs` | 启动时 `TerrainDetailAssets.LoadOrCreate` 读四层，切成 4 个 `TextureSource`（`srgb: false`，灰度调制数据）传给 `RenderHost` |
+| `TSP.Viewer/RenderHost.cs` | 构造参数新增 `TextureSource[] textures`，传给 `VulkanRenderer` |
+| `TSP.Render/Material.cs` | 新增 `DetailTextureBase`（-1 关闭，否则纹理表起始槽；4 层连续） |
+| `TSP.Render/VulkanRenderer.Passes.cs` | push constant 恰好 128 字节（Vulkan 最低保证）不能再加字段：`materialFlags` bit 5 = 启用、bits 8..11 = 起始槽 |
+| `TSP.Render/ShaderSources.cs` | 顶点多输出 `vDetailPosition = position × 模型尺度`（本地米，**不能**用相机相对的 `vWorldPosition`）；片元 triplanar 采 4 层，按顶点色 + 坡度选层、4 km 淡出、`b-r` 判水体不采样，调制 `0.25 + texel`（均值 ≈1.0） |
+| `TSP.Viewer/RenderExtract.cs` | 仅地形材质设 `DetailTextureBase = 0`；天体球、飞船零件保持 -1 |
+
+**验证**（`--shot` 2560×1440，裁同区域对比）：
+
+- 改前 `pre-crop`：地面完全均匀（单一色块）；改后 `detail-crop` / `detail-zoom`：出现细碎自然颗粒，无条纹/接缝；
+- 默认贴地视图（`detail-default`）：地平线与地面纹理正常，船体不受影响；
+- 地图视图 `--inspect tunar`（`detail-map-tunar`）：卫星完整、轨道遮挡正常（detail 标志不在球上）；
+- 全量 xunit **238/238**，`TSP.Render.Smoke` **SMOKE PASS**。
+
+**未修（按总师要求）**：画面整体偏亮/泛白、阴影关闭属于光影与曝光调校，本次未动。
+
+### 导航球重做：KSP 式蓝橙球 + 六个矢量点（2026-12-19 晚）
+
+旧的“导航球”只是 2D 圆盘 + 一条地平线 + 前进点，没有球体、没有经纬网、背面标记钉边画叉。
+换成 `src/TSP.Viewer/NavBallRenderer.cs`（ImGui 前景 drawlist 自绘，仍是 HUD 仪表、与相机无关）：
+
+**约定**
+
+- 屏幕中心 = 船头（体 +Y），屏幕上 = 滚转参考（体 +Z 的投影），右 = `forward × up`（体 +X）。
+- 世界方向 d 的球坐标为 `(dot(d,R), dot(d,U), dot(d,F))`；Z>0 是朝向观察者的半球，Z≤0 不渲染。
+- 蓝 = 朝径向（天空半球），橙棕 = 朝地心；赤道（θ=90°）就是地平线，也是蓝/橙分界。
+- 经纬网：以当地径向为极轴、世界 +Y 的赤道投影为经度零点，每 30° 一条经纬线，θ=90° 单独加粗白色。
+- 六个矢量点：prograde（绿环+点）、retrograde（绿环+叉）、radial out（黄环+▲）、radial in（黄环+▼）、
+  normal+（紫环+实心菱形）、normal-（紫环+空心菱形）；机动节点/推力方向（蓝环+点）沿用，也走同一可见性规则。
+- 输入速度用 `vessel.VelocityAt(simTime)`（真实物理速度，不是解析轨道）；`|v| < 5 cm/s` 视为静止不画
+  速度/法向；速度近纯径向（`|r×v| ≤ 0.02`）时法向无定义，不画（不猜）；径向 ± 永远有定义。
+- 退化姿态逐项兜底：船头为零→+Y；滚转参考平行于船头→按 |F.Y| 选 UnitZ/UnitY 投影；径向与世界 Y
+  近乎平行时经度参考换 UnitX。所有方向经 `UnitOr` 归一，绝不产生 NaN。
+
+**不偏移 / 不失效的保证**
+
+球面填充、网格线、地平线、每个标记**全部经同一个 `ToBall` 投影**，并且网格与标记都来自世界方向：
+姿态变化只是换同一个正交基，网格与点同步旋转（实测：绕船轴滚转 90°，三枚标记与网格整体旋转、
+相对钟点保持一致）；prograde 永远落在地平线（速度 ⟂ 径向），径向点永远在经线汇聚的极点。
+
+**边缘淡化**
+
+最初用 Z 做淡出，结果标记环（半径约 7 px + 描边）在贴边时一半画到了球外的游戏画面上。
+改为按**环到球轮廓的剩余像素**淡出：`margin = (1 - planar) × radius`，`margin` 从 `环半径+描边` 到
+`+8 px` 渐隐到 0——环在碰到球轮廓之前就完全消失，同时满足“正面渲染、背面不渲染、近边渐隐”。
+
+**踩的坑**
+
+- ImGui 手写顶点 `PrimVtx(pos, uv, col)` 的 uv 必须用 `ImGui.GetFontTexUvWhitePixel()`：
+  传 (0,0) 采到字体图集的透明像素 → 整个球面填充不可见，而且不报错（独立色盘底面显得像“黑的”）。
+- `ImColor8` 不公开通道字段（只有 `AsUint/AsByte4/AsFloat4`）：alpha/shade 先在自有 `Rgba` 里算好再构造。
+- 导航球中心/半径常量与 `DrawHud` 速度读数共用（`NavBallRenderer.BallRadius/BallMargin`），别两处各写。
+
+**验证**（`--shot` 2560×1440 裁切/放大目检；临时姿态钩子用完已删）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 贴地静止（船头朝天顶） | 全蓝球、经线在中心汇聚、黄色径向点在中心（与准星叠放） |
+| 轨道 200 km（船头朝顺行） | 绿 prograde 在中心；蓝/橙半球与地平线正常 |
+| 姿态 45° / 58° / 70°（俯仰） | 黄 radial 与绿点落在网格对应位置；58° 时绿点按像素余量淡出、70° 时淡完不画（不再溢出球外） |
+| 姿态 (30°, -35°) 及反向 | 紫 normal+（实心菱形）/ normal-（空心菱形）交替可见；法向背面不画 |
+| 绕法向 -135° | 绿环+叉（retrograde）与黄环+▲（radial out）正确落位 |
+| 绕船轴滚转 90° | 蓝橙、网格、三枚标记整体转 90°，无相对漂移 |
+| 静止（速度 0） | 只画径向 ± 中朝前的一个；速度/法向不画（不抖、不 NaN） |
+
+Core 238/238、`TSP.Render.Smoke` PASS。
+
+### 导航球暴露的朝向 / 按键 / 默认窗口 / 加速问题（2026-12-19 晚二）
+
+**1. 公转、入轨自西向东（自转暂不做）**
+- 核对：`Orbit.PlaneOrientation` 的 `PqwToWorldUp`（绕 X −90°）把轨道法线转到 +Y，
+  TolarSystem 两条公转（Tulth 绕 Tolar、Tunar 绕 Tulth）与 `--orbit` 初始低轨本来就顺行（h·+Y > 0），
+  **没改轨道数据**，补测试钉住。
+- 新增 `TSP.Core.World.LocalFrame`：`SpinAxis = 世界 +Y`（北极，自转轴向）；
+  `EastAt(radial) = normalize(Y × radial)`（赤道 +X 处为 −Z，= 自转线速度 ω×r 的方向），`NorthAt`。
+
+**2. 发射台姿态与 KSP 一致（前朝上 / 右朝东 / 背朝南）**
+- `PlaceOnSurface` 原传 `PointingAlong(surfaceNormal, UnitZ)`——第二个参数其实是“体 +X 要对准的世界方向”，
+  原来把右侧钉到了世界 +Z。改为 `rollReference = LocalFrame.EastAt(up)`；右手系自动得背 +Z 朝南。
+- 体轴约定写清：+Y = 前（船头/推力轴）、+X = 右、+Z = 背（X×Y=Z）；Inertia.cs 原注释“Z = 前”是错的，已改。
+- `AlignThrustAxis` 原来只对准推力轴（`PointingAlong(dir)` 滚转任意，初始轨道导航球地平线竖着）：
+  改为背部 +Z 对齐当地径向（轨道上的水平飞行），方向接近径向时退化为右朝东。
+
+**3. 姿态按键**
+- 核对：W = +Pitch → 绕 +X → 船头朝 +Z（背/抬头）✔；D = Yaw − → 绕 −Z → 船头朝 +X（右）✔。
+- **滚转符号原来是反的**（E → −Roll → 绕 −Y，从尾部看是逆时针）。改为 E = +Roll = 绕 +Y
+  （从尾部朝前看顺时针），Q 为逆时针。`ControlInput` 文档同步写清三轴与正方向。
+
+**4. 默认窗口**：2560×1440 → **1920×1080**（`--size WxH` 仍可覆盖；UI 按高度缩放不变）。
+
+**5. 未来自转的参考系适配**：`NavBallRenderer` 输入全部是“同一参考系里的方向”，经纬网经度零点改用参数
+`spinAxis`（默认世界 +Y）。自转上线时调用方改传地表参考系里的径向/速度（或先减去自转线速度）并按需传自转轴，
+渲染端不用动；`LocalFrame` 是东/北/自转轴约定的唯一来源。
+
+**6. 时间加速**
+- 档位表插入 5x：`[1, 5, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7]`；所有硬编码下标跟着右移（1e5 从 5→6 等），
+  5x 下标用 `EngineWarpCapIndex(warpRates)` 取。
+- 发动机工作（`IsBurning`：节点点火或手动推力）时最高 5x，并把**选择的挡位写回 5x**
+  （`ClampEngineWarp`，每帧推进前后各一次）：旧实现只是局部 `effectiveScale` 限速，timeScale 还停在 1e5x，
+  屏幕显示 1e5x 而实际 1x，一关机瞬间跳到 1e5x 冲过测试场景。写回后关机停在 5x，不再弹回。
+- 删掉旧的“点火 60x / 手动推力 1x”两段局部限速；面板与状态日志显示**实际生效倍率** `effectiveScale`
+  （被对准/地面 1x 局部限速时面板写 `warp 1x (set 5x)`，日志含 `warp=<idx> scale=<x>x`）。
+
+**验证**
+- 新增 `ProgradeFrameTests` 6 项（公转顺行、顺行低轨速度=东向、发射台前上/右东/背南、轨道对齐背朝天顶、
+  三轴力矩符号、东/北向与极点退化）→ Core **244/244**。
+- `--shot`（默认窗口现为 1920×1080）：贴地整蓝 + 淡蓝径向点；轨道起步蓝上橙下、地平线水平、绿 prograde 居中。
+- `--demo`：点火帧状态即 `warp=1 scale=5x`，燃烧期间 warp 保持 1（5x），对准误差大时局部 1x——显示与实际一致。
+
+### 地图视图"朝东却朝左飞"：深度钳位 + 场景深度 StoreOp + 地图机位（2026-12-19 夜）
+
+**现象**：总师按 D 朝东入轨后，地图视图里航天器看起来朝左飞；怀疑星系南北颠倒或轨道方向未调。
+
+**排查**（不是南北颠倒：地图 up = 世界 +Y 北，`Project` 右手系正确；实测顺行低轨的近侧屏幕 dx 为正）：
+
+根因是两处深度 bug 叠加，让**地图里所有线/标记永远画在星球前面**：
+
+1. `LineOverlay.ClipSegment / DepthAt` 把深度上限钳到 **0.999**。地图视图 near≈1.2e4 m、far≈1.8e7 m
+   （或默认全景 3.9e5/4e8），真实深度全挤在 `[0.999, 1)`（星球表面 ≈0.99935~0.9997）。
+   钳到 0.999 等于把每条轨道线、每个标记钉得比**任何**行星都近。改为上限 `0.999999`。
+2. 场景 pass 深度附件 `StoreOp = DontCare`。后续粒子/线/透明/SSR 都采样 `sceneDepth`（binding 10），
+   规范允许驱动在结束渲染时丢弃深度内容——实测 `texelFetch` 读回清屏值 **1.0**，线着色器
+   `vDepth > sceneDepth + 1e-6` 永不成立。改为 `Store`（顺带修好软粒子/折射/SSR 的深度来源）。
+3. 飞船/机动节点标记原先用 `Ndc` → `Depth=0`（钉在近平面，“再小的天体也不被挡”）。现在
+   `LineOverlay.Marker/Ndc` 带 `depth` 参数：**世界位置标记传 `DepthAt(world)`**，星球背面就隐藏；
+   只有 `< 5 px` 的远处天体标记继续 Depth 0。
+
+**朝向保证**：地图 pitch 下限由 −1.45 改为 `MapPitchMin = 0.06`（`MapPitchMax = 1.45`，含 `--stress` 区间），
+相机只能在北侧上方俯视；up 始终是 +Y 的屏幕投影。于是"北极朝上、顺行（h=+Y）在屏幕上是逆时针（近侧左→右）"
+恒成立；旧的下限允许拖到南侧，从南看顺行变顺时针，确实会让人以为南北颠倒。
+
+**效果**：飞船在星球背面时标记与轨道段都被星球遮住（不再从盘面上自右向左滑过——那正是"朝左飞"的来源）；
+近侧标记在前景正常显示；顺行近侧左→右。
+
+**验证**：`--map --orbit --alt 2000 --ma 180 --inspect tulth --distance 12e6`（远侧，alt=2000）：
+背面段在轮廓中断、正面段横穿；`alt 200 --ma 180`：飞船标记不可见；`--ma 0`：标记在前景可见。
+（调试期临时把线着色器改成深度染色确认 `sceneDepth` 读回 1.0 / 钳位饱和，已恢复。）
+
+### SAS 稳定模式手感与六个方向模式（2026-12-20）
+
+**需求**：
+- 无 SAS 时按住方向键才出力矩，松开不发力；
+- SAS 稳定（Hold）模式按住键可旋转，**松开就停在松手处**并刹住稳定，不按键则稳定不变；
+- 增加六个方向稳定模式：Prograde / Retrograde / Normal / AntiNormal / RadialOut / RadialIn。
+
+**旧实现的问题**：
+- Hold 只在 `EngageHold` 那一刻记 `_holdDirection`；松手后 `TorqueToAlign` 会把船拉回旧方向
+  （稳定模式里按键只能"探头再弹回"）。
+- `TorqueToAlign` 在角度误差小于 `Deadband` 时直接返回零力矩；若把 Hold 目标改为松手时的方向，
+  松手瞬间角度≈0 会立刻切断力矩，残余角速度永远刹不住——必须让死区只在"误差小且角速度也小"时生效。
+- 原来只有 `TrackDirection` 一个跟踪模式；速度/径向/法向目标不存在。
+- Viewer 在有节点时每帧无条件把 `Sas` 强设为 `TrackDirection`，会覆盖玩家选的任何 SAS 模式。
+
+**实现**：
+- `SasMode` 扩展为 `Manual / Hold / TrackDirection / Prograde / Retrograde / Normal / AntiNormal / RadialOut / RadialIn`。
+- `Vessel.Sas` 改属性 setter：切入 `Hold` 时捕获当前**完整姿态** `_holdOrientation`（`EngageHold` 同理）。
+- `IntegrateAttitude`：
+  - `Hold` + 手动输入：每步把 `_holdOrientation` 跟到当前姿态；松开的那一步（`_holdPiloted` 由真变假）
+    把目标锁在松手姿态 → 交给 `TorqueToHoldOrientation`（误差四元数 `当前⁻¹·目标` → 体坐标旋转向量 PD），
+    三轴含滚转都刹停锁定。
+  - `Manual` / 任意模式的手动输入：只施加 `ManualTorque`，松手 demand=0（不制动）。
+  - 六个方向模式：`ResolveSasTargetDirection()` 用 `StateAt(_syncTime)` 重算
+    `v̂ / −v̂ / (r×v)̂ / −(r×v)̂ / r̂ / −r̂`；速度 < 0.05 m/s 或 r×v≈0 时退回当前船头指向。
+- `SyncTo` 开头记录 `_syncTime = time`（方向模式按"此刻"状态）；`AdvanceBurn` 的内部步用物理状态。
+- Viewer：`T` 改为任意模式按即关、关着按进 Hold；新增 `V` 循环六方向模式；
+  面板/日志用 `FormatSasMode`；节点自动对准只在 `Sas is Manual or TrackDirection` 时接管。
+
+**测试**（`AttitudeTests` 重写稳定模式用例 + 新增 `SasModeTests`，全量 254）：
+- 无 SAS：按住 Pitch 产生力矩与角速度；松开首步力矩=0，之后 ω 保持、姿态继续匀速转。
+- SAS Hold：按住 Pitch 真转、真偏；松开 600 步后停在松手方向与松手完整姿态（残差 < 0.02 rad）、
+  角速度 < 0.02，且没有弹回旧方向；Roll 输入同理停在松手滚转角。
+- 六个方向模式参数化：从明显偏离的初始姿态收敛到目标方向（误差 < 0.03 rad、ω < 0.03）。
+- 轨道前进 900 s 后再对齐 Prograde：目标跟到新时刻顺行，而非旧时刻方向。
+- 静止且速度为 0 时选 Prograde：退回保持，不产生力矩。
+
+### SAS 按住衰减、轨道径向与按钮面板修正（2026-12-20 下午）
+
+**1. 按住方向键一小段时间力矩骤降（真 bug：GLFW 按键重复）**
+- `OnKey` 原来写 `pressed = action == GlfwKeyAction.Press`，轴类键直接 `keyX = pressed`。
+  GLFW 按住键超过系统重复延迟（约 0.5 s）会发 `Repeat` 事件，`pressed` 变成 false → 键状态被置为松开。
+  SAS 稳定模式下 `pilotInput` 变 false、SAS 的 Hold PD 立即接管刹停，面板 `tq` 从满力矩骤降到接近 0。
+- 修法：轴类键 `down = action is Press or Repeat`；一次性按键（T/M/R/G/Z/X/数字键等）仍只在 `Press` 边沿触发。
+- 注：按住期间反作用轮动量按模型积累（5000 N·m·s→4000 饱和，约 0.8 s），
+  饱和后剩 RCS 2000 N·m；这是既定的轮子饱和模型，不再当 bug 改。
+
+**2. 径向 ± 改为轨道径向（不是地面上下）**
+- 定义取齐 `OrbitBasis.Radial = Prograde × Normal`（垂直于速度、在轨道面内向外）：
+  - `Vessel.ResolveSasTargetDirection`：RadialOut/In 用 `Cross(prograde, normal)`，无速度或 `r×v≈0` 时退回当前指向；
+  - `NavBallRenderer`：蓝/橙半球与经纬网仍用当地天顶（位置径向，表达地面上下）；
+    六个矢量标记中的径向 ± 改用 `Cross(speed, orbitNormal)`，与法向 ± 一起只在轨道平面有定义时绘制
+    （静止落地时不再画一对跟蓝/橙半球重复的径向标记）。
+- 测试：`SasModeTests.径向模式按轨道径向而不是地面上下` 用 e=0.4、M=1 的椭圆轨道（轨道径向与位置径向夹角 > 0.05），
+  断言 RadialOut 对准 `OrbitBasis.Radial` 而不是位置径向。
+
+**3. SAS 模式选择从 V 循环改为导航球左侧八个独立按钮**
+- 删除 V 键循环与 `NextSasMode`；`DrawSasButtons` 在导航球左侧画 2×4 按钮：
+  `Stability / Node / Prograde / Retrograde / Normal + / Normal - / Radial Out / Radial In`；
+  当前生效模式高亮（蓝色按钮 + `> ` 前缀），点击直接设置 `vessel.Sas`；点 Node 时立即用当前节点方向刷新目标。
+- 保留 T 总开关。按钮窗口 `NoTitleBar/NoResize/NoMove/NoSavedSettings/AlwaysAutoResize`，随窗口尺寸与 uiScale 定位在球左侧 10px 处。
+- 面板提示改为 `T sas on/off / mode buttons left of navball`。
+
+验证：Core **255/255**、`TSP.Render.Smoke` PASS；截图确认八个按钮排布完整无重叠（1920×1080 贴地与轨道视图各一张）。
+
+### W/S 俯仰键方向修正（2026-12-20 傍晚）
+
+**现象**：发射台（船头朝天顶、背朝南）按住 W，导航球从全蓝变成**蓝在下、橙在上**；
+按飞机理解，初始向上飞时按 W 应"低头"到水平，落地停放姿态应为腹部朝下、背部朝上（蓝在上、橙在下）。
+
+**根因**：Viewer 把 W 映射成 `Control.Pitch = +1`，即绕体 +X 正转、船头朝背部 +Z（南）倒；
+从竖直姿态继续朝背部转会倒扣成背朝下/腹朝上（橙上蓝下）。yaw/roll 映射无问题，未动。
+`ControlInput` 的轴语义保持右手体轴不变：Pitch+ = 抬头（朝背部 +Z，S 键），Pitch− = 低头（朝腹部 −Z，W 键）。
+
+**修法**：`Program.cs` 按键回调对调：
+`W → keyPitchDown`、`S → keyPitchUp`，`Control.Pitch = (keyPitchUp ? 1 : 0) − (keyPitchDown ? 1 : 0)`。
+
+**测试**：`ProgradeFrameTests.发射台按低头从竖直压到水平后是背朝上腹朝下`：
+用发射台姿态（船头朝天顶）离地 100 m 积分，施加 `Control.Pitch = −1`（W 低头）直到船头水平，
+断言 `dorsal·up > 0.9`（背朝上/腹朝下 → 导航球蓝在上橙在下）。
+（注意：贴地无接触求解器时姿态按设计冻结，测试需先抬离地面；不要把冻结当姿态没转。）
+全量 **256/256**。

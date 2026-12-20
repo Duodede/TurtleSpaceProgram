@@ -205,6 +205,14 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - 地表细节使用 `data/terrain/detail/` 的八张真实 PBR 图（4 张 1024² albedo + 4 张 normal/roughness），
   由 `TerrainDetailPbrAssets.Load` 读取并走渲染器纹理表 + 三平面采样；**不要**为细节另开描述符或第二套采样器。
   缺失/尺寸错必须抛异常（旧 `TerrainDetailAssets` 的程序灰度图集不再被渲染路径使用）。
+- **按天体距离分两档渲染**：相机离地表 ≤1.5×半径时画地形 patch 壳；超过 1.5×半径时
+  不生成/不上传任何地形 patch，改画启动时烘好顶点色的**天体球**（`TerrainSimplifyEnterMultiple` /
+  `ExitMultiple = 1.3` 迟滞防边界抖动）。远距星球靠这颗球保持稳定，别把 LOD 壳留到远距——
+  天体尺度下统一深度缓冲的分辨率不够，正反面/多层 patch 会 z-fighting 成"贴图闪烁"。
+- **天体球与地形材质必须单面（`DoubleSided = false`）**：Core 绕序是从外侧看逆时针，与渲染器
+  `FrontFace = CounterClockwise` 一致；开双面会把球/地形的背面也画进来，在 10⁶ m 尺度下
+  与正面撞深度——表现是整颗星球贴图闪烁和近距边缘闪烁。飞船零件仍可双面（小尺度无害）。
+  单面剔除与 §3.5 的 reversed-Z 主深度是两层保险：前者不画背面，后者让正面之间仍能正确深度排序。
 
 ### 3.7 尾焰输入契约（`Scene.Plumes`）
 
@@ -363,12 +371,74 @@ solver plume ladder（仅 PlumeStyle.Solver）
   legacy 单附件 pass（`VulkanRenderer.Ui.cs`，`IFrameUi.Record(commandBuffer, imageIndex)`）。
 - 实现 `IFrameUi` 的一侧负责：建与 `renderer.UiRenderPass` 兼容的管线、用 `renderer.SwapchainFormat` 建、
   per-image 资源数量对齐 `renderer.SwapchainImageCount`、`MinImageCount` 用 `renderer.SwapchainMinImageCount`。
-- 窗口默认 **2560×1440**（`--size WxH` 覆盖），**可缩放**；UI 以 1320×900 为设计基准按高度等比缩放
+- 窗口默认 **1920×1080**（`--size WxH` 覆盖），**可缩放**；UI 以 1320×900 为设计基准按高度等比缩放
   （`RenderHost.UiScale = height / 900`，HUD 像素常量乘它，ImGui 用 `style.FontScaleMain` + `ScaleAllSizes`）。
 - resize 由渲染器负责（`renderer.Resize(w, h)`）：尺寸变了重建交换链；表面过期（含帧失败后的恢复）即使尺寸不变也重建。
 - UI 侧的 framebuffer 指向正在退役的 image view，所以先拆 framebuffer 再拆交换链资源。**overlay 的
   `VkRenderPass` 在同格式 resize 时保持同一个对象**：ImGui 1.92 的纹理 id 是烘焙进后端的，重建后端会让旧纹理 id
   失效并在下一帧抛 `ImDrawCmd ... wasn't uploaded`。只有 pass 或 image count 真变化时才重建 ImGui 上下文。
+- 导航球（`src/TSP.Viewer/NavBallRenderer.cs`）是 ImGui 前景 drawlist 自绘的 2D 仪表，不碰 3D 渲染：
+  - 球面填充、经纬网/地平线、六个矢量标记**共用**同一个 `ToBall` 投影（世界方向 → `(dot d,R / U / F)`）；
+    屏幕中心 = 船头（体 +Y），屏幕上 = 滚转参考（体 +Z），右 = `forward × up`。
+    任何一类元素另写一套投影，旋转时就会“网格转了、点没跟着走”。
+  - 蓝 = 朝径向（天空），橙 = 朝地心；经纬网以当地径向为极轴（θ = 90° 是地平线，也是蓝橙分界）。
+    只在 Z > 0 的前半球渲染；**标记淡出按环到球轮廓的剩余像素算**（环有半径，必须在碰到球轮廓前淡到 0，
+    否则环会画到球外的游戏画面上）。
+  - 输入必须是世界方向：`shipAxis` / `rollAxis` / `radialNow` / `vessel.VelocityAt(simTime)`（地面/点火时解析
+    轨道不可信）；速度 < 5 cm/s 判静止、速度近纯径向时法向无定义，对应标记不画；径向 ± 永远画。
+  - 六点配色：速度 ± 绿、径向 ± **淡蓝**（与 KSP 一致）、法向 ± 紫、节点/推力蓝。
+  - 自转参考系适配：所有方向参数必须来自**同一个参考系**；经纬网经度零点用参数 `spinAxis`（自转轴，默认世界 +Y）。
+    自转上线时调用方传地表参考系里的径向/速度（或先减自转线速度）并按需传入自转轴，`NavBallRenderer` 本身不用改。
+  - **手写 ImGui 顶点必须带白色像素 UV**：`list.PrimVtx(pos, uv, col)` 的 uv 要用
+    `ImGui.GetFontTexUvWhitePixel()`；传 (0,0) 会采到透明像素，整片三角形不可见（踩过，不报错）。
+    `ImColor8` 不公开通道字段，alpha/shade 在自有的 `Rgba` 结构里算完再构造。
+- **姿态与方向约定**（2026-12-19 定，`ProgradeFrameTests` 钉住）：
+  - 体轴：+Y = 前（船头 / 推力轴），+X = 右，+Z = 背；右手系 X×Y=Z。
+    发射台（`PlaceOnSurface`）：前 +Y 朝上（地表法线）、右 +X 朝东、背 +Z 朝南（与 KSP 一致）。
+  - `LocalFrame`：自转轴 = 世界 +Y（北极）；自西向东自转 / 公转 / 入轨都是绕 +Y 正方向，
+    `EastAt(radial) = normalize(Y × radial)`、`NorthAt`。行星/卫星公转和 `--orbit` 低轨已经顺行（h·+Y > 0）。
+  - 键位：**W/S = 低头/抬头**（W → 朝腹部 −Z 转 = Control.Pitch −1；S → 朝背部 +Z 转 = +1）。
+    从发射台竖直姿态按 W 低头，水平时背朝上/腹朝下（导航球蓝在上橙在下）。
+    A/D = 左/右偏航，Q/E = 从尾部朝前看逆时针/顺时针滚转（E = +Roll = 绕 +Y）。
+    力矩映射：Pitch → 绕 X，Roll → 绕 Y，Yaw → 绕 Z（`AttitudeController.ManualTorque`）。
+  - SAS（`SasMode`）：T = SAS 总开关（关着按 T 进入 Hold；任意模式按 T 关闭）；导航球左侧有**八个独立按钮**
+    `Stability / Node / Prograde / Retrograde / Normal + / Normal - / Radial Out / Radial In`，点击直接切模式
+    （当前模式高亮加 `> ` 前缀）；面板/日志用英文短名。不再用 V 循环。
+    - **Manual（无 SAS）**：按住方向键才有手动力矩，松开力矩归零——角速度靠惯性保持，不自动刹。
+    - **Hold（稳定模式）**：按住方向键旋转；**松开的那一刻把完整姿态（含滚转）记为目标**，
+      `AttitudeController.TorqueToHoldOrientation` 把残余角速度刹停并锁在松手处。不按键时保持不动。
+      （旧行为是松手飞回进入 SAS 时的旧方向，已被 `SAS稳定模式_松开按键停在松手位置并稳定` 推翻。）
+    - **六个方向模式**：Target 每步用 `StateAt(_syncTime)`（`SyncTo` 记下的当前时刻）重算——
+      Prograde = v̂、Retrograde = −v̂、Normal = (r×v)̂、AntiNormal = −(r×v)̂；
+      **RadialOut/In = 轨道径向 `±(Prograde × Normal)`（`OrbitBasis.Radial`，垂直于速度），不是地面上下**。
+      导航球蓝/橙半球已经表达地面上下；椭圆轨道上轨道径向与位置径向差一个飞行路径角。
+      由 `TorqueToAlign` 只控船头方向（阻尼项刹住滚转速度，但不锁滚转角度）。速度 < 0.05 m/s、
+      纯径向（r×v≈0）时目标无定义，退回当前指向不乱转。手动输入仍可临时接管，松手后继续跟踪方向。
+    - **TrackDirection（NODE）**：节点自动对准。节点存在时只在 SAS 为 Manual 或 TrackDirection 时接管，
+      玩家选了 Prograde 等方向模式不被每帧覆盖；节点消失后 TrackDirection 自动回 Manual。
+    - `TorqueToAlign` / `TorqueToHoldOrientation` 的死区只在"误差与角速度都小"时归零；
+      松手时目标≈当前指向仍有残余角速度，必须继续阻尼才能刹住。
+  - ⚠️ **GLFW 按键处理必须把 `GlfwKeyAction.Repeat` 当成"按住"**：轴类键（WASD/QE/Shift/Ctrl）用
+    `down = action is Press or Repeat`；一次性开关（T/M/R/G/Z/X/数字键等）只在真正的 `Press` 边沿触发。
+    以前把 Repeat 当松开，系统重复延迟（约 0.5 s）后键状态被置 false——按住方向键转一小会儿
+    力矩突然掉光/停止，就是这条导致的。
+  - 初始/对齐姿态：`AlignThrustAxis` 让背部 +Z 朝当地天顶（轨道水平飞行 → 导航球地平线水平）；
+    方向近径向时退化为"右朝东"。**别只构造 `PointingAlong(dir)` 不带滚转参考**——滚转任意会让地平线竖着。
+- **时间加速**：档位表 `[1, 5, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7]`，下标硬编码都跟着表走（加 5x 时整体右移过）。
+  发动机开启（`vessel.IsBurning`：节点点火或手动推力）时最高 **5x**，并且**把选择的挡位写回**
+  （`ClampEngineWarp`，每帧推进前后各一次）而不是只做局部限速——否则关机时会瞬间弹回旧高挡。
+  面板与状态日志显示**实际生效倍率** `effectiveScale`（被对准/地面 1x 限速时面板写成 `warp 1x (set 5x)`）。
+- **地图视图朝向与遮挡**（2026-12-19 夜，总师报"朝东飞但地图里朝左"）：
+  - 相机 up = 世界 +Y（北极）在屏幕上的投影 → 北极始终朝上；地图 pitch 锁在 `[0.06, 1.45]`
+    （`MapPitchMin/Max`）→ 相机只在北侧上方俯视，顺行（h=+Y）轨道在屏幕上是逆时针（近侧左→右）。
+    旧下限 −1.45 能拖到南侧；从南看顺行变顺时针，像星系南北颠倒。
+  - 两个让地图线"永远浮在星球前面"的坑：
+    ① `LineOverlay.ClipSegment/DepthAt` 的深度上限**不能是 0.999**：地图 near/far 比很大时全部真实深度都在
+      [0.999, 1)（星球表面 ≈0.9994），钳到 0.999 等于把每条线和每个标记都钉在星球前面；用 `0.999999`。
+    ② 场景 pass 的深度附件 `StoreOp` 必须是 `Store`（不能 `DontCare`）：后面粒子/线/透明/SSR 都采样它；
+      `DontCare` 下驱动可丢弃，实测读回清屏值 1.0，线着色器的深度丢弃永不触发（软粒子/折射同理）。
+  - 标记：有世界位置的（飞船、机动节点）用 `LineOverlay.DepthAt` 传真实深度，被星球挡住就不画——
+    否则飞船在背面时标记仍穿过盘面自右向左滑，看起来就是"朝左飞/逆行"；< 5 px 的远处天体标记仍钉 Depth 0。
 - `VK_ERROR_OUT_OF_DATE_KHR` 不抛异常：acquire/present 之间窗口改尺寸时置 `SwapchainOutOfDate`，下一帧重建。
 - **帧内异常不许把帧循环弄死**：`_frameInFlight` 只在真正 submit 过时为 true，失败路径 `WaitIdle` → 置
   `SwapchainOutOfDate` → 下一帧重建；否则下一次 `WaitForFence` 会等一个永远不会 signal 的 fence（32 km 卡死就是这么来的）。
@@ -404,7 +474,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--no-terrain-cache` | 关掉地形 patch 缓存（A/B 基线，帧率会掉到个位数） |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
-| `--size WxH` | 窗口初始尺寸，默认 `2560x1440`（窗口可自由缩放，UI 按高度等比缩放） |
+| `--size WxH` | 窗口初始尺寸，默认 `1920x1080`（窗口可自由缩放，UI 按高度等比缩放） |
 | `--frames <n>` | 开窗跑 n 帧后自动关闭（`scripts\test-window.cmd` 的后端；0 = 一直跑） |
 | `--burn <秒>` | 启动后满油门烧指定时长（无人值守点火验证） |
 | `--demo` / `--demo --hold` | 自动规划并执行 Tulth→Tunar 转移；`--hold` 停在节点上目检 |

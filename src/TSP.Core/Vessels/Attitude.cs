@@ -1,10 +1,14 @@
 using System;
 using TSP.Core.Numerics;
+using TSP.Core.World;
 
 namespace TSP.Core.Vessels;
 
 /// <summary>
 /// 飞船的姿态状态：朝向 + 角速度。
+///
+/// 体轴约定（与 KSP 发射台一致）：+Y = 前（船头 / 推力轴），+X = 右，+Z = 背；
+/// 右手系 X×Y=Z。发射台上：+Y 朝上（当地天顶）、+X 朝东、+Z 朝南（见 <see cref="LocalFrame" />）。
 ///
 /// 两个约定，写错任何一个都会让姿态"越转越歪"：
 ///

@@ -421,8 +421,10 @@ public sealed partial class VulkanRenderer
             ImageView = _depthView.VkImageView,
             ImageLayout = VkImageLayout.DepthAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Clear,
-            StoreOp = VkAttachmentStoreOp.DontCare,
-            // Reversed-Z: clear to the far plane (0), nearer fragments test GreaterOrEqual.
+            // 必须 Store：后续的粒子 / 线 overlay / 透明 / SSR 全都要采样这张深度图（软粒子、折射、轨道线遮挡）。
+            // 之前写 DontCare，规范允许驱动在结束渲染时丢弃深度内容——实测地图视图里读回来是清屏值。
+            StoreOp = VkAttachmentStoreOp.Store,
+            // Reversed-Z: clear to the far plane (0); nearer fragments test GreaterOrEqual.
             ClearValue = new VkClearDepthStencilValue { Depth = 0.0f },
         };
 
