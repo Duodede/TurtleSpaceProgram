@@ -1940,3 +1940,38 @@ Core 238/238、`TSP.Render.Smoke` PASS。
 - 目检 `artifacts/screenshots/plume-ground-atmo.png` → `plume-ground-longer.png`
   （0 m 地面满油门，同机位附近）：尾焰亮区明显向下延长；`plume-old-zoom.png` / `plume-new-zoom.png` 裁切对照。
 - Tunar 无大气时 `AtmosphericPressure = 0` → 增益 1.0 且仍是单调真空尾焰（§30）。
+
+---
+
+## 32. 卡顿与加载慢：默认跑在核显上（2026-12-22）
+
+**反馈**：协作者更新后加载时间较长，运行卡顿严重。
+
+**排查**：
+- 独立 Vulkan 探针枚举本机设备：`#0 Intel(R) RaptorLake-S Mobile Graphics Controller (IntegratedGpu)`、
+  `#1 NVIDIA GeForce RTX 5060 Laptop GPU (DiscreteGpu)`。
+- `VulkanRenderer` 构造原来只要 `foreach (_instance.PhysicalDevices)` 找到第一个有图形+呈现队列的设备就选，
+  于是**实际跑在 Intel 核显上**，RTX 5060 闲置。旧 `[gpu]` 日志也不含设备名，无法直接看出。
+- 实测基线（缓存素材、默认 1920×1080、全部 8K 贴图 + 27 纹理槽 + 4×MSAA）：
+  - 核显：启动到 `[gpu]` 行约 16.3 s（整体 wall 21 s）；`--frames 5` 仅 6.1 fps。
+  - 核显卡顿来源：8K 皮肤 3 张 RGBA8 + mip ≈536 MiB 经共享内存上传/CPU mip；片元 PBR 需多级细节
+    三平面采样（最多 4 biome × 3 投影 × 3 级 × albedo+normal），4×MSAA 全屏地形叠加。
+- 首次启动另外约 20 s 是生成器版本变化后一次性重生成 `data/terrain/tulth/{height,color}.png` 与
+  `planet-*.png`（约 7 s 生成 + 纹理上传/IBL）。热缓存后读盘约 2.5 s。
+
+**修法（`VulkanRenderer.cs`）**：
+- 设备选择改为按类型评分 `DiscreteGpu > IntegratedGpu > VirtualGpu`，支持环境变量 `TSP_GPU=<枚举下标|名称子串>`
+  强制指定（找不到匹配时仍回退评分）；`Summary` 首段加入 `DeviceName`，`[gpu]` 日志直接显示设备名。
+- 复测（独显 RTX 5060）：`[gpu] NVIDIA GeForce RTX 5060 Laptop GPU | ...`；热启动 RenderHost 约 3–8 s；
+  `--frames 180` 稳态：地面 **65.6 fps**、200 km 轨道 **76.4 fps**（核显 5 帧 0.8 s / 6.1 fps）。
+
+**低画质档（同日随后实现）**
+- 开关：`--quality low`（或环境变量 `TSP_QUALITY=low`），默认 `high` 完全不变。
+- 降档项：4K×2K 皮肤缓存（`planet-*-4096.png` / `planet-4096.meta`，与 8K 分文件，首次生成约 2 s，之后读盘；显存 536→134 MiB）；
+  细节远层 L1/L2 降到 256²（`TerrainDetailLodAssets.Build(source, 256, 256)`，启动生成约省 4 倍，只在远距离采样）；
+  地形 `PatchResolution 16→8`（200 km 轨道 112k→36.7k 顶点）；`RenderQuality.Low` 关 4×MSAA；
+  低画质下三颗天体高度图并行、细节贴图读取/生成与皮肤解码重叠。着色模型、pass 顺序、LOD 选择不变。
+- 复测（RTX 5060，1080p，热缓存）：`[boot] 首帧提交于启动后` 轨道 **2.84 s**（high 6.44 s）、地面 **3.81 s**（high 7.67 s）；
+  `quality_low_orbit/ground.png` 与 high 对应图目检几乎一致。首次切 low 会写 4K 皮肤缓存并首次编译无 MSAA 管线（一次性冷启动）。
+- 测试：新增 `CappedWidthMapsUseSeparateCacheFilesAndMatchRequestedSize`、`Build_WithExplicitSizes_ShouldResizeLargeLevelsAndKeepSeamsSmooth`；
+  Core 仍只剩既有 `TerrainDetailLodAssetsTests.Build_ShouldCreateThreeLevelsWithIncreasingAreaAndSaneTexels` 一条失败（均值 0.786，与本次无关）。

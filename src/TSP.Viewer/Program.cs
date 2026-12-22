@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Brutal.GlfwApi;
 using Brutal.ImGuiApi;
 using Brutal.Numerics;
@@ -98,6 +99,8 @@ finally
 
 static unsafe void Run()
 {
+    long bootTick = Environment.TickCount64;
+
     // 禁用本线程的输入法。
     // 中文 IME 处于激活状态时会先把字母/数字键吃掉用于组字，不产生 WM_KEYDOWN，
     // 于是 GLFW 的 key callback 完全收不到这些键——表现就是"开着中文输入法时按键全无反应"。
@@ -117,6 +120,29 @@ static unsafe void Run()
     {
         Log.Warn("crash test: managed stack overflow");
         Program.OverflowStack(0);
+    }
+
+    // 画质档：`--quality low`（或环境变量 TSP_QUALITY=low）给开发迭代用——启动路径上最重的几项
+    // 同时降档：4K 皮肤（8K 的 1/4 解码与显存）、256² 细节远层、8 分辨率地形 patch、关 MSAA。
+    // 着色模型和 pass 顺序不变，观感接近高画质；默认 high 完全不变。
+    bool lowQuality = false;
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        string requested = "";
+        int qualityIndex = Array.IndexOf(argv, "--quality");
+        if (qualityIndex >= 0 && qualityIndex + 1 < argv.Length)
+            requested = argv[qualityIndex + 1];
+        if (requested.Length == 0)
+            requested = Environment.GetEnvironmentVariable("TSP_QUALITY") ?? "";
+
+        if (requested.Equals("low", StringComparison.OrdinalIgnoreCase))
+            lowQuality = true;
+        else if (requested.Length > 0 && !requested.Equals("high", StringComparison.OrdinalIgnoreCase))
+            Log.Warn($"[quality] 未知画质“{requested}”，按 high 处理（可选 low / high）");
+
+        Log.Info(lowQuality
+            ? "[quality] low：皮肤 4K + 细节远层 256² + 地形 patch 8 + 无 MSAA（启动快）"
+            : "[quality] high：默认画质");
     }
 
     // 窗口由 RenderHost 创建（连同 VulkanRenderer 与 ImGui 后端），
@@ -212,12 +238,59 @@ static unsafe void Run()
     var textureSources = new List<TSP.Render.TextureSource>();
     var bodyTextureIndices = new Dictionary<string, BodyTextureIndices>(StringComparer.Ordinal);
 
-    foreach (CelestialBody body in system.All)
+    // 低画质把互相独立的加载摊到线程池上：三颗天体的高度图并行；细节贴图读取 + 多级生成
+    // 与高度图/皮肤解码没有依赖，也提前起任务（合计省约 0.6 s）。高画质保持原来的顺序加载。
+    var cellBodies = new List<CelestialBody>();
+    foreach (CelestialBody b in system.All)
+        cellBodies.Add(b);
+
+    TerrainSurface[] preloadedSurfaces = new TerrainSurface[cellBodies.Count];
+    bool[] preloadedGenerated = new bool[cellBodies.Count];
+    if (lowQuality && cellBodies.Count > 1)
     {
+        var surfaceTasks = new Task[cellBodies.Count];
+        for (int i = 0; i < cellBodies.Count; i++)
+        {
+            int index = i;
+            CelestialBody taskBody = cellBodies[index];
+            TerrainSettings taskSettings = TerrainPresets.For(taskBody.Id, taskBody.Radius);
+            string taskDirectory = Path.Combine("data", "terrain", taskBody.Id);
+            surfaceTasks[index] = Task.Run(() =>
+                preloadedSurfaces[index] = TerrainAssets.LoadOrCreate(
+                    taskDirectory, taskSettings, out preloadedGenerated[index]));
+        }
+
+        Task.WaitAll(surfaceTasks);
+    }
+
+    Task<(TerrainDetailPbrSet Set, TerrainDetailLodSet Levels)>? detailTask = lowQuality
+        ? Task.Run(() =>
+        {
+            TerrainDetailPbrSet set = TerrainDetailPbrAssets.Load(Path.Combine("data", "terrain", "detail"));
+            TerrainDetailLodSet levels = TerrainDetailLodAssets.Build(
+                set, TerrainDetailLodAssets.LowTextureSize, TerrainDetailLodAssets.LowTextureSize);
+            return (set, levels);
+        })
+        : null;
+
+    for (int bodyIndex = 0; bodyIndex < cellBodies.Count; bodyIndex++)
+    {
+        CelestialBody body = cellBodies[bodyIndex];
         TerrainSettings bodySettings = TerrainPresets.For(body.Id, body.Radius);
         string bodyDirectory = Path.Combine("data", "terrain", body.Id);
 
-        TerrainSurface loaded = TerrainAssets.LoadOrCreate(bodyDirectory, bodySettings, out bool bodyGenerated);
+        TerrainSurface loaded;
+        bool bodyGenerated;
+        if (lowQuality && cellBodies.Count > 1)
+        {
+            loaded = preloadedSurfaces[bodyIndex];
+            bodyGenerated = preloadedGenerated[bodyIndex];
+        }
+        else
+        {
+            loaded = TerrainAssets.LoadOrCreate(bodyDirectory, bodySettings, out bodyGenerated);
+        }
+
         terrainSurfaces[body.Id] = loaded;
 
         Log.Info($"[terrain] {body.Id}（{bodySettings.Style}）" +
@@ -230,10 +303,13 @@ static unsafe void Run()
         if (body.Id == "tulth")
         {
             TerrainTextureSet set = TerrainTextureAssets.LoadOrCreate(
-                bodyDirectory, bodySettings, loaded, out bool texturesGenerated);
+                bodyDirectory, bodySettings, loaded,
+                lowQuality ? TerrainTextureAssets.LowMaxWidth : TerrainTextureAssets.MaxWidth,
+                out bool texturesGenerated);
 
             Log.Info($"[terrain] {body.Id} 皮肤贴图 {set.Albedo.Width}×{set.Albedo.Height} " +
-                     $"albedo/normal/ORM，{(texturesGenerated ? "新生成并已写盘" : "从磁盘加载")}");
+                     $"albedo/normal/ORM，{(texturesGenerated ? "新生成并已写盘" : "从磁盘加载")}" +
+                     $"{(lowQuality ? "（低画质缓存）" : "")}");
 
             int albedoIndex = textureSources.Count;
             textureSources.Add(new TSP.Render.TextureSource(
@@ -256,8 +332,17 @@ static unsafe void Run()
             // 程序化生成（不是马赛克拼贴）。每级 8 张连续槽位（albedo 基址 4 张 + normal 基址 4 张），
             // 三级共 24 张 + 皮肤 3 张 = 27 槽，落在 32 槽纹理表内；着色器按 biome 权重三平面采样，
             // 按屏幕足迹在三级之间平滑过渡，L1/L2 每级单次采样。
-            TerrainDetailPbrSet details = TerrainDetailPbrAssets.Load(Path.Combine("data", "terrain", "detail"));
-            TerrainDetailLodSet detailLevels = TerrainDetailLodAssets.Build(details);
+            TerrainDetailPbrSet details;
+            TerrainDetailLodSet detailLevels;
+            if (detailTask is not null)
+            {
+                (details, detailLevels) = detailTask.GetAwaiter().GetResult();
+            }
+            else
+            {
+                details = TerrainDetailPbrAssets.Load(Path.Combine("data", "terrain", "detail"));
+                detailLevels = TerrainDetailLodAssets.Build(details);
+            }
             var detailAlbedoBases = new int[TerrainDetailLodAssets.LevelCount];
             var detailNormalBases = new int[TerrainDetailLodAssets.LevelCount];
 
@@ -314,7 +399,8 @@ static unsafe void Run()
         "TSP Viewer — Tolar System",
         new int2(windowWidth, windowHeight),
         keyLightDirection,
-        textureSources.ToArray());
+        textureSources.ToArray(),
+        lowQuality ? TSP.Render.RenderQuality.Low : TSP.Render.RenderQuality.High);
     Log.Info($"[gpu] {host.Renderer.Summary}");
 
     Glfw.PInvoke.FocusWindow(host.Window);
@@ -835,7 +921,8 @@ static unsafe void Run()
         // 0.35：低轨 200 km 时细分到约 2 km 的三角形。
         // 1.5 是"轨道视角够用"，但贴地看是一块平板。
         SplitRatio = 0.35,
-        PatchResolution = 16,
+        // 低画质每块 8 段（顶点数约 1/3），贴地时三角形约粗一倍，换来首帧与移动视角更轻的 patch 生成/上传。
+        PatchResolution = lowQuality ? 8 : 16,
         SkirtFraction = 0.03,   // 上限；实际按每块的矢高收窄，见 TerrainPatchMesh
         MaxLeaves = 2048,
 
@@ -1960,6 +2047,10 @@ static unsafe void Run()
             Log.Stage("draw");
             host.Draw(extract.Scene);
             Log.Stage("present");
+
+            // 启动耗时的客观口径：从进入 Run() 到首帧提交（含加载、上传、管线与首帧录制）。
+            if (Log.Frame == 1)
+                Log.Info($"[boot] 首帧提交于启动后 {(Environment.TickCount64 - bootTick) / 1000.0:F2}s（{(lowQuality ? "low" : "high")} 画质）");
 
             // ── 帧内截图：在第 N 帧把渲染结果本身回读存 PNG ──
             // 渲染器只写 PNG；传 .bmp 时实际落盘的是同名 .png，日志报真实路径。

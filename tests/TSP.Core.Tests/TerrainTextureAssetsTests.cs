@@ -125,6 +125,44 @@ public sealed class TerrainTextureAssetsTests
     }
 
     [Fact]
+    public void CappedWidthMapsUseSeparateCacheFilesAndMatchRequestedSize()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "tsp-texture-low-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            TerrainSettings settings = SmallSettings();
+            TerrainSurface surface = TerrainAssets.Create(settings);
+            const int capped = 128;
+
+            TerrainTextureSet low = TerrainTextureAssets.LoadOrCreate(directory, settings, surface, capped, out bool created);
+            Assert.True(created);
+            Assert.Equal(capped, low.Albedo.Width);
+            Assert.Equal(capped / 2, low.Albedo.Height);
+            Assert.Equal(capped, low.Normal.Width);
+            Assert.Equal(capped, low.Surface.Width);
+            Assert.True(File.Exists(Path.Combine(directory, "planet-albedo-128.png")));
+
+            TerrainTextureSet lowAgain = TerrainTextureAssets.LoadOrCreate(
+                directory, settings, surface, capped, out bool createdAgain);
+            Assert.False(createdAgain);
+            Assert.Equal(low.Albedo.Rgba, lowAgain.Albedo.Rgba);
+            Assert.Equal(low.Normal.Rgba, lowAgain.Normal.Rgba);
+            Assert.Equal(low.Surface.Rgba, lowAgain.Surface.Rgba);
+
+            // The full-size set is a separate cache, so the two qualities never overwrite each other.
+            TerrainTextureSet full = TerrainTextureAssets.LoadOrCreate(directory, settings, surface, out bool fullCreated);
+            Assert.True(fullCreated);
+            Assert.Equal(256, full.Albedo.Width);
+            Assert.True(File.Exists(Path.Combine(directory, "planet-albedo.png")));
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void DetailAtlasPacksOneLayerPerChannel()
     {
         string directory = Path.Combine(Path.GetTempPath(), "tsp-detail-atlas-test-" + Guid.NewGuid().ToString("N"));

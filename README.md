@@ -62,6 +62,7 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--inspect <天体>` / `--distance <米>` | 把相机搬到指定天体旁目检，`--distance` 覆盖视距 |
 | `--side-velocity <m/s>` / `--coast` / `--stress` / `--spin <度/秒>` | 贴地横飞 / 只点火滑行 / 压力测试 / 绕焦点匀速转 |
 | `--no-bepu` / `--no-attitude` / `--no-terrain-cache` | 退回自研接触模型 / 关姿态物理 / 关地形缓存（A/B 用） |
+| `--quality low` | 开发用低画质档（`TSP_QUALITY=low` 等效）：4K 皮肤、细节远层 256²、地形 patch 8、关 MSAA，并并行加载素材；观感接近高画质、启动快约一半 |
 
 截图验收只认 `--shot` 的回读结果（不依赖窗口是否被遮挡），统一落在 `artifacts/screenshots/`；
 `tools/TSP.Shot` 可以裁剪放大，`TSP.Shot --diff a.png b.png` 给出变化像素占比与差异图。

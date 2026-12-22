@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Brutal;
 using Brutal.GlfwApi;
 using Brutal.Numerics;
@@ -155,6 +156,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly ShaderStages _bloomUpStages;
     private readonly VkSurfaceKHR _surface;
     private readonly VkFormat _hdrFormat;
+    private readonly string _deviceName = "unknown Vulkan device";
     private readonly VkSampler _hdrSampler;
     private readonly VkSampler _depthSampler;
     private VkSampler _probeSampler;
@@ -220,7 +222,8 @@ public sealed partial class VulkanRenderer : IDisposable
     public unsafe VulkanRenderer(
         GlfwWindow window,
         TextureSource[] textures,
-        float3 keyLightDirection
+        float3 keyLightDirection,
+        RenderQuality quality = RenderQuality.High
     )
     {
         // GLFW looks for a system Vulkan loader; Brutal ships its own (libVulkanEx), so touch it first.
@@ -247,22 +250,58 @@ public sealed partial class VulkanRenderer : IDisposable
 
         _surface = new VkSurfaceKHR((nint)surfaceHandle);
 
+        // 选卡：默认优先独显（DiscreteGpu > IntegratedGpu），不能按枚举顺序取第一个——
+        // 混合显卡笔记本上 Vulkan 通常把 Intel/AMD 核显排在前面，取首个会直接跑在核显上，
+        // 8K 星球贴图 + 4x MSAA + 27 张细节贴图会变成个位数帧率、启动上传也要十几秒。
+        // 可用环境变量 TSP_GPU=<枚举下标> 或名称子串（如 NVIDIA/Intel）强制指定。
+        var devices = _instance.PhysicalDevices;
         PhysicalDevice? physicalDevice = null;
         var queueFamily = -1;
-        foreach (var candidate in _instance.PhysicalDevices)
+        var bestScore = int.MinValue;
+        string requestedGpu = Environment.GetEnvironmentVariable("TSP_GPU") ?? "";
+        for (var deviceIndex = 0; deviceIndex < devices.Length; deviceIndex++)
         {
+            var candidate = devices[deviceIndex];
             var families = new VkQueueFamilyProperties[candidate.GetQueueFamilyProperties_Count()];
             candidate.GetQueueFamilyProperties_Write(families);
 
-            for (var i = 0; i < families.Length && physicalDevice is null; i++)
+            var family = -1;
+            for (var i = 0; i < families.Length; i++)
             {
                 if ((families[i].QueueFlags & VkQueueFlags.GraphicsBit) != 0 &&
                     candidate.GetSurfaceSupportKHR(i, _surface))
                 {
-                    physicalDevice = candidate;
-                    queueFamily = i;
+                    family = i;
+                    break;
                 }
             }
+
+            if (family < 0) continue;
+
+            var candidateProperties = candidate.GetProperties();
+            string candidateName = Marshal.PtrToStringUTF8((nint)candidateProperties.DeviceName) ?? "";
+            int score = candidateProperties.DeviceType switch
+            {
+                VkPhysicalDeviceType.DiscreteGpu => 3,
+                VkPhysicalDeviceType.IntegratedGpu => 2,
+                VkPhysicalDeviceType.VirtualGpu => 1,
+                _ => 0,
+            };
+
+            if (requestedGpu.Length > 0)
+            {
+                bool match = int.TryParse(requestedGpu, out int requestedIndex)
+                    ? requestedIndex == deviceIndex
+                    : candidateName.Contains(requestedGpu, StringComparison.OrdinalIgnoreCase);
+                if (match) score += 100;
+            }
+
+            if (score <= bestScore) continue;
+
+            bestScore = score;
+            physicalDevice = candidate;
+            queueFamily = family;
+            _deviceName = candidateName.Length > 0 ? candidateName : "unknown Vulkan device";
         }
 
         if (physicalDevice is null)
@@ -334,9 +373,12 @@ public sealed partial class VulkanRenderer : IDisposable
         );
         supportedSamples &= hdrFormatInfo.SampleCounts;
 
-        _sampleCount = (supportedSamples & VkSampleCountFlags._4Bit) != 0
-            ? VkSampleCountFlags._4Bit
-            : VkSampleCountFlags._1Bit;
+        // 低画质强制单采样（省掉 4x 场景目标/深度解析的带宽与显存）；高画质保持 4x。
+        _sampleCount = quality == RenderQuality.Low
+            ? VkSampleCountFlags._1Bit
+            : (supportedSamples & VkSampleCountFlags._4Bit) != 0
+                ? VkSampleCountFlags._4Bit
+                : VkSampleCountFlags._1Bit;
 
         _physicalDevice = physicalDevice;
         _queueFamily = queueFamily;
@@ -1940,10 +1982,15 @@ public sealed partial class VulkanRenderer : IDisposable
         CreateIblPipelines();
         BakeIbl(keyLightDirection);
 
-        var sampleText = _sampleCount == VkSampleCountFlags._4Bit ? "4x MSAA" : "no MSAA";
+        var sampleText = quality == RenderQuality.Low
+            ? "low quality (no MSAA)"
+            : _sampleCount == VkSampleCountFlags._4Bit
+                ? "4x MSAA"
+                : "no MSAA";
 
         Summary =
-            $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
+            $"{_deviceName} | "
+            + $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
             + $"HDR {FormatName(_hdrFormat)} scene target + ACES tonemap + {BloomLevels}-level bloom, "
             + $"PBR + {ShadowMapSize}px shadow map + 6x{PointShadowSize}px point shadow + particles, "
             + (_supportsAnisotropy ? "8x anisotropic sampling" : "no anisotropic sampling")

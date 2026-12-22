@@ -370,6 +370,21 @@ solver plume ladder（仅 PlumeStyle.Solver）
   Tulth 占 27 槽（albedo / normal / ORM + 3 级 × (4 细节 albedo + 4 细节 normal)）；其余天体仍是顶点色球体。
   旧的 `TerrainDetailAssets` 512² 灰度图集生成器保留为早期工具/测试，但渲染路径不再上传它。
 - 地形 patch 的顶点色在带贴图的天体上置白（避免贴图×顶点色双重着色），顶点位置仍是半径比（约 1.0）。
+- **默认选独显、不要取第一个 Vulkan 设备**（`VulkanRenderer` 构造）：混合显卡笔记本上 Vulkan 枚举通常是
+  `#0 Intel 核显`、`#1 NVIDIA 独显`，按枚举顺序取首个会直接跑在核显上（症状：8K 贴图上传/IBL 启动
+  十几秒，4×MSAA + 27 张细节贴图只有个位数帧率、严重卡顿）。现在按 `VkPhysicalDeviceType` 评分
+  `DiscreteGpu > IntegratedGpu > VirtualGpu`，可用环境变量 `TSP_GPU=<枚举下标|名称子串>` 强制覆盖；
+  `Summary` 第一段是选中设备名（`[gpu]` 日志可确认）。本机 RTX 5060 选中后 1080p 地面约 66 fps、200 km 轨道约 76 fps。
+- 8K 星球皮肤（3 张 RGBA8 + mip 链）约 **536 MiB 显存**、PNG 解码/CPU mip/上传是启动主要耗时
+  （热缓存首帧约 6.4 s 轨道 / 7.7 s 地面）；首次 bump 生成器版本还会重生成高度/颜色/皮肤图（本机约 20 s，一次性）。
+- **低画质档 `--quality low`（`TSP_QUALITY=low` 等效，默认 `high`）**给开发迭代省启动时间：
+  - `TerrainTextureAssets.LoadOrCreate(..., LowMaxWidth=4096, ...)` 用独立缓存 `planet-*-4096.png` / `planet-4096.meta`
+    （不入库；首次生成约 2 s，之后读盘约 0.4 s；显存 536→134 MiB），与 8K 互不覆盖；
+  - `TerrainDetailLodAssets.Build(source, LowTextureSize, LowTextureSize)` 远层 L1/L2 降到 256²；
+  - 地形 `PatchResolution = 8`（patch 顶点 357→117）；`RenderQuality.Low` 关 4×MSAA（`VulkanRenderer` 构造参数）；
+  - 低画质下三颗天体高度图并行加载、细节贴图读取/生成与皮肤解码重叠（高画质保持顺序加载）。
+  - 着色模型、pass 顺序、细节/地形采样都不变，只是分辨率/采样数降档。改开关只动 `Program.cs` 的 `lowQuality` 分支。
+    本机 RTX 5060 热缓存 `[boot] 首帧提交于启动后`：轨道 2.8 s / 地面 3.8 s。首次切 low 需生成 4K 缓存并首次编译无 MSAA 管线，会更慢。
 
 ## 4. ImGui 与窗口
 
@@ -480,6 +495,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--no-bepu` | 地面接触退回自研弹簧-阻尼 |
 | `--no-attitude` | 关闭姿态物理 |
 | `--no-terrain-cache` | 关掉地形 patch 缓存（A/B 基线，帧率会掉到个位数） |
+| `--quality low` | 低画质档（开发迭代用，启动快）：4K 皮肤、细节远层 256²、地形 patch 8、无 MSAA、并行加载；环境变量 `TSP_QUALITY=low` 等效；默认 `high` |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
 | `--size WxH` | 窗口初始尺寸，默认 `1920x1080`（窗口可自由缩放，UI 按高度等比缩放） |

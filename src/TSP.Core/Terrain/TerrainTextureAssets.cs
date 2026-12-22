@@ -67,6 +67,15 @@ public static class TerrainTextureAssets
     /// </summary>
     public const int MaxWidth = 8192;
 
+    /// <summary>
+    ///     Low-quality cache width: 4096×2048 is still 2× oversampling for a 1080p window, but costs a quarter
+    ///     of the PNG decode, CPU mip chain and VRAM of the full 8K set. Cached in separate <c>-4096</c> files so
+    ///     switching quality never regenerates the other set.
+    /// </summary>
+    public const int LowMaxWidth = 4096;
+
+    private static string Suffix(int maxWidth) => maxWidth >= MaxWidth ? string.Empty : $"-{maxWidth}";
+
     private static string Describe(TerrainSettings settings, TerrainSurface surface, int width, int height) =>
         string.Create(CultureInfo.InvariantCulture,
             $"version={GeneratorVersion}\n" +
@@ -84,19 +93,28 @@ public static class TerrainTextureAssets
         string directory,
         TerrainSettings settings,
         TerrainSurface surface,
+        out bool created) =>
+        LoadOrCreate(directory, settings, surface, MaxWidth, out created);
+
+    public static TerrainTextureSet LoadOrCreate(
+        string directory,
+        TerrainSettings settings,
+        TerrainSurface surface,
+        int maxWidth,
         out bool created)
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(surface);
 
-        int width = MapWidth(surface);
+        int width = MapWidth(surface, maxWidth);
         int height = Math.Max(4, width / 2);
 
-        string albedoPath = Path.Combine(directory, AlbedoFileName);
-        string normalPath = Path.Combine(directory, NormalFileName);
-        string surfacePath = Path.Combine(directory, SurfaceFileName);
-        string metaPath = Path.Combine(directory, MetaFileName);
+        string suffix = Suffix(maxWidth);
+        string albedoPath = Path.Combine(directory, $"planet-albedo{suffix}.png");
+        string normalPath = Path.Combine(directory, $"planet-normal{suffix}.png");
+        string surfacePath = Path.Combine(directory, $"planet-surface{suffix}.png");
+        string metaPath = Path.Combine(directory, $"planet{suffix}.meta");
         string expected = Describe(settings, surface, width, height);
 
         if (File.Exists(albedoPath) && File.Exists(normalPath) && File.Exists(surfacePath) &&
@@ -122,18 +140,22 @@ public static class TerrainTextureAssets
     }
 
     /// <summary>Builds the texture set in memory without touching the disk.</summary>
-    public static TerrainTextureSet Create(TerrainSettings settings, TerrainSurface surface)
+    public static TerrainTextureSet Create(TerrainSettings settings, TerrainSurface surface) =>
+        Create(settings, surface, MaxWidth);
+
+    /// <summary>Builds the texture set at a capped map width without touching the disk.</summary>
+    public static TerrainTextureSet Create(TerrainSettings settings, TerrainSurface surface, int maxWidth)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(surface);
 
-        int width = MapWidth(surface);
+        int width = MapWidth(surface, maxWidth);
         int height = Math.Max(4, width / 2);
         return Create(settings, surface, width, height);
     }
 
-    private static int MapWidth(TerrainSurface surface) =>
-        Math.Min(MaxWidth, Math.Max(8, surface.HeightMap.Width * 2));
+    private static int MapWidth(TerrainSurface surface, int maxWidth) =>
+        Math.Min(maxWidth, Math.Max(8, surface.HeightMap.Width * 2));
 
     private static TerrainTextureSet Create(TerrainSettings settings, TerrainSurface surface, int width, int height)
     {

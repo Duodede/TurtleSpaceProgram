@@ -96,6 +96,9 @@ public static class TerrainDetailLodAssets
     public const int LargeTextureSize = 512;
     public const int FarTextureSize = 512;
 
+    /// <summary>Low-quality size of the two procedural levels: 256² keeps the same periodic fields at 1/4 the build cost.</summary>
+    public const int LowTextureSize = 256;
+
     private const int Octaves = 5;
     private const float AlbedoLargeContrast = 0.55f;
     private const float AlbedoFarContrast = 0.42f;
@@ -108,7 +111,14 @@ public static class TerrainDetailLodAssets
     private static readonly float[] SrgbToLinearTable = CreateSrgbToLinearTable();
     private static readonly Gradient2[] Gradients = CreateGradients();
 
-    public static TerrainDetailLodSet Build(TerrainDetailPbrSet source)
+    public static TerrainDetailLodSet Build(TerrainDetailPbrSet source) =>
+        Build(source, LargeTextureSize, FarTextureSize);
+
+    /// <summary>
+    ///     Builds the pyramid with explicit large-area level sizes. Low quality passes <see cref="LowTextureSize" />:
+    ///     the two procedural levels are only sampled at distance, so 256² is visually equivalent and 4× cheaper.
+    /// </summary>
+    public static TerrainDetailLodSet Build(TerrainDetailPbrSet source, int largeTextureSize, int farTextureSize)
     {
         ArgumentNullException.ThrowIfNull(source);
 
@@ -139,14 +149,14 @@ public static class TerrainDetailLodAssets
         levels[1] = BuildLargeLevel(
             source,
             LargeTileScale,
-            LargeTextureSize,
+            largeTextureSize,
             seedLevel: 1,
             AlbedoLargeContrast,
             NormalLargeContrast);
         levels[2] = BuildLargeLevel(
             source,
             FarTileScale,
-            FarTextureSize,
+            farTextureSize,
             seedLevel: 2,
             AlbedoFarContrast,
             NormalFarContrast);

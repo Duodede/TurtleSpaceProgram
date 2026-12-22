@@ -100,6 +100,30 @@ public sealed class TerrainDetailLodAssetsTests
         }
     }
 
+    [Fact]
+    public void Build_WithExplicitSizes_ShouldResizeLargeLevelsAndKeepSeamsSmooth()
+    {
+        TerrainDetailPbrSet source = TerrainDetailPbrAssets.Load(FindDetailDirectory());
+        TerrainDetailLodSet lod = TerrainDetailLodAssets.Build(
+            source,
+            TerrainDetailLodAssets.LowTextureSize,
+            TerrainDetailLodAssets.LowTextureSize);
+
+        Assert.Equal(TerrainDetailPbrAssets.TextureSize, lod.Levels[0].TextureSize);
+        for (int level = 1; level < lod.Levels.Length; level++)
+        {
+            Assert.Equal(TerrainDetailLodAssets.LowTextureSize, lod.Levels[level].TextureSize);
+            for (int layer = 0; layer < TerrainDetailPbrAssets.LayerCount; layer++)
+            {
+                Assert.Equal(TerrainDetailLodAssets.LowTextureSize, lod.Levels[level].Albedo[layer].Width);
+                Assert.Equal(TerrainDetailLodAssets.LowTextureSize, lod.Levels[level].Albedo[layer].Height);
+                Assert.Equal(TerrainDetailLodAssets.LowTextureSize, lod.Levels[level].NormalRoughness[layer].Width);
+                AssertSeamSmooth(lod.Levels[level].Albedo[layer], $"{level}/{layer} albedo");
+                AssertSeamSmooth(lod.Levels[level].NormalRoughness[layer], $"{level}/{layer} normal");
+            }
+        }
+    }
+
     private static void AssertSeamSmooth(PngImage image, string label)
     {
         int size = image.Width;

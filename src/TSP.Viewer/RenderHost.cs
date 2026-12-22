@@ -58,7 +58,14 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     ///     high sun (see VulkanRenderer.Ibl.cs); the viewer still hands the direction through the host API.
     /// </param>
     /// <param name="textures">The texture table scene materials index into (planet skins + PBR detail sets).</param>
-    public RenderHost(string title, int2 size, float3 keyLightDirection, TextureSource[]? textures = null)
+    /// <param name="quality">High keeps 4× MSAA; Low drops to single-sample for development runs.</param>
+    public RenderHost(
+        string title,
+        int2 size,
+        float3 keyLightDirection,
+        TextureSource[]? textures = null,
+        RenderQuality quality = RenderQuality.High
+    )
     {
         // The window hints have to be set before the window exists; GLFW_NO_API because Vulkan owns the surface.
         Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_NO_API);
@@ -69,7 +76,7 @@ internal sealed class RenderHost : IFrameUi, IDisposable
         // The renderer creates its own instance, device, swapchain and presentation pass, and from here on it owns
         // the frame. An empty texture table seeds one white texel so material index -1 still behaves; textured
         // bodies and terrain fill their slots from the table the viewer prepared.
-        _renderer = new VulkanRenderer(_window, textures ?? [], keyLightDirection);
+        _renderer = new VulkanRenderer(_window, textures ?? [], keyLightDirection, quality);
 
         // The ImGui context must exist before either backend is built.
         ImGui.CreateContext();
