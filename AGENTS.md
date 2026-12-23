@@ -462,6 +462,40 @@ solver plume ladder（仅 PlumeStyle.Solver）
       `DontCare` 下驱动可丢弃，实测读回清屏值 1.0，线着色器的深度丢弃永不触发（软粒子/折射同理）。
   - 标记：有世界位置的（飞船、机动节点）用 `LineOverlay.DepthAt` 传真实深度，被星球挡住就不画——
     否则飞船在背面时标记仍穿过盘面自右向左滑，看起来就是"朝左飞/逆行"；< 5 px 的远处天体标记仍钉 Depth 0。
+- **ESC 暂停菜单 / 设置 / 轨道预测与 HUD（2026-12-23）**：
+  - `ESC` 不再退出程序：打开 `menuOpen` 暂停菜单（RESUME / SETTINGS / QUIT），菜单期间时间推进与 `StepAttitude`
+    都冻结，游戏键位/鼠标拖拽/滚轮全部屏蔽；设置页可调"预测轨道段数"（1–8，默认 4）。
+    ⚠️ HUD/导航球/SAS 按钮画在 `GetForegroundDrawList()` 上，**始终盖在 ImGui 窗口之上**——菜单打开时必须跳过
+    绘制它们，否则菜单会被 HUD 盖住；设置页/菜单按钮文字用前景 draw list 按字号重绘（默认字体 13px 在 46px 按钮里太小）。
+    `--menu`/`--settings` 仅作无人值守截图调试开关。
+  - **Patched conic 轨迹**（`TSP.Core/Orbital/PatchedConicTrajectory.cs`）：`Predict(system, body, orbit, startTime,
+    maxSegments, segmentsPerPatch)` 每段找"离开当前 SOI / 进入子天体 SOI"最早事件，在边界用
+    `SoiTransition.ToParentFrame/ToChildFrame` 切参考系并接下一段。段数就是总段数（含当前段，默认 4）。
+    - `SoiTransition.TimeToExit` 椭圆改成解析解；**起点恰在 SOI 边界朝内（刚进入子天体）不能判成"已离开"**，
+      否则切进子天体后下一段立刻又退出，预测链原地自环（判据：r>SOI 或 贴边且 r·v≥0 才算已出界）。
+    - `OrbitPolyline.FromOrbit(..., maxRadius: soi)`：双曲线按真实 SOI 半径截断（旧 `20×近点半径` 截断在
+      Tulth SOI 处只到 6.2e7 m，远没到 4.22e8 m）；椭圆超过 SOI 时只保留入界→近点→出界弧段。
+      根天体无有限 SOI，双曲线沿用 20×近点半径。显示轨迹时**首段画完整截断曲线**（椭圆闭合/双曲弧段），
+      后续段按 `[StartTime, EndTime]` 时间弧采样（`TrajectorySegment.PointTimes` 保存每个顶点时刻）。
+    - **显示锚定不能逐段串偏移**：曾用"下一段原点 = 上一段末点 − 本段首点"，Tunar 飞掠再返回 Tulth 时，
+      第二段 Tulth 椭圆原点被叠上 `Tunar(t_enter) − Tunar(t_exit)`（飞掠期间 Tunar 在轨道上走了多远），
+      焦点被甩到 Tulth 外面。现在 `EmitPatchedTrajectory` 把整条链钉在**起始天体当前显示位置**上：
+      中心是锚点本身时偏移为 0；中心是后代时按该顶点时刻加 `相对锚点的层级位移`（Tunar 段随 Tunar 轨道移动，
+      两个 SOI 边界仍与前后 Tulth 段精确相接）；若向上越到祖先 SOI（如 Tulth→Tolar）才把锚点换到该祖先的
+      当前显示位置。`IsSameOrDescendant` / `RelativePositionUnderAnchor` 是实现这两个规则的地方。
+    - 子天体 SOI 进入检测：在父天体轨道上对每个子天体扫 `distance(orbit(t), child(t)) − child.SOI` 的最早
+      正→负过零（1024 采样 + 二分），跳过刚离开的子天体避免边界自触发；根天体椭圆只扫一个周期。
+    - 视图里节点预测同样走 `Predict`（`node.Time` 起、`node.PredictResult` 轨道）；落地时仍不画轨道。
+  - **轨道事件标记**（`OrbitEvents`，`Core/Orbital/OrbitEvents.cs`）：Pe ν=0、Ap ν=π、AN ν=−ω、DN ν=π−ω
+    （参考平面 XZ，法线 +Y；i≈0 不画 AN/DN，双曲线无 Ap）。标记在 `EmitPatchedTrajectory` 里登记到
+    `OrbitMarkerSet`（Key = 轨迹前缀<<12 | 段号<<4 | 事件种类，最多 96 个）；`DrawOrbitMarkerOverlay` 在 ImGui
+    帧里做悬停（11px 命中半径）和左键常驻（`Pinned` HashSet）。短标签按事件种类分四角，避免圆轨道/赤道轨道叠字。
+    左侧面板飞船段显示 a/e/倾角/周期/近点/远点（高度）。
+  - **地图视图镜头跟踪**：`F` 键或面板 `Track vessel` 按钮切换 `trackVessel`；打开瞬间用
+    `SuggestedTrackDistance` 给一个能看全当前轨道/星球的视距；地图相机目标改为 `vesselWorld`，飞行视图本来就绕飞船。
+    `trackVessel` 只在非飞行视图响应 F（避免飞行视图里按了却看不出来）。
+  - **地图视图也显示 HUD**：`DrawHud`（高度/速度可点击切 AGL/ASL、SURFACE/INERTIAL）、`NavBallRenderer`、
+    `DrawSasButtons` 不再包在 `if (flightView)` 里；地图视图同样可看姿态并点 SAS 模式。
 - `VK_ERROR_OUT_OF_DATE_KHR` 不抛异常：acquire/present 之间窗口改尺寸时置 `SwapchainOutOfDate`，下一帧重建。
 - **帧内异常不许把帧循环弄死**：`_frameInFlight` 只在真正 submit 过时为 true，失败路径 `WaitIdle` → 置
   `SwapchainOutOfDate` → 下一帧重建；否则下一次 `WaitForFence` 会等一个永远不会 signal 的 fence（32 km 卡死就是这么来的）。
@@ -496,6 +530,8 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--no-attitude` | 关闭姿态物理 |
 | `--no-terrain-cache` | 关掉地形 patch 缓存（A/B 基线，帧率会掉到个位数） |
 | `--quality low` | 低画质档（开发迭代用，启动快）：4K 皮肤、细节远层 256²、地形 patch 8、无 MSAA、并行加载；环境变量 `TSP_QUALITY=low` 等效；默认 `high` |
+| `--predict <n>` | 预测轨道最多段数（含当前段，1–8，默认 4；ESC → SETTINGS 同项） |
+| `--menu` / `--settings` / `--track` | 调试用：启动即打开暂停菜单 / 设置页 / 地图视图跟踪飞船（正常交互：ESC / 地图视图 F） |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
 | `--size WxH` | 窗口初始尺寸，默认 `1920x1080`（窗口可自由缩放，UI 按高度等比缩放） |

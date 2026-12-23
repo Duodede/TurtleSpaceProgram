@@ -444,6 +444,11 @@ static unsafe void Run()
     // C 键切换。KSP 的相机有 Auto/Free/Orbital/Chase/Locked 五种，我们先做最常用的两种。
     bool chaseCamera = false;
 
+    // 地图视图镜头跟踪航天器：F 键或面板按钮切换；开启时相机绕飞船位置转，而不是绕焦点天体。
+    // --track 方便无人值守截图复现跟踪机位。
+    bool trackVessel = Environment.GetCommandLineArgs().Contains("--track");
+    bool trackVesselWasActive = false;
+
     // --coast：只做转移点火，然后一路滑行（不捕获），用来复刻用户报告的崩溃场景：
     // 飞行视图里执行完 Tunar 转移变轨后，warp 拉到 1e4 继续滑行。
     bool coast = Environment.GetCommandLineArgs().Contains("--coast");
@@ -539,7 +544,24 @@ static unsafe void Run()
         }
     }
 
+    // 预测轨道段数（含当前段）：设置页可调，默认 4；--predict <n> 方便无人值守验证。
+    int predictedOrbitCount = 4;
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int predictIndex = Array.IndexOf(argv, "--predict");
+        if (predictIndex >= 0 && predictIndex + 1 < argv.Length &&
+            int.TryParse(argv[predictIndex + 1], CultureInfo.InvariantCulture, out int requestedPredict))
+        {
+            predictedOrbitCount = Math.Clamp(requestedPredict, 1, 8);
+        }
+    }
+
     bool paused = false;
+    // ESC 菜单：menuOpen 期间整个仿真暂停、隐藏 HUD/面板、屏蔽游戏键位；settingsOpen 是菜单里的设置页。
+    // --menu / --settings 用于无人值守截图目检（正常游玩用 ESC 打开，设置页从菜单进入）。
+    string[] launchArgs = Environment.GetCommandLineArgs();
+    bool menuOpen = launchArgs.Contains("--menu") || launchArgs.Contains("--settings");
+    bool settingsOpen = launchArgs.Contains("--settings");
     double lastTime = Glfw.Time;
     int lastGroundState = -1;
 
@@ -573,6 +595,12 @@ static unsafe void Run()
     bool toggleRcsRequested = false;
     bool placeOnGroundRequested = false;
 
+    void ClearHeldInput()
+    {
+        keyPitchUp = keyPitchDown = keyYawLeft = keyYawRight = false;
+        keyRollLeft = keyRollRight = keyThrottleUp = keyThrottleDown = false;
+    }
+
     host.Window.OnKey += (handle, key, _, action, _) =>
     {
         // 轴类按键（WASD/QE/Shift/Ctrl）要区分按下与松开；
@@ -582,6 +610,34 @@ static unsafe void Run()
         bool down = action is GlfwKeyAction.Press or GlfwKeyAction.Repeat;
         bool pressed = action == GlfwKeyAction.Press;
         bool released = action == GlfwKeyAction.Release;
+
+        // ESC 是菜单键，不再直接退出游戏：菜单/设置页里返回上一层，主界面里呼出暂停菜单。
+        if (pressed && key == GlfwKey.Escape)
+        {
+            if (menuOpen && settingsOpen)
+            {
+                settingsOpen = false;
+            }
+            else if (menuOpen)
+            {
+                menuOpen = false;
+                settingsOpen = false;
+                paused = false;
+                Log.Info("[menu] closed -> resume");
+            }
+            else
+            {
+                menuOpen = true;
+                settingsOpen = false;
+                ClearHeldInput();
+                Log.Info("[menu] open -> paused");
+            }
+
+            return;
+        }
+
+        // 菜单打开时屏蔽所有游戏内输入，避免在暂停界面里误触快捷键/操作飞船。
+        if (menuOpen) return;
 
         switch (key)
         {
@@ -604,10 +660,6 @@ static unsafe void Run()
 
         switch (key)
         {
-            case GlfwKey.Escape:
-                handle.ShouldClose = true;
-                break;
-
             case GlfwKey.Comma:
                 warpIndex = Math.Max(0, warpIndex - 1);
                 timeScale = warpRates[warpIndex];
@@ -620,6 +672,12 @@ static unsafe void Run()
 
             case GlfwKey.Slash:
                 paused = !paused;
+                break;
+
+            case GlfwKey.F:
+                // 地图视图镜头跟踪航天器（飞行视图本来就绕飞船，由 C 切自由/追尾）。
+                if (!flightView)
+                    trackVessel = !trackVessel;
                 break;
 
             case GlfwKey.M:
@@ -674,12 +732,25 @@ static unsafe void Run()
 
     host.Window.OnMouseButton += (_, button, action, _) =>
     {
+        if (menuOpen)
+        {
+            dragging = false;
+            return;
+        }
+
         if (button == GlfwMouseButton.Left)
             dragging = action == GlfwButtonAction.Press;
     };
 
     host.Window.OnCursorPos += (_, pos) =>
     {
+        if (menuOpen)
+        {
+            lastX = pos.X;
+            lastY = pos.Y;
+            return;
+        }
+
         // ImGui 捕获鼠标时（拖面板、拉滚动条）不要同时转相机
         if (dragging && !ImGui.GetIO().WantCaptureMouse)
         {
@@ -700,7 +771,7 @@ static unsafe void Run()
 
     host.Window.OnScroll += (_, offset) =>
     {
-        if (ImGui.GetIO().WantCaptureMouse) return;
+        if (menuOpen || ImGui.GetIO().WantCaptureMouse) return;
 
         if (flightView)
         {
@@ -1017,6 +1088,7 @@ static unsafe void Run()
     // 以前这里是"把顶点按索引展开写进映射缓冲 + push constant 里带缩放"，现在每份几何都是一个
     // 渲染器网格句柄：天体球与飞船零件各注册一次，之后每帧只往 Scene 里塞变换。
     var extract = new RenderExtract(host.Renderer, terrainLodSettings.PatchResolution, bodyTextureIndices);
+    var orbitMarkers = new OrbitMarkerSet();
 
     extract.RegisterBodies(system, terrainSurfaces);
     extract.RegisterVessel(assembly);
@@ -1138,7 +1210,7 @@ static unsafe void Run()
             // 高 warp 下一步就能跨过整个转移（1e5 × 0.1 s = 1e4 s 游戏时间），
             // 于是"设了节点却没烧"——捕获点火尤其明显。
             // 这里把步长钳到"节点前 2 分钟"落到一帧上，之后交给上面的降速规则去对准。
-            if (!paused)
+            if (!paused && !menuOpen)
             {
                 double advance = Math.Min(frameSeconds, 0.1) * effectiveScale;
 
@@ -1247,7 +1319,9 @@ static unsafe void Run()
             // 与时间加速无关。这不是偷懒——KSP 在高时间加速下直接禁止姿控，
             // 我们的自动驾驶需要在节点前把船对准，所以改成"一直可转"，
             // 但转速仍受真实作动力矩限制，不会因为 warp 1e5 就瞬间转头。
-            vessel.StepAttitude(frameSecondsForControl);
+            // 暂停菜单打开时整个仿真冻结（包括姿态），否则菜单里船还会继续被 SAS 转动。
+            if (!menuOpen)
+                vessel.StepAttitude(frameSecondsForControl);
 
             // 地面状态转换只打一行：落地/起飞是否真的发生，比看画面可靠。
             int groundState = vessel.IsOnSurface ? 1 : 0;
@@ -1316,7 +1390,8 @@ static unsafe void Run()
                 $"body={vessel.Body.Id} burn={vessel.BurnPhase} " +
                 $"node={(vessel.Node is null ? "no" : "yes")} " +
                 $"view={(flightView ? "flight" : "map")} cam={(chaseCamera ? "chase" : "free")} " +
-                $"warp={warpIndex} scale={FormatWarp(effectiveScaleNow)}x{(paused ? " paused" : "")}";
+                $"warp={warpIndex} scale={FormatWarp(effectiveScaleNow)}x" +
+                $"{(paused ? " paused" : "")}{(menuOpen ? " menu=open" : "")}";
 
             if (signature != lastStateSignature)
             {
@@ -1499,6 +1574,11 @@ static unsafe void Run()
             double inspectDistance = 0.0;
             CelestialBody? inspectBody = null;
 
+            // 刚打开跟踪时给一个能同时看到飞船与当前天体/轨道的视距（之后滚轮仍可自由缩放）。
+            if (trackVessel && !trackVesselWasActive)
+                distance = SuggestedTrackDistance(vessel);
+            trackVesselWasActive = trackVessel;
+
             ViewerCamera camera;
 
             if (flightView)
@@ -1514,7 +1594,9 @@ static unsafe void Run()
             }
             else
             {
-                camera = ViewerCamera.FromOrbit(focusPosition, yaw, pitch, distance, fovY);
+                // 地图视图默认绕焦点天体转；开启 F 跟踪后绕飞船转，飞船移动时镜头跟着走。
+                Double3 mapTarget = trackVessel ? vesselWorld : focusPosition;
+                camera = ViewerCamera.FromOrbit(mapTarget, yaw, pitch, distance, fovY);
             }
 
             if (inspectBodyId is not null)
@@ -1575,6 +1657,9 @@ static unsafe void Run()
                     (terrainCenterNow - camera.Eye).Length + terrainSurface.MeanRadius);
 
                 sceneFar = Math.Max(sceneFar, (vesselWorld - camera.Eye).Length + 1_000.0);
+                sceneFar = Math.Max(
+                    sceneFar,
+                    (vessel.Body.AbsolutePositionAt(simTime) - camera.Eye).Length + vessel.Body.Radius);
 
                 if (inspectBody is not null)
                 {
@@ -1702,9 +1787,12 @@ static unsafe void Run()
                     EmitSegment(offset + points[i], offset + points[i + 1], faded);
             }
 
-            // 飞船与它的计划轨道。
+            // ── 飞船与计划轨道（patched conics 拼接）──
             // 轨道每帧重算：点火期间密切轨道一直在变，节点预览也会随编辑立刻更新。
+            // 每段在 SOI 边界切到下一段（离开母体 SOI → 父天体；进入子体 SOI → 卫星），
+            // 段数由设置页/--predict 决定（默认 4）。
             Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
+            orbitMarkers.Reset();
 
             // 地面：Orbit 还停在落地前那条解析轨道上，画出来会穿过地表，不画。
             // 空中：优先画解析轨道；垂直起飞/下落时 e≈1、根数无定义（HasValidOrbit
@@ -1722,9 +1810,23 @@ static unsafe void Run()
 
                 if (vessel.HasValidOrbit)
                 {
-                    var vesselLine = OrbitPolyline.FromOrbit(vessel.Orbit, segments: 320);
-
-                    lines.Polyline(vesselLine.Points, vesselParent, camera, aspect, near, far, vesselOrbitColor);
+                    try
+                    {
+                        PatchedConicTrajectory trajectory = PatchedConicTrajectory.Predict(
+                            system, vessel.Body, vessel.Orbit, simTime, predictedOrbitCount, segmentsPerPatch: 256);
+                        EmitPatchedTrajectory(
+                            trajectory, vesselParent, simTime, vesselOrbitColor, keyPrefix: 1, orbitMarkers,
+                            lines, camera, aspect, near, far, host.Width, host.Height, uiScale);
+                    }
+                    catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+                    {
+                        // 极端轨道（近抛物线、退化根数）拼不出 patched 链：退回单段显示，且仍按 SOI 截断。
+                        double soi = vessel.Body.SphereOfInfluence;
+                        OrbitPolyline fallback = OrbitPolyline.FromOrbit(
+                            vessel.Orbit, segments: 320, hyperbolicCutoff: 20.0,
+                            maxRadius: double.IsFinite(soi) ? soi : double.PositiveInfinity);
+                        lines.Polyline(fallback.Points, vesselParent, camera, aspect, near, far, vesselOrbitColor);
+                    }
                 }
                 else
                 {
@@ -1734,7 +1836,7 @@ static unsafe void Run()
                 }
             }
 
-            // 机动节点：预测轨道 + 节点标记 + Δv 箭头
+            // 机动节点：预测 patched 轨道链 + 节点标记 + Δv 箭头
             if (vessel.Node is { } node && !vessel.IsBurning)
             {
                 var nodeColor = new float3(0.95f, 0.55f, 1.00f);
@@ -1747,13 +1849,11 @@ static unsafe void Run()
                     try
                     {
                         Orbit predicted = node.PredictResult(vessel.Orbit);
-                        var predictedLine = OrbitPolyline.FromOrbit(predicted, segments: 320);
-
-                        for (int i = 0; i < predictedLine.Points.Length - 1; i++)
-                            EmitSegment(
-                                vesselParent + predictedLine.Points[i],
-                                vesselParent + predictedLine.Points[i + 1],
-                                nodeColor);
+                        PatchedConicTrajectory predictedTrajectory = PatchedConicTrajectory.Predict(
+                            system, vessel.Body, predicted, node.Time, predictedOrbitCount, segmentsPerPatch: 224);
+                        EmitPatchedTrajectory(
+                            predictedTrajectory, vesselParent, simTime, nodeColor, keyPrefix: 2, orbitMarkers,
+                            lines, camera, aspect, near, far, host.Width, host.Height, uiScale);
                     }
                     catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
                     {
@@ -2005,12 +2105,22 @@ static unsafe void Run()
             Log.Stage("imgui panel");
             host.BeginUiFrame();
 
-            DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, effectiveScaleNow, paused, warpRates, flightView, chaseCamera, uiScale);
-
-            // 导航球只在飞行视图里出现——地图视图已经有轨道线提供方位信息了。
-            // 它显示飞船自身的姿态，与相机无关，所以拖动视角不会让它转动。
-            if (flightView)
+            if (menuOpen)
             {
+                // ESC 菜单：暂停界面取代面板/HUD/导航球（HUD 用 foreground draw list，不隐藏会盖住菜单）。
+                Log.Stage("pause menu");
+                if (DrawPauseMenu(ref menuOpen, ref settingsOpen, ref paused, ref predictedOrbitCount,
+                        host.Width, host.Height, uiScale))
+                {
+                    host.Window.ShouldClose = true;
+                }
+            }
+            else
+            {
+                DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, effectiveScaleNow,
+                    paused, warpRates, flightView, chaseCamera, ref trackVessel, uiScale);
+
+                // 高度/速度读数与导航球在飞行视图和地图视图都显示：地图上也要看姿态与速度。
                 Double3? nodeDirection = vessel.Node is { } activeNode && !vessel.IsBurning
                     ? activeNode.DeltaVVector(vessel.Orbit)
                     : vessel.IsBurning
@@ -2036,6 +2146,9 @@ static unsafe void Run()
 
                 // 导航球旁的八个独立 SAS 模式按钮（稳定、节点 + 六个方向）。
                 DrawSasButtons(vessel, host.Width, host.Height, uiScale);
+
+                // 轨道事件标记（Ap/Pe/AN/DN）：悬停看数值，左键常驻，再点取消。
+                DrawOrbitMarkerOverlay(orbitMarkers, simTime, host.Width, host.Height, uiScale);
             }
 
             Log.Stage("imgui render");
@@ -2123,6 +2236,7 @@ static void DrawPanel(
     double[] warpRates,
     bool flightView,
     bool chaseCamera,
+    ref bool trackVessel,
     float uiScale)
 {
     // 面板上的每个按钮都可能踩到数值边界（轨道恰好退化、拱点时刻算出来是 NaN）。
@@ -2164,7 +2278,15 @@ static void DrawPanel(
         ImGui.Text($"view  {(flightView ? "Flight" : "Map")}    (M to toggle)");
 
         if (flightView)
+        {
             ImGui.Text($"cam   {(chaseCamera ? "Chase" : "Free orbit")}  (C to toggle)");
+        }
+        else
+        {
+            ImGui.Text($"cam   {(trackVessel ? "Track vessel" : "Free orbit")}  (F to toggle)");
+            if (ImGui.Button(trackVessel ? "Untrack vessel"u8 : "Track vessel"u8))
+                trackVessel = !trackVessel;
+        }
 
         ImGui.Separator();
 
@@ -2215,8 +2337,25 @@ static void DrawPanel(
         }
         else
         {
-            ImGui.Text($"  a         {Num(vessel.Orbit.Elements.SemiMajorAxis / 1000.0, "N0"),12} km");
-            ImGui.Text($"  e         {Num(vessel.Orbit.Elements.Eccentricity, "F5"),12}");
+            OrbitalElements vesselElements = vessel.Orbit.Elements;
+            double inclinationDeg = vesselElements.Inclination * 180.0 / Math.PI;
+            double periapsisAlt = vesselElements.PeriapsisRadius - vessel.Body.Radius;
+            double apoapsisRadius = vesselElements.ApoapsisRadius;
+            bool elliptic = vesselElements.IsElliptic;
+
+            ImGui.Text($"  a         {Num(vesselElements.SemiMajorAxis / 1000.0, "N0"),12} km");
+            ImGui.Text($"  e         {Num(vesselElements.Eccentricity, "F5"),12}");
+            ImGui.Text($"  inc       {Num(inclinationDeg, "F2"),12} deg");
+            if (elliptic)
+                ImGui.Text($"  period    {FormatDuration(vessel.Orbit.Period),12}");
+            else
+                ImGui.Text("  period    hyperbolic");
+
+            ImGui.Text($"  periapsis {FormatDistance(periapsisAlt),12} alt");
+            if (elliptic && double.IsFinite(apoapsisRadius))
+                ImGui.Text($"  apoapsis  {FormatDistance(apoapsisRadius - vessel.Body.Radius),12} alt");
+            else
+                ImGui.Text("  apoapsis  -");
         }
 
         if (ImGui.Button("Place on ground"u8))
@@ -2260,10 +2399,6 @@ static void DrawPanel(
             ImGui.Text($"thr  {vessel.Control.Throttle * 100.0,6:F0}%   {engine}");
             ImGui.TextDisabled("Z full / X cut / Shift,Ctrl ramp");
         }
-
-        if (!vessel.IsOnSurface && vessel.HasValidOrbit &&
-            vessel.Orbit.ApoapsisRadius is double apo && double.IsFinite(apo))
-            ImGui.Text($"  apoapsis  {Num(apo / 1000.0, "N0"),12} km");
 
         // 零件清单。这一批之后，飞船的重量与推力从这个列表里算出来，
         // 所以它不只是"好看"，是这艘船的物理来源。
@@ -2487,6 +2622,7 @@ static void DrawPanel(
         ImGui.Separator();
         ImGui.Text(", .  warp    /  pause"u8);
         ImGui.Text("Tab  cycle   drag  orbit"u8);
+        ImGui.Text("F    track vessel (map)   ESC  menu"u8);
     }
 
     ImGui.End();
@@ -2865,6 +3001,417 @@ static void SasButton(Vessel vessel, SasMode mode, string label, float2 size)
         ImGui.PopStyleColor(1);
 }
 
+// ─────────────────────────────────────────────────────────
+// 轨道事件标记（Ap / Pe / AN / DN）与 patched conic 轨迹绘制
+// ─────────────────────────────────────────────────────────
+
+static float3 OrbitEventColor(OrbitEventKind kind) => kind switch
+{
+    OrbitEventKind.Periapsis => new float3(0.48f, 0.90f, 1.00f),
+    OrbitEventKind.Apoapsis => new float3(0.72f, 0.82f, 1.00f),
+    OrbitEventKind.AscendingNode => new float3(0.55f, 1.00f, 0.62f),
+    OrbitEventKind.DescendingNode => new float3(1.00f, 0.58f, 0.70f),
+    _ => new float3(1.0f),
+};
+
+static string OrbitEventShortLabel(OrbitEventKind kind) => kind switch
+{
+    OrbitEventKind.Periapsis => "Pe",
+    OrbitEventKind.Apoapsis => "Ap",
+    OrbitEventKind.AscendingNode => "AN",
+    OrbitEventKind.DescendingNode => "DN",
+    _ => "?",
+};
+
+static string OrbitEventLongLabel(OrbitEventKind kind) => kind switch
+{
+    OrbitEventKind.Periapsis => "Periapsis",
+    OrbitEventKind.Apoapsis => "Apoapsis",
+    OrbitEventKind.AscendingNode => "Ascending node",
+    OrbitEventKind.DescendingNode => "Descending node",
+    _ => "Orbit event",
+};
+
+static ImColor8 DisplayColor(float3 color, byte alpha = 255) => new(
+    (byte)Math.Clamp((int)MathF.Round(color.X * 255f), 0, 255),
+    (byte)Math.Clamp((int)MathF.Round(color.Y * 255f), 0, 255),
+    (byte)Math.Clamp((int)MathF.Round(color.Z * 255f), 0, 255),
+    alpha);
+
+/// <summary>
+/// 画一条 patched conic 轨迹并在各段上登记 Ap/Pe/AN/DN 事件。
+/// 每段用“上一段末点 == 本段首点”的锚定方式摆放（不按真实世界时间累加天体位移），
+/// 这样不同长度的段在 SOI 边界上视觉连续；事件位置与数值仍取自各段自己的开普勒轨道。
+/// </summary>
+static bool IsSameOrDescendant(CelestialBody body, CelestialBody ancestor)
+{
+    for (CelestialBody? current = body; current is not null; current = current.Parent)
+        if (ReferenceEquals(current, ancestor))
+            return true;
+
+    return false;
+}
+
+/// <summary>body 相对其祖先 anchor 在 time 时刻的位置（按层级逐级相加）。</summary>
+static Double3 RelativePositionUnderAnchor(CelestialBody anchor, CelestialBody body, double time)
+{
+    Double3 sum = Double3.Zero;
+    for (CelestialBody? current = body; current is not null && !ReferenceEquals(current, anchor); current = current.Parent)
+        sum += current.RelativePositionAt(time);
+
+    return sum;
+}
+
+static void EmitPatchedTrajectory(
+    PatchedConicTrajectory trajectory,
+    Double3 initialOrigin,
+    double simTime,
+    float3 color,
+    int keyPrefix,
+    OrbitMarkerSet markers,
+    LineOverlay lines,
+    in ViewerCamera camera,
+    float aspect,
+    double near,
+    double far,
+    int width,
+    int height,
+    float uiScale)
+{
+    IReadOnlyList<TrajectorySegment> segments = trajectory.Segments;
+    if (segments.Count == 0) return;
+
+    // 显示钉在起始天体（当前显示位置）上：
+    //   · 中心是自身/后代时：中心位置 = 起始天体当前显示位置 + 后代在**该点时刻**相对起始天体的位移；
+    //     这样 Tulth 系内绕 Tulth 的椭圆焦点始终在 Tulth 上，Tunar 段沿 Tunar 轨道移动并在两个 SOI
+    //     边界上与前后 Tulth 段精确相接（不会因 Tunar 飞行期间走了多远而整体漂移）。
+    //   · 若轨迹向上离开到祖先天体 SOI（如 Tulth→Tolar）：改用该祖先天体作为新的显示锚点（其当前显示位置），
+    //     让父天体轨道焦点也落在真实天体上；这是跨层级时不可避免的换锚点。
+    CelestialBody anchorBody = segments[0].Center;
+    Double3 anchorOrigin = initialOrigin;
+
+    for (int s = 0; s < segments.Count; s++)
+    {
+        TrajectorySegment segment = segments[s];
+
+        if (!IsSameOrDescendant(segment.Center, anchorBody))
+        {
+            anchorBody = segment.Center;
+            anchorOrigin = segment.Center.AbsolutePositionAt(simTime);
+        }
+
+        bool centerIsAnchor = ReferenceEquals(segment.Center, anchorBody);
+        double[]? pointTimes = segment.PointTimes;
+
+        Double3 previousWorld = default;
+        for (int i = 0; i < segment.Points.Length; i++)
+        {
+            double time = pointTimes is not null && i < pointTimes.Length
+                ? pointTimes[i]
+                : segment.StartTime;
+            Double3 centerOffset = centerIsAnchor
+                ? Double3.Zero
+                : RelativePositionUnderAnchor(anchorBody, segment.Center, time);
+            Double3 world = anchorOrigin + centerOffset + segment.Points[i];
+
+            if (i > 0)
+                lines.Segment(previousWorld, world, camera, aspect, near, far, color);
+
+            previousWorld = world;
+        }
+
+        for (int k = 0; k < 4; k++)
+        {
+            OrbitEventKind kind = (OrbitEventKind)k;
+            if (kind == OrbitEventKind.Apoapsis && !segment.Orbit.Elements.IsElliptic) continue;
+            if (!OrbitEvents.TryGet(segment.Orbit, kind, segment.StartTime, out OrbitEvent ev)) continue;
+            if (!(ev.Radius > 0.0) || !double.IsFinite(ev.Radius)) continue;
+            if (ev.Radius > segment.ClipRadius * (1.0 + 1e-6)) continue;
+
+            // 非首段只显示落在本段有效时间窗内的事件（双曲线只有一次，可能已经过去）。
+            if (!segment.IsInitial)
+            {
+                if (ev.Time < segment.StartTime - 1e-3 || ev.Time > segment.EndTime + 1e-3) continue;
+            }
+
+            Double3 eventOffset = centerIsAnchor
+                ? Double3.Zero
+                : RelativePositionUnderAnchor(anchorBody, segment.Center, ev.Time);
+            Double3 world = anchorOrigin + eventOffset + ev.Position;
+            if (!LineOverlay.Project(world, camera, aspect, out float2 ndc)) continue;
+
+            float px = ((ndc.X * 0.5f) + 0.5f) * width;
+            float py = ((ndc.Y * 0.5f) + 0.5f) * height;
+            if (px < -16f || px > width + 16f || py < -16f || py > height + 16f) continue;
+
+            float3 eventColor = OrbitEventColor(kind);
+            lines.Marker(ndc, 4.5f * uiScale, width, height, eventColor, withCross: false,
+                depth: LineOverlay.DepthAt(world, camera, near, far));
+
+            markers.Add(new OrbitMarkerInfo
+            {
+                Key = (keyPrefix << 12) | (s << 4) | k,
+                Kind = kind,
+                Screen = new float2(px, py),
+                Time = ev.Time,
+                Radius = ev.Radius,
+                CenterRadius = segment.Center.Radius,
+                Color = eventColor,
+            });
+        }
+    }
+}
+
+/// <summary>
+/// 轨道事件标记的悬停信息与常驻显示：
+///   · 悬停：显示名称、高度与到达时间；
+///   · 左键点击：常驻/取消常驻（pinned 集合跨帧保留）。
+/// </summary>
+static void DrawOrbitMarkerOverlay(OrbitMarkerSet markers, double simTime, int width, int height, float scale)
+{
+    if (markers.Count == 0) return;
+
+    ImDrawListPtr list = ImGui.GetForegroundDrawList();
+    ImFontPtr font = ImGui.GetFont();
+    float2 mouse = ImGui.GetIO().MousePos;
+    bool mouseFree = !ImGui.GetIO().WantCaptureMouse;
+    float radius = 11f * scale;
+    float radiusSq = radius * radius;
+
+    int hoveredIndex = -1;
+    float bestDistSq = float.MaxValue;
+    if (mouseFree)
+    {
+        for (int i = 0; i < markers.Count; i++)
+        {
+            OrbitMarkerInfo m = markers.Items[i];
+            float dx = mouse.X - m.Screen.X;
+            float dy = mouse.Y - m.Screen.Y;
+            float d2 = (dx * dx) + (dy * dy);
+            if (d2 <= radiusSq && d2 < bestDistSq)
+            {
+                bestDistSq = d2;
+                hoveredIndex = i;
+            }
+        }
+    }
+
+    if (hoveredIndex >= 0 && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+    {
+        int key = markers.Items[hoveredIndex].Key;
+        if (!markers.Pinned.Remove(key))
+            markers.Pinned.Add(key);
+    }
+
+    float labelSize = 14f * scale;
+    float infoSize = 14f * scale;
+
+    for (int i = 0; i < markers.Count; i++)
+    {
+        OrbitMarkerInfo m = markers.Items[i];
+        bool hovered = i == hoveredIndex;
+        bool pinned = markers.Pinned.Contains(m.Key);
+        ImColor8 color = DisplayColor(m.Color);
+        ImColor8 textColor = new(240, 246, 255, 255);
+        ImColor8 dimColor = new(160, 196, 236, 255);
+
+        string shortLabel = OrbitEventShortLabel(m.Kind);
+        // 四类标记在近圆/近赤道轨道会落在同一点：短标签按种类分到四角，避免叠成一团。
+        float2 labelPos = m.Kind switch
+        {
+            OrbitEventKind.Periapsis => new float2(m.Screen.X - (24f * scale), m.Screen.Y - (18f * scale)),
+            OrbitEventKind.Apoapsis => new float2(m.Screen.X + (7f * scale), m.Screen.Y - (18f * scale)),
+            OrbitEventKind.AscendingNode => new float2(m.Screen.X - (24f * scale), m.Screen.Y + (5f * scale)),
+            OrbitEventKind.DescendingNode => new float2(m.Screen.X + (7f * scale), m.Screen.Y + (5f * scale)),
+            _ => new float2(m.Screen.X + (7f * scale), m.Screen.Y - (18f * scale)),
+        };
+        list.AddText(font, labelSize, labelPos, color, shortLabel);
+
+        if (!hovered && !pinned)
+            continue;
+
+        string altitude = FormatDistance(m.Radius - m.CenterRadius);
+        string longLabel = OrbitEventLongLabel(m.Kind);
+        string line1 = $"{longLabel}  alt {altitude}";
+        double delta = m.Time - simTime;
+        string line2 = double.IsFinite(delta) && delta > -1.0
+            ? $"in {FormatDuration(Math.Max(0.0, delta))}"
+            : "already passed";
+
+        float2 line1Size = font.CalcTextSizeA(infoSize, float.MaxValue, 0f, line1);
+        float2 line2Size = font.CalcTextSizeA(infoSize, float.MaxValue, 0f, line2);
+        float pad = 8f * scale;
+        float boxW = MathF.Max(line1Size.X, line2Size.X) + (pad * 2f);
+        float boxH = line1Size.Y + line2Size.Y + (pad * 2f) + (2f * scale);
+
+        float2 boxMin = new(m.Screen.X + (12f * scale), m.Screen.Y + (10f * scale));
+        boxMin.X = Math.Clamp(boxMin.X, 4f, MathF.Max(4f, width - boxW - 4f));
+        boxMin.Y = Math.Clamp(boxMin.Y, 4f, MathF.Max(4f, height - boxH - 4f));
+        float2 boxMax = new(boxMin.X + boxW, boxMin.Y + boxH);
+
+        ImColor8 boxFill = pinned
+            ? new ImColor8(12, 22, 40, 230)
+            : new ImColor8(8, 14, 26, 205);
+        list.AddRectFilled(boxMin, boxMax, boxFill, 4f * scale);
+        list.AddRect(boxMin, boxMax, pinned ? color : new ImColor8(100, 140, 190, 200), 4f * scale);
+
+        list.AddText(font, infoSize, new float2(boxMin.X + pad, boxMin.Y + pad - (2f * scale)),
+            textColor, line1);
+        list.AddText(font, infoSize, new float2(boxMin.X + pad, boxMin.Y + pad + line1Size.Y),
+            dimColor, line2);
+    }
+}
+
+/// <summary>
+/// ESC 暂停菜单与设置页。返回 true 表示玩家点击了 QUIT。
+/// 全程只用 ImGui 默认字体（ASCII），中文标签会渲染成方块，所以界面文字用英文。
+/// </summary>
+/// <summary>静止菜单按钮：默认字体在 46px 按钮里太小，标签用前景 draw list 按目标字号居中重绘。</summary>
+static bool PauseMenuButton(string label, string id, float2 size, float fontSize)
+{
+    float2 screenPos = ImGui.GetCursorScreenPos();
+    bool clicked = ImGui.Button(id, size);
+
+    ImFontPtr font = ImGui.GetFont();
+    float2 extent = font.CalcTextSizeA(fontSize, float.MaxValue, 0f, label);
+    ImGui.GetForegroundDrawList().AddText(
+        font,
+        fontSize,
+        new float2(screenPos.X + ((size.X - extent.X) * 0.5f), screenPos.Y + ((size.Y - extent.Y) * 0.5f)),
+        new ImColor8(238, 244, 255, 255),
+        label);
+
+    return clicked;
+}
+
+static bool DrawPauseMenu(
+    ref bool menuOpen,
+    ref bool settingsOpen,
+    ref bool paused,
+    ref int predictedOrbitCount,
+    int width,
+    int height,
+    float scale)
+{
+    // 半透明暗幕直接画在背景 draw list 上（不遮住接下来要画的菜单窗口）。
+    ImGui.GetBackgroundDrawList().AddRectFilled(
+        new float2(0f, 0f),
+        new float2(width, height),
+        new ImColor8(3, 6, 14, 170));
+
+    float panelW = 380f * scale;
+    float panelH = 320f * scale;
+    float panelX = (width - panelW) * 0.5f;
+    float panelY = (height - panelH) * 0.5f;
+
+    ImGui.SetNextWindowPos(new float2(panelX, panelY), ImGuiCond.Always);
+    ImGui.SetNextWindowSize(new float2(panelW, panelH), ImGuiCond.Always);
+    ImGui.SetNextWindowBgAlpha(0.94f);
+
+    var flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove |
+                ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings |
+                ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
+
+    bool quit = false;
+    if (ImGui.Begin("##pause_menu"u8, flags))
+    {
+        float buttonW = 300f * scale;
+        float buttonH = 46f * scale;
+        float buttonX = (panelW - buttonW) * 0.5f;
+        float buttonFont = 21f * scale;
+        float cursorY = 92f * scale;
+
+        if (!settingsOpen)
+        {
+            ImGui.SetCursorPos(new float2(buttonX, cursorY));
+            if (PauseMenuButton("RESUME", "##pause_resume", new float2(buttonW, buttonH), buttonFont))
+            {
+                menuOpen = false;
+                settingsOpen = false;
+                paused = false;
+            }
+
+            cursorY += buttonH + (14f * scale);
+            ImGui.SetCursorPos(new float2(buttonX, cursorY));
+            if (PauseMenuButton("SETTINGS", "##pause_settings", new float2(buttonW, buttonH), buttonFont))
+                settingsOpen = true;
+
+            cursorY += buttonH + (14f * scale);
+            ImGui.SetCursorPos(new float2(buttonX, cursorY));
+            if (PauseMenuButton("QUIT", "##pause_quit", new float2(buttonW, buttonH), buttonFont))
+                quit = true;
+        }
+        else
+        {
+            ImGui.SetCursorPos(new float2(40f * scale, cursorY));
+            ImGui.Text("Predicted orbit segments"u8);
+
+            cursorY += 34f * scale;
+            float stepButtonW = 44f * scale;
+            float stepButtonH = 34f * scale;
+            float rowWidth = (stepButtonW * 2f) + (56f * scale);
+            float rowX = (panelW - rowWidth) * 0.5f;
+            ImGui.SetCursorPos(new float2(rowX, cursorY));
+            if (PauseMenuButton("-", "##predict_minus", new float2(stepButtonW, stepButtonH), 20f * scale))
+                predictedOrbitCount = Math.Clamp(predictedOrbitCount - 1, 1, 8);
+
+            ImGui.SameLine(0f, 8f * scale);
+            ImGui.SetCursorPosY(cursorY + (7f * scale));
+            ImGui.Text($"{predictedOrbitCount}");
+
+            ImGui.SameLine(0f, 8f * scale);
+            ImGui.SetCursorPosY(cursorY);
+            if (PauseMenuButton("+", "##predict_plus", new float2(stepButtonW, stepButtonH), 20f * scale))
+                predictedOrbitCount = Math.Clamp(predictedOrbitCount + 1, 1, 8);
+
+            ImGui.SetCursorPos(new float2(40f * scale, cursorY + (48f * scale)));
+            ImGui.TextDisabled("1 - 8 patches, default 4"u8);
+
+            ImGui.SetCursorPos(new float2(buttonX, panelH - (64f * scale)));
+            if (PauseMenuButton("BACK", "##settings_back", new float2(buttonW, buttonH), buttonFont))
+                settingsOpen = false;
+        }
+    }
+
+    ImGui.End();
+
+    // 标题画在 foreground draw list 上（比窗口里默认 13px 字体大得多）。
+    string title = settingsOpen ? "SETTINGS" : "PAUSED";
+    float titleSize = 32f * scale;
+    ImFontPtr titleFont = ImGui.GetFont();
+    float2 titleExtent = titleFont.CalcTextSizeA(titleSize, float.MaxValue, 0f, title);
+    ImGui.GetForegroundDrawList().AddText(
+        titleFont,
+        titleSize,
+        new float2((width - titleExtent.X) * 0.5f, panelY + (28f * scale)),
+        new ImColor8(235, 242, 255, 255),
+        title);
+
+    return quit;
+}
+
+/// <summary>打开“镜头跟踪飞船”时的默认视距：同时看得清飞船附近和当前天体的轨道范围。</summary>
+static double SuggestedTrackDistance(Vessel vessel)
+{
+    double bodyRadius = vessel.Body.Radius;
+    double r = bodyRadius;
+    if (vessel.HasValidOrbit)
+    {
+        double periapsis = vessel.Orbit.PeriapsisRadius;
+        r = Math.Max(r, periapsis);
+        if (vessel.Orbit.Elements.IsElliptic)
+        {
+            double apoapsis = vessel.Orbit.ApoapsisRadius;
+            if (double.IsFinite(apoapsis)) r = Math.Max(r, apoapsis);
+        }
+    }
+
+    double soi = vessel.Body.SphereOfInfluence;
+    if (double.IsFinite(soi)) r = Math.Min(r, soi);
+    if (!double.IsFinite(r) || r <= 0.0) r = bodyRadius;
+    return Math.Clamp(r * 2.5, bodyRadius * 3.0, 3.0e12);
+}
+
 /// <summary>把时间倍率格式化成 1x / 100x / 1M 这样的短标签。</summary>
 // 发动机开启时的最高挡位：warpRates 中 5x 的下标（v1 表 [1,5,10,...] 时是 1）。
 static int EngineWarpCapIndex(double[] warpRates) => Array.IndexOf(warpRates, 5.0);
@@ -3081,5 +3628,35 @@ sealed class ViewerState
     {
         Status = message;
         StatusTime = time;
+    }
+}
+
+/// <summary>一帧里可悬停/可常驻的轨道事件标记（屏幕像素位置 + 数值来源）。</summary>
+struct OrbitMarkerInfo
+{
+    public int Key;
+    public OrbitEventKind Kind;
+    public float2 Screen;
+    public double Time;
+    public double Radius;
+    public double CenterRadius;
+    public float3 Color;
+}
+
+/// <summary>轨道事件标记缓冲 + 常驻集合（跨帧保留，Key 编码轨迹前缀/段号/事件种类）。</summary>
+sealed class OrbitMarkerSet
+{
+    public const int Capacity = 96;
+
+    public readonly OrbitMarkerInfo[] Items = new OrbitMarkerInfo[Capacity];
+    public int Count;
+    public readonly HashSet<int> Pinned = new();
+
+    public void Reset() => Count = 0;
+
+    public void Add(in OrbitMarkerInfo marker)
+    {
+        if (Count < Capacity)
+            Items[Count++] = marker;
     }
 }

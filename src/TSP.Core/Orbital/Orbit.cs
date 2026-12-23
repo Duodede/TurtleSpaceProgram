@@ -67,6 +67,24 @@ public readonly struct Orbit
         ? EllipticStateAt(meanAnomaly)
         : HyperbolicStateAt(meanAnomaly);
 
+    /// <summary>
+    /// 真近点角对应的位置（相对中心天体）。用于拱点与交点标记这类只需几何位置的事件：
+    /// 公式 r = p / (1 + e·cosν) 同时覆盖椭圆与双曲线，不经过近点角换算，也不受历元影响。
+    /// 双曲线上真近点角越出渐近线（分母 ≤ 0）时返回 NaN 位置，由调用方判断。
+    /// </summary>
+    public Double3 PositionAtTrueAnomaly(double trueAnomaly)
+    {
+        double e = Elements.Eccentricity;
+        double p = Elements.SemiLatusRectum;
+        double denom = 1.0 + e * Math.Cos(trueAnomaly);
+        if (!(p > 0.0) || denom <= 1e-12)
+            return new Double3(double.NaN, double.NaN, double.NaN);
+
+        double r = p / denom;
+        var pqw = new Double3(r * Math.Cos(trueAnomaly), r * Math.Sin(trueAnomaly), 0.0);
+        return PlaneOrientation().Rotate(pqw);
+    }
+
     private OrbitState EllipticStateAt(double meanAnomaly)
     {
         double e = Elements.Eccentricity;

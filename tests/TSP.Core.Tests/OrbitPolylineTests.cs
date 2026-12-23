@@ -94,6 +94,41 @@ public class OrbitPolylineTests
     }
 
     [Fact]
+    public void 双曲线折线可按最大半径精确截断()
+    {
+        const double soi = 50_000_000.0;
+        var orbit = new Orbit(new OrbitalElements(-10_000_000.0, 1.5, 0.0, 0.0, 0.0, 0.0), EarthMu);
+        OrbitPolyline line = OrbitPolyline.FromOrbit(orbit, 400, hyperbolicCutoff: 20.0, maxRadius: soi);
+
+        Assert.False(line.IsClosed);
+        Assert.Equal(401, line.Points.Length);
+
+        foreach (Double3 point in line.Points)
+            Assert.True(point.Length <= soi * (1 + 1e-9), $"折线点半径 {point.Length:G9} 超出上限 {soi:G9}");
+
+        Assert.Equal(soi, line.Points[0].Length, 0);
+        Assert.Equal(soi, line.Points[^1].Length, 0);
+    }
+
+    [Fact]
+    public void 椭圆折线按最大半径只保留SOI内弧段()
+    {
+        const double soi = 10_000_000.0;
+        var orbit = new Orbit(new OrbitalElements(10_000_000.0, 0.5, 0.2, 0.0, 0.0, 0.0), EarthMu);
+        OrbitPolyline line = OrbitPolyline.FromOrbit(orbit, 300, hyperbolicCutoff: 20.0, maxRadius: soi);
+
+        Assert.False(line.IsClosed);
+        Assert.Equal(301, line.Points.Length);
+
+        foreach (Double3 point in line.Points)
+            Assert.True(point.Length <= soi * (1 + 1e-9), $"弧段点半径 {point.Length:G9} 超出 {soi:G9}");
+
+        Assert.Equal(soi, line.Points[0].Length, 0);
+        Assert.Equal(soi, line.Points[^1].Length, 0);
+        Assert.True(line.Points[150].Length < soi, "弧段中部应落在 SOI 内");
+    }
+
+    [Fact]
     public void 退化参数被拒绝()
     {
         var orbit = new Orbit(new OrbitalElements(10_000_000.0, 0.1, 0.0, 0.0, 0.0, 0.0), EarthMu);

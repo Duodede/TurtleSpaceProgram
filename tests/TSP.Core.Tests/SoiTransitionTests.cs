@@ -61,6 +61,40 @@ public class SoiTransitionTests
     }
 
     [Fact]
+    public void 从SOI边界入界点开始仍求得到未来的离开时刻()
+    {
+        const double soi = 9.24e8;
+        var hyperbola = new Orbit(
+            new OrbitalElements(-12_000_000.0, 1.6, 0.1, 0.0, 0.0, 0.0),
+            EarthMu);
+
+        double exit = SoiTransition.TimeToExit(hyperbola, soi, 0.0)!.Value;
+        double enter = -exit;   // 双曲线关于近点时刻对称，r(−t) = r(t)
+        Assert.Equal(soi, hyperbola.StateAt(enter).Radius, 0);
+
+        double? nextExit = SoiTransition.TimeToExit(hyperbola, soi, enter);
+        Assert.NotNull(nextExit);
+        Assert.InRange(nextExit!.Value, exit * 0.999999, exit * 1.000001);
+    }
+
+    [Fact]
+    public void 椭圆从入界点开始求到下个出界点()
+    {
+        const double soi = 9.24e8;
+        Orbit orbit = EscapingOrbit();
+        double period = orbit.Period;
+        double exitFromPeri = SoiTransition.TimeToExit(orbit, soi, 0.0)!.Value;
+        double enter = period - exitFromPeri;
+
+        Assert.Equal(soi, orbit.StateAt(enter).Radius, 0);
+
+        double expected = period + exitFromPeri;
+        double? nextExit = SoiTransition.TimeToExit(orbit, soi, enter);
+        Assert.NotNull(nextExit);
+        Assert.InRange(nextExit!.Value, expected * 0.999999, expected * 1.000001);
+    }
+
+    [Fact]
     public void 永远出不去的轨道返回null()
     {
         Assert.Null(SoiTransition.TimeToExit(LowOrbit(), 9.24e8, 0.0));

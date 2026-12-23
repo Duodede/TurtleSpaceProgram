@@ -1975,3 +1975,58 @@ Core 238/238、`TSP.Render.Smoke` PASS。
   `quality_low_orbit/ground.png` 与 high 对应图目检几乎一致。首次切 low 会写 4K 皮肤缓存并首次编译无 MSAA 管线（一次性冷启动）。
 - 测试：新增 `CappedWidthMapsUseSeparateCacheFilesAndMatchRequestedSize`、`Build_WithExplicitSizes_ShouldResizeLargeLevelsAndKeepSeamsSmooth`；
   Core 仍只剩既有 `TerrainDetailLodAssetsTests.Build_ShouldCreateThreeLevelsWithIncreasingAreaAndSaneTexels` 一条失败（均值 0.786，与本次无关）。
+
+---
+
+## 33. ESC 暂停菜单 + 轨道拼接显示/标记 + 镜头跟踪 + 地图 HUD（2026-12-23）
+
+**需求**：ESC 呼出暂停菜单（继续/设置/退出）；轨道在每个 SOI 拼接且预测段数可设（默认 4）；
+双曲线必须在真正 SOI 处停止；轨道显示 Ap/Pe/AN/DN（悬停看数值、左键常驻），左侧栏列飞船近点/远点/倾角/周期；
+镜头跟踪航天器；导航球/高度速度等 HUD 在地图视图也显示。
+
+**实现**：
+- `TSP.Core/Orbital/PatchedConicTrajectory.cs`（新增）：`Predict(system, body, orbit, startTime, maxSegments, segmentsPerPatch)`。
+  每段计算 `SoiTransition.TimeToExit` 与各子天体 SOI 进入时刻（1024 采样 + 二分，跳过刚离开的子天体），取最早事件，
+  边界用 `ToParentFrame`/`ToChildFrame` 接力；最多 `maxSegments` 段（含当前段，默认 4）。首段画完整截断曲线，后续段按时间弧采样；
+  下一段显示原点 = 上一段末点 − 本段首点（段间视觉连续，物理坐标连续性由切换函数保证，单测核对）。
+- `TSP.Core/Orbital/OrbitPolyline.cs`：`FromOrbit(..., maxRadius)`；双曲线精确截在 `maxRadius`（SOI），椭圆超出 SOI 时只留
+  入界→近点→出界弧段。旧的 `hyperbolicCutoff = 20×rp` 在 Tulth 低轨双曲逃逸上只有 6.2e7 m（约 6.2 万 km），
+  远不到 Tulth SOI 的 4.22e8 m（约 42.3 万 km）——这就是"双曲线没停在真正 SOI 处"的根因；根天体无有限 SOI 仍用 20×rp。
+- `TSP.Core/World/SoiTransition.cs`：椭圆 `TimeToExit` 改解析解（原 720 点采样会漏检且边界条件弱）；修补"起点恰在 SOI 边界朝内"
+  （进入子天体后的状态）被误判为已离开的 bug——否则拼接链会立刻弹回父天体。
+- `TSP.Core/Orbital/OrbitEvents.cs`（新增）：Pe/Ap/AN/DN 的位置与时刻（ν=0/π、−ω/π−ω；参考平面 XZ/+Y）。
+  `Orbit.PositionAtTrueAnomaly` 提供几何位置。
+- Viewer（`Program.cs`）：`--predict <n>` 与设置页的预测段数（1–8 默认 4）；ESC 菜单（打开即冻结时间与姿态、屏蔽输入、
+  隐藏 HUD/面板/导航球；RESUME 解除暂停、SETTINGS 页、QUIT）；`EmitPatchedTrajectory` 画轨迹并登记标记，
+  `DrawOrbitMarkerOverlay` 悬停信息（名称/高度/时间）与左键常驻（再点取消，`OrbitMarkerSet.Pinned`）；
+  左侧面板飞船轨道段显示 a/e/倾角/周期/近点/远点；地图视图 `F`/按钮 `Track vessel` 绕飞船转（`SuggestedTrackDistance`）；
+  HUD/导航球/SAS 按钮在地图视图也画。`--menu`/`--settings`/`--track` 仅调试截图用。
+- 文档：README 与 AGENTS.md 开关表/渲染器约定已同步。
+
+**验证**：
+- 构建 0 错误；Core 全量 284/284（排除既有 `TerrainDetailLodAssetsTests.Build_ShouldCreateThreeLevelsWithIncreasingAreaAndSaneTexels` 一条
+  既有失败）；新增 `OrbitEventsTests`、`PatchedConicTrajectoryTests`（含双曲逃逸出 SOI 接父天体、合成系统切入子天体 SOI、
+  Tulth→Tunar 转移节点预测接入 Tunar SOI、段数上限），`OrbitPolylineTests`/`SoiTransitionTests` 新增 SOI 截断与边界入界测试。
+- `TSP.Render.Smoke`：`SMOKE PASS`。
+- 截图（`artifacts/screenshots/`）：`feat_map_hud.png`（地图视图 HUD+导航球+SAS+Ap/Pe/AN/DN 标记+左侧栏数值）、
+  `feat_menu2.png`/`feat_settings2.png`（ESC 菜单与设置页）、`feat_demo_map2.png`（节点预测轨道与 Ap/Pe 标记）、
+  `feat_track.png`（`--track` 地图镜头绕飞船居中，星球移到一侧）、`feat_ground.png`（地面起步回归正常）。
+  地图视图低画质 150 fps（`--frames 120`），预测扫描无明显帧率损失。
+
+### 33.1 修复：离开 Tunar SOI 后 Tulth 椭圆焦点漂移（同日）
+
+**反馈（截图）**：转移到 Tunar、离开 Tunar SOI 后的预测椭圆应围绕 Tulth，但绘图焦点落在 Tulth 外一点。
+
+**根因**：上一版 `EmitPatchedTrajectory` 逐段串偏移（下一段原点 = 上一段末点 − 本段首点）。Tunar 飞掠段画在
+Tunar 的 SOI 入界位置后，返回 Tulth 的段再把 Tunar 端偏移带回来，使第二段 Tulth 椭圆原点相对 Tulth 平移了
+`Tunar(t_enter) − Tunar(t_exit)`——正好是飞掠期间 Tunar 沿轨道走的距离（可大于 SOI 半径），所以焦点明显偏出。
+
+**修法**：
+- `TrajectorySegment` 增加 `PointTimes`（`SampleArc` / `SampleFullLoopEndingAt` 生成每个顶点绝对时刻）。
+- `EmitPatchedTrajectory` 以轨迹**起始天体当前显示位置**为锚：中心为锚点本身时偏移为 0（Tulth 椭圆焦点严格在
+  Tulth 上）；中心是其后代时按顶点时刻加 `RelativePositionUnderAnchor(anchor, center, t)`（Tunar 飞掠段随
+  Tunar 实际轨道移动，在入/出两个 SOI 边界与前后 Tulth 段数学上严格连续）；仅当向上越过祖先 SOI（Tulth→Tolar）
+  才把锚点切到该祖先天体当前显示位置。标记世界位置使用同一规则（事件时刻）。
+- 验证：构建 0 错误；`PatchedConicTrajectoryTests`/`OrbitEventsTests` 10/10 通过；重截
+  `artifacts/screenshots/feat_demo_map3.png`（`--demo --hold --orbit --map`）——前后两段 Tulth 椭圆均以 Tulth
+  （橙色 Tunar 轨道中心）为焦点，Tunar 飞掠段贴着预测遭遇点并与其相接。

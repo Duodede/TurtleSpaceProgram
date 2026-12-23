@@ -31,9 +31,22 @@ public static class SoiTransition
     public static double? TimeToExit(Orbit orbit, double soiRadius, double fromTime)
     {
         if (soiRadius <= 0.0) throw new ArgumentOutOfRangeException(nameof(soiRadius));
+        if (double.IsPositiveInfinity(soiRadius)) return null;
 
-        if (orbit.StateAt(fromTime).Radius >= soiRadius)
+        OrbitState start = orbit.StateAt(fromTime);
+        double tolerance = soiRadius * 1e-9;
+
+        if (start.Radius > soiRadius + tolerance)
             return fromTime;   // 已经在外面了
+
+        if (start.Radius >= soiRadius - tolerance &&
+            Double3.Dot(start.Position, start.Velocity) >= 0.0)
+        {
+            // 恰好贴在边界上朝外走：此刻就是离开 SOI。
+            // 朝内走（从 SOI 入界点切进新天体）时不能返回 fromTime——
+            // 那会让刚进入 SOI 的轨迹下一段立刻又算出"离开"，预测链原地自环。
+            return fromTime;
+        }
 
         return orbit.Elements.IsElliptic
             ? EllipticTimeToExit(orbit, soiRadius, fromTime)
@@ -45,41 +58,32 @@ public static class SoiTransition
         // 远点都没到 SOI，就不可能出去
         if (orbit.ApoapsisRadius < soiRadius) return null;
 
-        double period = orbit.Period;
-        const int samples = 720;
-        double step = period / samples;
+        OrbitalElements elements = orbit.Elements;
+        double e = elements.Eccentricity;
+        double a = elements.SemiMajorAxis;
 
-        double previousTime = fromTime;
-        double previousRadius = orbit.StateAt(previousTime).Radius;
-
-        for (int i = 1; i <= samples; i++)
+        if (Math.Abs(e) < 1e-14)
         {
-            double time = fromTime + i * step;
-            double radius = orbit.StateAt(time).Radius;
-
-            if (previousRadius < soiRadius && radius >= soiRadius)
-                return RefineCrossing(orbit, soiRadius, previousTime, time);
-
-            previousTime = time;
-            previousRadius = radius;
+            // 圆轨道半径恒定；起点还在内侧就永远出不去。
+            return null;
         }
 
-        return null;
-    }
+        // r = a(1 − e cos E) = R ⇒ cos E = (1 − R/a) / e。
+        // 解析求解出界偏近点角，再换回平近点角；二分/采样版本在近抛物线上还会漏检。
+        double cosE = (1.0 - (soiRadius / a)) / e;
+        if (cosE < -1.0) return null;      // SOI 比整个轨道还大
+        double eccentricAtExit = Math.Acos(Math.Clamp(cosE, -1.0, 1.0));
+        double meanAtExit = eccentricAtExit - e * Math.Sin(eccentricAtExit);
 
-    /// <summary>二分细化穿越时刻，精度到亚秒级。</summary>
-    private static double RefineCrossing(Orbit orbit, double soiRadius, double lower, double upper)
-    {
-        for (int i = 0; i < 80; i++)
-        {
-            double mid = 0.5 * (lower + upper);
-            if (orbit.StateAt(mid).Radius < soiRadius) lower = mid;
-            else upper = mid;
+        const double TwoPi = Math.PI * 2.0;
+        double meanNow = (elements.MeanAnomalyAtEpoch + (orbit.MeanMotion * (fromTime - orbit.Epoch))) % TwoPi;
+        if (meanNow < 0.0) meanNow += TwoPi;
 
-            if (upper - lower < 1e-6) break;
-        }
+        // 轨道内部对应 M ∈ (2π − M_exit, 2π) ∪ [0, M_exit)；下一个出界点在 M_exit。
+        double delta = meanAtExit - meanNow;
+        if (delta <= 0.0) delta += TwoPi;
 
-        return 0.5 * (lower + upper);
+        return fromTime + (delta / orbit.MeanMotion);
     }
 
     private static double? HyperbolicTimeToExit(Orbit orbit, double soiRadius, double fromTime)
