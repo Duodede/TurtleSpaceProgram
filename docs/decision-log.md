@@ -2073,3 +2073,17 @@ Tunar 的 SOI 入界位置后，返回 Tulth 的段再把 Tunar 端偏移带回�
 日志 0 次 `resized to 0x0`、无 `DEVICE_LOST`/异常；恢复时打印 `窗口从最小化恢复（1920x1080），下一帧重建交换链`
 与 `swapchain out of date at 1920x1080, rebuilding in place`；恢复后截图正常、240 帧正常退出。
 正式构建（默认 `bin/Release`）复跑同样通过（240 帧 4.9s，49 fps 含最小化等待）。
+
+### 33.4 澄清：设置里的开关只控制升/降交点（AN/DN），不控制 Ap/Pe
+
+**反馈**：原话要的是设置里可开关"升交点降交点"显示，并不是关掉整组近点/远点标记。
+
+**修法**：
+- `showOrbitMarkers` → `showNodeMarkers`（设置页 `AN / DN markers` ON/OFF，默认 ON；调试参数 `--no-node-markers`）。
+  它只作为 `EmitPatchedTrajectory(..., bool showMarkers, bool showNodes, ...)` 的 `showNodes`，
+  在事件循环里只跳过 `AscendingNode / DescendingNode`；`showMarkers` 仍只由 `!flightView` 决定（Ap/Pe 在地图视图始终显示）。
+- 设置页文案改为 `AN / DN markers`，提示 `ascending / descending nodes only`（面板仍 410 高，布局不变）。
+
+**验证**：构建 0 错误（独立 `artifacts/chk8` 与正式 `bin/Release` 均成功）；
+`fix_nodes_on.png`（默认）中心四个标签齐全；`fix_nodes_off.png`（`--no-node-markers`）AN/DN 标签消失、
+Ap/Pe 标记保留；`fix_settings2.png` 设置页文案与开关正常。未改 Core，测试基线不变（284/284）。

@@ -560,9 +560,9 @@ static unsafe void Run()
         }
     }
 
-    // 轨道事件标记（Ap/Pe/AN/DN 的圆点、短标签与悬停信息框）：仅地图视图显示；设置页可整体开关。
-    // --no-orbit-markers 方便无人值守验证关闭后的画面。
-    bool showOrbitMarkers = !Environment.GetCommandLineArgs().Contains("--no-orbit-markers");
+    // 升交点 / 降交点（AN/DN）标记开关：只控制这两个点，Ap/Pe 不受影响；仅地图视图显示。
+    // --no-node-markers 方便无人值守验证关闭后的画面。
+    bool showNodeMarkers = !Environment.GetCommandLineArgs().Contains("--no-node-markers");
 
     bool paused = false;
     // ESC 菜单：menuOpen 期间整个仿真暂停、隐藏 HUD/面板、屏蔽游戏键位；settingsOpen 是菜单里的设置页。
@@ -1832,7 +1832,8 @@ static unsafe void Run()
             Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
             orbitMarkers.Reset();
             // 事件标记是地图视图的轨道辅助显示：飞行视图不登记也不画（切回地图自动恢复）。
-            bool orbitMarkersVisible = showOrbitMarkers && !flightView;
+            // AN/DN 另受设置页开关控制；Ap/Pe 始终显示。
+            bool mapMarkersVisible = !flightView;
 
             // 地面：Orbit 还停在落地前那条解析轨道上，画出来会穿过地表，不画。
             // 空中：优先画解析轨道；垂直起飞/下落时 e≈1、根数无定义（HasValidOrbit
@@ -1856,7 +1857,8 @@ static unsafe void Run()
                             system, vessel.Body, vessel.Orbit, simTime, predictedOrbitCount, segmentsPerPatch: 256);
                         EmitPatchedTrajectory(
                             trajectory, vesselParent, simTime, vesselOrbitColor, keyPrefix: 1, orbitMarkers,
-                            orbitMarkersVisible, lines, camera, aspect, near, far, host.Width, host.Height, uiScale);
+                            mapMarkersVisible, showNodeMarkers, lines, camera, aspect, near, far,
+                            host.Width, host.Height, uiScale);
                     }
                     catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
                     {
@@ -1893,7 +1895,8 @@ static unsafe void Run()
                             system, vessel.Body, predicted, node.Time, predictedOrbitCount, segmentsPerPatch: 224);
                         EmitPatchedTrajectory(
                             predictedTrajectory, vesselParent, simTime, nodeColor, keyPrefix: 2, orbitMarkers,
-                            orbitMarkersVisible, lines, camera, aspect, near, far, host.Width, host.Height, uiScale);
+                            mapMarkersVisible, showNodeMarkers, lines, camera, aspect, near, far,
+                            host.Width, host.Height, uiScale);
                     }
                     catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
                     {
@@ -2150,7 +2153,7 @@ static unsafe void Run()
                 // ESC 菜单：暂停界面取代面板/HUD/导航球（HUD 用 foreground draw list，不隐藏会盖住菜单）。
                 Log.Stage("pause menu");
                 if (DrawPauseMenu(ref menuOpen, ref settingsOpen, ref paused, ref predictedOrbitCount,
-                        ref showOrbitMarkers, host.Width, host.Height, uiScale))
+                        ref showNodeMarkers, host.Width, host.Height, uiScale))
                 {
                     host.Window.ShouldClose = true;
                 }
@@ -3112,6 +3115,7 @@ static void EmitPatchedTrajectory(
     int keyPrefix,
     OrbitMarkerSet markers,
     bool showMarkers,
+    bool showNodes,
     LineOverlay lines,
     in ViewerCamera camera,
     float aspect,
@@ -3168,6 +3172,8 @@ static void EmitPatchedTrajectory(
         for (int k = 0; k < 4; k++)
         {
             OrbitEventKind kind = (OrbitEventKind)k;
+            // 设置页的开关只管升/降交点（AN/DN）；Ap/Pe 不受影响。
+            if (!showNodes && kind is OrbitEventKind.AscendingNode or OrbitEventKind.DescendingNode) continue;
             if (kind == OrbitEventKind.Apoapsis && !segment.Orbit.Elements.IsElliptic) continue;
             if (!OrbitEvents.TryGet(segment.Orbit, kind, segment.StartTime, out OrbitEvent ev)) continue;
             if (!(ev.Radius > 0.0) || !double.IsFinite(ev.Radius)) continue;
@@ -3339,7 +3345,7 @@ static bool DrawPauseMenu(
     ref bool settingsOpen,
     ref bool paused,
     ref int predictedOrbitCount,
-    ref bool showOrbitMarkers,
+    ref bool showNodeMarkers,
     int width,
     int height,
     float scale)
@@ -3418,19 +3424,19 @@ static bool DrawPauseMenu(
             ImGui.SetCursorPos(new float2(40f * scale, cursorY + (48f * scale)));
             ImGui.TextDisabled("1 - 8 patches, default 4"u8);
 
-            // 轨道事件标记开关（Ap/Pe/AN/DN 的圆点、字母与悬停框；只在地图视图显示）。
+            // 升交点/降交点（AN/DN）标记开关：只控制这两点，Ap/Pe 始终显示；标记仅地图视图可见。
             ImGui.SetCursorPos(new float2(40f * scale, cursorY + (98f * scale)));
-            ImGui.Text("Orbit event markers"u8);
+            ImGui.Text("AN / DN markers"u8);
 
             float toggleW = 132f * scale;
             float toggleH = 36f * scale;
             ImGui.SetCursorPos(new float2((panelW - toggleW) * 0.5f, cursorY + (124f * scale)));
-            if (PauseMenuButton(showOrbitMarkers ? "ON" : "OFF", "##markers_toggle",
+            if (PauseMenuButton(showNodeMarkers ? "ON" : "OFF", "##node_markers_toggle",
                     new float2(toggleW, toggleH), 18f * scale))
-                showOrbitMarkers = !showOrbitMarkers;
+                showNodeMarkers = !showNodeMarkers;
 
             ImGui.SetCursorPos(new float2(40f * scale, cursorY + (170f * scale)));
-            ImGui.TextDisabled("Ap / Pe / AN / DN  (map view)"u8);
+            ImGui.TextDisabled("ascending / descending nodes only"u8);
 
             ImGui.SetCursorPos(new float2(buttonX, panelH - (64f * scale)));
             if (PauseMenuButton("BACK", "##settings_back", new float2(buttonW, buttonH), buttonFont))
