@@ -175,12 +175,24 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     }
 
     /// <summary>
+    ///     Called once when the window comes back from minimized. Frames are skipped while minimized (a 0×0
+    ///     framebuffer has no valid swapchain), so force a rebuild on the next UI frame rather than submit the
+    ///     pre-minimize swapchain and risk a device loss.
+    /// </summary>
+    public void NotifyWindowRestored() => _renderer.MarkSwapchainOutOfDate();
+
+    /// <summary>
     ///     Rebuilds the swapchain and, only when the overlay pass or the image count actually changed, the ImGui
     ///     backends. Recreating the backends resets the ImGui context because every texture id it handed out
     ///     (the font atlas included) is registered with the old backend and would otherwise crash the first draw.
     /// </summary>
     private void RebuildSwapchain(int2 framebuffer)
     {
+        // A minimized window reports 0×0; Vulkan has no zero-sized swapchain. The loop skips frames while
+        // minimized anyway — this guard keeps every caller from rebuilding/rebuilding-logging on 0×0.
+        if (framebuffer.X <= 0 || framebuffer.Y <= 0)
+            return;
+
         bool extentChanged = framebuffer.X != _renderer.Width || framebuffer.Y != _renderer.Height;
 
         Log.Warn(

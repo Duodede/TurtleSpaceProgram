@@ -453,6 +453,10 @@ static unsafe void Run()
     // 飞行视图里执行完 Tunar 转移变轨后，warp 拉到 1e4 继续滑行。
     bool coast = Environment.GetCommandLineArgs().Contains("--coast");
 
+    // --minimize-test：第 60 帧最小化、第 150 帧恢复，配 --frames 240 做无人值守回归，
+    // 验证最小化期间不提交 0×0 交换链、恢复后能正常重建出帧。
+    bool minimizeTest = Environment.GetCommandLineArgs().Contains("--minimize-test");
+
     // 开局是否直接把船放在母星地表（船轴朝天顶、静止）。
     //
     // 默认**是**：地面接触（Bepu）是当前开发的主战场，直接开窗就该看到飞船坐在地上，
@@ -555,6 +559,10 @@ static unsafe void Run()
             predictedOrbitCount = Math.Clamp(requestedPredict, 1, 8);
         }
     }
+
+    // 轨道事件标记（Ap/Pe/AN/DN 的圆点、短标签与悬停信息框）：仅地图视图显示；设置页可整体开关。
+    // --no-orbit-markers 方便无人值守验证关闭后的画面。
+    bool showOrbitMarkers = !Environment.GetCommandLineArgs().Contains("--no-orbit-markers");
 
     bool paused = false;
     // ESC 菜单：menuOpen 期间整个仿真暂停、隐藏 HUD/面板、屏蔽游戏键位；settingsOpen 是菜单里的设置页。
@@ -1109,6 +1117,9 @@ static unsafe void Run()
     // 面板与状态日志都显示它，不再让"选择的挡位"冒充实际速度。
     double effectiveScaleNow = timeScale;
 
+    // 上一帧窗口是否处于最小化（跳过渲染）；恢复时用它在下一帧强制重建交换链。
+    bool wasMinimized = false;
+
     while (!host.Window.ShouldClose)
     {
         try
@@ -1136,6 +1147,33 @@ static unsafe void Run()
             double now = Glfw.Time;
             double frameSeconds = Math.Max(0.0, now - lastTime);
             lastTime = now;
+
+            // 窗口最小化时 GLFW 报 0×0 帧缓冲。Vulkan 交换链不能是 0 尺寸：继续用旧交换链提交
+            // 会把设备打丢（实测 VK_ERROR_DEVICE_LOST，随后恢复窗口即崩）。
+            // 这里整帧跳过：不推进仿真、不 NewFrame/Render、不提交 GPU；恢复窗口后请求重建交换链。
+            if (minimizeTest)
+            {
+                if (Log.Frame == 60)
+                    host.Window.Iconify();
+                else if (Log.Frame == 150)
+                    host.Window.Restore();
+            }
+
+            int2 framebufferNow = host.Window.FramebufferSize;
+            if (host.Window.IsIconified || framebufferNow.X <= 0 || framebufferNow.Y <= 0)
+            {
+                wasMinimized = true;
+                Log.Stage("minimized");
+                System.Threading.Thread.Sleep(16);
+                continue;
+            }
+
+            if (wasMinimized)
+            {
+                wasMinimized = false;
+                host.NotifyWindowRestored();
+                Log.Info($"[render] 窗口从最小化恢复（{framebufferNow.X}x{framebufferNow.Y}），下一帧重建交换链");
+            }
 
             // --stress：每帧把两套相机推到边界，并在两种视图与两种飞行相机之间来回切。
             // 存在的意义是把"某些相机/轨道组合下崩溃"这类问题逼出来——
@@ -1793,6 +1831,8 @@ static unsafe void Run()
             // 段数由设置页/--predict 决定（默认 4）。
             Double3 vesselParent = vessel.Body.AbsolutePositionAt(simTime);
             orbitMarkers.Reset();
+            // 事件标记是地图视图的轨道辅助显示：飞行视图不登记也不画（切回地图自动恢复）。
+            bool orbitMarkersVisible = showOrbitMarkers && !flightView;
 
             // 地面：Orbit 还停在落地前那条解析轨道上，画出来会穿过地表，不画。
             // 空中：优先画解析轨道；垂直起飞/下落时 e≈1、根数无定义（HasValidOrbit
@@ -1816,7 +1856,7 @@ static unsafe void Run()
                             system, vessel.Body, vessel.Orbit, simTime, predictedOrbitCount, segmentsPerPatch: 256);
                         EmitPatchedTrajectory(
                             trajectory, vesselParent, simTime, vesselOrbitColor, keyPrefix: 1, orbitMarkers,
-                            lines, camera, aspect, near, far, host.Width, host.Height, uiScale);
+                            orbitMarkersVisible, lines, camera, aspect, near, far, host.Width, host.Height, uiScale);
                     }
                     catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
                     {
@@ -1853,7 +1893,7 @@ static unsafe void Run()
                             system, vessel.Body, predicted, node.Time, predictedOrbitCount, segmentsPerPatch: 224);
                         EmitPatchedTrajectory(
                             predictedTrajectory, vesselParent, simTime, nodeColor, keyPrefix: 2, orbitMarkers,
-                            lines, camera, aspect, near, far, host.Width, host.Height, uiScale);
+                            orbitMarkersVisible, lines, camera, aspect, near, far, host.Width, host.Height, uiScale);
                     }
                     catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
                     {
@@ -2110,7 +2150,7 @@ static unsafe void Run()
                 // ESC 菜单：暂停界面取代面板/HUD/导航球（HUD 用 foreground draw list，不隐藏会盖住菜单）。
                 Log.Stage("pause menu");
                 if (DrawPauseMenu(ref menuOpen, ref settingsOpen, ref paused, ref predictedOrbitCount,
-                        host.Width, host.Height, uiScale))
+                        ref showOrbitMarkers, host.Width, host.Height, uiScale))
                 {
                     host.Window.ShouldClose = true;
                 }
@@ -2147,8 +2187,10 @@ static unsafe void Run()
                 // 导航球旁的八个独立 SAS 模式按钮（稳定、节点 + 六个方向）。
                 DrawSasButtons(vessel, host.Width, host.Height, uiScale);
 
-                // 轨道事件标记（Ap/Pe/AN/DN）：悬停看数值，左键常驻，再点取消。
-                DrawOrbitMarkerOverlay(orbitMarkers, simTime, host.Width, host.Height, uiScale);
+                // 轨道事件标记（Ap/Pe/AN/DN）：悬停看数值，左键常驻，再点取消。仅地图视图显示，
+                // 飞行视图里折线点与标签都不画（切过去不会残留字母）。
+                if (!flightView)
+                    DrawOrbitMarkerOverlay(orbitMarkers, simTime, host.Width, host.Height, uiScale);
             }
 
             Log.Stage("imgui render");
@@ -3069,6 +3111,7 @@ static void EmitPatchedTrajectory(
     float3 color,
     int keyPrefix,
     OrbitMarkerSet markers,
+    bool showMarkers,
     LineOverlay lines,
     in ViewerCamera camera,
     float aspect,
@@ -3120,6 +3163,8 @@ static void EmitPatchedTrajectory(
             previousWorld = world;
         }
 
+        if (!showMarkers) continue;
+
         for (int k = 0; k < 4; k++)
         {
             OrbitEventKind kind = (OrbitEventKind)k;
@@ -3156,6 +3201,7 @@ static void EmitPatchedTrajectory(
                 Time = ev.Time,
                 Radius = ev.Radius,
                 CenterRadius = segment.Center.Radius,
+                Inclination = segment.Orbit.Elements.Inclination,
                 Color = eventColor,
             });
         }
@@ -3234,9 +3280,13 @@ static void DrawOrbitMarkerOverlay(OrbitMarkerSet markers, double simTime, int w
         string longLabel = OrbitEventLongLabel(m.Kind);
         string line1 = $"{longLabel}  alt {altitude}";
         double delta = m.Time - simTime;
-        string line2 = double.IsFinite(delta) && delta > -1.0
+        string timeLabel = double.IsFinite(delta) && delta > -1.0
             ? $"in {FormatDuration(Math.Max(0.0, delta))}"
             : "already passed";
+        // 升/降交点额外给出轨道倾角（相对参考平面），这是选这两个点时最常和高度一起看的值。
+        string line2 = m.Kind is OrbitEventKind.AscendingNode or OrbitEventKind.DescendingNode
+            ? $"inc {m.Inclination * (180.0 / Math.PI):F2} deg  |  {timeLabel}"
+            : timeLabel;
 
         float2 line1Size = font.CalcTextSizeA(infoSize, float.MaxValue, 0f, line1);
         float2 line2Size = font.CalcTextSizeA(infoSize, float.MaxValue, 0f, line2);
@@ -3289,6 +3339,7 @@ static bool DrawPauseMenu(
     ref bool settingsOpen,
     ref bool paused,
     ref int predictedOrbitCount,
+    ref bool showOrbitMarkers,
     int width,
     int height,
     float scale)
@@ -3300,7 +3351,7 @@ static bool DrawPauseMenu(
         new ImColor8(3, 6, 14, 170));
 
     float panelW = 380f * scale;
-    float panelH = 320f * scale;
+    float panelH = 410f * scale;
     float panelX = (width - panelW) * 0.5f;
     float panelY = (height - panelH) * 0.5f;
 
@@ -3366,6 +3417,20 @@ static bool DrawPauseMenu(
 
             ImGui.SetCursorPos(new float2(40f * scale, cursorY + (48f * scale)));
             ImGui.TextDisabled("1 - 8 patches, default 4"u8);
+
+            // 轨道事件标记开关（Ap/Pe/AN/DN 的圆点、字母与悬停框；只在地图视图显示）。
+            ImGui.SetCursorPos(new float2(40f * scale, cursorY + (98f * scale)));
+            ImGui.Text("Orbit event markers"u8);
+
+            float toggleW = 132f * scale;
+            float toggleH = 36f * scale;
+            ImGui.SetCursorPos(new float2((panelW - toggleW) * 0.5f, cursorY + (124f * scale)));
+            if (PauseMenuButton(showOrbitMarkers ? "ON" : "OFF", "##markers_toggle",
+                    new float2(toggleW, toggleH), 18f * scale))
+                showOrbitMarkers = !showOrbitMarkers;
+
+            ImGui.SetCursorPos(new float2(40f * scale, cursorY + (170f * scale)));
+            ImGui.TextDisabled("Ap / Pe / AN / DN  (map view)"u8);
 
             ImGui.SetCursorPos(new float2(buttonX, panelH - (64f * scale)));
             if (PauseMenuButton("BACK", "##settings_back", new float2(buttonW, buttonH), buttonFont))
@@ -3640,6 +3705,7 @@ struct OrbitMarkerInfo
     public double Time;
     public double Radius;
     public double CenterRadius;
+    public double Inclination;
     public float3 Color;
 }
 

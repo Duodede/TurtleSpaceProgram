@@ -65,9 +65,12 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--quality low` | 开发用低画质档（`TSP_QUALITY=low` 等效）：4K 皮肤、细节远层 256²、地形 patch 8、关 MSAA，并并行加载素材；观感接近高画质、启动快约一半 |
 | `--predict <n>` | 预测轨道最多段数（含当前段，1–8，默认 4；等价于 ESC → SETTINGS 里调整） |
 | `--menu` / `--settings` / `--track` | 调试用：启动即打开暂停菜单 / 设置页 / 地图视图镜头跟踪飞船（正常用 ESC、地图视图 F） |
+| `--no-orbit-markers` | 调试用：关闭轨道事件标记（Ap/Pe/AN/DN，等价于设置页开关） |
+| `--minimize-test` | 调试用：第 60 帧最小化、第 150 帧恢复（配 `--frames 240` 回归最小化/恢复不崩） |
 
 运行中按键：`ESC` 打开暂停菜单（继续 / 设置 / 退出，打开即暂停）；地图视图 `F` 切换镜头跟踪航天器；
-轨道上的 Ap / Pe / AN / DN 标记悬停显示数值，左键常驻（再点取消）；高度/速度与导航球在地图视图也显示。
+轨道上的 Ap / Pe / AN / DN 标记**仅地图视图显示**（设置页 `Orbit event markers` 可开关）；悬停显示数值
+（AN/DN 额外显示轨道倾角 `inc`），左键常驻（再点取消）；高度/速度与导航球在地图视图也显示。
 
 截图验收只认 `--shot` 的回读结果（不依赖窗口是否被遮挡），统一落在 `artifacts/screenshots/`；
 `tools/TSP.Shot` 可以裁剪放大，`TSP.Shot --diff a.png b.png` 给出变化像素占比与差异图。

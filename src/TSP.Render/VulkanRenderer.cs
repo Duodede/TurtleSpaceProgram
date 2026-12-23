@@ -2307,6 +2307,13 @@ public sealed partial class VulkanRenderer : IDisposable
     public bool SwapchainOutOfDate { get; private set; }
 
     /// <summary>
+    ///     Forces a swapchain rebuild on the next frame even when the extent is unchanged. Used when the window
+    ///     comes back from minimized: the surface may have been invalidated under the same pixel size, and
+    ///     the next acquire/present would otherwise fail (VK_ERROR_OUT_OF_DATE_KHR / suboptimal).
+    /// </summary>
+    public void MarkSwapchainOutOfDate() => SwapchainOutOfDate = true;
+
+    /// <summary>
     ///     Draws one frame of <paramref name="scene" />, runs the optional 2D overlay and presents it.
     /// </summary>
     public unsafe void DrawFrame(Scene scene, IFrameUi? ui = null)

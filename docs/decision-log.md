@@ -2030,3 +2030,46 @@ Tunar 的 SOI 入界位置后，返回 Tulth 的段再把 Tunar 端偏移带回�
 - 验证：构建 0 错误；`PatchedConicTrajectoryTests`/`OrbitEventsTests` 10/10 通过；重截
   `artifacts/screenshots/feat_demo_map3.png`（`--demo --hold --orbit --map`）——前后两段 Tulth 椭圆均以 Tulth
   （橙色 Tunar 轨道中心）为焦点，Tunar 飞掠段贴着预测遭遇点并与其相接。
+
+### 33.2 修复：Ap/Pe/AN/DN 字母在飞行视图残留 + AN/DN 悬停显示倾角 + 设置开关
+
+**反馈**：切到飞行视图后轨道事件标记的字母仍留在屏幕上；升/降交点悬停需要显示轨道倾角；最好能在设置里开关这组标记显示。
+
+**根因**：`EmitPatchedTrajectory` 在飞行视图也运行（轨道折线两种视图都画），连带发射圆点并登记 `orbitMarkers`，
+`DrawOrbitMarkerOverlay` 又不分视图地绘制，所以字母跟着进了飞行视图。
+
+**修法**：
+- 事件标记明确为**地图视图专属**：新增 `showOrbitMarkers`（设置页 `Orbit event markers` 开关，默认 ON；
+  `--no-orbit-markers` 调试参数等效）；`orbitMarkersVisible = showOrbitMarkers && !flightView`，
+  `EmitPatchedTrajectory(..., showMarkers)` 为 false 时跳过圆点/登记，`DrawOrbitMarkerOverlay` 只在 `!flightView` 调用。
+  轨道线本身在两视图保留。
+- `OrbitMarkerInfo` 增加 `Inclination`（当前段 `Orbit.Elements.Inclination`）；AN/DN 的悬停/常驻框第二行改为
+  `inc <度> deg  |  in <时长>`，其他事件不变。
+- 设置页在预测段数下方加 `Orbit event markers` ON/OFF 按钮（面板高度 320→410）。
+
+**验证**：构建 0 错误（用 `-o artifacts/chk6` 避开运行中进程锁）；`fix_flight.png` 飞行视图不再出现 Ap/Pe/AN/DN 字母；
+`fix_map.png` 地图视图标记正常；`fix_map_nomarkers.png`（`--no-orbit-markers`）地图只剩飞船标记；`fix_settings.png`
+设置页布局正常（ON 按钮与 BACK 无重叠）。Core 测试 284/284（排除既有 `TerrainDetailLodAssetsTests` 历史失败项）。
+
+### 33.3 修复：窗口最小化刷 `swapchain resized to 0x0` + 恢复时崩溃（VK_ERROR_DEVICE_LOST）
+
+**反馈**：启动后最小化窗口，命令行反复刷 `warn [render] swapchain resized to 0x0, rebuilding the UI layer`；
+再呼出窗口进程崩溃。
+
+**根因**：Windows 最小化时 GLFW `FramebufferSize` 报 0×0。`RenderHost.BeginUiFrame` 每帧比较
+`framebuffer != _renderer.Width/Height` → 每帧调 `RebuildSwapchain(0,0)` 打 warn，而 `VulkanRenderer.Resize(0,0)`
+直接 return，交换链没变；主循环仍以旧 1920×1080 交换链继续 acquire/present 到已失效的 0×0 表面，
+几十秒后把设备打丢（`vkDeviceWaitIdle` → `VK_ERROR_DEVICE_LOST`，随后 Disposal 也失败、进程退出）。
+
+**修法**：
+- 主循环 `PollEvents` 后判 `IsIconified || FramebufferSize <= 0`：`lastTime` 照常更新；`Log.Stage("minimized")` +
+  `Thread.Sleep(16)` + `continue`，**整帧跳过**（不推进仿真、不 NewFrame/Render、不提交 GPU）。
+- 恢复时 `RenderHost.NotifyWindowRestored()` → 新增 `VulkanRenderer.MarkSwapchainOutOfDate()` 置
+  `SwapchainOutOfDate`，下一帧 `BeginUiFrame` 触发 `Resize` 强制重建（尺寸未变也重建；同格式保留 ImGui 后端）。
+- `RenderHost.RebuildSwapchain` 对 0×0 直接 return 兜底，不再每帧打 warn。
+- 新增无人值守回归参数 `--minimize-test`（第 60 帧 `Iconify`、第 150 帧 `Restore`）。
+
+**验证**：`--minimize-test --frames 240 --orbit --alt 200 --quality low --shot .../fix_minimize_restore.png --shot-frame 200`：
+日志 0 次 `resized to 0x0`、无 `DEVICE_LOST`/异常；恢复时打印 `窗口从最小化恢复（1920x1080），下一帧重建交换链`
+与 `swapchain out of date at 1920x1080, rebuilding in place`；恢复后截图正常、240 帧正常退出。
+正式构建（默认 `bin/Release`）复跑同样通过（240 帧 4.9s，49 fps 含最小化等待）。

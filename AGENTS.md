@@ -464,7 +464,12 @@ solver plume ladder（仅 PlumeStyle.Solver）
     否则飞船在背面时标记仍穿过盘面自右向左滑，看起来就是"朝左飞/逆行"；< 5 px 的远处天体标记仍钉 Depth 0。
 - **ESC 暂停菜单 / 设置 / 轨道预测与 HUD（2026-12-23）**：
   - `ESC` 不再退出程序：打开 `menuOpen` 暂停菜单（RESUME / SETTINGS / QUIT），菜单期间时间推进与 `StepAttitude`
-    都冻结，游戏键位/鼠标拖拽/滚轮全部屏蔽；设置页可调"预测轨道段数"（1–8，默认 4）。
+    都冻结，游戏键位/鼠标拖拽/滚轮全部屏蔽；设置页可调"预测轨道段数"（1–8，默认 4）与
+    `Orbit event markers` 开关（Ap/Pe/AN/DN 标记，默认开）。
+    ⚠️ 轨道事件标记（圆点 + 短标签 + 悬停框）**只在地图视图显示**：`EmitPatchedTrajectory` 的 `showMarkers`
+      在飞行视图为 false（不画圆点、不登记 markers），`DrawOrbitMarkerOverlay` 也只在 `!flightView` 调；
+      轨道折线本身两种视图都画。只藏标签不藏圆点/登记会留下不一致的"半套标记"。
+    AN/DN 的悬停框第二行额外显示 `inc <倾角> deg`（来自当前段的 `Orbit.Elements.Inclination`，弧度转度）。
     ⚠️ HUD/导航球/SAS 按钮画在 `GetForegroundDrawList()` 上，**始终盖在 ImGui 窗口之上**——菜单打开时必须跳过
     绘制它们，否则菜单会被 HUD 盖住；设置页/菜单按钮文字用前景 draw list 按字号重绘（默认字体 13px 在 46px 按钮里太小）。
     `--menu`/`--settings` 仅作无人值守截图调试开关。
@@ -497,6 +502,15 @@ solver plume ladder（仅 PlumeStyle.Solver）
   - **地图视图也显示 HUD**：`DrawHud`（高度/速度可点击切 AGL/ASL、SURFACE/INERTIAL）、`NavBallRenderer`、
     `DrawSasButtons` 不再包在 `if (flightView)` 里；地图视图同样可看姿态并点 SAS 模式。
 - `VK_ERROR_OUT_OF_DATE_KHR` 不抛异常：acquire/present 之间窗口改尺寸时置 `SwapchainOutOfDate`，下一帧重建。
+- **窗口最小化时帧缓冲是 0×0，必须整帧跳过**：继续用旧交换链 acquire/present 会把设备打丢
+  （实测 `VK_ERROR_DEVICE_LOST`，随后恢复窗口 `vkDeviceWaitIdle` 抛错崩溃；日志里最小化期间每帧刷
+  `warn [render] swapchain resized to 0x0, rebuilding the UI layer` 就是前兆）。
+  - 主循环在 `Glfw.PollEvents` 后判 `IsIconified || FramebufferSize <= 0`：`lastTime` 照常更新（恢复不跳帧）、
+    不推进仿真、不 NewFrame/Render/Draw，`Sleep(16)` 后 `continue`。
+  - 恢复时 `RenderHost.NotifyWindowRestored()` → `VulkanRenderer.MarkSwapchainOutOfDate()` 强制下一帧
+    `Resize` 重建（尺寸没变也重建，因为最小化期间表面可能已失效）。`RenderHost.RebuildSwapchain` 对 0×0 直接 return。
+  - 回归开关：`--minimize-test`（第 60 帧最小化、第 150 帧恢复，配 `--frames 240`；日志应无 `resized to 0x0`、
+    无 `DEVICE_LOST`，恢复后一行 `swapchain out of date at ... rebuilding in place`，`--shot-frame 200` 截图正常）。
 - **帧内异常不许把帧循环弄死**：`_frameInFlight` 只在真正 submit 过时为 true，失败路径 `WaitIdle` → 置
   `SwapchainOutOfDate` → 下一帧重建；否则下一次 `WaitForFence` 会等一个永远不会 signal 的 fence（32 km 卡死就是这么来的）。
 
@@ -532,6 +546,8 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--quality low` | 低画质档（开发迭代用，启动快）：4K 皮肤、细节远层 256²、地形 patch 8、无 MSAA、并行加载；环境变量 `TSP_QUALITY=low` 等效；默认 `high` |
 | `--predict <n>` | 预测轨道最多段数（含当前段，1–8，默认 4；ESC → SETTINGS 同项） |
 | `--menu` / `--settings` / `--track` | 调试用：启动即打开暂停菜单 / 设置页 / 地图视图跟踪飞船（正常交互：ESC / 地图视图 F） |
+| `--no-orbit-markers` | 调试用：关闭 Ap/Pe/AN/DN 事件标记（等价于 ESC → SETTINGS 里的 `Orbit event markers`） |
+| `--minimize-test` | 调试用：第 60 帧最小化、第 150 帧恢复（配 `--frames 240` 回归最小化/恢复不崩） |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
 | `--size WxH` | 窗口初始尺寸，默认 `1920x1080`（窗口可自由缩放，UI 按高度等比缩放） |
