@@ -17,16 +17,16 @@ public class PartTests
     {
         VesselAssembly assembly = VesselAssembly.Default();
 
-        // 发动机 300 + 贮箱 1200 + 控制模块 500
-        Assert.Equal(2_000.0, assembly.DryMass, 6);
+        // 发动机 300 + 贮箱 1200 + 控制模块 500 + 头锥 80
+        Assert.Equal(2_080.0, assembly.DryMass, 6);
         Assert.Equal(1_500.0, assembly.PropellantCapacity, 6);
         Assert.Equal(60_000.0, assembly.Thrust, 6);
 
         // ve = Isp · g0 = 100000 × 9.80665
         Assert.Equal(980_665.0, assembly.ExhaustVelocity, 3);
 
-        // 2.4 + 6.0 + 1.2
-        Assert.Equal(9.6, assembly.Length, 6);
+        // 2.4 + 6.0 + 1.2 + 3.6
+        Assert.Equal(13.2, assembly.Length, 6);
     }
 
     [Fact]
@@ -45,11 +45,12 @@ public class PartTests
     {
         VesselAssembly assembly = VesselAssembly.Default();
 
-        Assert.Equal(3, assembly.Parts.Count);
+        Assert.Equal(4, assembly.Parts.Count);
 
         Assert.Equal(0.0, assembly.Parts[0].BaseOffset, 9);
         Assert.Equal(2.4, assembly.Parts[1].BaseOffset, 6);
         Assert.Equal(8.4, assembly.Parts[2].BaseOffset, 6);
+        Assert.Equal(9.6, assembly.Parts[3].BaseOffset, 6);
 
         // 质心应落在整船的中间偏下（发动机最轻，贮箱最重且居中）
         Assert.InRange(assembly.CenterOfMassHeight, 3.0, 6.5);
@@ -104,7 +105,7 @@ public class PartTests
         var fromParts = new Vessel("a", "A", tulth, orbit, VesselAssembly.Default(), propellantMass: 1_500.0);
         var fromNumbers = new Vessel(
             "b", "B", tulth, orbit,
-            dryMass: 2_000.0, propellantMass: 1_500.0,
+            dryMass: 2_080.0, propellantMass: 1_500.0,
             thrust: 60_000.0, exhaustVelocity: 100_000.0 * 9.80665);
 
         Assert.Equal(fromNumbers.TotalMass, fromParts.TotalMass, 6);

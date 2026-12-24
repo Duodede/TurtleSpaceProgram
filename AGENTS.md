@@ -135,15 +135,19 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - `RemoveMesh(handle)`：把槽置空，缓冲**在下一帧边界**（等过 fence 之后 `FlushPendingMeshFree`）才释放。
   因此"这一帧不再画"可以立刻调用它，不需要自己等 GPU。
 - **被 `RemoveMesh` 掉的 handle 不会被复用。** handle 数是单调增长的，别设计"回收再分配"。
-- 材质纹理、光源、粒子都有固定上限（48 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/48 槽，三个零件占位模型
-  共 15 槽（发动机 body 3 张；贮箱/控制舱各 body 3 张 + 专用顶底盖 `caps` 3 张），合计 42/48。
+- 材质纹理、光源、粒子都有固定上限（48 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/48 槽，四个零件占位模型
+  共 21 槽（发动机 body 3 张；贮箱/控制舱/头锥各 body 3 张 + 专用顶底盖 `caps` 3 张），合计 **48/48**（已满，再加贴图须先扩槽）。
 - **零件模型是 glTF 2.0 + GitHub Releases**（**动手改模型前先读 `tools/blender/README.md`**：坐标/规格、UV 投影、端盖贴图、
   ORM 通道、打包发布、踩过的坑都在那份指南里）：`data/models/manifest.json` 入库（url / SHA-256 / 文件清单），
-  当前发布 `models-v4`；模型 body 的 UV 必须是绕轴一致的投影（`tools/blender/build_parts.py::project_body_uv`，
+  当前发布 `models-v5`；模型 body 的 UV 必须是绕轴一致的投影（`tools/blender/build_parts.py::project_body_uv`，
   u 连续绕周、v = z / 高度），不要用 smart-project 乱岛——否则条带/接缝贴图在游戏里会错位。**顶/底盖不能直接采
-  绕周 body 贴图**：贮箱与控制舱的 ±Z 平面盖面单独用 `caps` 材质与径向设计的端盖贴图（坦克：径向瓣缝/环焊缝/
-  中心加注口+螺栓圈；控制舱：中心舱盖/十字甲板缝/四个检修口/黄黑警示环/钢圈），由 `assign_cap_material` 按
-  `|normal.z|>0.8 且 z≈0 或 z≈height` 的平盖面分出。发动机顶/底是内部喉罩，不用 caps 材质。
+  绕周 body 贴图**：贮箱、控制舱与头锥的 ±Z 平面盖面单独用 `caps` 材质与径向设计的端盖贴图（贮箱：径向瓣缝/环焊缝/
+  中心加注口+螺栓圈；控制舱：中心舱盖/十字甲板缝/四个检修口/黄黑警示环/钢圈；头锥：底盖安装法兰盘/螺栓圈/中心堵盖），
+  由 `assign_cap_material` 按 `|normal.z|>0.8 且 z≈0 或 z≈height` 的平盖面分出。发动机顶/底是内部喉罩，不用 caps 材质。
+- **贮箱外观约定（models-v5）**：筒体光滑、无整圈横向加强环；body 贴图只留纵向面板缝，不画横向焊缝/铆钉行。
+  z=2.70–3.30 m 为箱间段（2 道框环 + 16 条竖向加强筋，贴图对应行 232–280）；+X 侧外置降液管（主管/法兰/进出口短管/卡箍）。
+- **头锥 `tsp-nose-3m`**：`PartShape.Ogive`，底裙 r=1.50 + 切线卵形到 z=3.60，干重 80 kg；默认装配
+  `VesselAssembly.Default()` 按 发动机→贮箱→控制舱→头锥 堆叠（总干重 2080 kg、总长 13.2 m）。
   `.gltf` / `.bin` / 贴图由 `scripts\fetch-models.cmd`（`tools/TSP.Assets`）拉到 `data/models/<part>/`（gitignore）。
   `PartModelCatalog`（Viewer）在构造 `RenderHost` 之前加载模型，把模型贴图并入纹理表并把材质里的本地下标加上基址；
   `RenderExtract.RegisterVessel(assembly, partModels)` 按 `PartDefinition.Id` 找模型，子网格变换按

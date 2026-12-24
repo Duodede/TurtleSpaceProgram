@@ -1,14 +1,14 @@
 {
   "schema": 1,
-  "release": "models-v4",
+  "release": "models-v5",
   "dest": "data/models",
   "models": [
     {
       "partId": "tsp-engine-3m",
       "entry": "tsp-engine-3m/tsp-engine-3m.gltf",
       "archive": "tsp-engine-3m.zip",
-      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v4/tsp-engine-3m.zip",
-      "sha256": "5d30a8f444a34412fea0ce152814ce6f7ef52961b638b742d88ddfb105b2d9bc",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v5/tsp-engine-3m.zip",
+      "sha256": "4ffc8a197ace9eeb2af2184089d0c8b32909702f0b7d57cc0112e193e22d78fa",
       "bytes": 525159,
       "files": [
         {
@@ -42,24 +42,24 @@
       "partId": "tsp-tank-3m",
       "entry": "tsp-tank-3m/tsp-tank-3m.gltf",
       "archive": "tsp-tank-3m.zip",
-      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v4/tsp-tank-3m.zip",
-      "sha256": "1618b2d516c025518ad07563859698d9fbbf727239ae3ea44452b33c883cedb2",
-      "bytes": 722346,
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v5/tsp-tank-3m.zip",
+      "sha256": "33c5507a323a55319d9add4b7effffa415d6112ccfb799d40849b42226d7ab22",
+      "bytes": 750684,
       "files": [
         {
           "path": "tsp-tank-3m/tsp-tank-3m.bin",
-          "sha256": "74bfba7faa5eab22acadcb9a1c60123e64be3bfd8b439d80524416ed4be014b3",
-          "bytes": 400112
+          "sha256": "173dc5de2874b5469ee762dac964cf4f3d412431c2c24db9f3cba127b18db86d",
+          "bytes": 447616
         },
         {
           "path": "tsp-tank-3m/tsp-tank-3m.gltf",
-          "sha256": "c423d55a25bbd79d2b5f3d654a3c82d6e2f188ac6ba45e5527ba44c4de1a307c",
-          "bytes": 5535
+          "sha256": "9af76cd3073b3238f522ec4bc24c1da8c4861c304d8fbdea0d3583d3a7923c7f",
+          "bytes": 5531
         },
         {
           "path": "tsp-tank-3m/tsp-tank-3m_albedo.png",
-          "sha256": "40cf79afb4d3766a64c495ed10049d5c4c1ba6a59adf5df8ffe5594f6de6278f",
-          "bytes": 49534
+          "sha256": "8a3d26441734808ae58899cd794f684e488bacae4c8c10cc5885c2834d68dd5d",
+          "bytes": 46472
         },
         {
           "path": "tsp-tank-3m/tsp-tank-3m_cap_albedo.png",
@@ -78,13 +78,13 @@
         },
         {
           "path": "tsp-tank-3m/tsp-tank-3m_normal.png",
-          "sha256": "f52574ba35adac2c0d9ae9f3df68b1f7533db104e445633706fb02a60c9ab11e",
-          "bytes": 221089
+          "sha256": "c96197912e50a8529f30029b412a81fbb81f9b180b2cee19629d8b17d6a8e369",
+          "bytes": 220343
         },
         {
           "path": "tsp-tank-3m/tsp-tank-3m_orm.png",
-          "sha256": "6b867fbc6af7f10ea312c72bb515e799bfb0752dd30abf5ed45e858d003d27ea",
-          "bytes": 27192
+          "sha256": "90529e2dfd4abf011eb24a92b9364eefc58785de71fb09c3a51b46203dce1d89",
+          "bytes": 24611
         }
       ]
     },
@@ -92,8 +92,8 @@
       "partId": "tsp-control-3m",
       "entry": "tsp-control-3m/tsp-control-3m.gltf",
       "archive": "tsp-control-3m.zip",
-      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v4/tsp-control-3m.zip",
-      "sha256": "3988eab065ad9e2126e215b20a6e14a055fb4f07da2c94c6bf456de0604f821c",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v5/tsp-control-3m.zip",
+      "sha256": "89a31f6de0878981b12b8bc2fec277db5eec02bccc2b436955573b8b7012d108",
       "bytes": 702204,
       "files": [
         {
@@ -135,6 +135,56 @@
           "path": "tsp-control-3m/tsp-control-3m_orm.png",
           "sha256": "dea65da22acad589f71164e64e7dc8b6fa434e234045b0a946103187c7876c5e",
           "bytes": 28714
+        }
+      ]
+    },
+    {
+      "partId": "tsp-nose-3m",
+      "entry": "tsp-nose-3m/tsp-nose-3m.gltf",
+      "archive": "tsp-nose-3m.zip",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v5/tsp-nose-3m.zip",
+      "sha256": "d5f831290f58bfdc515d9cf37755f9c44ed1485fde5189e2e3477c1dd0471b9c",
+      "bytes": 604914,
+      "files": [
+        {
+          "path": "tsp-nose-3m/tsp-nose-3m.bin",
+          "sha256": "8c1fddfafa585d0ed34a9f306ee88323723cb49a49033ba099c03aea571cde47",
+          "bytes": 281824
+        },
+        {
+          "path": "tsp-nose-3m/tsp-nose-3m.gltf",
+          "sha256": "c146b866fac0421bbfa5d84ef86153b406dc3183765d76716b9cb19072ed45aa",
+          "bytes": 5555
+        },
+        {
+          "path": "tsp-nose-3m/tsp-nose-3m_albedo.png",
+          "sha256": "6ec6e3b678d57cb53de807db237c0f383974784018a5a355f617ca289675f186",
+          "bytes": 40162
+        },
+        {
+          "path": "tsp-nose-3m/tsp-nose-3m_cap_albedo.png",
+          "sha256": "36e89f41e83bcd5eb27e980e1f3bbe77e1f2b30a0eb1b4059707eabb8d549d37",
+          "bytes": 46299
+        },
+        {
+          "path": "tsp-nose-3m/tsp-nose-3m_cap_normal.png",
+          "sha256": "75b68b6215d265ecb57eaeb642adb4e76089e31d0ae5675bf856f811ccc2b393",
+          "bytes": 209771
+        },
+        {
+          "path": "tsp-nose-3m/tsp-nose-3m_cap_orm.png",
+          "sha256": "4a783e903208f29f2254b2c48f9c10b12598a3b58b4853500ae09799596d1209",
+          "bytes": 22273
+        },
+        {
+          "path": "tsp-nose-3m/tsp-nose-3m_normal.png",
+          "sha256": "3449fb375bd792dfbe816e0b7987ac5c04f43d55279b35791cdb373a0fb969e6",
+          "bytes": 160075
+        },
+        {
+          "path": "tsp-nose-3m/tsp-nose-3m_orm.png",
+          "sha256": "33049083fafc4c40ce633fa426d79732a99304a64e7e85b54facfce027ac352b",
+          "bytes": 24669
         }
       ]
     }

@@ -1,4 +1,4 @@
-"""Build the three placeholder rocket parts as glTF (.gltf + .bin + textures).
+"""Build the four placeholder rocket parts as glTF (.gltf + .bin + textures).
 
 Run with Blender in background mode:
 
@@ -6,15 +6,17 @@ Run with Blender in background mode:
 
 Parts (all metres, Blender +Z up, exported Y-up, origin at bottom centre, stack axis = Z):
   tsp-engine-3m   bell nozzle engine, exit radius 1.2 (throat 0.4, expansion ratio 9), top radius 0.6, height 2.4
-  tsp-tank-3m     propellant tank, radius 1.5, height 6.0
+  tsp-tank-3m     smooth propellant tank, radius 1.5, height 6.0 (intertank rib cage + external fuel downcomer)
   tsp-control-3m  command / control module, radius 1.5, height 1.2
+  tsp-nose-3m     tangent-ogive nose cone / fairing, radius 1.5, height 3.6
 
 Body UVs are projected coherently around the stack axis (no scrambled smart-project islands).
-Body textures wrap the cylinder (512² albedo / normal / ORM); tank and control module caps use their own
-radial cap texture set (gore/weld seams + fill port on the tank; hatch/deck seams/ports/hazard ring on the
-control module) assigned to the flat ±Z end faces as a separate material. Wired to a Principled BSDF so the glTF
-exporter emits baseColorTexture, metallicRoughnessTexture and normalTexture. A second untextured dark "Accent"
-material covers nozzles, windows and small hardware. The script is the source of truth for the placeholder
+Body textures wrap the cylinder (512² albedo / normal / ORM); tank, control module and nose cone caps/base
+use their own radial cap texture set (gore/weld seams + fill port on the tank; hatch/deck seams/ports/hazard
+ring on the control module; bolted mounting bulkhead on the nose cone) assigned to the flat ±Z end faces as
+a separate material. Wired to a Principled BSDF so the glTF exporter emits baseColorTexture,
+metallicRoughnessTexture and normalTexture. A second untextured dark "Accent" material covers nozzles, windows,
+the downcomer, rib hardware and other small hardware. The script is the source of truth for the placeholder
 geometry; the exported assets live on GitHub Releases (see data/models/manifest.json).
 """
 
@@ -93,31 +95,27 @@ def make_maps(part_id, seed):
     if part_id == "tsp-tank-3m":
         base = np.array([0.84, 0.85, 0.86], dtype=np.float32)
         albedo = np.ones((size, size, 3), dtype=np.float32) * base
-        # Off-white paint with soft tonal noise.
-        albedo *= (0.93 + 0.10 * noise)[..., None]
+        # Smooth off-white paint with soft tonal noise (no horizontal rib / seam rows).
+        albedo *= (0.94 + 0.08 * noise)[..., None]
         # Horizontal band + dark trim, wrap-friendly.
         band = (yy > 176) & (yy < 214)
         albedo[band] = np.array([0.88, 0.36, 0.10], dtype=np.float32) * (0.92 + 0.12 * fine[band][..., None])
         trim = ((yy >= 214) & (yy < 220)) | ((yy >= 170) & (yy < 176))
         albedo[trim] = np.array([0.16, 0.17, 0.19], dtype=np.float32)
-        # Panel seams (dark grooves) on a 256 px grid, plus smaller rivet-like dots.
+        # Intertank section band between the two tank bays (z = 2.70..3.30 m, matches the rib cage geometry).
+        intertank = (yy >= 232) & (yy < 280)
+        albedo[intertank] = np.array([0.70, 0.73, 0.76], dtype=np.float32) * (0.93 + 0.10 * noise[intertank][..., None])
+        intertank_trim = ((yy >= 228) & (yy < 232)) | ((yy >= 280) & (yy < 284))
+        albedo[intertank_trim] = np.array([0.22, 0.24, 0.27], dtype=np.float32)
+        # Long vertical panel seams only (constant u) so the barrel reads as a smooth surface.
         seam = np.zeros((size, size), dtype=np.float32)
-        for pos in (0, 256):
-            seam[:, max(0, pos - 1):pos + 2] = 1.0
-        for pos in (80, 300, 470):
-            seam[max(0, pos - 1):pos + 2, :] = 1.0
-        albedo *= (1.0 - 0.55 * seam)[..., None]
-        height -= seam * 0.9
-        # Rivets along horizontal seams every 16 px.
-        rivets = np.zeros_like(seam)
-        for y in (80, 300, 470):
-            for x in range(8, size, 16):
-                rivets[max(0, y - 2):y + 3, max(0, x - 1):x + 2] = 1.0
-        albedo *= (1.0 - 0.22 * rivets)[..., None]
-        height += rivets * 0.15
-        roughness = 0.42 + 0.10 * noise + 0.25 * seam - 0.08 * rivets
-        metallic = 0.08 + 0.50 * seam + 0.25 * trim
-        ao = 1.0 - 0.28 * seam - 0.10 * rivets
+        for pos in (64, 192, 320, 448):
+            seam[:, pos - 1:pos + 2] = 1.0
+        albedo *= (1.0 - 0.42 * seam)[..., None]
+        height -= seam * 0.8
+        roughness = 0.38 + 0.08 * noise + 0.24 * seam
+        metallic = 0.06 + 0.38 * seam + 0.18 * intertank_trim
+        ao = 1.0 - 0.24 * seam - 0.06 * intertank_trim
     elif part_id == "tsp-engine-3m":
         # Dark heat-stained bronze/graphite with vertical (V-direction) streaks.
         albedo = np.ones((size, size, 3), dtype=np.float32) * np.array([0.31, 0.27, 0.24], dtype=np.float32)
@@ -135,6 +133,24 @@ def make_maps(part_id, seed):
         roughness[bright] = 0.26
         metallic = 0.88 - 0.15 * hot.astype(np.float32) - 0.25 * bright.astype(np.float32) * 0.0
         ao = np.ones((size, size), dtype=np.float32)
+    elif part_id == "tsp-nose-3m":
+        # Off-white ceramic fairing: smooth heat paint, quarter panel seams along the axis (constant u),
+        # an orange livery band near the base and a dark joint band at the skirt (matches nose_separation_ring).
+        base = np.array([0.87, 0.88, 0.88], dtype=np.float32)
+        albedo = np.ones((size, size, 3), dtype=np.float32) * base
+        albedo *= (0.93 + 0.09 * noise)[..., None]
+        band = (yy > 388) & (yy < 418)
+        albedo[band] = np.array([0.88, 0.36, 0.10], dtype=np.float32) * (0.92 + 0.10 * fine[band][..., None])
+        trim = ((yy >= 382) & (yy < 388)) | ((yy >= 418) & (yy < 424)) | ((yy >= 478) & (yy < 486))
+        albedo[trim] = np.array([0.16, 0.17, 0.19], dtype=np.float32)
+        seam = np.zeros((size, size), dtype=np.float32)
+        for pos in (64, 192, 320, 448):
+            seam[:, pos - 1:pos + 2] = 1.0
+        albedo *= (1.0 - 0.40 * seam)[..., None]
+        height = fine * 0.05 - seam * 0.8 + noise * 0.04
+        roughness = 0.34 + 0.08 * noise + 0.22 * seam + 0.10 * trim
+        metallic = 0.06 + 0.32 * seam + 0.25 * trim
+        ao = 1.0 - 0.22 * seam - 0.08 * trim
     else:  # tsp-control-3m
         albedo = np.ones((size, size, 3), dtype=np.float32) * np.array([0.68, 0.72, 0.77], dtype=np.float32)
         albedo *= (0.92 + 0.12 * noise)[..., None]
@@ -257,7 +273,7 @@ def make_cap_maps(part_id, seed):
             roughness[mask] = rough
             metallic[mask] = metal
         ao = 1.0 - (0.30 * seam) - (0.25 * port.astype(np.float32)) - (0.10 * bolts)
-    else:  # tsp-control-3m: equipment deck with hatch, ports, hazard ring and steel rim
+    elif part_id == "tsp-control-3m":  # equipment deck with hatch, ports, hazard ring and steel rim
         base = np.array([0.68, 0.72, 0.77], dtype=np.float32)
         albedo = np.ones((size, size, 3), dtype=np.float32) * base * (0.92 + 0.10 * noise)[..., None]
 
@@ -321,6 +337,64 @@ def make_cap_maps(part_id, seed):
             roughness[mask] = rough
             metallic[mask] = metal
         ao = 1.0 - (0.28 * seam) - (0.25 * port_dark) - (0.12 * port_ring) - (0.10 * (hatch_bolts > 0.5))
+    else:  # tsp-nose-3m: base mounting bulkhead (steel rim, ceramic plate, bolt circles, centre plug)
+        base = np.array([0.80, 0.81, 0.82], dtype=np.float32)
+        albedo = np.ones((size, size, 3), dtype=np.float32) * base * (0.92 + 0.10 * noise)[..., None]
+
+        seam = np.zeros((size, size), dtype=np.float32)
+        radial = np.abs(np.sin(_angle_to_seam(theta, np.pi / 4.0))) * radius
+        seam = np.maximum(seam, ((radial < 0.010) & (radius > 0.19) & (radius < 0.88)).astype(np.float32))
+        seam = np.maximum(seam, (np.abs(radius - 0.50) < 0.009).astype(np.float32))
+        seam = np.maximum(seam, (np.abs(radius - 0.88) < 0.011).astype(np.float32))
+
+        plug = radius < 0.14
+        plug_ring = (radius >= 0.14) & (radius < 0.19)
+        bolts = np.zeros((size, size), dtype=np.float32)
+        for i in range(16):
+            a = i * np.pi / 8.0
+            bolts = np.maximum(
+                bolts,
+                (np.hypot(x - (0.82 * np.cos(a)), y - (0.82 * np.sin(a))) < 0.016).astype(np.float32),
+            )
+        plug_bolts = np.zeros((size, size), dtype=np.float32)
+        for i in range(8):
+            a = i * np.pi / 4.0
+            plug_bolts = np.maximum(
+                plug_bolts,
+                (np.hypot(x - (0.165 * np.cos(a)), y - (0.165 * np.sin(a))) < 0.013).astype(np.float32),
+            )
+        rim = radius > 0.91
+
+        steel_dark = np.array([0.24, 0.26, 0.29], dtype=np.float32)
+        steel = np.array([0.56, 0.58, 0.61], dtype=np.float32)
+        albedo[plug] = steel_dark * (0.9 + 0.2 * noise[plug][..., None])
+        albedo[plug_ring] = steel * (0.92 + 0.12 * fine[plug_ring][..., None])
+        albedo[seam > 0.5] *= 0.36
+        albedo[bolts > 0.5] = np.array([0.78, 0.79, 0.80], dtype=np.float32)
+        albedo[plug_bolts > 0.5] = np.array([0.78, 0.79, 0.80], dtype=np.float32)
+        albedo[rim] = np.array([0.40, 0.43, 0.47], dtype=np.float32) * (0.92 + 0.10 * noise[rim][..., None])
+
+        height = (
+            height
+            - (seam * 0.85)
+            + (bolts * 0.22)
+            + (plug_bolts * 0.18)
+            - (plug * 0.10)
+            + (plug_ring * 0.08)
+            - (rim * 0.03)
+        )
+        roughness = 0.40 + (0.08 * noise) + (0.28 * seam)
+        metallic = 0.10 + (0.25 * seam)
+        for mask, rough, metal in (
+            (plug, 0.30, 0.88),
+            (plug_ring, 0.32, 0.82),
+            (bolts > 0.5, 0.35, 0.90),
+            (plug_bolts > 0.5, 0.35, 0.90),
+            (rim, 0.36, 0.80),
+        ):
+            roughness[mask] = rough
+            metallic[mask] = metal
+        ao = 1.0 - (0.30 * seam) - (0.22 * plug.astype(np.float32)) - (0.10 * bolts)
 
     return _pack_maps(albedo, height, roughness, metallic, ao, 1.3)
 
@@ -618,7 +692,22 @@ UV_BOUNDS = {
     "tsp-engine-3m": (2.40, 0.80),
     "tsp-tank-3m": (6.00, 1.50),
     "tsp-control-3m": (1.20, 1.36),
+    "tsp-nose-3m": (3.60, 1.50),
 }
+
+# Nose cone: short base skirt + tangent-ogive fairing closing to a point at NOSE_HEIGHT.
+NOSE_RADIUS = 1.50
+NOSE_HEIGHT = 3.60
+NOSE_SKIRT_TOP = 0.18
+NOSE_OGIVE_LENGTH = NOSE_HEIGHT - NOSE_SKIRT_TOP
+NOSE_OGIVE_RADIUS = ((NOSE_RADIUS * NOSE_RADIUS) + (NOSE_OGIVE_LENGTH * NOSE_OGIVE_LENGTH)) / (2.0 * NOSE_RADIUS)
+
+
+def nose_radius_at(z):
+    """Radius of the tangent-ogive fairing at height z (z between the skirt top and the tip)."""
+    dz = max(0.0, min(z - NOSE_SKIRT_TOP, NOSE_OGIVE_LENGTH))
+    value = math.sqrt(max(0.0, (NOSE_OGIVE_RADIUS * NOSE_OGIVE_RADIUS) - (dz * dz))) + NOSE_RADIUS - NOSE_OGIVE_RADIUS
+    return max(0.0, value)
 
 
 def engine_bell_radius(z):
@@ -720,18 +809,102 @@ def build_tank(body_mat, accent_mat):
     ]
     body.append(lathe("tank_barrel", profile, 72, body_mat))
 
-    # Weld / stiffening rings around the barrel.
-    for z in (1.2, 2.4, 3.6, 4.8):
-        body.append(make_torus(f"tank_ring_{z}", 1.446, 0.030, z, body_mat, major_segments=72))
+    # No distributed hoop stiffeners: the barrel stays smooth between the end skirts. The intertank section
+    # (z = 2.70..3.30 m) carries two low frame rings framing a cage of 16 vertical stringers.
+    for z in (2.70, 3.30):
+        body.append(make_torus(f"tank_intertank_frame_{z}", 1.445, 0.022, z, body_mat, major_segments=72))
+    for i in range(16):
+        angle = math.tau * (i + 0.5) / 16.0
+        x, y = 1.432 * math.cos(angle), 1.432 * math.sin(angle)
+        body.append(
+            make_box(
+                f"tank_intertank_rib_{i}",
+                (0.072, 0.070, 0.56),
+                (x, y, 3.0),
+                (0.0, 0.0, angle),
+                material=body_mat,
+            )
+        )
 
-    # Raceway conduit running along one side, kept inside the 1.5 m envelope.
-    accent.append(make_cylinder("tank_raceway", 0.085, 5.10, (1.398, 0.0, 3.0), vertices=32, material=accent_mat))
-    for z in (1.3, 3.0, 4.7):
-        body.append(make_box(f"tank_clamp_{z}", (0.14, 0.26, 0.07), (1.40, 0.0, z), material=body_mat))
+    # External fuel downcomer on the +X side: riser, flanged joints, inlet/outlet couplings and saddle clamps.
+    accent.append(make_cylinder("tank_downcomer", 0.070, 4.86, (1.404, 0.0, 3.00), vertices=32, material=accent_mat))
+    for z in (1.05, 2.05, 3.95, 4.95):
+        accent.append(
+            make_cylinder(f"tank_downcomer_flange_{z}", 0.098, 0.055, (1.398, 0.0, z), vertices=32, material=accent_mat)
+        )
+    for z, tag in ((5.46, "inlet"), (0.54, "outlet")):
+        accent.append(
+            make_cylinder(
+                f"tank_downcomer_{tag}",
+                0.070,
+                0.19,
+                (1.405, 0.0, z),
+                rotation=(0.0, math.radians(90), 0.0),
+                vertices=32,
+                material=accent_mat,
+            )
+        )
+        accent.append(
+            make_cylinder(
+                f"tank_downcomer_{tag}_flange",
+                0.102,
+                0.045,
+                (1.455, 0.0, z),
+                rotation=(0.0, math.radians(90), 0.0),
+                vertices=32,
+                material=accent_mat,
+            )
+        )
+    for z in (1.45, 2.35, 3.65, 4.55, 5.15):
+        accent.append(make_box(f"tank_downcomer_clamp_{z}", (0.14, 0.25, 0.065), (1.41, 0.0, z), material=accent_mat))
 
     # Top/bottom service ports (small accent cylinders slightly recessed near the ends).
     for z, flip in ((0.02, -1), (5.98, 1)):
         accent.append(make_cylinder(f"tank_port_{flip}", 0.10, 0.05, (0.0, 0.55 * flip, z), vertices=24, material=accent_mat))
+
+    return body, accent
+
+
+def build_nose(body_mat, accent_mat):
+    body = []
+    accent = []
+
+    # Taller tangent-ogive fairing: short base skirt (r = 1.50) blends into the ogive and closes to the tip.
+    profile = [(0.0, 0.0), (1.43, 0.0), (1.50, 0.05), (1.50, NOSE_SKIRT_TOP)]
+    steps = 30
+    for i in range(1, steps + 1):
+        z = NOSE_SKIRT_TOP + (NOSE_HEIGHT - NOSE_SKIRT_TOP) * i / steps
+        profile.append((nose_radius_at(z), z))
+    body.append(lathe("nose_cone", profile, 72, body_mat))
+
+    # Dark separation ring where the fairing meets the control module, plus four low access hatches.
+    accent.append(make_torus("nose_separation_ring", 1.488, 0.020, 0.205, accent_mat, major_segments=72))
+    hatch_z = 0.46
+    hatch_radius = nose_radius_at(hatch_z) - 0.006
+    for i in range(4):
+        angle = math.tau * i / 4.0
+        cos_a, sin_a = math.cos(angle), math.sin(angle)
+        accent.append(
+            make_cylinder(
+                f"nose_access_{i}",
+                0.105,
+                0.05,
+                (hatch_radius * cos_a, hatch_radius * sin_a, hatch_z),
+                (0.0, math.radians(90), angle),
+                vertices=28,
+                material=accent_mat,
+            )
+        )
+
+    # Metallic thermal tip cap hugging the ogive over the last 0.32 m.
+    tip_z = 3.28
+    tip_profile = [(0.0, tip_z), (nose_radius_at(tip_z) + 0.006, tip_z)]
+    tip_steps = 8
+    for i in range(1, tip_steps + 1):
+        z = tip_z + ((NOSE_HEIGHT - tip_z) * i / tip_steps)
+        radius = 0.0 if i == tip_steps else nose_radius_at(z) + 0.006
+        tip_profile.append((radius, z))
+    accent.append(lathe("nose_tip_cap", tip_profile, 72, accent_mat))
 
     return body, accent
 
@@ -882,6 +1055,7 @@ def main():
         ("tsp-engine-3m", build_engine, 1101),
         ("tsp-tank-3m", build_tank, 2202),
         ("tsp-control-3m", build_control, 3303),
+        ("tsp-nose-3m", build_nose, 4404),
     ]
 
     for part_id, builder, seed in specs:

@@ -13,6 +13,9 @@ public enum PartShape
     /// <summary>截头锥（上径 ≠ 下径），发动机喷管用它。</summary>
     Cone,
 
+    /// <summary>头锥 / 整流罩（切线卵形，底大顶尖），装在最顶端。</summary>
+    Ogive,
+
     /// <summary>扁圆柱，控制模块 / 电池这类短粗件用它。</summary>
     FlatCylinder,
 }
@@ -82,6 +85,7 @@ public sealed class PartDefinition
     public Float3 Color => Shape switch
     {
         PartShape.Cone => new Float3(0.92f, 0.52f, 0.24f),        // 发动机：橙铜
+        PartShape.Ogive => new Float3(0.87f, 0.88f, 0.88f),       // 头锥：陶瓷白
         PartShape.FlatCylinder => new Float3(0.72f, 0.78f, 0.86f), // 控制模块：冷灰
         _ => new Float3(0.86f, 0.87f, 0.89f),                      // 贮箱：浅灰白
     };

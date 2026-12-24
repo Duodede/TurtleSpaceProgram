@@ -144,9 +144,9 @@ public sealed class VesselAssembly
         return assembly;
     }
 
-    /// <summary>目录里的三个零件按"发动机 → 贮箱 → 控制模块"叠一艘标准船。</summary>
+    /// <summary>目录里的四个零件按"发动机 → 贮箱 → 控制模块 → 头锥"叠一艘标准船。</summary>
     public static VesselAssembly Default() =>
-        Stack("Tulsat-1", PartCatalog.Engine, PartCatalog.Tank, PartCatalog.Control);
+        Stack("Tulsat-1", PartCatalog.Engine, PartCatalog.Tank, PartCatalog.Control, PartCatalog.Nose);
 
     private void Accumulate()
     {

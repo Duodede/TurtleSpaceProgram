@@ -1,11 +1,11 @@
 # 占位零件建模指南（Blender → glTF → GitHub Releases）
 
-`tools/blender/build_parts.py` 是三个占位零件（发动机 / 贮箱 / 控制舱）的**唯一真源**：
+`tools/blender/build_parts.py` 是四个占位零件（发动机 / 贮箱 / 控制舱 / 头锥）的**唯一真源**：
 几何、UV、贴图、材质都在这里程序化生成，导出的 `.gltf` / `.bin` / 贴图不进主库，而是打包上传
 GitHub Releases，由 `data/models/manifest.json` + `scripts\fetch-models.cmd` 拉取并校验。
 
 改模型前请读完本文件；渲染侧/资产侧的架构约定见根目录 `AGENTS.md` §3.2、§3.4，历次修订与踩坑见
-`docs/decision-log.md` §34–§37。
+`docs/decision-log.md` §34–§38。
 
 ---
 
@@ -18,13 +18,14 @@ GitHub Releases，由 `data/models/manifest.json` + `scripts\fetch-models.cmd` �
 | 堆叠 | `RenderExtract` 用 `PartInstance.BaseOffset` 把零件沿 +Y 堆起来，模型自身不许带堆叠偏移 |
 | 零件 ID | 文件名、glTF 节点名、`manifest.json` 的 `partId` 都以 `PartDefinition.Id` 为准 |
 
-三件规格（`UV_BOUNDS` 与 `PartDefinition` 一致，改尺寸三处都要同步）：
+四件规格（`UV_BOUNDS` 与 `PartDefinition` 一致，改尺寸三处都要同步）：
 
 | 零件 | 高 | 包络半径 | 备注 |
 | --- | --- | --- | --- |
 | `tsp-engine-3m` | 2.40 | 1.20（喷口） | 喷口出口 r=1.20（⌀2.4）、喉部 r=0.40 → 扩张比 **9.0**；顶部 r≈0.58–0.60 |
-| `tsp-tank-3m` | 6.00 | 1.50 | 白漆圆柱 + 橙色色带 + 两处加强环 |
+| `tsp-tank-3m` | 6.00 | 1.50 | 光滑白漆圆柱 + 橙色色带；**无整圈横向加强筋**；z=2.70–3.30 箱间段有 2 道框环 + 16 条竖向加强筋；+X 侧外置降液管（法兰/进出口/卡箍） |
 | `tsp-control-3m` | 1.20 | 1.50 | 扁平设备舱；**顶底盖半径 1.36**，所以 `UV_BOUNDS` 第二项是 1.36 而不是 1.50 |
+| `tsp-nose-3m` | 3.60 | 1.50 | 切线卵形头锥/整流罩：底裙 r=1.50 + 卵形曲线收尖；底盖半径 1.50 配安装法兰端盖贴图；深色分离环/检修口/金属防热尖帽 |
 
 - **不得超出半径/高度包络**：碰撞、质量、装配都在 `TSP.Core.PartDefinition`（直径/长度），模型只是外观占位。
   冒烟检查 `VerifyLocalModels()` 会验高度（±0.08 m）、底面 y≈0（±0.05 m）、最大半径（±0.06 m）。
@@ -50,7 +51,7 @@ GitHub Releases，由 `data/models/manifest.json` + `scripts\fetch-models.cmd` �
 - **主体用回转体**：`lathe(name, profile, segments, material)` 绕 Z 转闭合剖面（`(radius, z)` 列表，半径 0 的点
   自动变极点）。小硬件用 `make_cylinder / make_cone / make_torus / make_box`。
 - `body` 与 `accent` 分开 `join_objects`（`bevel=0.012` / `0.008`，倒角在 join 后加）；每个零件导出 2–3 个子网格：
-  `body`（带 body 贴图）、`caps`（仅贮箱/控制舱，端盖贴图）、`accent`（无贴图深色金属）。
+  `body`（带 body 贴图）、`caps`（贮箱/控制舱/头锥，端盖贴图）、`accent`（无贴图深色金属）。
   渲染器每零件最多 4 个子网格（`RenderExtract.MaxSubmeshesPerPart`）。
 - **平滑着色**：导出前必须对 body 和 accent 调 `smooth_by_angle(35°)`（`bpy.ops.object.shade_smooth_by_angle`）。
   曲面（钟形、圆柱、圆环）法线连续平滑；倒角/法兰/端面靠 >35° 夹角保留硬边。只靠平面着色 + 低分段会出现
@@ -84,13 +85,15 @@ GitHub Releases，由 `data/models/manifest.json` + `scripts\fetch-models.cmd` �
 - `make_cap_maps(part_id)` 生成 512² 径向构图的端盖 PBR 三图（设计在单位圆里，UV 用 `project_body_uv`
   对水平面做的 0..1 平面投影，正圆内接贴图）：
   - 贮箱：白漆 + 8 条径向瓣缝 + 两道环焊缝 + 中心加注口（暗金属口 + 口环 + 8 螺栓）+ 外圈 24 螺栓 + 钢质外环；
-  - 控制舱：蓝灰设备甲板 + 中心舱盖（十字/同心槽 + 12 螺栓圈）+ 4 条径向甲板缝 + 4 个暗色检修口 + 黄黑警示环 + 钢圈。
+  - 控制舱：蓝灰设备甲板 + 中心舱盖（十字/同心槽 + 12 螺栓圈）+ 4 条径向甲板缝 + 4 个暗色检修口 + 黄黑警示环 + 钢圈；
+  - 头锥：底盖安装法兰盘——陶瓷底板 + 8 条径向瓣缝 + 环向加强线 + 中心暗色堵盖/口环（各 8 螺栓）+ 外圈 16 螺栓 + 钢质外环。
 - `make_cap_material` 生成 `<part>_caps` 材质（第 3 套 3 张 PNG）；导出前 `assign_cap_material(body, cap_mat, height)`
   按 `|normal.z| > 0.8 且 |z| ≤ 0.03 或 |z - height| ≤ 0.03` 把平盖面分到 caps 材质槽
   （贮箱 432 面、控制舱 288 面）。
 - `UV_BOUNDS[part_id]` 的第二项（radius）必须 ≥ 端盖外径，否则平面投影会超出 0..1 把贴图裁掉/拉伸；
-  控制舱端盖 1.36 m 就是为此把 `UV_BOUNDS` 从 1.50 改成 1.36。
+  控制舱端盖 1.36 m 就是为此把 `UV_BOUNDS` 从 1.50 改成 1.36；头锥底盖 r=1.50 与 UBounds 一致。
 - 发动机不参与 caps（顶部/喉部是内部喉罩，保持 body 材质）。
+- 贮箱 body 贴图只保留纵向面板缝（常数 u）和色带/箱间段色带，不要画横向焊缝/铆钉行，否则光滑筒体上会出现假横向加强筋；箱间段色带行 232–280 对应 z=2.70–3.30，与几何框环/竖筋对齐。
 - accent 无贴图，`smart_uv` 即可（仍需 UV 层，供切线生成）。
 
 ---
@@ -111,7 +114,7 @@ GitHub Releases，由 `data/models/manifest.json` + `scripts\fetch-models.cmd` �
 - glTF 导出参数固定：`export_format="GLTF_SEPARATE"`、`use_selection=True`、`export_apply=True`、
   `export_tangents=True`、`export_texcoords=True`、`export_normals=True`、`export_materials="EXPORT"`。
   Blender 5.3 只支持 GLTF_SEPARATE / GLB；用户要求沿用仓库原有 glTF 格式，**不要改 GLB 或另写加载器**。
-- 贴图槽预算：引擎渲染器 `MaxTextures = 48`。Tulth 占 27；发动机 3（body）、贮箱 6、控制舱 6 → 共 **42/48**。
+- 贴图槽预算：引擎渲染器 `MaxTextures = 48`。Tulth 占 27；发动机 3（body）、贮箱 6、控制舱 6、头锥 6 → 共 **48/48**（已满，再加贴图前必须扩槽或合并）。
   新增带贴图零件/材质前先算槽位；超过 48 会被截断，且多一张图会把后面所有材质下标错位。新零件还要
   检查 `MaxSubmeshesPerPart`（4）。
 
@@ -126,7 +129,7 @@ GitHub Releases，由 `data/models/manifest.json` + `scripts\fetch-models.cmd` �
 
 # 2) 打包：每件 zip 内为 <part>/ 目录，deflate level 9；写 data/models/manifest.json
 #    （字段：schema/release/dest/models[partId, entry, archive, url, sha256, bytes, files[path,sha256,bytes]]）
-# 3) 发布：在 GitHub 建 tag models-vN 的 Release，上传三个 zip；manifest.release 与 url 里的 tag 必须同号
+# 3) 发布：在 GitHub 建 tag models-vN 的 Release，上传四个 zip；manifest.release 与 url 里的 tag 必须同号
 # 4) 本机拉取校验
 dotnet tools/TSP.Assets/bin/Release/net10.0/TSP.Assets.dll fetch
 dotnet tools/TSP.Assets/bin/Release/net10.0/TSP.Assets.dll verify
@@ -139,8 +142,8 @@ dotnet tests/TSP.Render.Smoke/bin/Release/net10.0/TSP.Render.Smoke.dll   # 期�
 游戏内目检（本机沙箱里直接跑 `TSP.Viewer.exe` 可能以退出码 5 被拒，用 `dotnet ...dll` 可正常开窗）：
 
 ```bash
-dotnet src/TSP.Viewer/bin/Release/net10.0/TSP.Viewer.dll --orbit --burn 30 --yaw 4.7124 --distance 16 --shot artifacts/screenshots/x.png --shot-frame 100
-# yaw 0 = 侧视；yaw 1.5708 = 正对喷口；yaw 4.7124 = 正前方看控制舱顶盖
+dotnet src/TSP.Viewer/bin/Release/net10.0/TSP.Viewer.dll --orbit --burn 30 --yaw 3.1416 --distance 20 --shot artifacts/screenshots/x.png --shot-frame 100
+# yaw 0 / 3.1416 = 两侧侧视（较长船体用 distance 20–23）；yaw 1.5708 = 正对喷口；yaw 4.7124 = 正前方看头锥/控制舱
 # --pitch 1.35 --distance 12 = 地面俯视（看顶盖/船体上方）
 ```
 

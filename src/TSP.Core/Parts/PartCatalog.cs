@@ -6,11 +6,11 @@ namespace TSP.Core.Parts;
 /// <summary>
 /// 零件目录。对应 KSP 的 GameData 里那一堆 cfg，只不过现在是强类型代码。
 ///
-/// 三个零件刚好凑成"一艘能飞的船"：
-///   发动机（推力 + 比冲） + 贮箱（容量） + 控制模块（指令 + 姿控）
+/// 四个零件凑成"一艘完整的船"：
+///   发动机（推力 + 比冲） + 贮箱（容量） + 控制模块（指令 + 姿控） + 头锥（气动外形占位）。
 ///
-/// 数值刻意与前一批的测试飞船对齐：干重合计 2000 kg、推进剂 1500 kg、
-/// 推力 60 kN、比冲 100000 s。这样"换成零件拼装"之后，飞行表现和之前逐位一致，
+/// 数值刻意与前一批的测试飞船对齐：干重合计 2080 kg（含头锥 80 kg）、推进剂 1500 kg、
+/// 推力 60 kN、比冲 100000 s。这样"换成零件拼装"之后，飞行表现和之前同一套物理模型一致，
 /// 不会出现"只是重构了一下，结果轨道全变了"这种没法排查的偏差。
 /// </summary>
 public static class PartCatalog
@@ -50,6 +50,19 @@ public static class PartCatalog
         .With(new TankModule(capacity: 1_500.0));
 
     /// <summary>
+    /// 3 m 头锥 / 整流罩：3.6 m 高的切线卵形，装在最顶端。
+    /// 质量只计入干重（无动力模块），几何与原模型 tsp-nose-3m 一致。
+    /// </summary>
+    public static PartDefinition Nose => new PartDefinition(
+        id: "tsp-nose-3m",
+        displayName: "Tulsat Nose Cone 3m",
+        shape: PartShape.Ogive,
+        dryMass: 80.0,
+        diameter: StandardDiameter,
+        length: 3.6,
+        topDiameter: 0.12);   // 近似尖顶，供碰撞/着陆采样使用
+
+    /// <summary>
     /// 3 m 控制模块：扁柱，含指令舱、反作用轮与 RCS。
     ///
     /// 反作用轮 5000 N·m、可存 4000 N·m·s——满力矩下 0.8 秒就饱和，
@@ -75,9 +88,10 @@ public static class PartCatalog
         "tsp-engine-3m" => Engine,
         "tsp-tank-3m" => Tank,
         "tsp-control-3m" => Control,
+        "tsp-nose-3m" => Nose,
         _ => null,
     };
 
     /// <summary>目录里的全部零件（每次调用返回新实例，避免共享可变状态）。</summary>
-    public static IReadOnlyList<PartDefinition> All() => new[] { Engine, Tank, Control };
+    public static IReadOnlyList<PartDefinition> All() => new[] { Engine, Tank, Control, Nose };
 }

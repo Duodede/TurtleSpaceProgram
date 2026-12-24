@@ -2212,3 +2212,38 @@ body 贴图做平面投影，看到的还是侧壁的面板格/色带，不像�
 **验证**：Blender 单独顶/底视渲染确认新端盖构图（贮箱径向瓣缝+加注口；控制舱甲板+警示环+检修口）；
 `TSP.Render.Smoke` `SMOKE PASS`；`TSP.Assets fetch/verify` 21 文件通过；游戏内 `--yaw 4.7124` 截图可见
 控制舱顶面的舱盖/甲板缝/警示环。
+
+---
+
+## 38. 头锥零件与本轮模型改版（models-v5）
+
+**需求**：按工作区建模规则新增一个头锥部件并组装到火箭上；燃料贮箱去掉横向加强筋、外表做光滑，侧面加降液管与箱间段加强筋。
+
+**模型（`tools/blender/build_parts.py`）**：
+- 新增 `tsp-nose-3m`（Blender seed 4404）：底裙 r=1.50 + 切线卵形（`NOSE_HEIGHT=3.60`、`nose_radius_at(z)`、72 段回转体 × 30 环），
+  底部平底盖配独立径向 `caps` 贴图（安装法兰盘：陶瓷板/8 条径向瓣缝/环向加强线/中心堵盖+口环/16+8 螺栓/钢圈），
+  body 贴图是光滑陶瓷白漆 + 4 条纵向面板缝 + 橙色腰线 + 底裙深色接缝带；accent 子网格含深色分离环、
+  4 个低置检修口与金属防热尖帽。导出 3 个子网格（body/caps/accent）、6 张贴图（2 sRGB）。
+- 修改 `tsp-tank-3m`：删除筒体 z=1.2/2.4/3.6/4.8 的 4 道整圈加强环（`tank_ring_*`）与旧线缆槽/管夹；
+  body 贴图去掉横向焊缝行与铆钉行，仅保留 4 条纵向面板缝（u 常数）、橙色带与箱间段色带；
+  z=2.70–3.30 m 加 2 道低框环 + 16 条竖向加强筋（箱间段，贴图行 232–280 对应同区间）；
+  +X 侧外置燃料降液管：主管 r=0.07（z 0.57–5.43）、4 道法兰、上下进出口短管与法兰、5 个鞍形卡箍，
+  最外径 ≤1.50 m（留在 1.50±0.06 冒烟包络内）。
+- `UV_BOUNDS` 增加 `tsp-nose-3m = (3.60, 1.50)`；`make_cap_maps` 增加头锥分支；`expected` 冒烟表加头锥（6 张 / 2 sRGB）。
+- 贴图槽：27 地形 + 3 发动机 + 6 贮箱 + 6 控制舱 + 6 头锥 = **48/48**（已满），纹理槽 42..47 给头锥；
+  `MaxSubmeshesPerPart=4`，每件 3 个绘制对象。
+
+**装配（`TSP.Core`）**：
+- `PartShape` 新增 `Ogive`（陶瓷白占位色）；`PartCatalog.Nose` 定义 `tsp-nose-3m`：3.0 m 底径、3.6 m 长、
+  顶径 0.12 m（碰撞/着陆采样用近似尖顶）、干重 80 kg；`PartCatalog.Find/All` 同步。
+- `VesselAssembly.Default()` 改为 发动机 → 贮箱 → 控制舱 → 头锥 四件堆叠：总干重 2080 kg、总长 13.2 m，
+  头锥 BaseOffset=9.6 m。`PartTests` 同步手工期望值；`AttitudeTests` 在默认船多 80 kg 顶层质量后仍通过。
+
+**资产与验证**：
+- 资产全量重打包发布 `models-v5`（4 个 zip / 29 个文件：发动机 5、贮箱 8、控制舱 8、头锥 8），
+  `data/models/manifest.json` release/url 全部指向 `models-v5`；`TSP.Assets fetch/verify` 通过。
+- `dotnet build TSP.slnx -c Release` 0 错误；`TSP.Render.Smoke` `SMOKE PASS`（4 个本地模型尺寸/贴图数检查通过）。
+- xunit 通过反射 runner 执行：284 通过，`TerrainDetailLodAssetsTests` 1 项失败为既有地形细节资产问题（本次未触碰）。
+- Viewer 实测截图（`--orbit --burn 30 --yaw 0/3.1416 --distance 20–23`、`--yaw 4.7124`）：
+  日志显示 4 个模型加载、纹理表 48/48；侧视可见光滑贮箱、箱间段竖筋、橙色带、+X 侧降液管与管线卡箍、卵形头锥与深色尖帽；
+  正前视可见头锥尖端与椭圆轮廓，无渲染错误/DEVICE_LOST。

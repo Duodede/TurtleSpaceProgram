@@ -83,12 +83,14 @@ internal static class GltfImporterChecks
         if (!Directory.Exists(modelsDirectory))
             return null; // assets not fetched on this machine; the fixture check above covers the importer
 
-        // Tank and control module also carry a dedicated radial end-cap texture set (+3 maps, +1 sRGB albedo).
+        // Tank, control module and nose cone also carry a dedicated radial end-cap texture set
+        // (+3 maps, +1 sRGB albedo): 27 terrain + 3 engine + 6 tank + 6 control + 6 nose = 48/48 slots.
         (string PartId, float Height, float Radius, int Textures, int ColorTextures)[] expected =
         [
             ("tsp-engine-3m", 2.4f, 1.2f, 3, 1),
             ("tsp-tank-3m", 6.0f, 1.5f, 6, 2),
             ("tsp-control-3m", 1.2f, 1.5f, 6, 2),
+            ("tsp-nose-3m", 3.6f, 1.5f, 6, 2),
         ];
 
         foreach ((string partId, float height, float radius, int textureCount, int expectedColors) in expected)
