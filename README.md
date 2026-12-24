@@ -18,6 +18,7 @@ KSP 风格的围绕龟龟展开的 3D 航天模拟游戏，使用 VibeCoding 开
 | `tools/TSP.*` | CLI：数值体检、地形素材重生成、截图裁剪/求差 |
 | `scripts/` | 启动脚本（见下） |
 | `data/terrain/` | 地形素材（高度/颜色图首次启动现生成，细节贴图入库） |
+| `data/models/` | 零件模型清单 `manifest.json` 入库；glTF 资产走 GitHub Releases，由 `scripts\fetch-models.cmd` 拉取校验 |
 | `docs/` | 决策记录、ADR、尾焰计划（`docs/plume/`） |
 | `artifacts/screenshots/` | `--shot` 的截图输出（gitignore） |
 | `logs/` | 运行日志与崩溃现场（gitignore） |
@@ -43,6 +44,8 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 
 `scripts\run-viewer.cmd` 是“构建 + 启动 + 退出后打印日志尾部”的一体入口；
 `scripts\run-tests.cmd` 跑 xunit 与渲染冒烟；`scripts\open-log.cmd` 打开最新一份日志。
+`scripts\fetch-models.cmd` 按 `data/models/manifest.json` 从 GitHub Releases 下载零件模型到 `data/models/`
+并逐个校验 SHA-256（`play.cmd` / `run-viewer.cmd` / `test-window.cmd` 首次运行会自动调用）；`verify` 只校验本地文件。
 
 窗口默认 **1920×1080**，可以自由拖动缩放；HUD、导航球与面板按 1320×900 的设计比例随窗口高度等比缩放，
 画面保持透视比例不变形。
@@ -62,6 +65,7 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--inspect <天体>` / `--distance <米>` | 把相机搬到指定天体旁目检，`--distance` 覆盖视距 |
 | `--side-velocity <m/s>` / `--coast` / `--stress` / `--spin <度/秒>` | 贴地横飞 / 只点火滑行 / 压力测试 / 绕焦点匀速转 |
 | `--no-bepu` / `--no-attitude` / `--no-terrain-cache` | 退回自研接触模型 / 关姿态物理 / 关地形缓存（A/B 用） |
+| `--no-models` | 不加载零件 glTF，退回程序化圆柱（A/B 与离线对照） |
 | `--quality low` | 开发用低画质档（`TSP_QUALITY=low` 等效）：4K 皮肤、细节远层 256²、地形 patch 8、关 MSAA，并并行加载素材；观感接近高画质、启动快约一半 |
 | `--predict <n>` | 预测轨道最多段数（含当前段，1–8，默认 4；等价于 ESC → SETTINGS 里调整） |
 | `--menu` / `--settings` / `--track` | 调试用：启动即打开暂停菜单 / 设置页 / 地图视图镜头跟踪飞船（正常用 ESC、地图视图 F） |

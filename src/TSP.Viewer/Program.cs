@@ -145,6 +145,10 @@ static unsafe void Run()
             : "[quality] high：默认画质");
     }
 
+    // 零件模型：`--no-models` 退回程序化圆柱（A/B 与离线对照用）。manifest 入库，glTF 由
+    // scripts\fetch-models.cmd 从 GitHub Releases 拉到 data/models；模型贴图必须在构造渲染器之前并入纹理表。
+    bool useModels = !Environment.GetCommandLineArgs().Contains("--no-models");
+
     // 窗口由 RenderHost 创建（连同 VulkanRenderer 与 ImGui 后端），
     // 因为这三样必须一起装配：渲染器要窗口的 Vulkan 表面，ImGui 后端要渲染器的
     // 呈现通道与交换链格式。窗口仍然不可缩放（GLFW_FALSE）。
@@ -393,6 +397,17 @@ static unsafe void Run()
         (float)sunTravelAtStart.X,
         (float)sunTravelAtStart.Y,
         (float)sunTravelAtStart.Z);
+
+    IReadOnlyDictionary<string, TSP.Render.GltfContent>? partModels = null;
+    if (useModels)
+    {
+        partModels = PartModelCatalog.Load(PartModelCatalog.ManifestPath, Environment.CurrentDirectory, textureSources);
+        Log.Info($"[models] 已加载 {partModels.Count} 个零件模型，纹理表 {textureSources.Count}/{TSP.Render.VulkanRenderer.MaxTextures}");
+    }
+    else
+    {
+        Log.Info("[models] --no-models：零件保持程序化圆柱");
+    }
 
     Log.Stage("renderer init");
     using var host = new RenderHost(
@@ -1099,7 +1114,7 @@ static unsafe void Run()
     var orbitMarkers = new OrbitMarkerSet();
 
     extract.RegisterBodies(system, terrainSurfaces);
-    extract.RegisterVessel(assembly);
+    extract.RegisterVessel(assembly, partModels);
 
     // ── 主循环 ──────────────────────────────────────────────
     // aspect 与 fovY 是相机、线投影与 ImGui HUD 共用的两个量；aspect 每帧按当前交换链尺寸重算，

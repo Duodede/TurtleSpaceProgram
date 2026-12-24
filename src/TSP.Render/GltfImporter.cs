@@ -1,60 +1,139 @@
 using Brutal.GltfApi;
 using Brutal.Numerics;
+using GltfMaterial = Brutal.GltfApi.Material;
 
 namespace TSP.Render;
 
 /// <summary>
 ///     Turns a glTF 2.0 file into renderer data. Supports the static subset the project needs: indexed triangle
-///     meshes with position/normal/uv, metallic-roughness materials, and textures that are either embedded in a
-///     buffer view or referenced by URI. Skins, animations, morph targets and Draco are ignored on purpose.
+///     meshes with position/normal/uv/tangent/vertex colour, metallic-roughness materials, and textures that are
+///     either embedded in a buffer view, referenced by URI, or a data URI. Skins, animations, morph targets and
+///     Draco/meshopt compression are not supported and rejected instead of silently skipped.
+///     <para>
+///         Accessors are read through their buffer view with both the view's byteStride and the accessor's
+///         byteOffset honoured, so interleaved exporter layouts (Blender, glTF-Transform, ...) load correctly.
+///         Missing normals or tangents are generated from positions/uvs so flat-shaded OBJ-like exports still
+///         produce a complete PBR tangent frame.
+///     </para>
 /// </summary>
 public static class GltfImporter
 {
+    private static readonly string[] UnsupportedExtensions =
+    [
+        "KHR_draco_mesh_compression",
+        "EXT_meshopt_compression",
+        "KHR_mesh_quantization",
+        "KHR_texture_basisu",
+    ];
+
     public static GltfContent Load(string path)
     {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("glTF path is empty.", nameof(path));
+
         if (!File.Exists(path))
             throw new FileNotFoundException($"glTF file not found: '{path}'", path);
 
         using var loader = new GltfLoader(path);
-        var document = loader.GltfJson;
+        Gltf document = loader.GltfJson;
 
-        var textures = LoadTextures(loader, document, path);
-        var materials = LoadMaterials(document);
-        var (meshes, objects) = LoadGeometry(loader, document, materials);
+        if (document.ExtensionsRequired is { Length: > 0 })
+        {
+            foreach (string required in document.ExtensionsRequired)
+                if (Array.IndexOf(UnsupportedExtensions, required) >= 0)
+                    throw new NotSupportedException(
+                        $"'{path}' requires {required}, which this importer does not support"
+                    );
+        }
+
+        (bool[] colorUse, bool[] dataUse) = ClassifyTextureUse(document);
+        TextureSource[] textures = LoadTextures(loader, document, colorUse, dataUse, path);
+        Material[] materials = LoadMaterials(document, textures.Length, path);
+        (MeshData[] meshes, SceneObject[] objects) = LoadGeometry(loader, document, materials, path);
 
         return new GltfContent(meshes, objects, textures);
     }
 
-    private static TextureSource[] LoadTextures(GltfLoader loader, Gltf document, string path)
+    /// <summary>
+    ///     Marks which glTF texture slots are sampled as colour (sRGB) and which as data (linear). A texture used
+    ///     in both roles is uploaded with sRGB decode (the colour role wins; none of our assets share images).
+    /// </summary>
+    private static (bool[] Color, bool[] Data) ClassifyTextureUse(Gltf document)
+    {
+        int count = document.Textures?.Length ?? 0;
+        var color = new bool[count];
+        var data = new bool[count];
+
+        if (document.Materials is not null)
+        {
+            foreach (GltfMaterial source in document.Materials)
+            {
+                var pbr = source.PbrMetallicRoughness;
+                Mark(color, pbr?.BaseColorTexture?.Index);
+                Mark(color, source.EmissiveTexture?.Index);
+                Mark(data, pbr?.MetallicRoughnessTexture?.Index);
+                Mark(data, source.NormalTexture?.Index);
+                Mark(data, source.OcclusionTexture?.Index);
+            }
+        }
+
+        return (color, data);
+
+        static void Mark(bool[] usage, int? index)
+        {
+            if (index is { } value && value >= 0 && value < usage.Length)
+                usage[value] = true;
+        }
+    }
+
+    private static TextureSource[] LoadTextures(
+        GltfLoader loader,
+        Gltf document,
+        bool[] colorUse,
+        bool[] dataUse,
+        string path
+    )
     {
         if (document.Textures is null || document.Textures.Length == 0)
             return [];
 
-        var baseDirectory = Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".";
+        string baseDirectory = Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".";
         var textures = new TextureSource[document.Textures.Length];
 
-        for (var i = 0; i < document.Textures.Length; i++)
+        for (int i = 0; i < document.Textures.Length; i++)
         {
-            var source = document.Textures[i].Source;
-            if (source is null)
+            int? sourceIndex = document.Textures[i].Source;
+            if (sourceIndex is null)
                 throw new InvalidOperationException($"Texture {i} in '{path}' has no image source");
 
-            var image = document.Images![source.Value];
-            var name = string.IsNullOrEmpty(image.Name) ? $"texture{i}" : image.Name;
-            var sampler = MapSampler(document, document.Textures[i].Sampler);
+            if (document.Images is null || sourceIndex.Value < 0 || sourceIndex.Value >= document.Images.Length)
+                throw new InvalidOperationException(
+                    $"Texture {i} in '{path}' references missing image {sourceIndex.Value}"
+                );
 
-            if (image.BufferView is { } view)
+            Image image = document.Images[sourceIndex.Value];
+            string name = string.IsNullOrEmpty(image.Name) ? $"texture{i}" : image.Name;
+            TextureSampler sampler = MapSampler(document, document.Textures[i].Sampler);
+            bool srgb = colorUse[i] || !dataUse[i];
+
+            if (image.BufferView is { } viewIndex)
             {
-                textures[i] = TextureSource.FromEncoded(name, loader.GetBufferView(view), sampler);
+                textures[i] = TextureSource.FromEncoded(name, loader.GetBufferView(viewIndex), sampler, srgb);
                 continue;
             }
 
             if (string.IsNullOrEmpty(image.Uri))
-                throw new InvalidOperationException($"Image {source.Value} in '{path}' has neither bufferView nor uri");
+                throw new InvalidOperationException(
+                    $"Image {sourceIndex.Value} in '{path}' has neither bufferView nor uri"
+                );
 
             textures[i] = image.Uri.StartsWith("data:", StringComparison.Ordinal)
-                ? TextureSource.FromEncoded(name, DecodeDataUri(image.Uri), sampler)
-                : TextureSource.FromFile(Path.Combine(baseDirectory, image.Uri), sampler);
+                ? TextureSource.FromEncoded(name, DecodeDataUri(image.Uri), sampler, srgb)
+                : TextureSource.FromFile(
+                    Path.GetFullPath(Path.Combine(baseDirectory, Uri.UnescapeDataString(image.Uri))),
+                    sampler,
+                    srgb
+                );
         }
 
         return textures;
@@ -66,54 +145,41 @@ public static class GltfImporter
         if (samplerIndex is null || document.Samplers is null || samplerIndex.Value >= document.Samplers.Length)
             return TextureSampler.Default;
 
-        var sampler = document.Samplers[samplerIndex.Value];
+        Sampler sampler = document.Samplers[samplerIndex.Value];
 
         return new TextureSampler(
-            MapWrapS(sampler.WrapS),
-            MapWrapT(sampler.WrapT),
-            MapMinFilter(sampler.MinFilter),
-            MapMagFilter(sampler.MagFilter),
-            MapMipFilter(sampler.MinFilter)
-        );
-
-        static TextureWrap MapWrapS(Sampler.WrapSEnum value) => value switch
-        {
-            Sampler.WrapSEnum.ClampToEdge => TextureWrap.ClampToEdge,
-            Sampler.WrapSEnum.MirroredRepeat => TextureWrap.MirroredRepeat,
-            _ => TextureWrap.Repeat,
-        };
-
-        static TextureWrap MapWrapT(Sampler.WrapTEnum value) => value switch
-        {
-            Sampler.WrapTEnum.ClampToEdge => TextureWrap.ClampToEdge,
-            Sampler.WrapTEnum.MirroredRepeat => TextureWrap.MirroredRepeat,
-            _ => TextureWrap.Repeat,
-        };
-
-        static TextureFilter MapMinFilter(Sampler.MinFilterEnum? value) =>
-            value is null or Sampler.MinFilterEnum.Nearest or Sampler.MinFilterEnum.NearestMipmapNearest
+            sampler.WrapS switch
+            {
+                Sampler.WrapSEnum.ClampToEdge => TextureWrap.ClampToEdge,
+                Sampler.WrapSEnum.MirroredRepeat => TextureWrap.MirroredRepeat,
+                _ => TextureWrap.Repeat,
+            },
+            sampler.WrapT switch
+            {
+                Sampler.WrapTEnum.ClampToEdge => TextureWrap.ClampToEdge,
+                Sampler.WrapTEnum.MirroredRepeat => TextureWrap.MirroredRepeat,
+                _ => TextureWrap.Repeat,
+            },
+            sampler.MinFilter is Sampler.MinFilterEnum.Nearest or Sampler.MinFilterEnum.NearestMipmapNearest
                 or Sampler.MinFilterEnum.NearestMipmapLinear
                 ? TextureFilter.Nearest
-                : TextureFilter.Linear;
-
-        static TextureFilter MapMagFilter(Sampler.MagFilterEnum? value) =>
-            value == Sampler.MagFilterEnum.Nearest ? TextureFilter.Nearest : TextureFilter.Linear;
-
-        static TextureFilter MapMipFilter(Sampler.MinFilterEnum? value) =>
-            value is Sampler.MinFilterEnum.NearestMipmapNearest or Sampler.MinFilterEnum.NearestMipmapLinear
+                : TextureFilter.Linear,
+            sampler.MagFilter == Sampler.MagFilterEnum.Nearest ? TextureFilter.Nearest : TextureFilter.Linear,
+            sampler.MinFilter is Sampler.MinFilterEnum.NearestMipmapNearest or Sampler.MinFilterEnum.NearestMipmapLinear
                 ? TextureFilter.Nearest
-                : TextureFilter.Linear;
+                : TextureFilter.Linear
+        );
     }
 
-    private static Material[] LoadMaterials(Gltf document)
+    private static Material[] LoadMaterials(Gltf document, int textureCount, string path)
     {
         if (document.Materials is null || document.Materials.Length == 0)
             return [Material.Dielectric(new float3(0.8f, 0.8f, 0.8f), 0.8f)];
 
         var materials = new Material[document.Materials.Length];
-        for (var i = 0; i < document.Materials.Length; i++)
+        for (int i = 0; i < document.Materials.Length; i++)
         {
-            var source = document.Materials[i];
+            GltfMaterial source = document.Materials[i];
             var pbr = source.PbrMetallicRoughness;
 
             materials[i] = new Material
@@ -122,9 +188,15 @@ public static class GltfImporter
                 Emissive = source.EmissiveFactor,
                 Metallic = pbr?.MetallicFactor ?? 1.0f,
                 Roughness = pbr?.RoughnessFactor ?? 1.0f,
-                BaseColorTexture = pbr?.BaseColorTexture?.Index ?? -1,
-                MetallicRoughnessTexture = pbr?.MetallicRoughnessTexture?.Index ?? -1,
-                NormalTexture = source.NormalTexture?.Index ?? -1,
+                BaseColorTexture = TextureSlot(pbr?.BaseColorTexture?.Index, textureCount, i, "baseColor", path),
+                MetallicRoughnessTexture = TextureSlot(
+                    pbr?.MetallicRoughnessTexture?.Index,
+                    textureCount,
+                    i,
+                    "metallicRoughness",
+                    path
+                ),
+                NormalTexture = TextureSlot(source.NormalTexture?.Index, textureCount, i, "normal", path),
                 NormalScale = source.NormalTexture?.Scale ?? 1.0f,
                 DetailTexture = -1,
                 DetailNormalTexture = -1,
@@ -134,21 +206,36 @@ public static class GltfImporter
                 DetailNormalTextureLevel2 = -1,
                 AlphaMode = source.AlphaMode switch
                 {
-                    Brutal.GltfApi.Material.AlphaModeEnum.Blend => AlphaMode.Blend,
-                    Brutal.GltfApi.Material.AlphaModeEnum.Mask => AlphaMode.Mask,
-                    _ => AlphaMode.Opaque,
+                    GltfMaterial.AlphaModeEnum.Blend => TSP.Render.AlphaMode.Blend,
+                    GltfMaterial.AlphaModeEnum.Mask => TSP.Render.AlphaMode.Mask,
+                    _ => TSP.Render.AlphaMode.Opaque,
                 },
                 AlphaCutoff = source.AlphaCutoff,
+                DoubleSided = source.DoubleSided,
             };
         }
 
         return materials;
     }
 
+    private static int TextureSlot(int? index, int textureCount, int materialIndex, string slot, string path)
+    {
+        if (index is null)
+            return -1;
+
+        if (index.Value < 0 || index.Value >= textureCount)
+            throw new InvalidOperationException(
+                $"Material {materialIndex} ({slot}) in '{path}' references texture {index.Value}, table has {textureCount}"
+            );
+
+        return index.Value;
+    }
+
     private static (MeshData[] Meshes, SceneObject[] Objects) LoadGeometry(
         GltfLoader loader,
         Gltf document,
-        Material[] materials
+        Material[] materials,
+        string path
     )
     {
         // One MeshData per glTF primitive: a primitive is the unit that carries a single material.
@@ -156,51 +243,81 @@ public static class GltfImporter
         var primitiveMaterial = new List<int>();
         var primitiveMeshOf = new Dictionary<(int Mesh, int Primitive), int>();
 
-        for (var meshIndex = 0; meshIndex < document.Meshes.Length; meshIndex++)
+        if (document.Meshes is not null)
         {
-            var mesh = document.Meshes[meshIndex];
-            for (var primitiveIndex = 0; primitiveIndex < mesh.Primitives.Length; primitiveIndex++)
+            for (int meshIndex = 0; meshIndex < document.Meshes.Length; meshIndex++)
             {
-                var primitive = mesh.Primitives[primitiveIndex];
-                if (primitive.Mode != MeshPrimitive.ModeEnum.Triangles)
+                Mesh mesh = document.Meshes[meshIndex];
+                if (mesh.Primitives is null)
                     continue;
 
-                var meshData = ReadPrimitive(loader, document, primitive, $"{mesh.Name ?? $"mesh{meshIndex}"}#{primitiveIndex}");
-                if (meshData is null)
-                    continue;
+                for (int primitiveIndex = 0; primitiveIndex < mesh.Primitives.Length; primitiveIndex++)
+                {
+                    MeshPrimitive primitive = mesh.Primitives[primitiveIndex];
+                    if (primitive.Mode != MeshPrimitive.ModeEnum.Triangles)
+                        continue;
 
-                primitiveMeshOf[(meshIndex, primitiveIndex)] = meshes.Count;
-                primitiveMaterial.Add(primitive.Material ?? 0);
-                meshes.Add(meshData);
+                    MeshData? meshData = ReadPrimitive(
+                        loader,
+                        document,
+                        primitive,
+                        $"{mesh.Name ?? $"mesh{meshIndex}"}#{primitiveIndex}",
+                        path
+                    );
+
+                    if (meshData is null)
+                        continue;
+
+                    primitiveMeshOf[(meshIndex, primitiveIndex)] = meshes.Count;
+                    primitiveMaterial.Add(primitive.Material ?? 0);
+                    meshes.Add(meshData);
+                }
             }
         }
 
         var objects = new List<SceneObject>();
-        var sceneIndex = document.Scene ?? 0;
-        if (document.Scenes is { Length: > 0 } && sceneIndex < document.Scenes.Length)
+        int sceneIndex = document.Scene ?? 0;
+        if (document.Scenes is { Length: > 0 } && document.Nodes is not null)
         {
-            foreach (var nodeIndex in document.Scenes[sceneIndex].Nodes)
+            if (sceneIndex < 0 || sceneIndex >= document.Scenes.Length)
+                throw new InvalidOperationException($"'{path}' selects missing scene {sceneIndex}");
+
+            foreach (int nodeIndex in document.Scenes[sceneIndex].Nodes ?? [])
                 Walk(nodeIndex, float4x4.Identity);
 
             void Walk(int nodeIndex, float4x4 parent)
             {
-                var node = document.Nodes[nodeIndex];
-                var world = NodeTransform(node) * parent;
+                if (nodeIndex < 0 || nodeIndex >= document.Nodes!.Length)
+                    throw new InvalidOperationException($"'{path}' references missing node {nodeIndex}");
+
+                Node node = document.Nodes[nodeIndex];
+                float4x4 world = NodeTransform(node) * parent;
 
                 if (node.Mesh is { } meshIndex)
                 {
-                    var mesh = document.Meshes[meshIndex];
-                    for (var primitiveIndex = 0; primitiveIndex < mesh.Primitives.Length; primitiveIndex++)
+                    if (document.Meshes is null || meshIndex < 0 || meshIndex >= document.Meshes.Length)
+                        throw new InvalidOperationException(
+                            $"'{path}' node {nodeIndex} references missing mesh {meshIndex}"
+                        );
+
+                    Mesh mesh = document.Meshes[meshIndex];
+                    for (int primitiveIndex = 0; primitiveIndex < (mesh.Primitives?.Length ?? 0); primitiveIndex++)
                     {
-                        if (!primitiveMeshOf.TryGetValue((meshIndex, primitiveIndex), out var resolved))
+                        if (!primitiveMeshOf.TryGetValue((meshIndex, primitiveIndex), out int resolved))
                             continue;
+
+                        int materialIndex = primitiveMaterial[resolved];
+                        if (materialIndex < 0 || materialIndex >= materials.Length)
+                            throw new InvalidOperationException(
+                                $"'{path}' primitive references material {materialIndex}, file has {materials.Length}"
+                            );
 
                         objects.Add(
                             new SceneObject
                             {
                                 MeshIndex = resolved,
                                 Model = world,
-                                Material = materials[Math.Clamp(primitiveMaterial[resolved], 0, materials.Length - 1)],
+                                Material = materials[materialIndex],
                             }
                         );
                     }
@@ -209,7 +326,7 @@ public static class GltfImporter
                 if (node.Children is null)
                     return;
 
-                foreach (var child in node.Children)
+                foreach (int child in node.Children)
                     Walk(child, world);
             }
         }
@@ -220,16 +337,26 @@ public static class GltfImporter
     private static float4x4 NodeTransform(Node node)
     {
         // A node has either an explicit matrix or a translation/rotation/scale triple, never both.
-        if (!IsIdentity(node.Matrix))
+        if (!IsIdentity(node.Matrix) && !IsZero(node.Matrix))
             return node.Matrix;
 
-        var rotation = float4x4.CreateFromQuaternion(node.Rotation);
-        var scale = float4x4.CreateScale(node.Scale);
-        var translation = float4x4.CreateTranslation(node.Translation);
+        // Defaults per glTF: identity rotation and unit scale. Some loaders leave missing TRS as zeros.
+        floatQuat rotation = node.Rotation;
+        if (rotation.X == 0f && rotation.Y == 0f && rotation.Z == 0f && rotation.W == 0f)
+            rotation = new floatQuat(0f, 0f, 0f, 1f);
+
+        float3 scale = node.Scale;
+        if (scale.X == 0f && scale.Y == 0f && scale.Z == 0f)
+            scale = new float3(1, 1, 1);
 
         // Row-vector convention: scale, then rotate, then translate.
-        return scale * rotation * translation;
+        return float4x4.CreateScale(scale) * float4x4.CreateFromQuaternion(rotation) * float4x4.CreateTranslation(node.Translation);
     }
+
+    private static bool IsZero(float4x4 matrix) =>
+        IsZeroRow(matrix.X) && IsZeroRow(matrix.Y) && IsZeroRow(matrix.Z) && IsZeroRow(matrix.W);
+
+    private static bool IsZeroRow(float4 row) => row.X == 0f && row.Y == 0f && row.Z == 0f && row.W == 0f;
 
     private static bool IsIdentity(float4x4 matrix)
     {
@@ -250,121 +377,358 @@ public static class GltfImporter
         GltfLoader loader,
         Gltf document,
         MeshPrimitive primitive,
-        string name
+        string name,
+        string path
     )
     {
-        if (!primitive.Attributes.TryGetValue("POSITION", out var positionAccessor))
+        if (primitive.Attributes is null || !primitive.Attributes.TryGetValue("POSITION", out int positionAccessor))
             return null;
 
-        var positions = ReadVector3(loader, document, positionAccessor);
-        var normals = primitive.Attributes.TryGetValue("NORMAL", out var normalAccessor)
-            ? ReadVector3(loader, document, normalAccessor)
+        float[] positions = ReadFloats(loader, document, positionAccessor, 3, "POSITION", path);
+        int vertexCount = positions.Length / 3;
+        if (vertexCount == 0)
+            return null;
+
+        float[]? normals = primitive.Attributes.TryGetValue("NORMAL", out int normalAccessor)
+            ? ReadFloats(loader, document, normalAccessor, 3, "NORMAL", path)
             : null;
-        var uvs = primitive.Attributes.TryGetValue("TEXCOORD_0", out var uvAccessor)
-            ? ReadVector2(loader, document, uvAccessor)
+        float[]? uvs = primitive.Attributes.TryGetValue("TEXCOORD_0", out int uvAccessor)
+            ? ReadFloats(loader, document, uvAccessor, 2, "TEXCOORD_0", path)
             : null;
-        var tangents = primitive.Attributes.TryGetValue("TANGENT", out var tangentAccessor)
-            ? ReadVector4(loader, document, tangentAccessor)
+        float[]? tangents = primitive.Attributes.TryGetValue("TANGENT", out int tangentAccessor)
+            ? ReadFloats(loader, document, tangentAccessor, 4, "TANGENT", path)
+            : null;
+        float[]? colors = primitive.Attributes.TryGetValue("COLOR_0", out int colorAccessor)
+            ? ReadFloats(loader, document, colorAccessor, ColorComponents(document, colorAccessor, path), "COLOR_0", path)
             : null;
 
-        var vertices = new MeshVertex[positions.Length];
-        for (var i = 0; i < vertices.Length; i++)
-            vertices[i] = new MeshVertex(
-                positions[i],
-                normals is null ? new float3(0, 1, 0) : normals[i],
-                uvs is null ? default : uvs[i],
-                tangents is null ? MeshVertex.DefaultTangent : tangents[i]
+        uint[] indices = primitive.Indices is { } indexAccessor
+            ? ReadIndices(loader, document, indexAccessor, vertexCount, path)
+            : Enumerable.Range(0, vertexCount).Select(i => (uint)i).ToArray();
+
+        if (indices.Length == 0 || indices.Length % 3 != 0)
+            throw new InvalidOperationException(
+                $"Primitive '{name}' in '{path}' has {indices.Length} indices, expected a non-zero multiple of 3"
             );
 
-        var indices = primitive.Indices is { } indexAccessor
-            ? ReadIndices(loader, document, indexAccessor)
-            : Enumerable.Range(0, vertices.Length).Select(i => (uint)i).ToArray();
+        var positionVectors = new float3[vertexCount];
+        for (int i = 0; i < vertexCount; i++)
+            positionVectors[i] = new float3(positions[i * 3], positions[(i * 3) + 1], positions[(i * 3) + 2]);
+
+        float3[] normalVectors = normals is null
+            ? ComputeNormals(positionVectors, indices)
+            : ToVector3(normals, vertexCount, normalize: true);
+
+        float4[]? tangentVectors = tangents is null
+            ? uvs is null
+                ? null
+                : ComputeTangents(positionVectors, normalVectors, ToVector2(uvs, vertexCount), indices)
+            : ToTangent(tangents, vertexCount);
+
+        int colorStride = colors is null ? 0 : colors.Length / vertexCount;
+        var vertices = new MeshVertex[vertexCount];
+        for (int i = 0; i < vertexCount; i++)
+        {
+            vertices[i] = new MeshVertex(
+                positionVectors[i],
+                normalVectors[i],
+                uvs is null ? default : new float2(uvs[i * 2], uvs[(i * 2) + 1]),
+                tangentVectors is null ? MeshVertex.DefaultTangent : tangentVectors[i],
+                colors is null
+                    ? new float3(1, 1, 1)
+                    : new float3(colors[i * colorStride], colors[(i * colorStride) + 1], colors[(i * colorStride) + 2])
+            );
+        }
 
         return new MeshData(name, vertices, indices);
     }
 
-    private static float3[] ReadVector3(GltfLoader loader, Gltf document, int accessorIndex)
+    private static int ColorComponents(Gltf document, int accessorIndex, string path)
     {
-        var accessor = document.Accessors[accessorIndex];
-        var stride = document.BufferViews[accessor.BufferView!.Value].ByteStride ?? 12;
-        var span = loader.GetAccessorBufferSpan(accessorIndex);
+        if (document.Accessors is null || accessorIndex < 0 || accessorIndex >= document.Accessors.Length)
+            throw new InvalidOperationException($"'{path}' references missing accessor {accessorIndex}");
 
-        var values = new float3[accessor.Count];
-        for (var i = 0; i < values.Length; i++)
+        return document.Accessors[accessorIndex].Type switch
         {
-            var element = span.Slice(i * stride, 12);
-            values[i] = new float3(
-                BitConverter.ToSingle(element[..4]),
-                BitConverter.ToSingle(element.Slice(4, 4)),
-                BitConverter.ToSingle(element.Slice(8, 4))
+            Accessor.TypeEnum.Vec3 => 3,
+            Accessor.TypeEnum.Vec4 => 4,
+            var type => throw new InvalidOperationException(
+                $"COLOR_0 accessor {accessorIndex} in '{path}' has {type}, expected VEC3 or VEC4"
+            ),
+        };
+    }
+
+    private static float3[] ToVector3(float[] source, int count, bool normalize)
+    {
+        var values = new float3[count];
+        for (int i = 0; i < count; i++)
+        {
+            var v = new float3(source[i * 3], source[(i * 3) + 1], source[(i * 3) + 2]);
+            values[i] = normalize ? Normalize(v, new float3(0, 1, 0)) : v;
+        }
+
+        return values;
+    }
+
+    private static float2[] ToVector2(float[] source, int count)
+    {
+        var values = new float2[count];
+        for (int i = 0; i < count; i++)
+            values[i] = new float2(source[i * 2], source[(i * 2) + 1]);
+        return values;
+    }
+
+    private static float4[] ToTangent(float[] source, int count)
+    {
+        var values = new float4[count];
+        for (int i = 0; i < count; i++)
+        {
+            float3 t = Normalize(new float3(source[i * 4], source[(i * 4) + 1], source[(i * 4) + 2]), new float3(1, 0, 0));
+            float w = source[(i * 4) + 3] < 0f ? -1f : 1f;
+            values[i] = new float4(t.X, t.Y, t.Z, w);
+        }
+
+        return values;
+    }
+
+    // ── accessor readers ────────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    ///     Reads an accessor as interleaved float components (normalized integer types are scaled to 0..1).
+    ///     Honours both the buffer view's byteStride and the accessor's byteOffset, and validates bounds.
+    /// </summary>
+    private static float[] ReadFloats(
+        GltfLoader loader,
+        Gltf document,
+        int accessorIndex,
+        int expectedComponents,
+        string label,
+        string path
+    )
+    {
+        if (document.Accessors is null || accessorIndex < 0 || accessorIndex >= document.Accessors.Length)
+            throw new InvalidOperationException($"'{path}' references missing accessor {accessorIndex}");
+
+        Accessor accessor = document.Accessors[accessorIndex];
+        int components = accessor.Type switch
+        {
+            Accessor.TypeEnum.Scalar => 1,
+            Accessor.TypeEnum.Vec2 => 2,
+            Accessor.TypeEnum.Vec3 => 3,
+            Accessor.TypeEnum.Vec4 => 4,
+            var type => throw new NotSupportedException($"Accessor {accessorIndex} ({label}) in '{path}' has unsupported type {type}"),
+        };
+
+        if (components != expectedComponents)
+            throw new InvalidOperationException(
+                $"Accessor {accessorIndex} ({label}) in '{path}' has {accessor.Type}, expected {expectedComponents} components"
             );
-        }
 
-        return values;
-    }
+        if (accessor.Sparse is not null)
+            throw new NotSupportedException($"Accessor {accessorIndex} ({label}) in '{path}' is sparse; not supported");
 
-    private static float4[] ReadVector4(GltfLoader loader, Gltf document, int accessorIndex)
-    {
-        var accessor = document.Accessors[accessorIndex];
-        var stride = document.BufferViews[accessor.BufferView!.Value].ByteStride ?? 16;
-        var span = loader.GetAccessorBufferSpan(accessorIndex);
-
-        var values = new float4[accessor.Count];
-        for (var i = 0; i < values.Length; i++)
+        int componentBytes = accessor.ComponentType switch
         {
-            var element = span.Slice(i * stride, 16);
-            values[i] = new float4(
-                BitConverter.ToSingle(element[..4]),
-                BitConverter.ToSingle(element.Slice(4, 4)),
-                BitConverter.ToSingle(element.Slice(8, 4)),
-                BitConverter.ToSingle(element.Slice(12, 4))
+            Accessor.ComponentTypeEnum.Float => 4,
+            Accessor.ComponentTypeEnum.UnsignedByte => 1,
+            Accessor.ComponentTypeEnum.UnsignedShort => 2,
+            var type => throw new NotSupportedException(
+                $"Accessor {accessorIndex} ({label}) in '{path}' uses unsupported component type {type}"
+            ),
+        };
+
+        var values = new float[accessor.Count * components];
+        if (accessor.BufferView is not { } viewIndex)
+            return values; // Spec: no buffer view means zero-filled data.
+
+        if (document.BufferViews is null || viewIndex < 0 || viewIndex >= document.BufferViews.Length)
+            throw new InvalidOperationException($"'{path}' references missing buffer view {viewIndex}");
+
+        BufferView view = document.BufferViews[viewIndex];
+        ReadOnlySpan<byte> data = loader.GetBufferView(viewIndex);
+        int elementSize = components * componentBytes;
+        int stride = view.ByteStride ?? elementSize;
+        int start = accessor.ByteOffset;
+
+        if (stride < elementSize)
+            throw new InvalidOperationException(
+                $"Buffer view {viewIndex} in '{path}' has stride {stride} smaller than element size {elementSize}"
             );
-        }
 
-        return values;
-    }
+        ulong required = (ulong)start + ((ulong)Math.Max(0, accessor.Count - 1) * (ulong)stride) + (ulong)elementSize;
+        if (accessor.Count > 0 && required > (ulong)data.Length)
+            throw new InvalidOperationException(
+                $"Accessor {accessorIndex} ({label}) in '{path}' overruns buffer view {viewIndex} " +
+                $"({required} bytes needed, {data.Length} available)"
+            );
 
-    private static float2[] ReadVector2(GltfLoader loader, Gltf document, int accessorIndex)
-    {
-        var accessor = document.Accessors[accessorIndex];
-        var stride = document.BufferViews[accessor.BufferView!.Value].ByteStride ?? 8;
-        var span = loader.GetAccessorBufferSpan(accessorIndex);
-
-        var values = new float2[accessor.Count];
-        for (var i = 0; i < values.Length; i++)
+        for (int i = 0; i < accessor.Count; i++)
         {
-            var element = span.Slice(i * stride, 8);
-            values[i] = new float2(BitConverter.ToSingle(element[..4]), BitConverter.ToSingle(element.Slice(4, 4)));
-        }
-
-        return values;
-    }
-
-    private static uint[] ReadIndices(GltfLoader loader, Gltf document, int accessorIndex)
-    {
-        var accessor = document.Accessors[accessorIndex];
-        var span = loader.GetAccessorBufferSpan(accessorIndex);
-        var values = new uint[accessor.Count];
-
-        for (var i = 0; i < values.Length; i++)
-        {
-            values[i] = accessor.ComponentType switch
+            int elementStart = start + (i * stride);
+            for (int c = 0; c < components; c++)
             {
-                Accessor.ComponentTypeEnum.UnsignedShort => BitConverter.ToUInt16(span.Slice(i * 2, 2)),
-                Accessor.ComponentTypeEnum.UnsignedInt => BitConverter.ToUInt32(span.Slice(i * 4, 4)),
-                Accessor.ComponentTypeEnum.UnsignedByte => span[i],
-                _ => throw new NotSupportedException(
-                    $"Index accessor {accessorIndex} uses {accessor.ComponentType}, which is not supported"
-                ),
-            };
+                int offset = elementStart + (c * componentBytes);
+                values[(i * components) + c] = accessor.ComponentType switch
+                {
+                    Accessor.ComponentTypeEnum.Float => BitConverter.ToSingle(data.Slice(offset, 4)),
+                    Accessor.ComponentTypeEnum.UnsignedByte => accessor.Normalized
+                        ? data[offset] / 255f
+                        : data[offset],
+                    Accessor.ComponentTypeEnum.UnsignedShort => accessor.Normalized
+                        ? BitConverter.ToUInt16(data.Slice(offset, 2)) / 65535f
+                        : BitConverter.ToUInt16(data.Slice(offset, 2)),
+                    _ => throw new NotSupportedException($"Unsupported component type {accessor.ComponentType}"),
+                };
+            }
         }
 
         return values;
     }
+
+    private static uint[] ReadIndices(GltfLoader loader, Gltf document, int accessorIndex, int vertexCount, string path)
+    {
+        if (document.Accessors is null || accessorIndex < 0 || accessorIndex >= document.Accessors.Length)
+            throw new InvalidOperationException($"'{path}' references missing index accessor {accessorIndex}");
+
+        Accessor accessor = document.Accessors[accessorIndex];
+        int componentBytes = accessor.ComponentType switch
+        {
+            Accessor.ComponentTypeEnum.UnsignedByte => 1,
+            Accessor.ComponentTypeEnum.UnsignedShort => 2,
+            Accessor.ComponentTypeEnum.UnsignedInt => 4,
+            var type => throw new NotSupportedException(
+                $"Index accessor {accessorIndex} in '{path}' uses unsupported component type {type}"
+            ),
+        };
+
+        var values = new uint[accessor.Count];
+        if (accessor.BufferView is not { } viewIndex)
+            return values;
+
+        BufferView view = document.BufferViews![viewIndex];
+        ReadOnlySpan<byte> data = loader.GetBufferView(viewIndex);
+        int stride = view.ByteStride ?? componentBytes;
+        int start = accessor.ByteOffset;
+        ulong required = (ulong)start + ((ulong)Math.Max(0, accessor.Count - 1) * (ulong)stride) + (ulong)componentBytes;
+        if (accessor.Count > 0 && required > (ulong)data.Length)
+            throw new InvalidOperationException($"Index accessor {accessorIndex} in '{path}' overruns its buffer view");
+
+        for (int i = 0; i < values.Length; i++)
+        {
+            int offset = start + (i * stride);
+            uint value = accessor.ComponentType switch
+            {
+                Accessor.ComponentTypeEnum.UnsignedByte => data[offset],
+                Accessor.ComponentTypeEnum.UnsignedShort => BitConverter.ToUInt16(data.Slice(offset, 2)),
+                _ => BitConverter.ToUInt32(data.Slice(offset, 4)),
+            };
+
+            if (value >= (uint)vertexCount)
+                throw new InvalidOperationException(
+                    $"Index {value} in '{path}' is out of range for {vertexCount} vertices"
+                );
+
+            values[i] = value;
+        }
+
+        return values;
+    }
+
+    // ── derived vertex attributes ───────────────────────────────────────────────────────────────────────
+
+    private static float3[] ComputeNormals(float3[] positions, uint[] indices)
+    {
+        var normals = new float3[positions.Length];
+        for (int i = 0; i < indices.Length; i += 3)
+        {
+            int a = (int)indices[i];
+            int b = (int)indices[i + 1];
+            int c = (int)indices[i + 2];
+            float3 face = Cross(positions[b] - positions[a], positions[c] - positions[a]);
+            normals[a] += face;
+            normals[b] += face;
+            normals[c] += face;
+        }
+
+        for (int i = 0; i < normals.Length; i++)
+            normals[i] = Normalize(normals[i], new float3(0, 1, 0));
+
+        return normals;
+    }
+
+    /// <summary>
+    ///     Generates glTF-style tangents: xyz lies in the surface and points along increasing u (Gram-Schmidt
+    ///     orthogonalised against the normal), w is the bitangent sign so that bitangent = cross(n, t) * w.
+    /// </summary>
+    private static float4[] ComputeTangents(float3[] positions, float3[] normals, float2[] uvs, uint[] indices)
+    {
+        var tangentSum = new float3[positions.Length];
+        var bitangentSum = new float3[positions.Length];
+
+        for (int i = 0; i < indices.Length; i += 3)
+        {
+            int a = (int)indices[i];
+            int b = (int)indices[i + 1];
+            int c = (int)indices[i + 2];
+
+            float3 e1 = positions[b] - positions[a];
+            float3 e2 = positions[c] - positions[a];
+            float du1 = uvs[b].X - uvs[a].X;
+            float dv1 = uvs[b].Y - uvs[a].Y;
+            float du2 = uvs[c].X - uvs[a].X;
+            float dv2 = uvs[c].Y - uvs[a].Y;
+            float det = (du1 * dv2) - (du2 * dv1);
+            if (MathF.Abs(det) < 1e-12f)
+                continue;
+
+            float r = 1f / det;
+            float3 t = (e1 * dv2 - e2 * dv1) * r;
+            float3 bitangent = (e2 * du1 - e1 * du2) * r;
+
+            tangentSum[a] += t;
+            tangentSum[b] += t;
+            tangentSum[c] += t;
+            bitangentSum[a] += bitangent;
+            bitangentSum[b] += bitangent;
+            bitangentSum[c] += bitangent;
+        }
+
+        var tangents = new float4[positions.Length];
+        for (int i = 0; i < tangents.Length; i++)
+        {
+            float3 n = normals[i];
+            float3 t = tangentSum[i] - (n * Dot(n, tangentSum[i]));
+            if (LengthSquared(t) < 1e-12f)
+            {
+                // Degenerate UVs: pick any perpendicular so the tangent frame stays orthonormal.
+                float3 axis = MathF.Abs(n.Y) < 0.9f ? new float3(0, 1, 0) : new float3(1, 0, 0);
+                t = Cross(axis, n);
+            }
+
+            t = Normalize(t, new float3(1, 0, 0));
+            float sign = Dot(Cross(n, t), bitangentSum[i]) < 0f ? -1f : 1f;
+            tangents[i] = new float4(t.X, t.Y, t.Z, sign);
+        }
+
+        return tangents;
+    }
+
+    private static float3 Normalize(float3 value, float3 fallback)
+    {
+        float lengthSquared = LengthSquared(value);
+        return lengthSquared > 1e-20f ? value / MathF.Sqrt(lengthSquared) : fallback;
+    }
+
+    private static float3 Cross(float3 a, float3 b) =>
+        new((a.Y * b.Z) - (a.Z * b.Y), (a.Z * b.X) - (a.X * b.Z), (a.X * b.Y) - (a.Y * b.X));
+
+    private static float Dot(float3 a, float3 b) => (a.X * b.X) + (a.Y * b.Y) + (a.Z * b.Z);
+
+    private static float LengthSquared(float3 v) => Dot(v, v);
 
     private static byte[] DecodeDataUri(string uri)
     {
-        var comma = uri.IndexOf(',');
+        int comma = uri.IndexOf(',');
         if (comma < 0)
             throw new FormatException("Malformed data URI in glTF image");
 

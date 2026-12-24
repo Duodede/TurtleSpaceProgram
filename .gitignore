@@ -36,6 +36,7 @@ Desktop.ini
 /.workbuddy/
 
 # ---- 3D 资产：模型 / 贴图 / 音频不入库 ----
+# 零件模型走 GitHub Releases：仓库只跟踪 data/models/manifest.json，glTF 由 scripts\fetch-models.cmd 拉取。
 # 仓库只放"能生成资产的脚本"和"资产清单"，成品走网盘或对象存储。
 # 理由：这些文件单个就可能几十 MB，进 git 历史后无法删除（只能重写历史），
 # 而且二进制的 diff 对协作毫无意义。
@@ -82,6 +83,9 @@ Desktop.ini
 !data/terrain/detail/
 !data/terrain/detail/*.png
 !data/terrain/detail/detail.meta
+
+# 模型资产由 Releases 拉取（data/models/<part>/ 整个目录属于下载产物，只有 manifest.json 入库）
+/data/models/*/
 
 # ---- 第三方源码：只读参考，不入库（需要时重新 clone） ----
 /vendor/

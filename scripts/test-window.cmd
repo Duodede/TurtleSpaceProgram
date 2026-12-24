@@ -25,6 +25,8 @@ if not exist "%EXE%" (
     exit /b 1
 )
 
+if not exist "data\models\tsp-engine-3m\tsp-engine-3m.gltf" call "%~dp0fetch-models.cmd"
+
 set "FRAMES=%~1"
 if "%FRAMES%"=="" set "FRAMES=240"
 

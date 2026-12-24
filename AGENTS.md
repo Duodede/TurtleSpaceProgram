@@ -19,7 +19,7 @@
 ## 2. 仓库结构与两层分界
 
 ```
-TSP.slnx                          解决方案（src 3 个 + tests 2 个 + tools 2 个）
+TSP.slnx                          解决方案（src 3 个 + tests 2 个 + tools 3 个）
 src/TSP.Core/                     玩法与物理层（headless）
 src/TSP.Viewer/                   可执行程序：窗口 + 帧循环 + ImGui + 渲染提取
 src/TSP.Render/                   渲染器（HDR 前向 PBR + 尾焰栈 + 求解器）
@@ -27,9 +27,12 @@ tests/TSP.Core.Tests/             xunit，238 项
 tests/TSP.Render.Smoke/           渲染器 headless 冒烟（退出码 0 = 全过）
 tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
+tools/TSP.Assets/                 模型资产拉取/校验 CLI（data/models/manifest.json ↔ GitHub Releases）
+tools/blender/                    占位零件建模脚本（build_parts.py，导出 glTF）
 tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，不在 slnx 里）
 scripts/                          启动脚本：play（不编译）/ test-window / build / run-viewer / run-tests / open-log
 data/terrain/                     地形素材（height/color/planet-* 不入库；detail 的旧灰度图与真实 PBR 八图入库）
+data/models/                      零件模型：仅 manifest.json 入库；glTF/.bin/贴图由 fetch-models.cmd 从 Releases 拉取（gitignore）
 docs/                             决策记录 + ADR + 计划（尾焰计划在 docs/plume/）
 artifacts/screenshots/            截图输出（gitignore）
 logs/                             viewer 的落盘日志与崩溃现场（gitignore）
@@ -77,7 +80,7 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
   ≤0 关闭），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
 - `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）。
 - `Material`：金属度-粗糙度（glTF 2.0 参数化）。`BaseColorTexture` / `MetallicRoughnessTexture` / `NormalTexture`
-  是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 32（构造时传入 `TextureSource[]`）。
+  是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 48（构造时传入 `TextureSource[]`）。
   `AlphaMode`（Opaque / Mask / Blend）、`DoubleSided`、三个反射开关（`PlanarReflection` / `ReflectionProbe` /
   `ScreenSpaceReflection`），以及球面贴图/多级细节字段（`SphericalMapping`、`DetailTexture`、`DetailScale`、
   `DetailStrength`、`DetailNormalTexture`、`DetailNormalStrength`，以及远距大纹理基址 `DetailTextureLevel1` /
@@ -127,7 +130,15 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - `RemoveMesh(handle)`：把槽置空，缓冲**在下一帧边界**（等过 fence 之后 `FlushPendingMeshFree`）才释放。
   因此"这一帧不再画"可以立刻调用它，不需要自己等 GPU。
 - **被 `RemoveMesh` 掉的 handle 不会被复用。** handle 数是单调增长的，别设计"回收再分配"。
-- 材质纹理、光源、粒子都有固定上限（32 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/32 槽。
+- 材质纹理、光源、粒子都有固定上限（48 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/48 槽，三个零件占位模型
+  （各 body+accent 两个子网格、3 张贴图）共 9 槽，合计 36/48。
+- **零件模型是 glTF 2.0 + GitHub Releases**：`data/models/manifest.json` 入库（url / SHA-256 / 文件清单），
+  `.gltf` / `.bin` / 贴图由 `scripts\fetch-models.cmd`（`tools/TSP.Assets`）拉到 `data/models/<part>/`（gitignore）。
+  `PartModelCatalog`（Viewer）在构造 `RenderHost` 之前加载模型，把模型贴图并入纹理表并把材质里的本地下标加上基址；
+  `RenderExtract.RegisterVessel(assembly, partModels)` 按 `PartDefinition.Id` 找模型，子网格变换按
+  `节点变换 × 零件堆叠偏移 × 船体矩阵` 组合；manifest 未登记的零件退回程序化圆柱，`--no-models` 强制程序化。
+  模型由 `tools/blender/build_parts.py` 生成（Blender 导出 `GLTF_SEPARATE`；`GltfImporter` 补齐了 accessor
+  `ByteOffset`/`byteStride`、缺失法线/切线生成、顶点色、sRGB 区分与 `DoubleSided`）。资产不进库，别把 `.gltf`/`.bin`/模型贴图提交。
 
 ### 3.5 坐标、单位与浮点原点
 
@@ -366,7 +377,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
   - 着色器从宏观 albedo 判 biome 权重（草=绿占优、沙=偏红且不绿、雪=高亮、其余为岩，水/海冰跳过细节），
     albedo 除以该层实测线性均值后作为纹理对比系数乘到宏颜色上，法线在宏观法线贴图之后扰动 `n`，roughness
     从 normal 贴图 alpha 读入后调制 ORM 粗糙度。
-- 贴图上到渲染器固定的 32 槽纹理表（`RenderHost` 构造函数传入 `TextureSource[]`，`VulkanRenderer` 构造时上传）：
+- 贴图上到渲染器固定的 48 槽纹理表（`RenderHost` 构造函数传入 `TextureSource[]`，`VulkanRenderer` 构造时上传）：
   Tulth 占 27 槽（albedo / normal / ORM + 3 级 × (4 细节 albedo + 4 细节 normal)）；其余天体仍是顶点色球体。
   旧的 `TerrainDetailAssets` 512² 灰度图集生成器保留为早期工具/测试，但渲染路径不再上传它。
 - 地形 patch 的顶点色在带贴图的天体上置白（避免贴图×顶点色双重着色），顶点位置仍是半径比（约 1.0）。
@@ -659,7 +670,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
   `1/sqrt(Σw²)` 补方差，albedo 截断使亮度低约 1–3%）；远级是连续噪声场，叠 3 格只为打散 1.24 km 周期，
   无照片边缘/小图叠加。按屏幕足迹 L0 淡向 L1（48→16 px 占屏带），L1 在自身占屏 128→64 px 淡向 L2，
   L2 在其占屏 128→32 px 淡回宏观图（约 >5.7 km 开始淡、23 km 淡完）；权重和 ≤1，余量回到层均值/零扰动/
-  roughness 0.72，过渡连续。三级共 +21 MiB 显存（512² RGBA8 × 16 张含 mip），纹理表 27/32 槽；只有 Tulth 有，
+  roughness 0.72，过渡连续。三级共 +21 MiB 显存（512² RGBA8 × 16 张含 mip），纹理表 27/48 槽（+9 槽给零件模型）；只有 Tulth 有，
   Tolar/Tunar 无细节；远级是程序化大尺度变化（不是新实拍地貌，纹理细节频率受 512²/周期约束）；
   四套细节的环境遮挡未单独使用（normal alpha 只装 roughness），水面/海冰不采样 detail；
   低对比度的浓雾地表在 8 位输出上还会出现 1–3 级的量化等高线（dither 只部分打散）；

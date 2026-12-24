@@ -1963,6 +1963,8 @@ Check("plume shape stays finite and ordered from sea level to vacuum", () =>
     return null;
 });
 
+GltfImporterChecks.Run(Check);
+
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 

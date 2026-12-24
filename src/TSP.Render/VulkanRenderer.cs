@@ -32,7 +32,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private const float PointShadowNearPlane = 0.05f;
 
     /// <summary>Fixed size of the material texture descriptor array; -1 in a material means "no map".</summary>
-    public const int MaxTextures = 32;
+    public const int MaxTextures = 48;
 
     /// <summary>
     ///     Fixed particle capacity of the per-frame storage buffer. Scenes with more live particles than this

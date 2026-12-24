@@ -41,7 +41,10 @@ internal sealed class RenderExtract
     /// <summary>Ship parts in the stack-assembled vessel.</summary>
     private const int MaxParts = 8;
 
-    private const int MaxObjects = MaxBodies + MaxParts + MaxTerrainPatches;
+    /// <summary>Draw objects per modelled part (one per material primitive in the glTF file).</summary>
+    private const int MaxSubmeshesPerPart = 4;
+
+    private const int MaxObjects = MaxBodies + (MaxParts * MaxSubmeshesPerPart) + MaxTerrainPatches;
 
     /// <summary>
     ///     Frames a patch handle survives without being drawn. The patch cache uses the same 120-frame stale
@@ -114,6 +117,12 @@ internal sealed class RenderExtract
     private readonly Dictionary<string, BodyMesh> _bodyMeshes = new(StringComparer.Ordinal);
 
     private readonly int[] _partMeshes = new int[MaxParts];
+
+    /// <summary>glTF-backed sub-meshes per part, or null when the part falls back to the procedural cylinder.</summary>
+    private readonly PartVisual?[] _partVisuals = new PartVisual?[MaxParts];
+
+    /// <summary>Stack offset (metres along +Y) per part, used to place glTF sub-meshes in the vessel frame.</summary>
+    private readonly float[] _partBaseOffsets = new float[MaxParts];
 
     private int _partMeshCount;
 
@@ -285,8 +294,15 @@ internal sealed class RenderExtract
         return material;
     }
 
-    /// <summary>Uploads the vessel's part meshes once. They are authored around the stack origin (bottom, +Y up).</summary>
-    public void RegisterVessel(VesselAssembly assembly)
+    /// <summary>
+    ///     Uploads the vessel's part geometry once. Parts with a loaded glTF model (keyed by
+    ///     <see cref="PartDefinition.Id" />) draw the model's sub-meshes and materials; the rest keep the
+    ///     procedural cylinder authored around the stack origin (bottom, +Y up).
+    /// </summary>
+    public void RegisterVessel(
+        VesselAssembly assembly,
+        IReadOnlyDictionary<string, GltfContent>? partModels = null
+    )
     {
         ArgumentNullException.ThrowIfNull(assembly);
 
@@ -298,7 +314,36 @@ internal sealed class RenderExtract
             );
 
         for (int i = 0; i < parts.Length; i++)
+        {
+            PartInstance instance = assembly.Parts[i];
+            _partBaseOffsets[i] = (float)instance.BaseOffset;
+            _partVisuals[i] = null;
+
+            if (partModels is not null
+                && partModels.TryGetValue(instance.Definition.Id, out GltfContent? model)
+                && model.Objects.Length > 0)
+            {
+                if (model.Objects.Length > MaxSubmeshesPerPart)
+                    throw new InvalidOperationException(
+                        $"Model for part '{instance.Definition.Id}' has {model.Objects.Length} draw objects, " +
+                        $"budget is {MaxSubmeshesPerPart}"
+                    );
+
+                var submeshes = new PartSubmesh[model.Objects.Length];
+                for (int j = 0; j < submeshes.Length; j++)
+                {
+                    SceneObject item = model.Objects[j];
+                    RenderMesh mesh = model.Meshes[item.MeshIndex];
+                    submeshes[j] = new PartSubmesh(_renderer.AddMesh(mesh), item.Material, item.Model);
+                }
+
+                _partVisuals[i] = new PartVisual(submeshes);
+                _partMeshes[i] = -1;
+                continue;
+            }
+
             _partMeshes[i] = _renderer.AddMesh(ToRenderMesh($"part:{i}", parts[i]));
+        }
 
         _partMeshCount = parts.Length;
     }
@@ -376,12 +421,34 @@ internal sealed class RenderExtract
 
         for (int i = 0; i < _partMeshCount; i++)
         {
+            if (_partVisuals[i] is { } visual)
+            {
+                float4x4 placement = float4x4.CreateTranslation(0f, _partBaseOffsets[i], 0f) * model;
+                foreach (PartSubmesh submesh in visual.Submeshes)
+                {
+                    if (_objectCount >= _objects.Length)
+                        return;
+
+                    AddObject(submesh.Handle, submesh.Material, submesh.Transform * placement);
+                }
+
+                continue;
+            }
+
             if (_partMeshes[i] < 0 || _objectCount >= _objects.Length)
                 continue;
 
             AddObject(_partMeshes[i], _partMaterial, model);
         }
     }
+
+    /// <summary>One glTF-backed part: the sub-mesh handles, materials and node transforms uploaded once.</summary>
+    private sealed class PartVisual(PartSubmesh[] submeshes)
+    {
+        public PartSubmesh[] Submeshes { get; } = submeshes;
+    }
+
+    private readonly record struct PartSubmesh(int Handle, Material Material, float4x4 Transform);
 
     /// <summary>
     ///     Queues one visible terrain patch and keeps the renderer's mesh for it up to date.

@@ -150,7 +150,7 @@ public readonly struct TextureSource
 
     public bool IsFloat => RgbaFloat is not null;
 
-    public static unsafe TextureSource FromFile(string path, TextureSampler? sampler = null)
+    public static unsafe TextureSource FromFile(string path, TextureSampler? sampler = null, bool srgb = true)
     {
         using var image = Stb.Load(path, 4);
         if (image.IsNull())
@@ -159,14 +159,22 @@ public readonly struct TextureSource
         var bytes = new byte[image.Width * image.Height * 4];
         new ReadOnlySpan<byte>(image.Data, bytes.Length).CopyTo(bytes);
 
-        return new TextureSource(Path.GetFileName(path), image.Width, image.Height, bytes, sampler ?? TextureSampler.Default);
+        return new TextureSource(
+            Path.GetFileName(path),
+            image.Width,
+            image.Height,
+            bytes,
+            sampler ?? TextureSampler.Default,
+            srgb
+        );
     }
 
     /// <summary>Decodes an encoded PNG/JPEG held in memory, which is how glTF stores images.</summary>
     public static unsafe TextureSource FromEncoded(
         string name,
         ReadOnlySpan<byte> encoded,
-        TextureSampler? sampler = null
+        TextureSampler? sampler = null,
+        bool srgb = true
     )
     {
         using var image = Stb.LoadFromMemory(encoded, 4);
@@ -176,6 +184,13 @@ public readonly struct TextureSource
         var bytes = new byte[image.Width * image.Height * 4];
         new ReadOnlySpan<byte>(image.Data, bytes.Length).CopyTo(bytes);
 
-        return new TextureSource(name, image.Width, image.Height, bytes, sampler ?? TextureSampler.Default);
+        return new TextureSource(
+            name,
+            image.Width,
+            image.Height,
+            bytes,
+            sampler ?? TextureSampler.Default,
+            srgb
+        );
     }
 }

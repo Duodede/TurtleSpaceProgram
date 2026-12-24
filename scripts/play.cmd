@@ -28,7 +28,11 @@ if not exist "%EXE%" (
     exit /b 1
 )
 
+rem New checkouts have the manifest but not the glTF files: pull them from Releases on first run.
+if not exist "data\models\tsp-engine-3m\tsp-engine-3m.gltf" call "%~dp0fetch-models.cmd"
+
 if /i "%~1"=="shot" goto shot
+
 
 "%EXE%" %*
 goto finished

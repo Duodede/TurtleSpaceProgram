@@ -2087,3 +2087,37 @@ Tunar 的 SOI 入界位置后，返回 Tulth 的段再把 Tunar 端偏移带回�
 **验证**：构建 0 错误（独立 `artifacts/chk8` 与正式 `bin/Release` 均成功）；
 `fix_nodes_on.png`（默认）中心四个标签齐全；`fix_nodes_off.png`（`--no-node-markers`）AN/DN 标签消失、
 Ap/Pe 标记保留；`fix_settings2.png` 设置页文案与开关正常。未改 Core，测试基线不变（284/284）。
+
+---
+
+## 34. 零件占位模型：glTF 2.0 + GitHub Releases 资产管线
+
+**需求**：给游戏补模型加载（PBR 贴图），用 Blender 做三个占位零件替换现有圆柱；模型资源放 GitHub 但不让
+仓库超过 1 GB；只使用仓库原有的 glTF 格式（不另写 GLB 加载器）。
+
+**决定**：
+- **格式**：复用 `TSP.Render.GltfImporter`（`Ahwoo.Brutal.Gltf`，glTF 2.0 `.gltf` 分离文件）。Blender 5.3 只支持
+  `GLTF_SEPARATE` / `GLB`，模型导出为 `.gltf` + `.bin` + `albedo/normal/orm.png`，按零件打 zip 上传 Releases。
+- **导入器补齐**：accessor 读取改为走 bufferView + `accessor.ByteOffset` + `byteStride` 并做越界/索引校验；
+  缺 NORMAL 时算法线、缺 TANGENT 时按位置/UV 生成切线（手性 w 与着色器 `cross(n,t)*w` 一致）；支持 `COLOR_0`
+  （float / normalized u8/u16）；按材质槽位判定贴图 sRGB（基础色/自发光 sRGB，法线/粗糙金属度线性）；
+  带入 `DoubleSided`；拒绝 `KHR_draco_mesh_compression` 等未支持扩展而不是静默降级。
+- **渲染接入**：`MaxTextures` 32→48（`materialTextures[48]`、描述符数组/池按常量扩展）。三个模型各 3 张贴图占
+  9 槽，加上 Tulth 的 27 槽共 36/48。`PartModelCatalog` 在 `RenderHost` 之前加载 `data/models/manifest.json`
+  列出的模型并并入纹理表；`RenderExtract.RegisterVessel` 按 `PartDefinition.Id` 选用模型的子网格与材质
+  （节点变换 × 零件堆叠偏移 × 船体矩阵），未登记零件仍走程序化圆柱，`--no-models` 强制程序化。
+- **资产分发（不进主库）**：`data/models/manifest.json` 入库，记录每个零件 zip 的 URL/SHA-256/字节数与解压后
+  每个文件的 SHA-256；glTF 文件在 GitHub Releases（tag `models-v1`）上。`tools/TSP.Assets fetch|verify`
+  （`scripts\fetch-models.cmd`）下载、校验、解压到 `data/models/<part>/`（gitignore），启动脚本首次自动调用。
+  Releases 资产不计入 git 历史，主库体积不受影响（当前约 30 MB）；不用 Git LFS（免费额度仅 1 GB 存储/流量）。
+- **占位模型**：`tools/blender/build_parts.py` 程序化建模并生成 512² PBR 贴图；三件分别为
+  `tsp-engine-3m`（倒锥喷管，出口 ⌀3 m、顶 ⌀1.2 m、高 2.4 m，含涡轮泵/万向节环/作动器）、
+  `tsp-tank-3m`（⌀3 m × 6 m 贮箱，环焊缝/橙色色带/管线罩）、`tsp-control-3m`（⌀3 m × 1.2 m 控制舱，四组 RCS
+  喷口/舱门/舷窗/对接环）。每个模型 body 用 PBR 贴图材质、accent 用无贴图深色金属材质（2 个子网格），
+  包围盒与 `PartDefinition` 的直径/长度一致，碰撞与质量仍在 Core 不变；`.blend` 源文件不入库。
+
+**验证**：`dotnet build TSP.slnx -c Release` 0 错误；`TSP.Render.Smoke` 新增 glTF 夹具检查（交错 stride +
+byteOffset、缺失法线/切线生成、顶点色、sRGB 分类、节点平移、不支持扩展拒绝）以及本地已拉取模型的
+尺寸/贴图检查全部通过（`SMOKE PASS`）。`TSP.Assets fetch` 从 `models-v1` 下载三个 zip 并全部校验通过。
+注：本会话环境无法启动图形进程（GUI 可执行文件被沙箱以退出码 5 拒绝），未能在本机实测 Viewer 截图；
+需在正常桌面会话运行 `scripts\play.cmd shot models-check` 目检。

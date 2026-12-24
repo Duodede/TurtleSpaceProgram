@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "release": "models-v1",
+  "dest": "data/models",
+  "models": [
+    {
+      "partId": "tsp-engine-3m",
+      "entry": "tsp-engine-3m/tsp-engine-3m.gltf",
+      "archive": "tsp-engine-3m.zip",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v1/tsp-engine-3m.zip",
+      "sha256": "635d57265458105a4d76fea617c19142040d6758c933e5ed03e605089e84f282",
+      "bytes": 538531,
+      "files": [
+        {
+          "path": "tsp-engine-3m/tsp-engine-3m.bin",
+          "sha256": "722388ca2ba435b94c904b6cc764a6e987a8294fc7c0f51715b20d4f4f50428f",
+          "bytes": 1078368
+        },
+        {
+          "path": "tsp-engine-3m/tsp-engine-3m.gltf",
+          "sha256": "13c71ff1e13963de429bd5373fe2cec9f427a9b68d144eabae66ec5a55521c7a",
+          "bytes": 4758
+        },
+        {
+          "path": "tsp-engine-3m/tsp-engine-3m_albedo.png",
+          "sha256": "e866ca6fce093765e17535ce89ae560af40a96610dc6d06604af11e66631358e",
+          "bytes": 31277
+        },
+        {
+          "path": "tsp-engine-3m/tsp-engine-3m_normal.png",
+          "sha256": "31524b6fdfdf09a4bb1ea72b899c1f57f4343cba1410b223ff75458f6b2e2f84",
+          "bytes": 255395
+        },
+        {
+          "path": "tsp-engine-3m/tsp-engine-3m_orm.png",
+          "sha256": "62036feb48881e54f4dd63d1e58d50cc2607348977e22f7a69deb6b4fb61da4c",
+          "bytes": 25917
+        }
+      ]
+    },
+    {
+      "partId": "tsp-tank-3m",
+      "entry": "tsp-tank-3m/tsp-tank-3m.gltf",
+      "archive": "tsp-tank-3m.zip",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v1/tsp-tank-3m.zip",
+      "sha256": "403829de360fde0f86927cde273e437524cc6e9278cb4094962277d6693e51b5",
+      "bytes": 429129,
+      "files": [
+        {
+          "path": "tsp-tank-3m/tsp-tank-3m.bin",
+          "sha256": "738811d177bb8c475dfc62c2b7ca52a175306fdf2ee83cb26aaab695acb60507",
+          "bytes": 750704
+        },
+        {
+          "path": "tsp-tank-3m/tsp-tank-3m.gltf",
+          "sha256": "54fd4affa6aff86c66aae13c73110f1600cdbc5ef1e98468ef7e9d548e8fc416",
+          "bytes": 3679
+        },
+        {
+          "path": "tsp-tank-3m/tsp-tank-3m_albedo.png",
+          "sha256": "40cf79afb4d3766a64c495ed10049d5c4c1ba6a59adf5df8ffe5594f6de6278f",
+          "bytes": 49534
+        },
+        {
+          "path": "tsp-tank-3m/tsp-tank-3m_normal.png",
+          "sha256": "f52574ba35adac2c0d9ae9f3df68b1f7533db104e445633706fb02a60c9ab11e",
+          "bytes": 221089
+        },
+        {
+          "path": "tsp-tank-3m/tsp-tank-3m_orm.png",
+          "sha256": "6b867fbc6af7f10ea312c72bb515e799bfb0752dd30abf5ed45e858d003d27ea",
+          "bytes": 27192
+        }
+      ]
+    },
+    {
+      "partId": "tsp-control-3m",
+      "entry": "tsp-control-3m/tsp-control-3m.gltf",
+      "archive": "tsp-control-3m.zip",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v1/tsp-control-3m.zip",
+      "sha256": "837229b307e4f4cd9da2954f13f3532b9fe3dc8ba95a5b471c62953ff13d0dc9",
+      "bytes": 419447,
+      "files": [
+        {
+          "path": "tsp-control-3m/tsp-control-3m.bin",
+          "sha256": "a76c13277fa9b6cdfe4a56d75b77647a589032f93f5c59d17101f2c57a51ad6b",
+          "bytes": 516344
+        },
+        {
+          "path": "tsp-control-3m/tsp-control-3m.gltf",
+          "sha256": "9c6ad4b9597d7239d3f7a24a5b4b4ad778a1d755d02915b76139d8074ddf908d",
+          "bytes": 3764
+        },
+        {
+          "path": "tsp-control-3m/tsp-control-3m_albedo.png",
+          "sha256": "b866d4806d68d846fbc1dca7f0cbc4e7ef424eb68707ac3c09a747542c8b02ab",
+          "bytes": 49466
+        },
+        {
+          "path": "tsp-control-3m/tsp-control-3m_normal.png",
+          "sha256": "57d60b9680a913b08a33379756a0551faf32e20d016b6b6ef95fa369ccf18b89",
+          "bytes": 222697
+        },
+        {
+          "path": "tsp-control-3m/tsp-control-3m_orm.png",
+          "sha256": "dea65da22acad589f71164e64e7dc8b6fa434e234045b0a946103187c7876c5e",
+          "bytes": 28714
+        }
+      ]
+    }
+  ]
+}

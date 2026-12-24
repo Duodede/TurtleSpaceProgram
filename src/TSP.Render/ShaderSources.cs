@@ -166,7 +166,7 @@ internal static partial class ShaderSources
         layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 
         // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[32];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[48];
 
         // Cube shadow map for the first point light.
         layout(set = 0, binding = 7) uniform sampler2DArray pointShadowMap;
@@ -2483,7 +2483,7 @@ internal static partial class ShaderSources
         layout(location = 0) in vec3 vShadowWorld;
         layout(location = 1) in vec2 vUv;
 
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[32];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[48];
         """;
 
     private const string ShadowMaskedFragmentBody = """

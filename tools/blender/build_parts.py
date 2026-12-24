@@ -1,0 +1,620 @@
+"""Build the three placeholder rocket parts as glTF (.gltf + .bin + textures).
+
+Run with Blender in background mode:
+
+    blender --background --factory-startup --python tools/blender/build_parts.py -- <out_dir> [--blend-dir <dir>]
+
+Parts (all metres, Blender +Z up, exported Y-up, origin at bottom centre, stack axis = Z):
+  tsp-engine-3m   bell nozzle engine, exit radius 1.5, top radius 0.6, height 2.4
+  tsp-tank-3m     propellant tank, radius 1.5, height 6.0
+  tsp-control-3m  command / control module, radius 1.5, height 1.2
+
+Textures are generated procedurally (512² albedo / normal / ORM) and wired to a Principled BSDF so the glTF
+exporter emits baseColorTexture, metallicRoughnessTexture and normalTexture. A second untextured dark "Accent"
+material covers nozzles, windows and small hardware. The script is the source of truth for the placeholder
+geometry; the exported assets live on GitHub Releases (see data/models/manifest.json).
+"""
+
+import math
+import os
+import struct
+import sys
+import zlib
+
+import bmesh
+import bpy
+import numpy as np
+from mathutils import Vector
+
+
+# ── texture helpers ────────────────────────────────────────────────────────────────────────────────────
+
+TEXTURE_SIZE = 512
+
+
+def save_png(path, rgb):
+    """Write an HxWx3 uint8 array as an 8-bit RGB PNG."""
+    height, width, _ = rgb.shape
+    raw = b"".join(b"\x00" + rgb[y].tobytes() for y in range(height))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    with open(path, "wb") as handle:
+        handle.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def smooth_noise(rng, size, cells, passes=2):
+    """Value noise in 0..1: random grid at `cells` resolution, bilinearly upsampled, lightly blurred."""
+    grid = rng.random((cells + 1, cells + 1)).astype(np.float32)
+    ys = np.linspace(0, cells, size, endpoint=False)
+    xs = np.linspace(0, cells, size, endpoint=False)
+    y0 = np.floor(ys).astype(int)
+    x0 = np.floor(xs).astype(int)
+    fy = (ys - y0).astype(np.float32)[:, None]
+    fx = (xs - x0).astype(np.float32)[None, :]
+    fy = fy * fy * (3 - 2 * fy)
+    fx = fx * fx * (3 - 2 * fx)
+    a = grid[y0][:, x0]
+    b = grid[y0][:, x0 + 1]
+    c = grid[y0 + 1][:, x0]
+    d = grid[y0 + 1][:, x0 + 1]
+    out = (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy
+    for _ in range(passes):
+        out = (out + np.roll(out, 1, 0) + np.roll(out, -1, 0) + np.roll(out, 1, 1) + np.roll(out, -1, 1)) / 5.0
+    out = (out - out.min()) / max(1e-6, out.max() - out.min())
+    return out.astype(np.float32)
+
+
+def normal_from_height(height, strength=2.0):
+    """Tangent-space normal map (RGB) from a height field in 0..1."""
+    dy, dx = np.gradient(height.astype(np.float32))
+    nx = -dx * strength * TEXTURE_SIZE / 64.0
+    ny = -dy * strength * TEXTURE_SIZE / 64.0
+    nz = np.ones_like(nx)
+    length = np.sqrt(nx * nx + ny * ny + nz * nz)
+    n = np.stack([nx / length, ny / length, nz / length], axis=-1)
+    return np.clip((n * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+
+
+def make_maps(part_id, seed):
+    """Returns albedo/normal/ORM arrays for a part, driven by simple panel/seam/streak patterns."""
+    rng = np.random.default_rng(seed)
+    size = TEXTURE_SIZE
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    noise = smooth_noise(rng, size, 8)
+    fine = smooth_noise(rng, size, 48)
+    height = fine * 0.08
+
+    if part_id == "tsp-tank-3m":
+        base = np.array([0.84, 0.85, 0.86], dtype=np.float32)
+        albedo = np.ones((size, size, 3), dtype=np.float32) * base
+        # Off-white paint with soft tonal noise.
+        albedo *= (0.93 + 0.10 * noise)[..., None]
+        # Horizontal band + dark trim, wrap-friendly.
+        band = (yy > 176) & (yy < 214)
+        albedo[band] = np.array([0.88, 0.36, 0.10], dtype=np.float32) * (0.92 + 0.12 * fine[band][..., None])
+        trim = ((yy >= 214) & (yy < 220)) | ((yy >= 170) & (yy < 176))
+        albedo[trim] = np.array([0.16, 0.17, 0.19], dtype=np.float32)
+        # Panel seams (dark grooves) on a 256 px grid, plus smaller rivet-like dots.
+        seam = np.zeros((size, size), dtype=np.float32)
+        for pos in (0, 256):
+            seam[:, max(0, pos - 1):pos + 2] = 1.0
+        for pos in (80, 300, 470):
+            seam[max(0, pos - 1):pos + 2, :] = 1.0
+        albedo *= (1.0 - 0.55 * seam)[..., None]
+        height -= seam * 0.9
+        # Rivets along horizontal seams every 16 px.
+        rivets = np.zeros_like(seam)
+        for y in (80, 300, 470):
+            for x in range(8, size, 16):
+                rivets[max(0, y - 2):y + 3, max(0, x - 1):x + 2] = 1.0
+        albedo *= (1.0 - 0.22 * rivets)[..., None]
+        height += rivets * 0.15
+        roughness = 0.42 + 0.10 * noise + 0.25 * seam - 0.08 * rivets
+        metallic = 0.08 + 0.50 * seam + 0.25 * trim
+        ao = 1.0 - 0.28 * seam - 0.10 * rivets
+    elif part_id == "tsp-engine-3m":
+        # Dark heat-stained bronze/graphite with vertical (V-direction) streaks.
+        albedo = np.ones((size, size, 3), dtype=np.float32) * np.array([0.31, 0.27, 0.24], dtype=np.float32)
+        streaks = np.tile(smooth_noise(rng, size, 64)[:, :1], (1, size))
+        streaks = (streaks + 0.5 * np.tile(smooth_noise(rng, size, 32)[:, :1], (1, size))) * 0.5
+        albedo *= (0.72 + 0.52 * streaks)[..., None]
+        # Machined bright bands and a dark throat band.
+        bright = ((yy > 60) & (yy < 78)) | ((yy > 108) & (yy < 118))
+        albedo[bright] = np.array([0.62, 0.58, 0.52], dtype=np.float32) * (0.85 + 0.25 * streaks[bright][..., None])
+        hot = (yy > 380) & (yy < 460)
+        albedo[hot] = np.array([0.44, 0.29, 0.20], dtype=np.float32) * (0.8 + 0.35 * streaks[hot][..., None])
+        albedo *= (0.92 + 0.12 * noise)[..., None]
+        height += streaks * 0.25
+        roughness = 0.34 + 0.20 * (1.0 - streaks) + 0.08 * noise
+        roughness[bright] = 0.26
+        metallic = 0.88 - 0.15 * hot.astype(np.float32) - 0.25 * bright.astype(np.float32) * 0.0
+        ao = np.ones((size, size), dtype=np.float32)
+    else:  # tsp-control-3m
+        albedo = np.ones((size, size, 3), dtype=np.float32) * np.array([0.68, 0.72, 0.77], dtype=np.float32)
+        albedo *= (0.92 + 0.12 * noise)[..., None]
+        # Alternating panel tone and seams.
+        panel = (((xx // 128) + (yy // 128)) % 2).astype(np.float32)
+        albedo *= (0.95 + 0.07 * panel)[..., None]
+        seam = np.zeros((size, size), dtype=np.float32)
+        for pos in range(0, size, 128):
+            seam[max(0, pos - 1):pos + 2, :] = 1.0
+            seam[:, max(0, pos - 1):pos + 2] = 1.0
+        albedo *= (1.0 - 0.55 * seam)[..., None]
+        # Yellow/black hazard stripe near the bottom row.
+        hazard = (yy > 430) & (yy < 462)
+        diagonal = (((xx + yy) // 16) % 2) == 0
+        albedo[hazard & diagonal] = np.array([0.86, 0.70, 0.10], dtype=np.float32)
+        albedo[hazard & ~diagonal] = np.array([0.10, 0.10, 0.11], dtype=np.float32)
+        height -= seam * 0.8
+        height += hazard * 0.15 * (diagonal.astype(np.float32) - 0.5)
+        roughness = 0.45 + 0.10 * noise + 0.20 * seam
+        metallic = 0.20 + 0.40 * seam + 0.20 * hazard
+        ao = 1.0 - 0.30 * seam
+
+    albedo8 = np.clip(albedo * 255.0, 0, 255).astype(np.uint8)
+    normal8 = normal_from_height(height, 1.5)
+    orm = np.zeros((size, size, 3), dtype=np.float32)
+    orm[..., 0] = np.clip(ao, 0.0, 1.0)
+    orm[..., 1] = np.clip(roughness, 0.04, 1.0)
+    orm[..., 2] = np.clip(metallic, 0.0, 1.0)
+    orm8 = np.clip(orm * 255.0, 0, 255).astype(np.uint8)
+    return albedo8, normal8, orm8
+
+
+def build_textures(work_dir, part_id, seed):
+    tex_dir = os.path.join(work_dir, "textures")
+    os.makedirs(tex_dir, exist_ok=True)
+    albedo, normal, orm = make_maps(part_id, seed)
+    paths = {}
+    for kind, data in (("albedo", albedo), ("normal", normal), ("orm", orm)):
+        path = os.path.join(tex_dir, f"{part_id}_{kind}.png")
+        save_png(path, data)
+        paths[kind] = path
+    return paths
+
+
+def make_body_material(part_id, texture_paths):
+    mat = bpy.data.materials.new(f"{part_id}_body")
+    mat.use_nodes = True
+    mat.use_backface_culling = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    bsdf = nodes["Principled BSDF"]
+
+    albedo = nodes.new("ShaderNodeTexImage")
+    albedo.name = "albedo"
+    albedo.image = bpy.data.images.load(texture_paths["albedo"])
+    albedo.image.name = f"{part_id}_albedo"
+    links.new(albedo.outputs["Color"], bsdf.inputs["Base Color"])
+
+    normal_tex = nodes.new("ShaderNodeTexImage")
+    normal_tex.name = "normal"
+    normal_tex.image = bpy.data.images.load(texture_paths["normal"])
+    normal_tex.image.name = f"{part_id}_normal"
+    normal_tex.image.colorspace_settings.name = "Non-Color"
+    normal_map = nodes.new("ShaderNodeNormalMap")
+    normal_map.inputs["Strength"].default_value = 1.0
+    links.new(normal_tex.outputs["Color"], normal_map.inputs["Color"])
+    links.new(normal_map.outputs["Normal"], bsdf.inputs["Normal"])
+
+    orm_tex = nodes.new("ShaderNodeTexImage")
+    orm_tex.name = "orm"
+    orm_tex.image = bpy.data.images.load(texture_paths["orm"])
+    orm_tex.image.name = f"{part_id}_orm"
+    orm_tex.image.colorspace_settings.name = "Non-Color"
+    separate = nodes.new("ShaderNodeSeparateColor")
+    separate.mode = "RGB"
+    links.new(orm_tex.outputs["Color"], separate.inputs["Color"])
+    links.new(separate.outputs["Green"], bsdf.inputs["Roughness"])
+    links.new(separate.outputs["Blue"], bsdf.inputs["Metallic"])
+
+    return mat
+
+
+def make_accent_material():
+    mat = bpy.data.materials.new("Accent")
+    mat.use_nodes = True
+    mat.use_backface_culling = True
+    bsdf = mat.node_tree.nodes["Principled BSDF"]
+    bsdf.inputs["Base Color"].default_value = (0.045, 0.048, 0.052, 1.0)
+    bsdf.inputs["Metallic"].default_value = 0.85
+    bsdf.inputs["Roughness"].default_value = 0.32
+    return mat
+
+
+# ── geometry helpers ───────────────────────────────────────────────────────────────────────────────────
+
+
+def obj_from_pydata(name, verts, faces):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def recalc_normals(obj):
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+
+
+def lathe(name, profile, segments=48, material=None):
+    """Revolve a closed profile of (radius, z) points around Z. Radius 0 points become poles."""
+    verts = []
+    faces = []
+    rings = []
+
+    for radius, z in profile:
+        if radius <= 1e-6:
+            verts.append((0.0, 0.0, z))
+            rings.append([len(verts) - 1])
+        else:
+            ring = []
+            for s in range(segments):
+                angle = math.tau * s / segments
+                verts.append((radius * math.cos(angle), radius * math.sin(angle), z))
+                ring.append(len(verts) - 1)
+            rings.append(ring)
+
+    for i in range(len(rings) - 1):
+        a = rings[i]
+        b = rings[i + 1]
+        if len(a) == 1 and len(b) == 1:
+            continue
+        if len(a) == 1:
+            for s in range(segments):
+                faces.append((a[0], b[s], b[(s + 1) % segments]))
+        elif len(b) == 1:
+            for s in range(segments):
+                faces.append((a[s], a[(s + 1) % segments], b[0]))
+        else:
+            for s in range(segments):
+                n = (s + 1) % segments
+                faces.append((a[s], a[n], b[n], b[s]))
+
+    obj = obj_from_pydata(name, verts, faces)
+    recalc_normals(obj)
+    if material is not None:
+        obj.data.materials.append(material)
+    return obj
+
+
+def make_cylinder(name, radius, depth, location, rotation=(0, 0, 0), vertices=32, material=None):
+    bpy.ops.mesh.primitive_cylinder_add(vertices=vertices, radius=radius, depth=depth, location=location, rotation=rotation)
+    obj = bpy.context.active_object
+    obj.name = name
+    if material is not None:
+        obj.data.materials.append(material)
+    return obj
+
+
+def make_cone(name, radius1, radius2, depth, location, rotation=(0, 0, 0), vertices=24, material=None):
+    bpy.ops.mesh.primitive_cone_add(
+        vertices=vertices, radius1=radius1, radius2=radius2, depth=depth, location=location, rotation=rotation
+    )
+    obj = bpy.context.active_object
+    obj.name = name
+    if material is not None:
+        obj.data.materials.append(material)
+    return obj
+
+
+def make_torus(name, major_radius, minor_radius, z, material=None, major_segments=48, minor_segments=10):
+    bpy.ops.mesh.primitive_torus_add(
+        major_radius=major_radius,
+        minor_radius=minor_radius,
+        major_segments=major_segments,
+        minor_segments=minor_segments,
+        location=(0, 0, z),
+    )
+    obj = bpy.context.active_object
+    obj.name = name
+    if material is not None:
+        obj.data.materials.append(material)
+    return obj
+
+
+def make_box(name, size, location, rotation=(0, 0, 0), material=None):
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=location, rotation=rotation)
+    obj = bpy.context.active_object
+    obj.name = name
+    obj.scale = size
+    if material is not None:
+        obj.data.materials.append(material)
+    return obj
+
+
+def join_objects(objects, name, bevel=0.0):
+    """Join objects into one, apply transforms, optionally bevel edges, then return the joined object."""
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in objects:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = objects[0]
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    bpy.ops.object.join()
+    joined = bpy.context.active_object
+    joined.name = name
+    if bevel > 0.0:
+        modifier = joined.modifiers.new("Bevel", "BEVEL")
+        modifier.width = bevel
+        modifier.segments = 2
+        modifier.limit_method = "ANGLE"
+        modifier.angle_limit = math.radians(40)
+        bpy.ops.object.modifier_apply(modifier=modifier.name)
+    return joined
+
+
+def smart_uv(obj, margin=0.02):
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    if not obj.data.uv_layers:
+        obj.data.uv_layers.new(name="UVMap")
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=margin)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
+# ── parts ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def build_engine(body_mat, accent_mat):
+    body = []
+    accent = []
+
+    # Closed revolved shell: top cap → chamber → throat → bell (downwards) → exit lip → inner bell → inner cap.
+    profile = [(0.0, 2.40), (0.58, 2.40), (0.58, 1.64), (0.40, 1.56)]
+    steps = 16
+    for i in range(1, steps + 1):
+        t = i / steps
+        z = 1.56 + t * (0.06 - 1.56)
+        r = 0.40 + (1.50 - 0.40) * (t**0.65)
+        profile.append((r, z))
+    profile.extend([(1.50, 0.02), (1.46, 0.0), (1.42, 0.025)])
+    for i in range(steps, 0, -1):
+        t = i / steps
+        z = 1.56 + t * (0.06 - 1.56)
+        r_outer = 0.40 + (1.50 - 0.40) * (t**0.65)
+        profile.append((r_outer - 0.035, z))
+    profile.extend([(0.36, 1.50), (0.0, 1.50)])
+
+    body.append(lathe("engine_bell", profile, 56, body_mat))
+
+    # Cooling / stiffening hoops on the bell.
+    for z, r_outer in ((1.10, None), (0.55, None)):
+        t = (1.56 - z) / (1.56 - 0.06)
+        radius = 0.40 + (1.50 - 0.40) * (t**0.65)
+        body.append(make_torus(f"engine_hoop_{z}", radius + 0.012, 0.024, z, body_mat))
+
+    # Chamber collar and gimbal ring.
+    body.append(make_torus("engine_gimbal_ring", 0.60, 0.032, 1.74, body_mat))
+    body.append(make_torus("engine_top_rim", 0.585, 0.026, 2.37, body_mat))
+
+    # Two turbopump housings hugging the chamber, plus feed ducts toward the throat.
+    for side in (-1, 1):
+        accent.append(
+            make_cylinder(
+                f"engine_pump_{side}",
+                radius=0.19,
+                depth=0.60,
+                location=(side * 0.76, 0.0, 2.08),
+                vertices=24,
+                material=accent_mat,
+            )
+        )
+        accent.append(
+            make_cylinder(
+                f"engine_pump_cap_{side}",
+                radius=0.12,
+                depth=0.08,
+                location=(side * 0.76, 0.0, 2.42 - 0.04),
+                vertices=20,
+                material=body_mat,
+            )
+        )
+        # Duct from pump down to the chamber throat.
+        accent.append(
+            make_cylinder(
+                f"engine_duct_{side}",
+                radius=0.055,
+                depth=0.52,
+                location=(side * 0.66, 0.0, 1.62),
+                rotation=(0.0, side * math.radians(28), 0.0),
+                vertices=16,
+                material=body_mat,
+            )
+        )
+
+    # Gimbal actuators (four small blocks around the chamber).
+    for i in range(4):
+        angle = math.tau * (i + 0.5) / 4
+        x, y = 0.64 * math.cos(angle), 0.64 * math.sin(angle)
+        accent.append(make_box(f"engine_actuator_{i}", (0.13, 0.16, 0.42), (x, y, 1.92), (0, 0, angle), accent_mat))
+
+    return body, accent
+
+
+def build_tank(body_mat, accent_mat):
+    body = []
+    accent = []
+
+    profile = [
+        (0.0, 0.0),
+        (1.44, 0.0),
+        (1.50, 0.07),
+        (1.50, 0.32),
+        (1.44, 0.40),
+        (1.44, 5.60),
+        (1.50, 5.68),
+        (1.50, 5.93),
+        (1.44, 6.0),
+        (0.0, 6.0),
+    ]
+    body.append(lathe("tank_barrel", profile, 64, body_mat))
+
+    # Weld / stiffening rings around the barrel.
+    for z in (1.2, 2.4, 3.6, 4.8):
+        body.append(make_torus(f"tank_ring_{z}", 1.446, 0.030, z, body_mat, major_segments=64))
+
+    # Raceway conduit running along one side, kept inside the 1.5 m envelope.
+    accent.append(make_cylinder("tank_raceway", 0.085, 5.10, (1.398, 0.0, 3.0), vertices=20, material=accent_mat))
+    for z in (1.3, 3.0, 4.7):
+        body.append(make_box(f"tank_clamp_{z}", (0.14, 0.26, 0.07), (1.40, 0.0, z), material=body_mat))
+
+    # Top/bottom service ports (small accent cylinders slightly recessed near the ends).
+    for z, flip in ((0.02, -1), (5.98, 1)):
+        accent.append(make_cylinder(f"tank_port_{flip}", 0.10, 0.05, (0.0, 0.55 * flip, z), vertices=16, material=accent_mat))
+
+    return body, accent
+
+
+def build_control(body_mat, accent_mat):
+    body = []
+    accent = []
+
+    profile = [
+        (0.0, 0.0),
+        (1.34, 0.0),
+        (1.41, 0.05),
+        (1.42, 0.10),
+        (1.42, 1.10),
+        (1.41, 1.15),
+        (1.34, 1.20),
+        (0.0, 1.20),
+    ]
+    body.append(lathe("control_body", profile, 56, body_mat))
+
+    # Four RCS thruster pods around the equator, each with two small dark nozzles.
+    for i in range(4):
+        angle = math.tau * (i + 0.5) / 4
+        cos_a, sin_a = math.cos(angle), math.sin(angle)
+        body.append(make_box(f"control_rcs_pod_{i}", (0.26, 0.30, 0.40), (1.31 * cos_a, 1.31 * sin_a, 0.60), (0, 0, angle), body_mat))
+        for dz in (-0.11, 0.11):
+            nozzle = make_cone(
+                f"control_rcs_nozzle_{i}_{dz}",
+                0.040,
+                0.070,
+                0.08,
+                (1.465 * cos_a, 1.465 * sin_a, 0.60 + dz),
+                (0.0, math.radians(90), angle),
+                vertices=16,
+                material=accent_mat,
+            )
+            accent.append(nozzle)
+
+    # Forward hatch on the -Y face.
+    accent.append(make_cylinder("control_hatch", 0.32, 0.045, (0.0, -1.415, 0.60), (math.radians(90), 0, 0), vertices=28, material=accent_mat))
+    # Hatch rim as a flat ring: small torus facing -Y.
+    bpy.ops.mesh.primitive_torus_add(
+        major_radius=0.34,
+        minor_radius=0.025,
+        major_segments=32,
+        minor_segments=8,
+        location=(0.0, -1.415, 0.60),
+        rotation=(math.radians(90), 0, 0),
+    )
+    rim = bpy.context.active_object
+    rim.name = "control_hatch_rim"
+    rim.data.materials.append(body_mat)
+    body.append(rim)
+
+    # Two small dark viewports above the hatch, angled left and right.
+    for side in (-1, 1):
+        angle = -math.pi / 2 + side * math.radians(38)
+        cos_a, sin_a = math.cos(angle), math.sin(angle)
+        accent.append(
+            make_cylinder(
+                f"control_viewport_{side}",
+                0.095,
+                0.045,
+                (1.405 * cos_a, 1.405 * sin_a, 0.90),
+                (0.0, math.radians(90), angle),
+                vertices=20,
+                material=accent_mat,
+            )
+        )
+
+    # Top docking collar ring.
+    accent.append(make_torus("control_collar", 0.56, 0.035, 1.16, accent_mat))
+
+    return body, accent
+
+
+# ── export ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def reset_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
+def export_part(part_id, body_list, accent_list, out_dir):
+    body = join_objects(body_list, f"{part_id}_body", bevel=0.012)
+    accent = join_objects(accent_list, f"{part_id}_accent", bevel=0.008)
+    smart_uv(body)
+    smart_uv(accent)
+
+    part_dir = os.path.join(out_dir, part_id)
+    os.makedirs(part_dir, exist_ok=True)
+    gltf_path = os.path.join(part_dir, f"{part_id}.gltf")
+
+    bpy.ops.object.select_all(action="DESELECT")
+    body.select_set(True)
+    accent.select_set(True)
+    bpy.context.view_layer.objects.active = body
+    bpy.ops.export_scene.gltf(
+        filepath=gltf_path,
+        export_format="GLTF_SEPARATE",
+        use_selection=True,
+        export_apply=True,
+        export_tangents=True,
+        export_texcoords=True,
+        export_normals=True,
+        export_materials="EXPORT",
+        export_cameras=False,
+        export_lights=False,
+    )
+    print(f"EXPORTED {part_id}: {gltf_path}")
+
+
+def main():
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    if not argv:
+        raise SystemExit("usage: blender ... --python build_parts.py -- <out_dir> [--blend-dir <dir>]")
+    out_dir = os.path.abspath(argv[0])
+    blend_dir = None
+    if "--blend-dir" in argv:
+        blend_dir = os.path.abspath(argv[argv.index("--blend-dir") + 1])
+
+    os.makedirs(out_dir, exist_ok=True)
+    accent_mat = make_accent_material()
+
+    specs = [
+        ("tsp-engine-3m", build_engine, 1101),
+        ("tsp-tank-3m", build_tank, 2202),
+        ("tsp-control-3m", build_control, 3303),
+    ]
+
+    for part_id, builder, seed in specs:
+        reset_scene()
+        accent = make_accent_material()
+        work = os.path.join(out_dir, "_work", part_id)
+        textures = build_textures(work, part_id, seed)
+        body_mat = make_body_material(part_id, textures)
+        body_list, accent_list = builder(body_mat, accent)
+        export_part(part_id, body_list, accent_list, out_dir)
+        if blend_dir:
+            os.makedirs(blend_dir, exist_ok=True)
+            bpy.ops.wm.save_as_mainfile(filepath=os.path.join(blend_dir, f"{part_id}.blend"))
+
+
+if __name__ == "__main__":
+    main()

@@ -13,7 +13,11 @@ rem
 rem  This is the "I changed code" launcher; scripts\play.cmd is the fast one.
 rem ---------------------------------------------------------------------------
 
+rem New checkouts have the manifest but not the glTF files: pull them from Releases on first run.
+if not exist "data\models\tsp-engine-3m\tsp-engine-3m.gltf" call "%~dp0fetch-models.cmd"
+
 if /i "%~1"=="shot" goto shot
+
 
 echo   Building TSP.Viewer (Release)...
 dotnet build "src\TSP.Viewer\TSP.Viewer.csproj" -c Release -v q --nologo
