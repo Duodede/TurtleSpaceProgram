@@ -2110,6 +2110,11 @@ Ap/Pe 标记保留；`fix_settings2.png` 设置页文案与开关正常。未改
   每个文件的 SHA-256；glTF 文件在 GitHub Releases（tag `models-v1`）上。`tools/TSP.Assets fetch|verify`
   （`scripts\fetch-models.cmd`）下载、校验、解压到 `data/models/<part>/`（gitignore），启动脚本首次自动调用。
   Releases 资产不计入 git 历史，主库体积不受影响（当前约 30 MB）；不用 Git LFS（免费额度仅 1 GB 存储/流量）。
+**修订（models-v3）**：游戏内模型贴图"错位"——smart-project 把每个面塞进 0..1 的乱岛，生成的环向色带/面板缝
+在不同岛上各取一段，看起来像贴图被切碎错位。body 改为确定性柱面投影 `project_body_uv`（u 连续绕轴、
+同面内按中心角相对展开避免接缝撕开、v = z / 高度、近水平面端盖平面投影），橙色带、警示条、喷管热色带
+与焊缝都沿几何对齐；accent 仍 smart-project（无贴图）。重打包为 `models-v3`。
+
 **修订（models-v2）**：发动机扩张比从 ~14（出口 r1.5 / 喉部 r0.4）改小到 **9.0**（出口 r1.2 / 喉部 r0.4），
 包围盒随之变窄；尾焰 `RenderExtract` 的 `VesselPlumeExitRadius` 1.5→1.2、`VesselNozzleAreaRatio` 设 9.0 写进
 `plume.Nozzle.AreaRatio`（否则仍是默认的 15），出口马赫/出口压力/激波间距随之重算。模型导出前对 body 与 accent
@@ -2127,3 +2132,26 @@ byteOffset、缺失法线/切线生成、顶点色、sRGB 分类、节点平移�
 尺寸/贴图检查全部通过（`SMOKE PASS`）。`TSP.Assets fetch` 从 `models-v1` 下载三个 zip 并全部校验通过。
 注：本会话环境无法启动图形进程（GUI 可执行文件被沙箱以退出码 5 拒绝），未能在本机实测 Viewer 截图；
 需在正常桌面会话运行 `scripts\play.cmd shot models-check` 目检。
+
+---
+
+## 35. 全屏/最大化闪退：Resize 后 `_frameFence` 未重置导致帧重叠
+
+**现象**：点窗口全屏/最大化（本机 2560×1411），日志出现
+`[render] swapchain resized to 2560x1411, rebuilding the UI layer`，紧接着 1–2 帧内
+`vkDeviceWaitIdle failed with VK_ERROR_DEVICE_LOST`，连续 30 帧失败后退出。
+
+**根因**：`VulkanRenderer.Resize` 里 `_device.WaitIdle()` 返回时 fence 是 signaled；随后只写了
+`_frameInFlight = false`，没有 `ResetFences([_frameFence])`。下一帧 `DrawFrame` 因 `_frameInFlight == false`
+跳过 `WaitForFence`/ResetFences，带着已 signaled 的 fence 提交；再下一帧 `WaitForFence` 立刻返回并
+ResetFences，此时上一帧仍可能在执行，`_commandBuffer.Reset()`（以及 per-frame 上传缓冲复用）落在在飞
+command buffer 上 → DEVICE_LOST。`catch` 里的恢复路径同样在 `WaitIdle` 后未重置 fence，且 `WaitIdle`
+失败会覆盖原始异常。
+
+**修法**（`src/TSP.Render/VulkanRenderer.cs`）：
+- `Resize`：`WaitIdle` 后 `_device.ResetFences([_frameFence])` 再 `_frameInFlight = false`；
+- `DrawFrame` catch：`WaitIdle` 包 try/catch，保留原始异常；随后 `_frameInFlight=false`、
+  `ResetFences`（包 try/catch）、`SwapchainOutOfDate=true`。
+
+**验证**：`dotnet build TSP.slnx -c Release` 0 错误；冒烟 `SMOKE PASS`。本会话沙箱不能启动 GUI 进程
+（退出码 5），全屏切换需在正常桌面会话实测；修复直接对应日志中的 fence 生命周期缺陷。

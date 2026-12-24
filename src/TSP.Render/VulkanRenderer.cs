@@ -2035,6 +2035,11 @@ public sealed partial class VulkanRenderer : IDisposable
 
         _device.WaitIdle();
         SwapchainOutOfDate = false;
+        // WaitIdle leaves the submit fence signalled. Clear it before dropping the in-flight flag: the next
+        // DrawFrame skips WaitForFence when _frameInFlight is false, and submitting with a signalled fence
+        // lets the frame after that overlap (reset/reuse the command buffer while it is still executing),
+        // which is exactly what a maximize/fullscreen resize hit: 1-2 frames later VK_ERROR_DEVICE_LOST.
+        _device.ResetFences([_frameFence]);
         _frameInFlight = false;
 
         // The overlay's framebuffers point at the image views being retired, so they go first. The render pass
@@ -2656,9 +2661,28 @@ public sealed partial class VulkanRenderer : IDisposable
             // A frame that fails while recording was never submitted: the acquired image and its semaphore are
             // still live and the frame fence is unsignalled. Idle, drop the in-flight state and ask for a fresh
             // swapchain; the caller rethrows to its own crash-tolerant loop.
-            _device.WaitIdle();
+            // Keep the original failure visible: if the device is already lost, WaitIdle throws its own
+            // VkResultError here and would otherwise mask what actually went wrong on this frame.
+            try
+            {
+                _device.WaitIdle();
+            }
+            catch (Exception)
+            {
+                // Device loss: nothing left to synchronise, and the original exception is the useful one.
+            }
+
             _frameInFlight = false;
             SwapchainOutOfDate = true;
+
+            try
+            {
+                _device.ResetFences([_frameFence]);
+            }
+            catch (Exception)
+            {
+                // Fence reset needs a live device; handled by the next swapchain rebuild after a lost device.
+            }
 
             try
             {

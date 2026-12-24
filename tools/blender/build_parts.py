@@ -9,6 +9,7 @@ Parts (all metres, Blender +Z up, exported Y-up, origin at bottom centre, stack 
   tsp-tank-3m     propellant tank, radius 1.5, height 6.0
   tsp-control-3m  command / control module, radius 1.5, height 1.2
 
+Body UVs are projected coherently around the stack axis (no scrambled smart-project islands).
 Textures are generated procedurally (512² albedo / normal / ORM) and wired to a Principled BSDF so the glTF
 exporter emits baseColorTexture, metallicRoughnessTexture and normalTexture. A second untextured dark "Accent"
 material covers nozzles, windows and small hardware. The script is the source of truth for the placeholder
@@ -364,6 +365,51 @@ def smart_uv(obj, margin=0.02):
     bpy.ops.object.mode_set(mode="OBJECT")
 
 
+def project_body_uv(obj, height, radius):
+    """Deterministic UVs for a textured lathe part: cylindrical around Z on the sides, planar on caps.
+
+    Smart-project islands sample arbitrary patches of the generated panel/band maps, which reads as
+    scrambled / misaligned textures in game. Keeping u continuous around the axis (per-face relative
+    angle so seam-crossing faces stay intact) and v = z / height makes horizontal bands and vertical
+    seams line up coherently with the geometry. Blender's v=0 is the bottom row, matching PNG row 0 at
+    the top after the glTF V flip (exporter writes 1 - v).
+    """
+    mesh = obj.data
+    if not mesh.uv_layers:
+        mesh.uv_layers.new(name="UVMap")
+    uv_data = mesh.uv_layers.active.data
+    loops = mesh.loops
+    vertices = mesh.vertices
+
+    for poly in mesh.polygons:
+        loop_indices = poly.loop_indices
+        if abs(poly.normal.z) > 0.8:
+            # Caps / horizontal faces: top-down planar mapping inside the part radius.
+            for li in loop_indices:
+                co = vertices[loops[li].vertex_index].co
+                uv_data[li].uv = (co.x / (2.0 * radius) + 0.5, co.y / (2.0 * radius) + 0.5)
+            continue
+
+        cx = 0.0
+        cy = 0.0
+        for li in loop_indices:
+            co = vertices[loops[li].vertex_index].co
+            cx += co.x
+            cy += co.y
+        center_angle = math.atan2(cy, cx)
+
+        for li in loop_indices:
+            co = vertices[loops[li].vertex_index].co
+            delta = math.atan2(co.y, co.x) - center_angle
+            while delta > math.pi:
+                delta -= math.tau
+            while delta < -math.pi:
+                delta += math.tau
+            u = center_angle / math.tau + delta / math.tau + 0.5
+            v = co.z / height
+            uv_data[li].uv = (u, v)
+
+
 def smooth_by_angle(obj, angle_degrees=35.0):
     """Smooth normals across faces shallower than the angle, keeping bevels/flanges crisp as sharp edges."""
     bpy.ops.object.select_all(action="DESELECT")
@@ -380,6 +426,13 @@ def smooth_by_angle(obj, angle_degrees=35.0):
 ENGINE_EXIT_RADIUS = 1.20
 ENGINE_THROAT_RADIUS = 0.40
 ENGINE_EXPANSION_RATIO = (ENGINE_EXIT_RADIUS / ENGINE_THROAT_RADIUS) ** 2
+
+# Height and envelope radius per part, used for the coherent body UV projection (z / height, planar caps).
+UV_BOUNDS = {
+    "tsp-engine-3m": (2.40, 0.80),
+    "tsp-tank-3m": (6.00, 1.50),
+    "tsp-control-3m": (1.20, 1.45),
+}
 
 
 def engine_bell_radius(z):
@@ -579,7 +632,8 @@ def reset_scene():
 def export_part(part_id, body_list, accent_list, out_dir):
     body = join_objects(body_list, f"{part_id}_body", bevel=0.012)
     accent = join_objects(accent_list, f"{part_id}_accent", bevel=0.008)
-    smart_uv(body)
+    height, radius = UV_BOUNDS[part_id]
+    project_body_uv(body, height, radius)
     smart_uv(accent)
     smooth_by_angle(body)
     smooth_by_angle(accent)

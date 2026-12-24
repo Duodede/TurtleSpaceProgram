@@ -1,24 +1,24 @@
 {
   "schema": 1,
-  "release": "models-v2",
+  "release": "models-v3",
   "dest": "data/models",
   "models": [
     {
       "partId": "tsp-engine-3m",
       "entry": "tsp-engine-3m/tsp-engine-3m.gltf",
       "archive": "tsp-engine-3m.zip",
-      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v2/tsp-engine-3m.zip",
-      "sha256": "01f559959e201f4544d7e90e113f43812539aa085f2297cc9042926a2d321829",
-      "bytes": 605986,
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v3/tsp-engine-3m.zip",
+      "sha256": "cae1e21cee9070d223ec1320c41901e7e80739509bdfda09e1a20bd62029a170",
+      "bytes": 525159,
       "files": [
         {
           "path": "tsp-engine-3m/tsp-engine-3m.bin",
-          "sha256": "7b057135535e883703c8d58ea13d6b7a11eae30fecf65ca01da0bc735164721a",
-          "bytes": 735264
+          "sha256": "1d96b6df3851f08df00b971984e75c6649265080eb91995ca7e5b9b59f95c0a5",
+          "bytes": 712032
         },
         {
           "path": "tsp-engine-3m/tsp-engine-3m.gltf",
-          "sha256": "7cad6399a11f88560d46c18dfb60b4f1a80a905339583f8a69cd942ce24c34a2",
+          "sha256": "d563c503b72a356364f8f17486faa7691d0bca32c15bb72470a0e85969b1ed69",
           "bytes": 4805
         },
         {
@@ -42,18 +42,18 @@
       "partId": "tsp-tank-3m",
       "entry": "tsp-tank-3m/tsp-tank-3m.gltf",
       "archive": "tsp-tank-3m.zip",
-      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v2/tsp-tank-3m.zip",
-      "sha256": "bc4985311bec80eb0445f9d47719d9ba64ccd10bab3df7a86da8b7396807178c",
-      "bytes": 425313,
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v3/tsp-tank-3m.zip",
+      "sha256": "a2b9dc460987e5f986a62c6c15620605171c63d5db8a422b4a431565288a0dd2",
+      "bytes": 400070,
       "files": [
         {
           "path": "tsp-tank-3m/tsp-tank-3m.bin",
-          "sha256": "a81377e2e7f5d76f6e798ae334edc6b00dc05f5b70754c2eab96dafceeed6aef",
-          "bytes": 413360
+          "sha256": "681e5744e4364e8a0e39dc1202ff2c192057de0bc662a554012980fdd3eb6e58",
+          "bytes": 400112
         },
         {
           "path": "tsp-tank-3m/tsp-tank-3m.gltf",
-          "sha256": "4f73013ce199399900ba6c58757ca60f9c738f57e4823c670925dfd72b7bee0e",
+          "sha256": "d7bb9cc0f56ba75beba705e371a9e4b4e3f20d58300d057b7b409bc1565f1bf2",
           "bytes": 3666
         },
         {
@@ -77,18 +77,18 @@
       "partId": "tsp-control-3m",
       "entry": "tsp-control-3m/tsp-control-3m.gltf",
       "archive": "tsp-control-3m.zip",
-      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v2/tsp-control-3m.zip",
-      "sha256": "3c9f7f65c8bbda35e203e27e0130109cd75b5450d9c3ed606f4c9e92610c8deb",
-      "bytes": 419521,
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/models-v3/tsp-control-3m.zip",
+      "sha256": "d6bcb61de733929f593713b4c3100b2abbcbda001c51423238b8ea216496126b",
+      "bytes": 408443,
       "files": [
         {
           "path": "tsp-control-3m/tsp-control-3m.bin",
-          "sha256": "590bca6195803170517fb410dcdf54302cd2c109972c403efde8e699d37e0c94",
-          "bytes": 280856
+          "sha256": "e7299716b90b873dc2de05f17a5bb5443f7b4341f9b64fbf23500bb5ad4dcae1",
+          "bytes": 275384
         },
         {
           "path": "tsp-control-3m/tsp-control-3m.gltf",
-          "sha256": "4151389e700cd3b98855fd9fb2b75c1ddf802abe1013b68147e7906deccd8371",
+          "sha256": "2fdf01f73ee486dc8223431e9eae97f5c5d8a96b8d320cebe97398e06fa36d64",
           "bytes": 3764
         },
         {

@@ -124,6 +124,11 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - **一帧在飞。** 一个 command buffer、一个 `_frameFence`；`DrawFrame` 开头 `WaitForFence`，
   所以 per-frame 上传（UBO、镜像 UBO、探针 UBO、粒子 SSBO、线缓冲）都在等过 fence 之后写。
   不要自己加第二个 fence/command buffer 去"提高并行"，那会把所有资源的生命期假设推翻。
+- **`Resize` / 异常恢复在 `_device.WaitIdle()` 之后必须 `ResetFences([_frameFence])` 再清 `_frameInFlight`**
+  （`VulkanRenderer.cs`）：`WaitIdle` 留下 signaled fence；若只清 `_frameInFlight=false` 不重置 fence，
+  下一帧会跳过 `WaitForFence` 并带着已 signaled 的 fence 提交，再下一帧会在上一帧还没执行完时 reset/复用
+  command buffer → 最大化/全屏（以及最小化恢复）后 1–2 帧 `VK_ERROR_DEVICE_LOST`（2026-12-24 实测修复）。
+  `DrawFrame` 的 catch 里 `WaitIdle` 失败时不得覆盖原始异常。
 - **渲染器拥有 GPU 资源。** 调用方只拿到 handle，不要自己 `DestroyBuffer`。
 - `AddMesh(MeshData) → int`：返回**稳定的 handle**（内部是 `_meshes` 的下标），可以长期持有。
 - `UpdateMesh(handle, mesh)`：原地换内容。地形 patch 的 LOD 变化**必须**走它，不要 Remove + Add。
@@ -133,6 +138,8 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - 材质纹理、光源、粒子都有固定上限（48 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/48 槽，三个零件占位模型
   （各 body+accent 两个子网格、3 张贴图）共 9 槽，合计 36/48。
 - **零件模型是 glTF 2.0 + GitHub Releases**：`data/models/manifest.json` 入库（url / SHA-256 / 文件清单），
+  当前发布 `models-v3`；模型 body 的 UV 必须是绕轴一致的投影（`tools/blender/build_parts.py::project_body_uv`，
+  u 连续绕周、v = z / 高度、端盖平面投影），不要用 smart-project 乱岛——否则条带/接缝贴图在游戏里会错位。
   `.gltf` / `.bin` / 贴图由 `scripts\fetch-models.cmd`（`tools/TSP.Assets`）拉到 `data/models/<part>/`（gitignore）。
   `PartModelCatalog`（Viewer）在构造 `RenderHost` 之前加载模型，把模型贴图并入纹理表并把材质里的本地下标加上基址；
   `RenderExtract.RegisterVessel(assembly, partModels)` 按 `PartDefinition.Id` 找模型，子网格变换按
