@@ -2247,3 +2247,91 @@ body 贴图做平面投影，看到的还是侧壁的面板格/色带，不像�
 - Viewer 实测截图（`--orbit --burn 30 --yaw 0/3.1416 --distance 20–23`、`--yaw 4.7124`）：
   日志显示 4 个模型加载、纹理表 48/48；侧视可见光滑贮箱、箱间段竖筋、橙色带、+X 侧降液管与管线卡箍、卵形头锥与深色尖帽；
   正前视可见头锥尖端与椭圆轮廓，无渲染错误/DEVICE_LOST。
+
+---
+
+## 39. 火箭暗部过黑 + 没有影子（2026-12-24）
+
+**报的问题**：游戏里火箭暗部过黑，而且没有影子。
+
+### 39.1 根因
+
+- **暗部过黑**：PBR 的 IBL 昼夜系数 `skyDaylight` 用**面法线**与太阳方向点积
+  `dot(nGeometry, liveSunDirection)`。地面起步落点在当地正午（日志 `sunAngle=2.9°`，太阳几乎正顶），
+  竖直火箭的侧壁法线与太阳近乎垂直，`n·L ≈ 0`，整块可见侧壁被 `smoothstep(-0.10,0.10, n·L)` 判成黄昏/夜面，
+  白天天空 IBL 被乘到接近 0；只剩 `Scene.Ambient = 0.02`（金属件连漫反射都没有）。实测默认地面视角
+  火箭侧壁像素 sRGB `(23,29,36)`、`(31,36,44)`、`(17,20,25)`，而地面 `(214,212,170)`。
+- **没有影子**：viewer 的 `RenderExtract` 把 `ShadowStrength` 硬编码为 `0.0`（注释为避开相机附近局部图
+  acne）；同时阴影正交盒一直以**相机原点**为中心（±12 m），而默认环绕距离 24 m，船体本来就不在盒内。
+
+### 39.2 修复
+
+- **IBL 昼夜系数改按位置**（`ShaderSources.cs` PBR 片元）：`dayElevation` 在片元距当前天体球心
+  （`frame.eclipseSphere`，半径 R）4R 以内取 `normalize(vWorldPosition - eclipseSphere.xyz)` 与实时太阳方向
+  的点积；超出 4R（远处其它天体、或无遮挡球的场景）退回 `dot(nGeometry, liveSunDirection)`（球面上法线即径向）。
+  仍乘 `PlanetEclipse`；阈值 `-0.10..0.10` 不变。夜面/本影位置高度为负 → 仍为 0，§26/§27 的夜间压暗不回退。
+- **阴影随船走**（`Scene.ShadowCenter` → `VulkanRenderer.DrawFrame` 的 `lightView`）：
+  新增 `Scene.ShadowCenter`（渲染空间，默认原点保持旧行为），`eye = ShadowCenter - lightDir·2R`。
+  viewer `RenderExtract`：`ShadowStrength = 1.0`；`RegisterVessel` 存 `assembly.Length`，`AddVessel` 把
+  `ShadowCenter` 设为船底 + 船轴 × 半长（船中点），`ShadowRadius` 保持 12 m（2048² → 约 1.2 cm/texel）；
+  `BeginFrame` 重置为默认（地图视图无船）。阴影 pass 仍只画 Opaque、FrontBit 剔除，地形/星球不写入深度，
+  所以只产生船体自阴影与船下/附近地面投影，没有地形自阴影 acne 和山体长影。
+
+### 39.3 验证
+
+- 构建 0 错误；`TSP.Render.Smoke`（`dotnet .../TSP.Render.Smoke.dll`）`SMOKE PASS`。
+  `dotnet test` 的 testhost.exe 被本机沙箱以退出码 5 拒绝（与 §34 同），未跑 xunit；改动不触 Core。
+- 默认地面视角 `--yaw 0 --size 1280x720`（`issue-before-yaw0.png` → `issue-after1-yaw0.png`）：
+  火箭侧壁像素 `(23,29,36)/(31,36,44)/(17,20,25)` → `(68,87,106)/(74,93,112)/(74,98,121)`（约 2.7–3× sRGB），
+  蓝灰漆面、色带与轮廓可辨；船底出现投影椭圆（影内 `(142,154,116)` vs 影外地面 `(204,200,153)`，线性约 27%）。
+- `issue-after1-zoom.png` 2× 放大：船体无条状/块状 acne，底部阴影边缘经 5×5 PCF 软化；
+  `--orbit --ma 205 --alt 200 --distance 40`（低太阳高度角，`issue-after1-ma205.png`）昼侧受光、背光侧仍有
+  天空填充，不再纯黑；夜面 `--ma 180 --alt 200`（`issue-after1-night200.png`）仍为暗轮廓，无回归。
+
+### 39.4 遗留
+
+- 阴影无级联/动态扩盒：只覆盖船中点周围 ±12 m；玩家在地面低太阳角看远处山体/地形投影没有，超出盒的
+  长影截断。地形不参与投影，无法自阴影。
+
+---
+
+## 40. 太阳阴影扩展到 ~1 km：近/远两级联（2026-12-24）
+
+**报的问题**：影子渲染范围太近（§39 只有 12 m 盒），要远一点，约 1 km。
+
+### 40.1 方案选择
+
+- 直接把 `ShadowRadius` 改成 1000 m 试过（`range1km-yaw0.png`）：2048² / 2 km ≈ 1 m/texel，5×5 PCF 把 3 m 宽的
+  箭体投影抹成 5 m 模糊块，接触阴影基本消失；同时固定 NDC 偏置 0.0008 在 4 km 深度范围下变成 3.2 m，
+  阴影整体浮空。单张 1 km 图不可用。
+- 改为两张 2048² D32F 级联，共用 `ShadowCenter`（船中点）：
+  - **近级联** `ShadowRadius = 12 m`（~1.2 cm/texel），FrontBit 剔除、只写背面深度：保留 §39 的箭体自阴影与
+    接触阴影；船体最远点约 0.68R 全在近级联内。
+  - **远级联** `Scene.ShadowRadiusFar = 1000 m`（~1 m/texel），**BackBit 剔除**：地形 patch 是单面高度场，
+    FrontBit 会把它剔光没有地形自阴影；BackBit 让地形/山体写入远图，覆盖飞船周围 1 km 的地形阴影与长投影。
+  - 片元：近级联投影边缘 `max(|x|,|y|) ∈ [0.72,0.96]` 内 `smoothstep` 淡到远级联；`SampleSunShadow` 一次乘强度。
+  - 偏置按世界尺度：`texelWorld = 2R/mapSize`，采样点沿几何法线偏移 `texelWorld·(1+1.5(1-nDotL))`，NDC 深度偏置
+    `0.25·texel`；统一 `SampleShadowCascade` 供两级调用（GLSL 允许 sampler2D 形参）。
+  - 数据通路：`Scene.ShadowRadiusFar`；`FrameUniforms` / GLSL `Frame` 末尾追加 `FarLightViewProjection` 与
+    `FarShadowParams`（x 1/mapSize, y strength, z farRadius, w 0）；`ShadowVertex` 按 push 的 `shadowMatrixIndex`
+    选矩阵（-1 近、-2 远、≥0 点光/探针）；远图绑定 17（描述符 17→18、池 15+MaxTextures、复制集合 18）；
+    新 `_shadowFarImage/_shadowFarView/_shadowFarPipeline`（BackBit，其余同近管线）。
+  - viewer：`ShadowRadius=12`、`ShadowRadiusFar=1000`；`BeginFrame` 重置 `ShadowRadiusFar=0`、`AddVessel` 设为 1000
+    （地图视图不跑远 pass）；GPU 摘要改为 `2x2048px sun shadow cascades`。
+
+### 40.2 验证
+
+- 构建 0 错误；`TSP.Render.Smoke` `SMOKE PASS`；运行日志无 validation/error。
+- 默认地面视角（`cascade-near12-far1000.png`）：接触阴影椭圆恢复（影内 `(145,154,111)/(137,149,110)/(143,153,113)`
+  vs 影外地面 `(203,199,149)`，与 §39 一致），箭体侧壁 `(68,87,105)/(72,91,110)` 无回退；
+  `cascade-near12-far1000-zoom.png` 无 acne。
+- 拉远 `--distance 400 --pitch 0.55`（`cascade-ground-wide.png` 及 1:1 裁 `cascade-ground-wide-crop.png`）：
+  1 km 级远景地面平滑，无地形自阴影斑点/条纹。
+- 低空 `--orbit --ma 235 --alt 0.3 --distance 500`（`cascade-far-terrain-test.png`，海面）运行正常。
+
+### 40.3 遗留
+
+- 远级联 1 m/texel：地形阴影边缘约 5 m 软化，低太阳角法线偏移会让长影有几米位移；未做多级 4 km 级联。
+- 远级联每帧多一趟全场景 Opaque 深度 pass（地形 patch 都进顶点阶段），未做 CPU 视锥剔除。
+- 本次默认落点是平坦正午平原、低轨试验落在海面，**未在带山体/低太阳角的实景地形截图里直接验证地形自阴影**；
+  逻辑与无伪影已测，建议在实机飞到晨昏线山地上空再目检一次。

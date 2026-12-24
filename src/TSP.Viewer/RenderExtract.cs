@@ -74,12 +74,18 @@ internal sealed class RenderExtract
     private const float ShadowRadius = 12.0f;
 
     /// <summary>
-    ///     Sun shadows are off on purpose. The renderer's sun shadow is a single 2048² box centred on the camera
-    ///     and sized for metre-scale scenes; at planet scale it could only self-shadow the small patch under the
-    ///     eye, which reads as an acne blot rather than a shadow. Turning the term off keeps the light without
-    ///     the artefact; the pass still runs because a directional light always owns the shadow map.
+    ///     Half-extent of the far shadow cascade, in metres: terrain and the ship's long cast shadow are
+    ///     shadowed within 1 km around the vessel at ~1 m/texel (2048² over 2 km), while the 12 m / 1.2 cm
+    ///     near cascade keeps the ship's own self-shadowing and contact shadow crisp.
     /// </summary>
-    private const float ShadowStrength = 0.0f;
+    private const float ShadowRadiusFar = 1000.0f;
+
+    /// <summary>
+    ///     Shadows are on; both cascades are centred on the vessel's midpoint in <see cref="AddVessel" />.
+    ///     The near map keeps the 13.2 m stack sharp; the far map covers terrain self-shadowing and the
+    ///     ship's long ground shadow out to <see cref="ShadowRadiusFar" />.
+    /// </summary>
+    private const float ShadowStrength = 1.0f;
 
     private const float VesselPlumeLength = 8.0f;
 
@@ -134,6 +140,9 @@ internal sealed class RenderExtract
 
     /// <summary>Stack offset (metres along +Y) per part, used to place glTF sub-meshes in the vessel frame.</summary>
     private readonly float[] _partBaseOffsets = new float[MaxParts];
+
+    /// <summary>Total stack length along +Y, doubles as the vessel's shadow-frustum half-extent centre.</summary>
+    private float _vesselLength;
 
     private int _partMeshCount;
 
@@ -222,6 +231,7 @@ internal sealed class RenderExtract
             Ambient = new float3(SceneAmbient, SceneAmbient * 1.1f, SceneAmbient * 1.6f),
             BloomIntensity = 0.25f,
             ShadowRadius = ShadowRadius,
+            ShadowRadiusFar = ShadowRadiusFar,
             ShadowStrength = ShadowStrength,
             Plume = PlumeStyle.Waterfall,
         };
@@ -375,6 +385,7 @@ internal sealed class RenderExtract
             _partMeshes[i] = _renderer.AddMesh(ToRenderMesh($"part:{i}", parts[i]));
         }
 
+        _vesselLength = (float)assembly.Length;
         _partMeshCount = parts.Length;
     }
 
@@ -406,6 +417,10 @@ internal sealed class RenderExtract
         _scene.SkyDensityScale = 0.0f;
         _scene.Background = flightView ? float3.Zero : LineOverlay.ToLinear(ClearColor);
         _scene.EclipseSphere = default;
+        _scene.ShadowCenter = default;
+        // The far cascade only runs around the vessel (flight view); BeginFrame runs before AddVessel, which
+        // re-enables it below.
+        _scene.ShadowRadiusFar = 0.0f;
 
         _scene.ObjectCount = 0;
         _scene.LineCount = 0;
@@ -449,6 +464,12 @@ internal sealed class RenderExtract
     public void AddVessel(Double3 baseWorld, Double3 eye, Double3 shipAxis, Double3 rollAxis)
     {
         float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1.0f, ToFloat(shipAxis), ToFloat(rollAxis));
+
+        // Shadow map follows the rocket, not the eye: baseWorld is the stack bottom and the ship's midpoint
+        // sits half its length up the thrust axis. Everything in the vessel is opaque and casts.
+        Double3 shadowWorld = baseWorld + (shipAxis * (_vesselLength * 0.5));
+        _scene.ShadowCenter = ToLocal(shadowWorld, eye);
+        _scene.ShadowRadiusFar = ShadowRadiusFar;
 
         for (int i = 0; i < _partMeshCount; i++)
         {

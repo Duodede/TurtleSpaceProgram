@@ -77,7 +77,8 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 - `Scene`（`Scene.cs`）：扁平数组，无场景图。`Objects` + `ObjectCount`、`Camera`、`Lights`（≤ `MaxLights` = 8）、
   `Ambient`、`Exposure`（默认 0.7）、bloom 三参数、`Particles` + `ParticleCount`、`Plumes` + `PlumeCount` + `PlumeTime`、
   `Lines` + `LineCount`、`Sky`、`Background`、`EclipseSphere`（行星遮挡球：xyz 渲染空间球心、w 半径，
-  ≤0 关闭），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
+  ≤0 关闭）、`ShadowCenter` / `ShadowRadius` / `ShadowRadiusFar` / `ShadowStrength`（太阳阴影近/远两级联的中心、
+  半宽与强度，默认原点/12 m/0（关闭）/1；viewer 把中心设在飞船中点并开启 1 km 远级联，见 §3.8），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
 - `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）。
 - `Material`：金属度-粗糙度（glTF 2.0 参数化）。`BaseColorTexture` / `MetallicRoughnessTexture` / `NormalTexture`
   是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 48（构造时传入 `TextureSource[]`）。
@@ -98,7 +99,7 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 
 ```
 solver plume ladder（仅 PlumeStyle.Solver）
-→ 太阳阴影        RecordShadowPass          2048² 深度图，纯顶点管线，5×5 PCF
+→ 太阳阴影        RecordShadowPass ×2       近/远两级 2048² 深度图，纯顶点管线，5×5 PCF
 → 点光阴影        RecordPointShadowPass     第一盏点光的 6×512² 2D-array 深度图，写线性距离/range
 → 探针捕获        RecordProbeCapturePass    6 面 256² HDR array，捕获后 blit 出 mip
 → 平面反射        RecordReflectionPass      镜像相机，半分辨率，不透明几何 + 天空
@@ -316,16 +317,35 @@ solver plume ladder（仅 PlumeStyle.Solver）
   **PBR 采样烘焙天空时必须把方向按最短弧从实时太阳旋到烘焙太阳** `IblCanonicalSun = normalize(vec3(0.20,
   0.90, 0.38))`（`IblBakedDirection(v, liveSunDirection)`；只旋 `irradianceMap` / `prefilteredMap` / `skyMap`
   的查表方向，平面反射与探针是世界空间捕获不旋）；**这个常量必须与 `VulkanRenderer.Ibl.cs` `BakeIbl` 的
-  `sunDirection` 字面量同步**。**还要乘 `skyDaylight = smoothstep(-0.10, 0.10, sunElevation) *
-  PlanetEclipse(vWorldPosition, liveSunDirection)`**，其中 `sunElevation = dot(nGeometry, liveSunDirection)`
-  （法线贴图前的几何法线）。烘焙环境只是白昼天空；不按几何太阳高度/行星遮挡衰减，星球暗面与夜面船体会保持
-  白天亮度（decision-log §26/§27）。夜面只剩固定的 `Scene.Ambient`（viewer 0.02）。
+  `sunDirection` 字面量同步**。**还要乘 `skyDaylight = smoothstep(-0.10, 0.10, dayElevation) *
+  PlanetEclipse(vWorldPosition, liveSunDirection)`**。`dayElevation` 在片元距当前天体球心（`eclipseSphere`）
+  4×半径内取**位置径向** `normalize(vWorldPosition - eclipseSphere.xyz)` 与实时太阳方向的点积，否则退回
+  `dot(nGeometry, liveSunDirection)`（法线贴图前的几何法线）。**不要用面法线太阳高度代替位置高度**：正午
+  太阳在头顶时，竖直箭体贴着太阳的侧壁法线几乎与太阳垂直，按法线算会把整块侧壁判成"夜面"而全黑
+  （decision-log §39）。烘焙环境只是白昼天空；星球暗面与夜面船体仍按当地太阳高度/行星遮挡压暗
+  （decision-log §26/§27）。夜面只剩固定的 `Scene.Ambient`（viewer 0.02）。
 - **行星本影**（`Scene.EclipseSphere` → 帧常量 `eclipseSphere`；`Program` 每帧用飞行视图的
   `planetCenterNow / skyRadius / camera.Eye` 调 `RenderExtract.SetEclipseOccluder`，渲染空间球心）：
   PBR 方向光循环对第一盏方向光（太阳）乘 `PlanetEclipse(vWorldPosition, l)`（球遮挡：射线到太阳穿过球
   即阴影；半影宽 `postParams.w·tca`，`smoothstep(R-penumbra, R+penumbra, 光轴到球心距离)`），并同样乘进
-  `skyDaylight`（夜面飞船的竖直面法线仍可能朝向太阳方位）。这是球近似，不含地形剪影/日食环；只影响 PBR
+  `skyDaylight`（夜面飞船的竖直侧面也要按位置压掉，不能只看法线朝向太阳方位）。这是球近似，不含地形剪影/日食环；只影响 PBR
   物体，尾焰/粒子是加性自发光不受本影影响（夜里仍发光）。IBL 旋转/本影不改任何纹理表、push 或 pass 顺序。
+- **太阳阴影（两级联）**：viewer 开启 `ShadowStrength = 1.0`，两级都以 `Scene.ShadowCenter`（`RenderExtract.AddVessel`
+  设为船底 + 船轴 × 半长）为中心、各占一张 2048² D32F 深度图（绑定 1 与 17）：
+  - 近级联 `ShadowRadius = 12 m`（约 1.2 cm/texel）：FrontBit 剔除 + 纯顶点管线，只写背面深度，保住火箭自身
+    自阴影与船底接触阴影；覆盖整艘 13.2 m 船体。
+  - 远级联 `ShadowRadiusFar = 1000 m`（约 1 m/texel，`BeginFrame` 重置 0、`AddVessel` 开启、地图视图不跑）：
+    BackBit 剔除（**不能**用 FrontBit，否则单面地形被剔掉没有地形自阴影），地形/山体自阴影和飞船长投影
+    覆盖到 1 km 外。`RenderExtract` 同时渲染前向地形 patch。
+  - 两级用同一深度布局（box ±R、深度 0.1..4R），每级在 `ShadowVertex` 里按 push 的 `shadowMatrixIndex`
+    选矩阵（-1 近、-2 远、0..5 点光/探针；`FrameUniforms.FarLightViewProjection` / GLSL 同名块字段）。
+  - 偏置按**世界尺度**算：`texelWorld = 2R/mapSize`，法线偏移 `texelWorld·(1 + 1.5·(1-nDotL))`，深度偏置
+    NDC `0.25·texel`（半世界纹素）；**不能再写死 NDC 0.0008**（R=12 时约 4 cm，R=1 km 时变 3.2 m，阴影直接
+    浮空/消失）。5×5 PCF 不变。
+  - 级联切换：近级联投影边缘 `max(|x|,|y|) ∈ [0.72,0.96]` 内 `smoothstep` 淡到远级联，船体最远点约 0.68R
+    全部落在近级联内（保持清晰自阴影）。
+  - 已知代价：远级联每帧多一趟全场景不透明深度 pass（地形 patch 也进顶点阶段）；1 m/texel 下地形长影边缘
+    约 5 m 软化、低太阳角法线偏移会带来米级阴影位移；超出 1 km 的接收面按受光处理。
 - 太阳盘（`SkySunDisc`）按**真实视半径**画：`Scene.SkySunAngularRadius`（弧度，默认 0.00465 ≈ 太阳/母星比值）
   经 `postParams.w` 传给天空 pass 与探针天空；提取层 `SetSun(toSunNow, sunAngularRadius)` 每帧由
   `asin(恒星半径 / 飞船到恒星距离)` 写入（Tolar 在 Tulth 处 ≈0.266° 半径，太阳从地球看同量级）。盘面边缘是
@@ -675,12 +695,13 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
   不把直射阳光染红），所以从高空斜看行星时积在这层空气中的蓝雾比"同消光"的物理值更厚。
   地形气透视超过深度可靠距离后改用解析行星球遮挡（见 §3.8），透明层在散射之后合成。
 - IBL 只在启动时烘一次，烤在规范 +Y-up 帧里、太阳固定高仰角；现行做法是 PBR 查表时按最短弧把实时太阳旋到
-  烘焙太阳（`IblBakedDirection`），并按几何法线太阳高度 `skyDaylight` 淡入暮光/夜面（§3.8）。它仍不是每帧
+  烘焙太阳（`IblBakedDirection`），并按片元位置相对当前天体的太阳高度 `skyDaylight` 淡入暮光/夜面（§3.8）。它仍不是每帧
   重烤的当地天空：天顶方向不随当地垂线旋转，晨昏天空的色温分布是近似；平面反射的镜像天空 pass 仍只画
   星空/太阳盘，没有合成大气。
 - 行星本影已覆盖 PBR 物体（`Scene.EclipseSphere` → 方向光 + `skyDaylight`，§3.8）：夜面飞船/部件不再被
   直射阳光照亮，剩余极暗环境色/尾焰自发光；但本影用平均半径的球近似，不含山体/飞船自身投影，也不作用于
-  尾焰/粒子（有意保留夜间发光）；地形阴影仍只有相机附近 12 m 级局部阴影图（viewer `ShadowStrength = 0`）。
+  尾焰/粒子（有意保留夜间发光）。太阳阴影为飞船周围两级联（§3.8）：12 m 近级联保船体自身/接触阴影，
+  1 km 远级联含地形自阴影与长投影；再远超过 1 km 无阴影，远级联 1 m/texel 的软边和法线偏移未做自适应细化。
 - 星球皮肤贴图是程序生成的（4096×2048 高度/彩色图派生 8192×4096 albedo/normal/ORM，2× 过采样），
   法线强度系数是目检调的手工值；近地面使用 4 套真实 CC0 PBR detail（草地/岩石/沙地/雪地，1024² albedo +
   normal/roughness，三平面投影），不再是无颜色、无法线的程序灰度噪声。只有 Tulth 配了贴图，

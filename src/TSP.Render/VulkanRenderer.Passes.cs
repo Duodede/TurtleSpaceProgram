@@ -59,9 +59,18 @@ public sealed partial class VulkanRenderer
         _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
     }
 
-    private unsafe void RecordShadowPass(Scene scene)
+    /// <summary>
+    ///     Renders the sun shadow map. <paramref name="far" /> selects the far cascade (same 2048² size,
+    ///     larger orthographic box, outward faces including terrain) instead of the near cascade around
+    ///     the ship. The near vertex shader selects frame.lightViewProj for index -1 and the far matrix
+    ///     for index -2.
+    /// </summary>
+    private unsafe void RecordShadowPass(Scene scene, bool far)
     {
-        var shadowImage = _shadowImage.VkImage;
+        var shadowImage = (far ? _shadowFarImage : _shadowImage).VkImage;
+        var shadowTarget = far ? _shadowFarImage : _shadowImage;
+        var shadowView = far ? _shadowFarView : _shadowView;
+        var shadowMatrixIndex = far ? -2 : -1;
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.EarlyFragmentTestsBit,
             VkPipelineStageFlags.EarlyFragmentTestsBit,
@@ -78,14 +87,14 @@ public sealed partial class VulkanRenderer
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     Image = shadowImage,
-                    SubresourceRange = _shadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                    SubresourceRange = shadowTarget.GetFullRange(VkImageAspectFlags.DepthBit),
                 },
             ]
         );
 
         var depthAttachment = new VkRenderingAttachmentInfo
         {
-            ImageView = _shadowView.VkImageView,
+            ImageView = shadowView.VkImageView,
             ImageLayout = VkImageLayout.DepthAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Clear,
             StoreOp = VkAttachmentStoreOp.Store,
@@ -108,7 +117,10 @@ public sealed partial class VulkanRenderer
         );
         _commandBuffer.SetScissor(0, [new VkRect2D(new VkExtent2D(ShadowMapSize, ShadowMapSize))]);
 
-        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _shadowPipeline);
+        _commandBuffer.BindPipeline(
+            VkPipelineBindPoint.Graphics,
+            far ? _shadowFarPipeline : _shadowPipeline
+        );
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
         // Solid casters use the vertex-only pipeline, which keeps the rasteriser's early depth and polygon
@@ -130,7 +142,7 @@ public sealed partial class VulkanRenderer
                 MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
                 NormalTexture = sceneObject.Material.NormalTexture,
                 NormalScale = sceneObject.Material.NormalScale,
-                ShadowMatrixIndex = -1,
+                ShadowMatrixIndex = shadowMatrixIndex,
             };
 
             _commandBuffer.PushConstants(
@@ -169,7 +181,7 @@ public sealed partial class VulkanRenderer
                 MetallicRoughnessTexture = sceneObject.Material.MetallicRoughnessTexture,
                 NormalTexture = sceneObject.Material.NormalTexture,
                 NormalScale = sceneObject.Material.NormalScale,
-                ShadowMatrixIndex = -1,
+                ShadowMatrixIndex = shadowMatrixIndex,
                 MaterialFlags = (int)AlphaMode.Mask,
                 AlphaCutoff = sceneObject.Material.AlphaCutoff,
             };
@@ -203,7 +215,7 @@ public sealed partial class VulkanRenderer
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     Image = shadowImage,
-                    SubresourceRange = _shadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                    SubresourceRange = shadowTarget.GetFullRange(VkImageAspectFlags.DepthBit),
                 },
             ]
         );

@@ -33,7 +33,7 @@ internal static partial class ShaderSources
             mat4 viewProj;
             mat4 lightViewProj;
             vec4 cameraPosition;
-            vec4 shadowParams;   // x: 1/shadowMapSize, y: strength, z: bias
+            vec4 shadowParams;   // x: 1/shadowMapSize, y: strength, z: unused, w: near frustum half-extent (m)
             vec4 ambient;        // rgb: constant ambient
             vec4 lightCount;     // x: active light count
             vec4 cameraForward;  // xyz: forward, w: tan(fov/2)
@@ -78,6 +78,11 @@ internal static partial class ShaderSources
 
             // Planet occluder for the sun: xyz sphere centre in render space, w radius (m, <= 0 disables).
             vec4 eclipseSphere;
+
+            // Far sun shadow cascade (terrain out to ~1 km), same depth layout and map size as the near cascade.
+            mat4 farLightViewProjection;
+            // x: 1/shadowMapSize, y: strength, z: far frustum half-extent (m, <= 0 disables), w: unused.
+            vec4 farShadowParams;
         } frame;
         """;
 
@@ -164,6 +169,9 @@ internal static partial class ShaderSources
 
     private const string PbrFragmentBody = """
         layout(set = 0, binding = 1) uniform sampler2D shadowMap;
+
+        // Far shadow cascade: kilometric terrain coverage; sampled only when farShadowParams.z > 0.
+        layout(set = 0, binding = 17) uniform sampler2D shadowMapFar;
 
         // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
         layout(set = 0, binding = 2) uniform sampler2D materialTextures[48];
@@ -272,9 +280,26 @@ internal static partial class ShaderSources
             return smoothstep(radius - penumbra, radius + penumbra, offset);
         }
 
-        float SampleShadow(vec3 worldPosition, float nDotL)
+        // One cascade of the sun shadow map. The orthographic box covers [-radius, +radius] over a depth
+        // range of 4*radius, so one shadow texel is 2*radius/mapSize across: express offsets in world
+        // metres and let the projection own the scale. A fixed NDC bias would be fractions of a metre on
+        // the near box (12 m) and kilometres on the far box (1 km). The normal offset moves the receiver
+        // sample off its own surface; the slope term widens it at grazing angles. Front-face culling keeps
+        // the near map free of self-shadowing solids; the far map rasterises terrain with back-face culling
+        // and needs this offset to keep its slopes from shadowing themselves.
+        float SampleShadowCascade(
+            sampler2D shadowMapCascade,
+            mat4 lightViewProjection,
+            vec3 worldPosition,
+            vec3 geometricNormal,
+            float nDotL,
+            float radius
+        )
         {
-            vec4 lightSpace = frame.lightViewProj * vec4(worldPosition, 1.0);
+            float texel = frame.shadowParams.x;
+            float texelWorld = 2.0 * radius * texel;
+            vec3 offsetPosition = worldPosition + geometricNormal * (texelWorld * (1.0 + (1.5 * (1.0 - nDotL))));
+            vec4 lightSpace = lightViewProjection * vec4(offsetPosition, 1.0);
             vec3 projected = lightSpace.xyz / lightSpace.w;
 
             if (projected.z <= 0.0 || projected.z >= 1.0)
@@ -284,20 +309,59 @@ internal static partial class ShaderSources
             if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
                 return 1.0;
 
-            float bias = frame.shadowParams.z + (1.0 - nDotL) * 0.0015;
-            float texel = frame.shadowParams.x;
+            // Half a world texel along the light: 0.5 * (2R/N) / 4R = 0.25 texel in NDC depth.
+            float bias = texel * 0.25;
             float occluded = 0.0;
 
             // 5x5 PCF: 25 taps take the staircase off a 2048 map without making the penumbra mushy.
             for (int x = -2; x <= 2; x++)
             for (int y = -2; y <= 2; y++)
             {
-                float stored = texture(shadowMap, uv + vec2(x, y) * texel).r;
+                float stored = texture(shadowMapCascade, uv + vec2(x, y) * texel).r;
                 occluded += (projected.z - bias) > stored ? 0.0 : 1.0;
             }
 
-            float lit = occluded / 25.0;
-            return mix(1.0, lit, frame.shadowParams.y);
+            return occluded / 25.0;
+        }
+
+        // Two sun cascades share ShadowCenter: the near map (ShadowRadius) keeps the ship's self-shadowing
+        // and contact shadow crisp; the far map (ShadowRadiusFar) covers terrain out to ~1 km. Inside the
+        // near box the near term fades into the far term toward the border so the handover has no seam.
+        float SampleSunShadow(vec3 worldPosition, vec3 geometricNormal, float nDotL)
+        {
+            float nearWeight = 0.0;
+            vec4 nearClip = frame.lightViewProj * vec4(worldPosition, 1.0);
+            if (nearClip.w > 0.0)
+            {
+                vec3 nearProjected = nearClip.xyz / nearClip.w;
+                float edge = max(abs(nearProjected.x), abs(nearProjected.y));
+                if (nearProjected.z > 0.0 && nearProjected.z < 1.0 && edge < 1.0)
+                    nearWeight = 1.0 - smoothstep(0.72, 0.96, edge);
+            }
+
+            float nearShadow = 1.0;
+            if (nearWeight > 0.0)
+                nearShadow = SampleShadowCascade(
+                    shadowMap,
+                    frame.lightViewProj,
+                    worldPosition,
+                    geometricNormal,
+                    nDotL,
+                    frame.shadowParams.w
+                );
+
+            float farShadow = 1.0;
+            if (frame.farShadowParams.z > 0.0 && nearWeight < 1.0)
+                farShadow = SampleShadowCascade(
+                    shadowMapFar,
+                    frame.farLightViewProjection,
+                    worldPosition,
+                    geometricNormal,
+                    nDotL,
+                    frame.farShadowParams.z
+                );
+
+            return mix(1.0, mix(farShadow, nearShadow, nearWeight), frame.shadowParams.y);
         }
 
         // Equirectangular lookup; v = 0 is the bottom of the map, matching IblMaps.DirectionFromUv.
@@ -1033,7 +1097,7 @@ internal static partial class ShaderSources
                 float shadow = 1.0;
                 if (directional && i == 0)
                 {
-                    shadow = SampleShadow(vWorldPosition, nDotL);
+                    shadow = SampleSunShadow(vWorldPosition, nGeometry, nDotL);
                     // Planet umbra on vessels/objects: the sun does not shine through the planet at night.
                     shadow *= PlanetEclipse(vWorldPosition, l);
                 }
@@ -1118,13 +1182,29 @@ internal static partial class ShaderSources
             vec3 specularIbl = environment * ((f0 * environmentBrdf.x) + environmentBrdf.y);
 
             // The image-based environment is baked from one daytime sky. That is skylight above the day side
-            // only: on the night side the local sky is dark, so the ambient terms must follow the geometric
-            // sun elevation or the night side stays daylight-bright regardless of the sun light. The band
+            // only: on the night side the local sky is dark, so the ambient terms must follow the local sun
+            // elevation or the night side stays daylight-bright regardless of the sun light. The band
             // matches the atmosphere twilight cutoff so the terminator fades smoothly into night.
+            //
+            // The elevation is taken at the fragment's location (planet radial), not from the surface normal:
+            // a vertical rocket wall on the day side faces sideways to a high sun, so its normal sees almost no
+            // sun while the whole sky hemisphere still lights it. Using the normal blacked out every shaded
+            // side of the vessel while the terrain around it stayed lit. Within four planet radii of the
+            // current body's centre (frame.eclipseSphere) the radial is reliable; distant bodies and scenes
+            // without an occluder fall back to the geometric normal, which already is the radial on a sphere.
             float sunElevation = -1.0;
             if (hasDirectionalSun)
                 sunElevation = dot(nGeometry, liveSunDirection);
-            float skyDaylight = smoothstep(-0.10, 0.10, sunElevation);
+            float dayElevation = sunElevation;
+            if (hasDirectionalSun && frame.eclipseSphere.w > 0.0)
+            {
+                vec3 fromPlanet = vWorldPosition - frame.eclipseSphere.xyz;
+                float distanceSq = dot(fromPlanet, fromPlanet);
+                float nearLimit = frame.eclipseSphere.w * 4.0;
+                if (distanceSq > 1.0e-6 && distanceSq < nearLimit * nearLimit)
+                    dayElevation = dot(fromPlanet * inversesqrt(distanceSq), liveSunDirection);
+            }
+            float skyDaylight = smoothstep(-0.10, 0.10, dayElevation);
             // Objects behind the planet (night-side vessel, high orbit in umbra) see no daylight sky either:
             // their vertical faces can still point toward the sun azimuth while the planet blocks it.
             if (hasDirectionalSun)
@@ -1221,9 +1301,10 @@ internal static partial class ShaderSources
 
         void main()
         {
+            // -1: near sun cascade; -2: far sun cascade; >= 0: one cube face of the point light or probe.
             mat4 shadowViewProj = pc.shadowMatrixIndex >= 0
                 ? frame.pointShadowMatrices[pc.shadowMatrixIndex]
-                : frame.lightViewProj;
+                : (pc.shadowMatrixIndex == -2 ? frame.farLightViewProjection : frame.lightViewProj);
 
             vShadowWorld = (pc.model * vec4(position, 1.0)).xyz;
 

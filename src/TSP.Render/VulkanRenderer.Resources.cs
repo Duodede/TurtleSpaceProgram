@@ -979,6 +979,8 @@ public sealed partial class VulkanRenderer
         _device.DestroySampler(_shadowSampler, null);
         _shadowView.Dispose();
         _shadowImage.Dispose();
+        _shadowFarView.Dispose();
+        _shadowFarImage.Dispose();
 
         _device.DestroySampler(_pointShadowSampler, null);
         foreach (var faceView in _pointShadowFaceViews)
@@ -1035,6 +1037,7 @@ public sealed partial class VulkanRenderer
         _depthImage.Dispose();
         _descriptorPool.Dispose();
         _device.DestroyPipeline(_shadowPipeline, null);
+        _device.DestroyPipeline(_shadowFarPipeline, null);
         _device.DestroyPipeline(_shadowMaskedPipeline, null);
         _shadowMaskedStages.Dispose();
         _device.DestroyPipeline(_pointShadowPipeline, null);
@@ -1139,6 +1142,10 @@ public sealed partial class VulkanRenderer
 
         // Planet occluder for the sun: xyz sphere centre in render space, w radius (m, <= 0 disables).
         public float4 EclipseSphere;
+
+        // Far sun cascade: same centre, larger orthographic box for terrain shadows out to ~1 km.
+        public float4x4 FarLightViewProjection;
+        public float4 FarShadowParams;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>

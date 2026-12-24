@@ -228,8 +228,22 @@ public sealed class Scene
     /// </summary>
     public bool PointShadowDebug { get; set; }
 
-    /// <summary>Half-extent of the orthographic shadow frustum, in metres.</summary>
+    /// <summary>Half-extent of the near orthographic sun-shadow cascade, in metres.</summary>
     public float ShadowRadius { get; set; } = 12.0f;
+
+    /// <summary>
+    ///     Half-extent of the secondary far shadow cascade (terrain / kilometric surroundings), 0 disables it.
+    ///     Both cascades share <see cref="ShadowCenter" /> and the same 2048² map layout; the near cascade keeps
+    ///     the ship crisp and the far cascade carries terrain self-shadowing out to this radius.
+    /// </summary>
+    public float ShadowRadiusFar { get; set; }
+
+    /// <summary>
+    ///     Centre of the orthographic shadow frustum in render space. Zero is the camera eye; a viewer that
+    ///     wants a shadow around a focused vessel places it on the vessel instead (the box is only 24 m across,
+    ///     so at the default orbit distance the eye-centred box misses the ship entirely).
+    /// </summary>
+    public float3 ShadowCenter { get; set; }
 
     /// <summary>
     ///     Additive billboard particles for this frame. <see cref="ParticleCount" /> says how many of the array
