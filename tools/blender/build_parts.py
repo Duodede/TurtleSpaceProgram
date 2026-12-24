@@ -5,7 +5,7 @@ Run with Blender in background mode:
     blender --background --factory-startup --python tools/blender/build_parts.py -- <out_dir> [--blend-dir <dir>]
 
 Parts (all metres, Blender +Z up, exported Y-up, origin at bottom centre, stack axis = Z):
-  tsp-engine-3m   bell nozzle engine, exit radius 1.5, top radius 0.6, height 2.4
+  tsp-engine-3m   bell nozzle engine, exit radius 1.2 (throat 0.4, expansion ratio 9), top radius 0.6, height 2.4
   tsp-tank-3m     propellant tank, radius 1.5, height 6.0
   tsp-control-3m  command / control module, radius 1.5, height 1.2
 
@@ -307,7 +307,7 @@ def make_cone(name, radius1, radius2, depth, location, rotation=(0, 0, 0), verti
     return obj
 
 
-def make_torus(name, major_radius, minor_radius, z, material=None, major_segments=48, minor_segments=10):
+def make_torus(name, major_radius, minor_radius, z, material=None, major_segments=64, minor_segments=12):
     bpy.ops.mesh.primitive_torus_add(
         major_radius=major_radius,
         minor_radius=minor_radius,
@@ -364,7 +364,27 @@ def smart_uv(obj, margin=0.02):
     bpy.ops.object.mode_set(mode="OBJECT")
 
 
+def smooth_by_angle(obj, angle_degrees=35.0):
+    """Smooth normals across faces shallower than the angle, keeping bevels/flanges crisp as sharp edges."""
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.shade_smooth_by_angle(angle=math.radians(angle_degrees))
+
+
 # ── parts ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+# Engine nozzle geometry: exit radius 1.2 m over a 0.4 m throat -> area ratio (1.2 / 0.4)^2 = 9.0.
+# The plume side (RenderExtract.VesselPlumeExitRadius / VesselNozzleAreaRatio) must match these numbers.
+ENGINE_EXIT_RADIUS = 1.20
+ENGINE_THROAT_RADIUS = 0.40
+ENGINE_EXPANSION_RATIO = (ENGINE_EXIT_RADIUS / ENGINE_THROAT_RADIUS) ** 2
+
+
+def engine_bell_radius(z):
+    t = (1.56 - z) / (1.56 - 0.06)
+    return ENGINE_THROAT_RADIUS + (ENGINE_EXIT_RADIUS - ENGINE_THROAT_RADIUS) * (t**0.65)
 
 
 def build_engine(body_mat, accent_mat):
@@ -372,28 +392,28 @@ def build_engine(body_mat, accent_mat):
     accent = []
 
     # Closed revolved shell: top cap → chamber → throat → bell (downwards) → exit lip → inner bell → inner cap.
-    profile = [(0.0, 2.40), (0.58, 2.40), (0.58, 1.64), (0.40, 1.56)]
-    steps = 16
+    profile = [(0.0, 2.40), (0.58, 2.40), (0.58, 1.64), (ENGINE_THROAT_RADIUS, 1.56)]
+    steps = 24
     for i in range(1, steps + 1):
         t = i / steps
         z = 1.56 + t * (0.06 - 1.56)
-        r = 0.40 + (1.50 - 0.40) * (t**0.65)
-        profile.append((r, z))
-    profile.extend([(1.50, 0.02), (1.46, 0.0), (1.42, 0.025)])
+        profile.append((engine_bell_radius(z), z))
+    profile.extend([
+        (ENGINE_EXIT_RADIUS, 0.02),
+        (ENGINE_EXIT_RADIUS - 0.04, 0.0),
+        (ENGINE_EXIT_RADIUS - 0.08, 0.025),
+    ])
     for i in range(steps, 0, -1):
         t = i / steps
         z = 1.56 + t * (0.06 - 1.56)
-        r_outer = 0.40 + (1.50 - 0.40) * (t**0.65)
-        profile.append((r_outer - 0.035, z))
+        profile.append((engine_bell_radius(z) - 0.035, z))
     profile.extend([(0.36, 1.50), (0.0, 1.50)])
 
-    body.append(lathe("engine_bell", profile, 56, body_mat))
+    body.append(lathe("engine_bell", profile, 72, body_mat))
 
     # Cooling / stiffening hoops on the bell.
-    for z, r_outer in ((1.10, None), (0.55, None)):
-        t = (1.56 - z) / (1.56 - 0.06)
-        radius = 0.40 + (1.50 - 0.40) * (t**0.65)
-        body.append(make_torus(f"engine_hoop_{z}", radius + 0.012, 0.024, z, body_mat))
+    for z in (1.10, 0.55, 0.24):
+        body.append(make_torus(f"engine_hoop_{z}", engine_bell_radius(z) + 0.012, 0.024, z, body_mat))
 
     # Chamber collar and gimbal ring.
     body.append(make_torus("engine_gimbal_ring", 0.60, 0.032, 1.74, body_mat))
@@ -407,7 +427,7 @@ def build_engine(body_mat, accent_mat):
                 radius=0.19,
                 depth=0.60,
                 location=(side * 0.76, 0.0, 2.08),
-                vertices=24,
+                vertices=32,
                 material=accent_mat,
             )
         )
@@ -417,7 +437,7 @@ def build_engine(body_mat, accent_mat):
                 radius=0.12,
                 depth=0.08,
                 location=(side * 0.76, 0.0, 2.42 - 0.04),
-                vertices=20,
+                vertices=24,
                 material=body_mat,
             )
         )
@@ -429,7 +449,7 @@ def build_engine(body_mat, accent_mat):
                 depth=0.52,
                 location=(side * 0.66, 0.0, 1.62),
                 rotation=(0.0, side * math.radians(28), 0.0),
-                vertices=16,
+                vertices=24,
                 material=body_mat,
             )
         )
@@ -459,20 +479,20 @@ def build_tank(body_mat, accent_mat):
         (1.44, 6.0),
         (0.0, 6.0),
     ]
-    body.append(lathe("tank_barrel", profile, 64, body_mat))
+    body.append(lathe("tank_barrel", profile, 72, body_mat))
 
     # Weld / stiffening rings around the barrel.
     for z in (1.2, 2.4, 3.6, 4.8):
-        body.append(make_torus(f"tank_ring_{z}", 1.446, 0.030, z, body_mat, major_segments=64))
+        body.append(make_torus(f"tank_ring_{z}", 1.446, 0.030, z, body_mat, major_segments=72))
 
     # Raceway conduit running along one side, kept inside the 1.5 m envelope.
-    accent.append(make_cylinder("tank_raceway", 0.085, 5.10, (1.398, 0.0, 3.0), vertices=20, material=accent_mat))
+    accent.append(make_cylinder("tank_raceway", 0.085, 5.10, (1.398, 0.0, 3.0), vertices=32, material=accent_mat))
     for z in (1.3, 3.0, 4.7):
         body.append(make_box(f"tank_clamp_{z}", (0.14, 0.26, 0.07), (1.40, 0.0, z), material=body_mat))
 
     # Top/bottom service ports (small accent cylinders slightly recessed near the ends).
     for z, flip in ((0.02, -1), (5.98, 1)):
-        accent.append(make_cylinder(f"tank_port_{flip}", 0.10, 0.05, (0.0, 0.55 * flip, z), vertices=16, material=accent_mat))
+        accent.append(make_cylinder(f"tank_port_{flip}", 0.10, 0.05, (0.0, 0.55 * flip, z), vertices=24, material=accent_mat))
 
     return body, accent
 
@@ -491,7 +511,7 @@ def build_control(body_mat, accent_mat):
         (1.34, 1.20),
         (0.0, 1.20),
     ]
-    body.append(lathe("control_body", profile, 56, body_mat))
+    body.append(lathe("control_body", profile, 72, body_mat))
 
     # Four RCS thruster pods around the equator, each with two small dark nozzles.
     for i in range(4):
@@ -506,19 +526,19 @@ def build_control(body_mat, accent_mat):
                 0.08,
                 (1.465 * cos_a, 1.465 * sin_a, 0.60 + dz),
                 (0.0, math.radians(90), angle),
-                vertices=16,
+                vertices=24,
                 material=accent_mat,
             )
             accent.append(nozzle)
 
     # Forward hatch on the -Y face.
-    accent.append(make_cylinder("control_hatch", 0.32, 0.045, (0.0, -1.415, 0.60), (math.radians(90), 0, 0), vertices=28, material=accent_mat))
+    accent.append(make_cylinder("control_hatch", 0.32, 0.045, (0.0, -1.415, 0.60), (math.radians(90), 0, 0), vertices=36, material=accent_mat))
     # Hatch rim as a flat ring: small torus facing -Y.
     bpy.ops.mesh.primitive_torus_add(
         major_radius=0.34,
         minor_radius=0.025,
-        major_segments=32,
-        minor_segments=8,
+        major_segments=48,
+        minor_segments=12,
         location=(0.0, -1.415, 0.60),
         rotation=(math.radians(90), 0, 0),
     )
@@ -538,7 +558,7 @@ def build_control(body_mat, accent_mat):
                 0.045,
                 (1.405 * cos_a, 1.405 * sin_a, 0.90),
                 (0.0, math.radians(90), angle),
-                vertices=20,
+                vertices=28,
                 material=accent_mat,
             )
         )
@@ -561,6 +581,8 @@ def export_part(part_id, body_list, accent_list, out_dir):
     accent = join_objects(accent_list, f"{part_id}_accent", bevel=0.008)
     smart_uv(body)
     smart_uv(accent)
+    smooth_by_angle(body)
+    smooth_by_angle(accent)
 
     part_dir = os.path.join(out_dir, part_id)
     os.makedirs(part_dir, exist_ok=True)

@@ -83,7 +83,15 @@ internal sealed class RenderExtract
 
     private const float VesselPlumeLength = 8.0f;
 
-    private const float VesselPlumeExitRadius = 1.5f;
+    /// <summary>
+    ///     Nozzle exit radius and area ratio of the modelled engine (tools/blender/build_parts.py,
+    ///     tsp-engine-3m: exit 1.2 m over a 0.4 m throat -> 9.0). The plume solver derives exit Mach,
+    ///     exit pressure and the shock-cell spacing from these, so shrinking the bell in Blender must be
+    ///     mirrored here or the flame would belong to a different nozzle.
+    /// </summary>
+    private const float VesselPlumeExitRadius = 1.2f;
+
+    private const float VesselNozzleAreaRatio = 9.0f;
 
     private static readonly float3 SunColor = new(1.0f, 0.97f, 0.92f);
 
@@ -550,6 +558,8 @@ internal sealed class RenderExtract
             VesselPlumeExitRadius,
             throttle
         );
+
+        plume.Nozzle.AreaRatio = VesselNozzleAreaRatio;
 
         // A negative ignition time means "already running": the viewer owns no ignition clock for this engine yet.
         plume.IgnitionTime = -1.0f;

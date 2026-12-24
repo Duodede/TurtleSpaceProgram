@@ -85,7 +85,7 @@ internal static class GltfImporterChecks
 
         (string PartId, float Height, float Radius)[] expected =
         [
-            ("tsp-engine-3m", 2.4f, 1.5f),
+            ("tsp-engine-3m", 2.4f, 1.2f),
             ("tsp-tank-3m", 6.0f, 1.5f),
             ("tsp-control-3m", 1.2f, 1.5f),
         ];

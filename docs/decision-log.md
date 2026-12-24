@@ -2110,8 +2110,14 @@ Ap/Pe 标记保留；`fix_settings2.png` 设置页文案与开关正常。未改
   每个文件的 SHA-256；glTF 文件在 GitHub Releases（tag `models-v1`）上。`tools/TSP.Assets fetch|verify`
   （`scripts\fetch-models.cmd`）下载、校验、解压到 `data/models/<part>/`（gitignore），启动脚本首次自动调用。
   Releases 资产不计入 git 历史，主库体积不受影响（当前约 30 MB）；不用 Git LFS（免费额度仅 1 GB 存储/流量）。
+**修订（models-v2）**：发动机扩张比从 ~14（出口 r1.5 / 喉部 r0.4）改小到 **9.0**（出口 r1.2 / 喉部 r0.4），
+包围盒随之变窄；尾焰 `RenderExtract` 的 `VesselPlumeExitRadius` 1.5→1.2、`VesselNozzleAreaRatio` 设 9.0 写进
+`plume.Nozzle.AreaRatio`（否则仍是默认的 15），出口马赫/出口压力/激波间距随之重算。模型导出前对 body 与 accent
+执行 `shade_smooth_by_angle(35°)`（弯曲面平滑、倒角/法兰保留锐边），并提高回转体/圆柱/圆环分段
+（发动机钟形 72 段 × 24 环）；旧的平面着色导致游戏里出现多边形棱柱棱角。资产重新打包发布为 `models-v2`。
+
 - **占位模型**：`tools/blender/build_parts.py` 程序化建模并生成 512² PBR 贴图；三件分别为
-  `tsp-engine-3m`（倒锥喷管，出口 ⌀3 m、顶 ⌀1.2 m、高 2.4 m，含涡轮泵/万向节环/作动器）、
+  `tsp-engine-3m`（倒锥喷管，出口 ⌀2.4 m、喉部 ⌀0.8 m、扩张比 9.0、顶 ⌀1.2 m、高 2.4 m，含涡轮泵/万向节环/作动器）、
   `tsp-tank-3m`（⌀3 m × 6 m 贮箱，环焊缝/橙色色带/管线罩）、`tsp-control-3m`（⌀3 m × 1.2 m 控制舱，四组 RCS
   喷口/舱门/舷窗/对接环）。每个模型 body 用 PBR 贴图材质、accent 用无贴图深色金属材质（2 个子网格），
   包围盒与 `PartDefinition` 的直径/长度一致，碰撞与质量仍在 Core 不变；`.blend` 源文件不入库。
