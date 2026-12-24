@@ -259,6 +259,14 @@ solver plume ladder（仅 PlumeStyle.Solver）
   两者都会把整条尾焰擦掉。片元用 `abs(dot(V, axis))`（`smoothstep(0.55, 0.92)`）把径向坐标混合到
   "环半径 / 最宽环半径"、并把 rim 换成 `1 - 该坐标`；最宽环半径由 CPU 在 `Pack` 里按网格实际 48 环求
   包络最大值（含 4% 湍流上界）写入 `WaterfallPlumeConstants.Fresnel.W`（原备用槽）。改锥形/模板时要保持它有效。
+- **发动机亮起（Viewer 侧）**：Waterfall 锥壳是空心的，端视时亮芯投影成细环并被实体喷管挡住，所以 `SetVesselPlume`
+  额外做两件事：① 喷管内部放一个自发光内钟罩（`BuildEngineGlowMesh`，半径按 `tools/blender/build_parts.py` 的
+  喷管内壁内缩 40–60 mm，只在燃烧/点火时绘制，`Material.Emissive` 每帧按 `throttle × Ignition.Combustion` 写）；
+  ② 喷口放两枚相机朝向的加色粒子（`_exitGlowParticles`：核心盘 2.7×出口半径 + 柔光环 5.6×），从上下游两端
+  都能看到亮光。**这组亮度是调好的第一版（`EngineGlowColor=(1.35,1.75,2.35)` × 2.4；粒子核心
+  `(1.15,1.55,2.30)×2.4`/α0.85，光环 `(0.42,0.68,1.35)×1.5`/α0.42）；别再随意调低**——降过一轮后用户反馈第一版最好。
+- 点火启动过渡：`SetVesselPlume` 按墙钟 `plumeTime` 记录本次点火起点，写 `plume.Ignition = EngineIgnition.Evaluate(t)`，
+  尾焰发光/长度、内壁自发光与喷口粒子全部跟随同一 `Combustion/Throttle/ShockPhase` 起亮（约 0.25 s 到额定 + 闪光）。
 
 ### 3.8 天空、IBL 与反射
 

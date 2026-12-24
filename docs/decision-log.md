@@ -2155,3 +2155,36 @@ command buffer 上 → DEVICE_LOST。`catch` 里的恢复路径同样在 `WaitId
 
 **验证**：`dotnet build TSP.slnx -c Release` 0 错误；冒烟 `SMOKE PASS`。本会话沙箱不能启动 GUI 进程
 （退出码 5），全屏切换需在正常桌面会话实测；修复直接对应日志中的 fence 生命周期缺陷。
+
+---
+
+## 36. 发动机内部亮起与端视尾焰亮光（亮度回到第一版）
+
+**现象**：换成实体发动机模型后，沿箭体轴从正前/正后（–yaw 0/π）看尾焰几乎看不到亮光；从喷口往里看是黑洞洞的
+金属内壁，不像在点火。
+
+**根因**：Waterfall 四层都是空心锥壳。端视时亮芯（core 层出口半径 0.9×1.2≈1.08 m，全程只略张开）投影成贴近
+喷口边缘的细环，被半径 ~1.2 m 的实体喷管/尾罩轮廓挡住；能露出来的只有更宽但暗一个量级的 sheath/haze 环。片元
+里的端视坐标混合只把环内径向坐标修对，无法凭空填上锥壳中间的空腔。
+
+**修法**（`src/TSP.Viewer/RenderExtract.cs`）：
+- `BuildEngineGlowMesh`：按喷管内壁轮廓（与 `tools/blender/build_parts.py` 同一条 bell 半径曲线，内缩 60 mm）
+  生成自发光内钟罩网格，`Material` 底色近黑、`DoubleSided`、每帧写 `Emissive = (1.35,1.75,2.35) × (2.4 × lit)`；
+  `lit = throttle × Ignition.Combustion`，熄灭时不画。内部亮起后，黑暗喷管变成放光的燃烧室内壁。
+- 喷口两枚相机朝向加色粒子（复用现有粒子 pass，`_scene.Particles` 两槽）：核心盘 2.7×出口半径
+  `(1.15,1.55,2.30)×2.4`/α0.85，柔光环 5.6× `(0.42,0.68,1.35)×1.5`/α0.42；填住空心锥在轴线上的投影，
+  正前/正后都能看到亮光与 bloom。
+- 点火启动过渡：`SetVesselPlume` 不再硬写 `Running`；按墙钟 `plumeTime` 记录点火起点，
+  `plume.Ignition = EngineIgnition.Evaluate(t)`，尾焰 + 内壁辉光 + 喷口粒子共用同一
+  `Throttle/Combustion/ShockPhase`（0.06 s 阀提前、~0.25 s 到额定、点火闪光）。
+
+**亮度迭代记录**：试过压低内壁/粒子（(1.0,0.62,0.34)×1.15、粒子 ×1.05/×0.78）与缩小内钟罩（y 0.82..1.49）两版，
+端视亮斑变暗、偏灰，不如第一版。**最终保留第一版参数**（上面数值即第一版）；`EngineGlowColor`/`EngineGlowIntensity`
+与两枚粒子的参数是目检调好的，勿随手调低。
+
+**验证**（本会话改用 `dotnet src\TSP.Viewer\bin\Release\net10.0\TSP.Viewer.dll ...` 成功启动 GUI，不再走被拦的
+.apphost）：
+- `--orbit --burn 30 --yaw 1.5708 --distance 20 --shot ...`（正对喷口，yaw≈π/2）：喷口呈饱满白亮盘 + 蓝色光晕；
+- `--yaw 4.7124`（正前看）：控制舱顶面平面贴图（面板格 + 黄黑警示条）清晰、尾焰在船体周围形成亮蓝光晕；
+- `--yaw 0`（侧视）：尾焰不变，喷口处新增亮斑；
+- `--shot-frame 5` 与 100 均正常出图，无 ERROR/DEVICE_LOST。

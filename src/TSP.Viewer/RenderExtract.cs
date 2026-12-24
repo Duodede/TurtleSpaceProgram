@@ -112,6 +112,9 @@ internal sealed class RenderExtract
 
     private readonly Material _terrainMaterial;
 
+    /// <summary>Base material for the nozzle-interior glow; Emissive is overwritten with the throttle each frame.</summary>
+    private readonly Material _engineGlowBaseMaterial;
+
     /// <summary>Texture table indices per body id, for bodies whose sphere uses an authored/cached texture set.</summary>
     private readonly IReadOnlyDictionary<string, BodyTextureIndices>? _bodyTextures;
 
@@ -133,6 +136,17 @@ internal sealed class RenderExtract
     private readonly float[] _partBaseOffsets = new float[MaxParts];
 
     private int _partMeshCount;
+
+    /// <summary>Renderer handle of the emissive inner-nozzle cone drawn while the engine burns.</summary>
+    private int _engineGlowHandle = -1;
+
+    /// <summary>Unlit additive billboards at the nozzle exit that keep the flame bright from every end-on direction.</summary>
+    private readonly ParticleInstance[] _exitGlowParticles = new ParticleInstance[2];
+
+    /// <summary>Wall-clock time (plumeTime seconds) the current burn started, or negative when idle.</summary>
+    private float _burnStartTime = -1.0f;
+
+    private bool _wasBurning;
 
     /// <summary>
     ///     Terrain patch handles keyed by body and patch key. The body has to be in the key: the same
@@ -193,12 +207,17 @@ internal sealed class RenderExtract
         _patchVertices = new RenderVertex[TerrainPatchMesh.VertexCount(patchResolution)];
         _patchMesh = new RenderMesh("terrain-patch", _patchVertices, _patchIndices);
 
+        Material glowMaterial = Material.Dielectric(new float3(0.02f, 0.02f, 0.02f), 1.0f);
+        glowMaterial.DoubleSided = true;
+        _engineGlowBaseMaterial = glowMaterial;
+
         // One scene object for the whole run: the ownership arrays never change size, only the counts do.
         _scene = new TSP.Render.Scene
         {
             Objects = _objects,
             Lines = _lines.Lines,
             Lights = _lights,
+            Particles = _exitGlowParticles,
             Exposure = SceneExposure,
             Ambient = new float3(SceneAmbient, SceneAmbient * 1.1f, SceneAmbient * 1.6f),
             BloomIntensity = 0.25f,
@@ -321,6 +340,9 @@ internal sealed class RenderExtract
                 $"The vessel has {parts.Length} parts but the extract budget is {MaxParts}"
             );
 
+        if (_engineGlowHandle < 0)
+            _engineGlowHandle = _renderer.AddMesh(BuildEngineGlowMesh());
+
         for (int i = 0; i < parts.Length; i++)
         {
             PartInstance instance = assembly.Parts[i];
@@ -388,6 +410,7 @@ internal sealed class RenderExtract
         _scene.ObjectCount = 0;
         _scene.LineCount = 0;
         _scene.PlumeCount = 0;
+        _scene.ParticleCount = 0;
     }
 
     /// <summary>
@@ -512,8 +535,10 @@ internal sealed class RenderExtract
     ///     along the current thrust direction, throttle only while the engine is actually burning.
     /// </summary>
     /// <remarks>
-    ///     TODO: the propellant family is hard-coded (the part model carries no fuel type), and the light-up
-    ///     transient is bypassed by reporting a running engine. Both need a data source in the simulation layer.
+    ///     TODO: the propellant family is hard-coded (the part model carries no fuel type); that needs a data
+    ///     source in the simulation layer. The light-up transient is driven here from wall-clock seconds since
+    ///     the burn starts (EngineIgnition.Evaluate): emission, plume length, the nozzle-interior glow and the
+    ///     exit billboards all follow its throttle/combustion/shock phase.
     ///     The ambient pressure comes from <see cref="SkyModel.PressureAtAltitude" /> at
     ///     <paramref name="radialAltitude" /> — the height over the body's reference sphere, the same datum the
     ///     atmosphere scattering uses. It is deliberately not the clearance above the terrain under the vessel:
@@ -561,9 +586,27 @@ internal sealed class RenderExtract
 
         plume.Nozzle.AreaRatio = VesselNozzleAreaRatio;
 
-        // A negative ignition time means "already running": the viewer owns no ignition clock for this engine yet.
-        plume.IgnitionTime = -1.0f;
-        plume.Ignition = EngineIgnitionState.Running;
+        // A negative ignition time means "already running"; the light-up transient is driven from the wall clock
+        // from the moment a burn starts, so the in-game engine lights with the same 0.25 s ramp and ignition flash
+        // the smoke tests verify instead of popping straight to the steady plume.
+        bool burning = throttle > 1.0e-4f;
+        if (burning)
+        {
+            if (!_wasBurning || _burnStartTime < 0.0f)
+                _burnStartTime = plumeTime;
+
+            plume.IgnitionTime = -1.0f;
+            plume.Ignition = EngineIgnition.Evaluate(plumeTime - _burnStartTime);
+        }
+        else
+        {
+            _burnStartTime = -1.0f;
+            plume.IgnitionTime = -1.0f;
+            plume.Ignition = new EngineIgnitionState(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        _wasBurning = burning;
+
         // The rocket physics wants the ambient pressure, which is the density exponential above the reference
         // sphere rather than the clearance over the local terrain below the ship. Scale by the body's surface
         // atmosphere: an airless body (Tunar) has zero ambient pressure at every altitude, so its plume cannot
@@ -572,8 +615,130 @@ internal sealed class RenderExtract
         plume.AtmosphericPressure = SkyModel.PressureAtAltitude(radialAltitude) * atmosphereDensity;
         plume.EmissionScale = 2.0f;
 
+        // Engine light-up: while burning, the inside of the bell glows (emissive cone inside the real nozzle
+        // geometry) and additive billboards at the exit fill the plume's hollow core when the camera is on the
+        // exhaust axis from either end. Without this the end-on view sees straight through the tube shell into
+        // a dark nozzle and reads as "no flame at all".
+        float lit = Math.Clamp(throttle, 0.0f, 1.0f) * MathF.Max(plume.Ignition.Combustion, 0.0f);
+        if (lit > 1.0e-4f)
+        {
+            float3 axis = ToFloat(shipAxis);
+            float3 downstream = ToFloat(direction.Normalized);
+            float3 exitCenter = ToLocal(nozzleWorld, eye);
+
+            if (_engineGlowHandle >= 0 && _objectCount < _objects.Length)
+            {
+                Material glow = _engineGlowBaseMaterial;
+                glow.Emissive = EngineGlowColor * (EngineGlowIntensity * lit);
+                float3 forward = MathF.Abs(axis.Y) > 0.9f ? float3.UnitX : float3.UnitY;
+                AddObject(_engineGlowHandle, glow, ModelMatrix(exitCenter, 1.0f, axis, forward));
+            }
+
+            // Two camera-facing additive sprites: a hot core covering the exit disc and a wider soft halo. The
+            // Waterfall cone shells are hollow, so on the exhaust axis the bright core projects as a thin ring
+            // hidden behind the bell; these fill that axis with light from both ends (the first calibrated
+            // brightness that read best in-game).
+            _exitGlowParticles[0] = new ParticleInstance
+            {
+                Position = exitCenter + downstream * 0.18f,
+                Size = VesselPlumeExitRadius * 2.7f,
+                Color = new float3(1.15f, 1.55f, 2.30f) * (2.4f * lit),
+                Alpha = Math.Clamp(lit, 0.0f, 1.0f) * 0.85f,
+            };
+            _exitGlowParticles[1] = new ParticleInstance
+            {
+                Position = exitCenter + downstream * 0.55f,
+                Size = VesselPlumeExitRadius * 5.6f,
+                Color = new float3(0.42f, 0.68f, 1.35f) * (1.5f * lit),
+                Alpha = Math.Clamp(lit, 0.0f, 1.0f) * 0.42f,
+            };
+            _scene.ParticleCount = 2;
+        }
+
         _scene.Plumes[0] = plume;
         _scene.PlumeCount = 1;
+    }
+
+    /// <summary>Emission colour of the hot nozzle interior (linear HDR, hydrolox blue-white).</summary>
+    private static readonly float3 EngineGlowColor = new(1.35f, 1.75f, 2.35f);
+
+    private const float EngineGlowIntensity = 2.4f;
+
+    /// <summary>
+    ///     Radius of the modelled bell's outer wall at height <paramref name="height" /> above the exit plane
+    ///     (same profile as tools/blender/build_parts.py::engine_bell_radius, in metres).
+    /// </summary>
+    private static float EngineBellRadius(float height)
+    {
+        float t = Math.Clamp((1.56f - height) / 1.50f, 0.0f, 1.0f);
+        return 0.40f + (VesselPlumeExitRadius - 0.40f) * MathF.Pow(t, 0.65f);
+    }
+
+    /// <summary>
+    ///     Open cone that sits 25 mm inside the modelled nozzle's inner wall (inner wall = outer radius - 35 mm).
+    ///     Drawn with an emissive material only while burning, so the dark metal interior lights up without
+    ///     touching the glTF asset or the Core part model.
+    /// </summary>
+    private static RenderMesh BuildEngineGlowMesh()
+    {
+        const int Segments = 40;
+        const int Rings = 12;
+        const float Bottom = 0.10f;
+        const float Top = 1.49f;
+        const float Inset = 0.060f;
+
+        var vertices = new RenderVertex[((Rings + 1) * Segments) + 1];
+        for (int r = 0; r <= Rings; r++)
+        {
+            float y = Bottom + ((Top - Bottom) * r / Rings);
+            float radius = EngineBellRadius(y) - Inset;
+            for (int s = 0; s < Segments; s++)
+            {
+                float angle = MathF.Tau * s / Segments;
+                float cos = MathF.Cos(angle);
+                float sin = MathF.Sin(angle);
+                vertices[(r * Segments) + s] = new RenderVertex(
+                    new float3(cos * radius, y, sin * radius),
+                    new float3(-cos, 0.0f, -sin),
+                    default,
+                    RenderVertex.DefaultTangent,
+                    new float3(1, 1, 1)
+                );
+            }
+        }
+
+        int capCenter = vertices.Length - 1;
+        vertices[capCenter] = new RenderVertex(
+            new float3(0.0f, Top, 0.0f),
+            new float3(0, -1, 0),
+            default,
+            RenderVertex.DefaultTangent,
+            new float3(1, 1, 1)
+        );
+
+        var indices = new List<uint>(Rings * Segments * 6 + Segments * 3);
+        for (int r = 0; r < Rings; r++)
+        {
+            for (int s = 0; s < Segments; s++)
+            {
+                uint a = (uint)((r * Segments) + s);
+                uint b = (uint)((r * Segments) + ((s + 1) % Segments));
+                uint c = (uint)(((r + 1) * Segments) + s);
+                uint d = (uint)(((r + 1) * Segments) + ((s + 1) % Segments));
+                indices.Add(a); indices.Add(b); indices.Add(d);
+                indices.Add(a); indices.Add(d); indices.Add(c);
+            }
+        }
+
+        uint lastRing = (uint)(Rings * Segments);
+        for (int s = 0; s < Segments; s++)
+        {
+            indices.Add(lastRing + (uint)s);
+            indices.Add(lastRing + (uint)((s + 1) % Segments));
+            indices.Add((uint)capCenter);
+        }
+
+        return new RenderMesh("engine-inner-glow", vertices, indices.ToArray());
     }
 
     /// <summary>
