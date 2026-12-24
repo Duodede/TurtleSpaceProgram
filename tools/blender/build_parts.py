@@ -10,7 +10,9 @@ Parts (all metres, Blender +Z up, exported Y-up, origin at bottom centre, stack 
   tsp-control-3m  command / control module, radius 1.5, height 1.2
 
 Body UVs are projected coherently around the stack axis (no scrambled smart-project islands).
-Textures are generated procedurally (512² albedo / normal / ORM) and wired to a Principled BSDF so the glTF
+Body textures wrap the cylinder (512² albedo / normal / ORM); tank and control module caps use their own
+radial cap texture set (gore/weld seams + fill port on the tank; hatch/deck seams/ports/hazard ring on the
+control module) assigned to the flat ±Z end faces as a separate material. Wired to a Principled BSDF so the glTF
 exporter emits baseColorTexture, metallicRoughnessTexture and normalTexture. A second untextured dark "Accent"
 material covers nozzles, windows and small hardware. The script is the source of truth for the placeholder
 geometry; the exported assets live on GitHub Releases (see data/models/manifest.json).
@@ -165,6 +167,164 @@ def make_maps(part_id, seed):
     return albedo8, normal8, orm8
 
 
+def _cap_coords(size):
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    x = ((xx + 0.5) / size * 2.0) - 1.0
+    y = ((yy + 0.5) / size * 2.0) - 1.0
+    return x, y, np.sqrt((x * x) + (y * y)), np.arctan2(y, x)
+
+
+def _angle_to_seam(theta, step):
+    return np.abs(((theta + (step * 0.5)) % step) - (step * 0.5))
+
+
+def _pack_maps(albedo, height, roughness, metallic, ao, strength=1.3):
+    albedo8 = np.clip(albedo * 255.0, 0, 255).astype(np.uint8)
+    normal8 = normal_from_height(height, strength)
+    orm = np.zeros((albedo.shape[0], albedo.shape[1], 3), dtype=np.float32)
+    orm[..., 0] = np.clip(ao, 0.0, 1.0)
+    orm[..., 1] = np.clip(roughness, 0.04, 1.0)
+    orm[..., 2] = np.clip(metallic, 0.0, 1.0)
+    orm8 = np.clip(orm * 255.0, 0, 255).astype(np.uint8)
+    return albedo8, normal8, orm8
+
+
+def make_cap_maps(part_id, seed):
+    """Dedicated end-cap texture set mapped onto the circular top/bottom faces (planar UV, circle in 0..1).
+
+    The body map is a wrapping cylinder strip: projecting it onto the flat ends reads as copied side paint.
+    These caps are laid out radially instead: tank bulkheads get gore seams, weld rings and a central fill port
+    with bolt collars; the control module gets an equipment deck (central hatch, radial deck seams, four service
+    ports, hazard ring, steel rim). Same 512² albedo / normal / ORM convention as the body set.
+    """
+    rng = np.random.default_rng(seed)
+    size = TEXTURE_SIZE
+    x, y, radius, theta = _cap_coords(size)
+    noise = smooth_noise(rng, size, 8)
+    fine = smooth_noise(rng, size, 56)
+    height = fine * 0.06
+
+    if part_id == "tsp-tank-3m":
+        base = np.array([0.84, 0.85, 0.86], dtype=np.float32)
+        albedo = np.ones((size, size, 3), dtype=np.float32) * base * (0.94 + 0.08 * noise)[..., None]
+
+        seam = np.zeros((size, size), dtype=np.float32)
+        radial = np.abs(np.sin(_angle_to_seam(theta, np.pi / 4.0))) * radius
+        seam = np.maximum(seam, ((radial < 0.011) & (radius > 0.17) & (radius < 0.925)).astype(np.float32))
+        weld = np.zeros((size, size), dtype=np.float32)
+        for r0 in (0.52, 0.78):
+            weld = np.maximum(weld, np.exp(-(((radius - r0) / 0.009) ** 2)).astype(np.float32))
+            seam = np.maximum(seam, (np.abs(radius - r0) < 0.010).astype(np.float32))
+        seam = np.maximum(seam, (np.abs(radius - 0.17) < 0.012).astype(np.float32))
+
+        port = radius < 0.095
+        collar = (radius >= 0.095) & (radius < 0.145)
+        bolts = np.zeros((size, size), dtype=np.float32)
+        for i in range(8):
+            a = i * np.pi / 4.0
+            bolts = np.maximum(bolts, (np.hypot(x - (0.12 * np.cos(a)), y - (0.12 * np.sin(a))) < 0.019).astype(np.float32))
+        rim_bolts = np.zeros((size, size), dtype=np.float32)
+        for i in range(24):
+            a = i * np.pi / 12.0
+            rim_bolts = np.maximum(
+                rim_bolts,
+                (np.hypot(x - (0.875 * np.cos(a)), y - (0.875 * np.sin(a))) < 0.013).astype(np.float32),
+            )
+        rim = radius > 0.925
+
+        steel_dark = np.array([0.24, 0.26, 0.29], dtype=np.float32)
+        steel = np.array([0.56, 0.58, 0.61], dtype=np.float32)
+        albedo[port] = steel_dark * (0.9 + 0.2 * noise[port][..., None])
+        albedo[collar] = steel * (0.92 + 0.12 * fine[collar][..., None])
+        albedo[seam > 0.5] *= 0.34
+        albedo[bolts > 0.5] = np.array([0.78, 0.79, 0.80], dtype=np.float32)
+        albedo[rim_bolts > 0.5] = np.array([0.26, 0.28, 0.31], dtype=np.float32)
+        albedo[rim] = np.array([0.42, 0.45, 0.49], dtype=np.float32) * (0.92 + 0.10 * noise[rim][..., None])
+        albedo[rim & (seam > 0.5)] *= 0.4
+
+        height = height - (seam * 0.85) + (weld * 0.22) + (bolts * 0.22) + (rim_bolts * 0.18)
+        height += (collar * 0.10) - (port * 0.12) - (rim * 0.04)
+
+        roughness = 0.42 + (0.08 * noise) + (0.28 * seam)
+        metallic = 0.08 + (0.25 * seam)
+        for mask, rough, metal in (
+            (port, 0.30, 0.88),
+            (collar, 0.32, 0.82),
+            (bolts > 0.5, 0.35, 0.90),
+            (rim, 0.36, 0.78),
+            (rim_bolts > 0.5, 0.40, 0.80),
+        ):
+            roughness[mask] = rough
+            metallic[mask] = metal
+        ao = 1.0 - (0.30 * seam) - (0.25 * port.astype(np.float32)) - (0.10 * bolts)
+    else:  # tsp-control-3m: equipment deck with hatch, ports, hazard ring and steel rim
+        base = np.array([0.68, 0.72, 0.77], dtype=np.float32)
+        albedo = np.ones((size, size, 3), dtype=np.float32) * base * (0.92 + 0.10 * noise)[..., None]
+
+        seam = np.zeros((size, size), dtype=np.float32)
+        radial = np.abs(np.sin(_angle_to_seam(theta, np.pi / 4.0))) * radius
+        seam = np.maximum(seam, ((radial < 0.010) & (radius > 0.35) & (radius < 0.86)).astype(np.float32))
+        for r0, w in ((0.35, 0.010), (0.50, 0.009), (0.80, 0.010)):
+            seam = np.maximum(seam, (np.abs(radius - r0) < w).astype(np.float32))
+
+        hatch = radius < 0.29
+        hatch_ring = (radius >= 0.29) & (radius < 0.35)
+        hatch_bolts = np.zeros((size, size), dtype=np.float32)
+        for i in range(12):
+            a = i * np.pi / 6.0
+            hatch_bolts = np.maximum(
+                hatch_bolts,
+                (np.hypot(x - (0.32 * np.cos(a)), y - (0.32 * np.sin(a))) < 0.016).astype(np.float32),
+            )
+        hatch_groove = hatch & ((np.abs(x) < 0.010) | (np.abs(y) < 0.010) | (np.abs(radius - 0.14) < 0.010))
+        seam = np.maximum(seam, hatch_groove.astype(np.float32))
+
+        port_dark = np.zeros((size, size), dtype=np.float32)
+        port_ring = np.zeros((size, size), dtype=np.float32)
+        for i in range(4):
+            a = i * np.pi / 2.0
+            d = np.hypot(x - (0.65 * np.cos(a)), y - (0.65 * np.sin(a)))
+            port_dark = np.maximum(port_dark, (d < 0.045).astype(np.float32))
+            port_ring = np.maximum(port_ring, ((d >= 0.045) & (d < 0.078)).astype(np.float32))
+        seam = np.maximum(seam, np.abs(radius - 0.728) * 0 + ((port_ring > 0.5) & False).astype(np.float32))
+
+        hazard = (radius >= 0.865) & (radius < 0.935)
+        sectors = (np.floor((theta + np.pi) / (np.pi / 12.0)).astype(np.int32) % 2) == 0
+        yellow = hazard & sectors
+        black = hazard & ~sectors
+        rim = radius >= 0.94
+
+        albedo[hatch] = np.array([0.30, 0.33, 0.37], dtype=np.float32) * (0.9 + 0.2 * noise[hatch][..., None])
+        albedo[hatch_ring] = np.array([0.52, 0.55, 0.59], dtype=np.float32) * (0.92 + 0.12 * fine[hatch_ring][..., None])
+        albedo[seam > 0.5] *= 0.36
+        albedo[port_dark > 0.5] = np.array([0.07, 0.08, 0.09], dtype=np.float32)
+        albedo[port_ring > 0.5] = np.array([0.50, 0.53, 0.57], dtype=np.float32)
+        albedo[yellow] = np.array([0.86, 0.70, 0.10], dtype=np.float32)
+        albedo[black] = np.array([0.10, 0.10, 0.11], dtype=np.float32)
+        albedo[rim] = np.array([0.42, 0.45, 0.49], dtype=np.float32) * (0.92 + 0.10 * noise[rim][..., None])
+        albedo[hatch_bolts > 0.5] = np.array([0.82, 0.83, 0.84], dtype=np.float32)
+
+        height = height - (seam * 0.85) + (hatch_bolts * 0.22) + (port_ring * 0.12) - (hatch * 0.06)
+        height += ((yellow | black).astype(np.float32) * 0.04) - (rim * 0.02)
+
+        roughness = 0.45 + (0.08 * noise) + (0.25 * seam)
+        metallic = 0.14 + (0.30 * seam)
+        for mask, rough, metal in (
+            (hatch, 0.34, 0.82),
+            (hatch_ring, 0.33, 0.85),
+            (port_dark > 0.5, 0.22, 0.92),
+            (port_ring > 0.5, 0.32, 0.86),
+            (yellow | black, 0.50, 0.04),
+            (rim, 0.36, 0.80),
+            (hatch_bolts > 0.5, 0.35, 0.90),
+        ):
+            roughness[mask] = rough
+            metallic[mask] = metal
+        ao = 1.0 - (0.28 * seam) - (0.25 * port_dark) - (0.12 * port_ring) - (0.10 * (hatch_bolts > 0.5))
+
+    return _pack_maps(albedo, height, roughness, metallic, ao, 1.3)
+
+
 def build_textures(work_dir, part_id, seed):
     tex_dir = os.path.join(work_dir, "textures")
     os.makedirs(tex_dir, exist_ok=True)
@@ -174,11 +334,19 @@ def build_textures(work_dir, part_id, seed):
         path = os.path.join(tex_dir, f"{part_id}_{kind}.png")
         save_png(path, data)
         paths[kind] = path
+
+    if part_id != "tsp-engine-3m":
+        cap_albedo, cap_normal, cap_orm = make_cap_maps(part_id, seed + 17)
+        for kind, data in (("cap_albedo", cap_albedo), ("cap_normal", cap_normal), ("cap_orm", cap_orm)):
+            path = os.path.join(tex_dir, f"{part_id}_{kind}.png")
+            save_png(path, data)
+            paths[kind] = path
+
     return paths
 
 
-def make_body_material(part_id, texture_paths):
-    mat = bpy.data.materials.new(f"{part_id}_body")
+def build_pbr_material(name, albedo_path, normal_path, orm_path):
+    mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     mat.use_backface_culling = True
     nodes = mat.node_tree.nodes
@@ -187,14 +355,14 @@ def make_body_material(part_id, texture_paths):
 
     albedo = nodes.new("ShaderNodeTexImage")
     albedo.name = "albedo"
-    albedo.image = bpy.data.images.load(texture_paths["albedo"])
-    albedo.image.name = f"{part_id}_albedo"
+    albedo.image = bpy.data.images.load(albedo_path)
+    albedo.image.name = f"{name}_albedo"
     links.new(albedo.outputs["Color"], bsdf.inputs["Base Color"])
 
     normal_tex = nodes.new("ShaderNodeTexImage")
     normal_tex.name = "normal"
-    normal_tex.image = bpy.data.images.load(texture_paths["normal"])
-    normal_tex.image.name = f"{part_id}_normal"
+    normal_tex.image = bpy.data.images.load(normal_path)
+    normal_tex.image.name = f"{name}_normal"
     normal_tex.image.colorspace_settings.name = "Non-Color"
     normal_map = nodes.new("ShaderNodeNormalMap")
     normal_map.inputs["Strength"].default_value = 1.0
@@ -203,8 +371,8 @@ def make_body_material(part_id, texture_paths):
 
     orm_tex = nodes.new("ShaderNodeTexImage")
     orm_tex.name = "orm"
-    orm_tex.image = bpy.data.images.load(texture_paths["orm"])
-    orm_tex.image.name = f"{part_id}_orm"
+    orm_tex.image = bpy.data.images.load(orm_path)
+    orm_tex.image.name = f"{name}_orm"
     orm_tex.image.colorspace_settings.name = "Non-Color"
     separate = nodes.new("ShaderNodeSeparateColor")
     separate.mode = "RGB"
@@ -213,6 +381,24 @@ def make_body_material(part_id, texture_paths):
     links.new(separate.outputs["Blue"], bsdf.inputs["Metallic"])
 
     return mat
+
+
+def make_body_material(part_id, texture_paths):
+    return build_pbr_material(
+        f"{part_id}_body",
+        texture_paths["albedo"],
+        texture_paths["normal"],
+        texture_paths["orm"],
+    )
+
+
+def make_cap_material(part_id, texture_paths):
+    return build_pbr_material(
+        f"{part_id}_caps",
+        texture_paths["cap_albedo"],
+        texture_paths["cap_normal"],
+        texture_paths["cap_orm"],
+    )
 
 
 def make_accent_material():
@@ -431,7 +617,7 @@ ENGINE_EXPANSION_RATIO = (ENGINE_EXIT_RADIUS / ENGINE_THROAT_RADIUS) ** 2
 UV_BOUNDS = {
     "tsp-engine-3m": (2.40, 0.80),
     "tsp-tank-3m": (6.00, 1.50),
-    "tsp-control-3m": (1.20, 1.45),
+    "tsp-control-3m": (1.20, 1.36),
 }
 
 
@@ -629,10 +815,29 @@ def reset_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
 
-def export_part(part_id, body_list, accent_list, out_dir):
+def assign_cap_material(obj, cap_mat, height, eps=0.03):
+    """Gives the flat end-cap discs (normal ±Z near z=0 / z=height) their own radial cap texture material."""
+    mesh = obj.data
+    mesh.materials.append(cap_mat)
+    slot = len(mesh.materials) - 1
+    count = 0
+    for poly in mesh.polygons:
+        if abs(poly.normal.z) <= 0.8:
+            continue
+        zc = sum(mesh.vertices[v].co.z for v in poly.vertices) / len(poly.vertices)
+        if abs(zc) <= eps or abs(zc - height) <= eps:
+            poly.material_index = slot
+            count += 1
+    return count
+
+
+def export_part(part_id, body_list, accent_list, cap_mat, out_dir):
     body = join_objects(body_list, f"{part_id}_body", bevel=0.012)
     accent = join_objects(accent_list, f"{part_id}_accent", bevel=0.008)
     height, radius = UV_BOUNDS[part_id]
+    if cap_mat is not None:
+        cap_faces = assign_cap_material(body, cap_mat, height)
+        print(f"CAPS {part_id}: {cap_faces} faces use dedicated cap texture")
     project_body_uv(body, height, radius)
     smart_uv(accent)
     smooth_by_angle(body)
@@ -685,8 +890,9 @@ def main():
         work = os.path.join(out_dir, "_work", part_id)
         textures = build_textures(work, part_id, seed)
         body_mat = make_body_material(part_id, textures)
+        cap_mat = make_cap_material(part_id, textures) if part_id != "tsp-engine-3m" else None
         body_list, accent_list = builder(body_mat, accent)
-        export_part(part_id, body_list, accent_list, out_dir)
+        export_part(part_id, body_list, accent_list, cap_mat, out_dir)
         if blend_dir:
             os.makedirs(blend_dir, exist_ok=True)
             bpy.ops.wm.save_as_mainfile(filepath=os.path.join(blend_dir, f"{part_id}.blend"))

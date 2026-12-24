@@ -136,10 +136,13 @@ solver plume ladder（仅 PlumeStyle.Solver）
   因此"这一帧不再画"可以立刻调用它，不需要自己等 GPU。
 - **被 `RemoveMesh` 掉的 handle 不会被复用。** handle 数是单调增长的，别设计"回收再分配"。
 - 材质纹理、光源、粒子都有固定上限（48 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/48 槽，三个零件占位模型
-  （各 body+accent 两个子网格、3 张贴图）共 9 槽，合计 36/48。
+  共 15 槽（发动机 body 3 张；贮箱/控制舱各 body 3 张 + 专用顶底盖 `caps` 3 张），合计 42/48。
 - **零件模型是 glTF 2.0 + GitHub Releases**：`data/models/manifest.json` 入库（url / SHA-256 / 文件清单），
-  当前发布 `models-v3`；模型 body 的 UV 必须是绕轴一致的投影（`tools/blender/build_parts.py::project_body_uv`，
-  u 连续绕周、v = z / 高度、端盖平面投影），不要用 smart-project 乱岛——否则条带/接缝贴图在游戏里会错位。
+  当前发布 `models-v4`；模型 body 的 UV 必须是绕轴一致的投影（`tools/blender/build_parts.py::project_body_uv`，
+  u 连续绕周、v = z / 高度），不要用 smart-project 乱岛——否则条带/接缝贴图在游戏里会错位。**顶/底盖不能直接采
+  绕周 body 贴图**：贮箱与控制舱的 ±Z 平面盖面单独用 `caps` 材质与径向设计的端盖贴图（坦克：径向瓣缝/环焊缝/
+  中心加注口+螺栓圈；控制舱：中心舱盖/十字甲板缝/四个检修口/黄黑警示环/钢圈），由 `assign_cap_material` 按
+  `|normal.z|>0.8 且 z≈0 或 z≈height` 的平盖面分出。发动机顶/底是内部喉罩，不用 caps 材质。
   `.gltf` / `.bin` / 贴图由 `scripts\fetch-models.cmd`（`tools/TSP.Assets`）拉到 `data/models/<part>/`（gitignore）。
   `PartModelCatalog`（Viewer）在构造 `RenderHost` 之前加载模型，把模型贴图并入纹理表并把材质里的本地下标加上基址；
   `RenderExtract.RegisterVessel(assembly, partModels)` 按 `PartDefinition.Id` 找模型，子网格变换按
@@ -685,7 +688,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
   `1/sqrt(Σw²)` 补方差，albedo 截断使亮度低约 1–3%）；远级是连续噪声场，叠 3 格只为打散 1.24 km 周期，
   无照片边缘/小图叠加。按屏幕足迹 L0 淡向 L1（48→16 px 占屏带），L1 在自身占屏 128→64 px 淡向 L2，
   L2 在其占屏 128→32 px 淡回宏观图（约 >5.7 km 开始淡、23 km 淡完）；权重和 ≤1，余量回到层均值/零扰动/
-  roughness 0.72，过渡连续。三级共 +21 MiB 显存（512² RGBA8 × 16 张含 mip），纹理表 27/48 槽（+9 槽给零件模型）；只有 Tulth 有，
+  roughness 0.72，过渡连续。三级共 +21 MiB 显存（512² RGBA8 × 16 张含 mip），纹理表 27/48 槽（+15 槽给零件模型）；只有 Tulth 有，
   Tolar/Tunar 无细节；远级是程序化大尺度变化（不是新实拍地貌，纹理细节频率受 512²/周期约束）；
   四套细节的环境遮挡未单独使用（normal alpha 只装 roughness），水面/海冰不采样 detail；
   低对比度的浓雾地表在 8 位输出上还会出现 1–3 级的量化等高线（dither 只部分打散）；

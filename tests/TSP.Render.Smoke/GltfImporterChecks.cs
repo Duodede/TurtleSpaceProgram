@@ -83,14 +83,15 @@ internal static class GltfImporterChecks
         if (!Directory.Exists(modelsDirectory))
             return null; // assets not fetched on this machine; the fixture check above covers the importer
 
-        (string PartId, float Height, float Radius)[] expected =
+        // Tank and control module also carry a dedicated radial end-cap texture set (+3 maps, +1 sRGB albedo).
+        (string PartId, float Height, float Radius, int Textures, int ColorTextures)[] expected =
         [
-            ("tsp-engine-3m", 2.4f, 1.2f),
-            ("tsp-tank-3m", 6.0f, 1.5f),
-            ("tsp-control-3m", 1.2f, 1.5f),
+            ("tsp-engine-3m", 2.4f, 1.2f, 3, 1),
+            ("tsp-tank-3m", 6.0f, 1.5f, 6, 2),
+            ("tsp-control-3m", 1.2f, 1.5f, 6, 2),
         ];
 
-        foreach ((string partId, float height, float radius) in expected)
+        foreach ((string partId, float height, float radius, int textureCount, int expectedColors) in expected)
         {
             string path = Path.Combine(modelsDirectory, partId, $"{partId}.gltf");
             if (!File.Exists(path))
@@ -100,15 +101,15 @@ internal static class GltfImporterChecks
             if (content.Meshes.Length < 2 || content.Objects.Length < 2)
                 return $"{partId}: expected at least 2 sub-meshes/objects, got {content.Meshes.Length}/{content.Objects.Length}";
 
-            if (content.Textures.Length != 3)
-                return $"{partId}: expected 3 textures (albedo/normal/ORM), got {content.Textures.Length}";
+            if (content.Textures.Length != textureCount)
+                return $"{partId}: expected {textureCount} textures, got {content.Textures.Length}";
 
             int colorCount = 0;
             foreach (TextureSource texture in content.Textures)
                 if (texture.Srgb)
                     colorCount++;
-            if (colorCount != 1)
-                return $"{partId}: expected exactly 1 sRGB texture, got {colorCount}";
+            if (colorCount != expectedColors)
+                return $"{partId}: expected {expectedColors} sRGB texture(s), got {colorCount}";
 
             float minY = float.MaxValue, maxY = float.MinValue, maxRadial = 0f;
             int textureBindings = 0;
