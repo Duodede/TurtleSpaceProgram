@@ -15,7 +15,8 @@ KSP 风格的围绕龟龟展开的 3D 航天模拟游戏，使用 VibeCoding 开
 | `src/TSP.Render` | HDR 前向 PBR 渲染器：阴影、IBL、反射、SSR、bloom、尾焰与运行期求解器 |
 | `tests/TSP.Core.Tests` | 单元测试（xunit） |
 | `tests/TSP.Render.Smoke` | 渲染器 headless 冒烟（退出码 0 = 全过，不需要显卡） |
-| `tools/TSP.*` | CLI：数值体检、地形素材重生成、截图裁剪/求差 |
+| `tools/TSP.*` | CLI：数值体检、地形素材重生成、模型资产拉取、截图裁剪/求差 |
+| `tools/blender/` | 占位零件建模脚本与规则（`build_parts.py`、[建模指南](tools/blender/README.md)） |
 | `scripts/` | 启动脚本（见下） |
 | `data/terrain/` | 地形素材（高度/颜色图首次启动现生成，细节贴图入库） |
 | `data/models/` | 零件模型清单 `manifest.json` 入库；glTF 资产走 GitHub Releases，由 `scripts\fetch-models.cmd` 拉取校验 |

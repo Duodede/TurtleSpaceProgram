@@ -28,7 +28,7 @@ tests/TSP.Render.Smoke/           渲染器 headless 冒烟（退出码 0 = 全�
 tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
 tools/TSP.Assets/                 模型资产拉取/校验 CLI（data/models/manifest.json ↔ GitHub Releases）
-tools/blender/                    占位零件建模脚本（build_parts.py，导出 glTF）
+tools/blender/                    占位零件建模脚本（build_parts.py，导出 glTF）；规则/经验见 README.md（改模型必读）
 tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，不在 slnx 里）
 scripts/                          启动脚本：play（不编译）/ test-window / build / run-viewer / run-tests / open-log
 data/terrain/                     地形素材（height/color/planet-* 不入库；detail 的旧灰度图与真实 PBR 八图入库）
@@ -137,7 +137,8 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - **被 `RemoveMesh` 掉的 handle 不会被复用。** handle 数是单调增长的，别设计"回收再分配"。
 - 材质纹理、光源、粒子都有固定上限（48 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/48 槽，三个零件占位模型
   共 15 槽（发动机 body 3 张；贮箱/控制舱各 body 3 张 + 专用顶底盖 `caps` 3 张），合计 42/48。
-- **零件模型是 glTF 2.0 + GitHub Releases**：`data/models/manifest.json` 入库（url / SHA-256 / 文件清单），
+- **零件模型是 glTF 2.0 + GitHub Releases**（**动手改模型前先读 `tools/blender/README.md`**：坐标/规格、UV 投影、端盖贴图、
+  ORM 通道、打包发布、踩过的坑都在那份指南里）：`data/models/manifest.json` 入库（url / SHA-256 / 文件清单），
   当前发布 `models-v4`；模型 body 的 UV 必须是绕轴一致的投影（`tools/blender/build_parts.py::project_body_uv`，
   u 连续绕周、v = z / 高度），不要用 smart-project 乱岛——否则条带/接缝贴图在游戏里会错位。**顶/底盖不能直接采
   绕周 body 贴图**：贮箱与控制舱的 ±Z 平面盖面单独用 `caps` 材质与径向设计的端盖贴图（坦克：径向瓣缝/环焊缝/
