@@ -2540,3 +2540,76 @@ SAS 仍按轨道系转。
   混合带，深度面在边界前 0.04 已完全淡出到下一级（或末级受光）。
 - 非末级淡出带 `[0.72, 0.96]` → `[0.70, 0.96]`（带宽 26%）；船体最远点约 0.68R 仍在纯近级清晰区内。
 - 文档同步 AGENTS.md §3.8。按要求只编译验证，未启动 Viewer/冒烟。
+
+---
+
+## 46. Tulth 地形残留同方向水平走停抖动：细节贴图坐标 float32 精度链（2026-12-25）
+
+**反馈**：此前 DeepSeek 已修过地形大抖动（§追加 3 / 提交 `c7c2d47`：地形 patch 半径比顶点乘 `scale≈2.9e6` 后与
+`planetCenter-eye`（同量级 ~2.9e6 的 float）在 float32 里大数相消，只剩 ~0.3 m 分辨率并随自转/相机每帧重量化；
+修法是 double 锚点局部顶点 + 锚点相对平移）。大抖动消失后，地面仍有**方向相同（水平移动）、量级更小**的抖动。
+要求对照 `docs/physics/0001-rigid-body-physics-plan.md` 与 `.workbuddy/memory/2026-12-25.md` 记录，专查精度问题。
+
+### 46.1 根因：float32 的 ~0.3 m 瓶颈从顶点矩阵挪到了细节贴图坐标上
+
+锚点修复只保住了几何顶点 `Position`；细节贴图仍走 `vLocalPosition = localPosition`（未减锚点的半径比方向，~1.0）：
+
+1. **`detailPosition` 大量级 float32 量化**：片元 `local = normalize(vLocalPosition); detailPosition = local * 150000`。
+   默认赤道落点（Core `down uv=(0.722, 0.500)`，体固连方向 `z≈0.985`）下 `detailPosition.z ≈ 147,685`，float32 最小间隔
+   **0.015625 瓦片 = 1.91 m = 16 个细节纹素**（1024² 贴图、19.4 m 周期）；`x` 分量（~26,254）ULP 也是 0.001953 瓦片
+   = 0.24 m = 2 纹素。1 m 地面水平扫描（1 cm 步长共 101 个采样）只剩 **24 个**不同 `(detailPos.x, detailPos.z)`，非零步
+   平均 **0.27 m**、最大 **0.48 m**。
+2. **`sampleUv` 把偏移量淹没在大数里**：`sampleUv = RotateQuarter(uv + random.xy, quarter)` 直接把 ~1e5 的 `uv` 传进
+   `textureGrad`；取小数后每瓦片只剩 **64 个离散位置**（19.4 m ÷ 64 ≈ **0.30 m/步**，与大抖动同为 ~0.3 m 量级）。L1/L2 的
+   `TileScale` 16/64 同时缩放坐标与周期，三级地面量化步长全是 ~0.3 m（§22.4 当年只把 `s-floor(s)` 的小数部分做精确，
+   没解决 `uv` 本身和 `sampleUv` 的大量级量化，记为遗留 "~0.3 m 精度约束"）。
+3. **导数 `dFdx(detailPosition)` 量化引发随机跳 mip（盐椒噪点）**：近地面真实足迹 ~0.0008 瓦片/像素，远小于 `detailPosition`
+   ULP 0.015625。相邻像素差被量化成 0（多数块）或 0.015625 瓦片 = 16 纹素/像素（跨阶块），`textureGrad` 在锐利 mip 0 与模糊
+   mip ~4 之间随机跳变，形成对称分布的孤立盐椒差分（实测 50% 变化像素无相邻变化像素，±亮度对称，非整体平移）。
+4. **为什么集中在水平方向**：赤道附近 `local.y≈0` 数值小、精度高，而 `z`（或水平切向对应的最大分量）量级接近 1、
+   `detailPosition` 对应分量最大、ULP 最粗 → 南北向连续、东西水平向按 ~0.3 m 台阶走停，方向与大抖动一致。
+5. **Core `Float3` 预量化与体固连帧的作用边界**：Core `MeshVertex.Position` 是 `Float3`（在 2.9e6 m 半径处先量化到 0.25 m
+   格点），但顶点量化只让三角形内部仍是线性平面（不在像素间产生阶梯），不是本次逐像素纹理走停的主因，遵守两层分界不改
+   Core `MeshVertex`。此前工作区未提交的"体固连渲染帧 `_frameRotation`"能让贴地相机/地形矩阵恒定、减轻静止帧差，但**单独
+   使用不能消除水平运动走停**（实测 B 组仍有 1.4 px 周期性跳变，见 §46.2）。
+
+### 46.2 修法：锚点 hi/lo + 小局部偏移 + 双单精度（float-float）合成与提前归约
+
+不改 Core `MeshVertex`、不加纹理槽、不改格哈希/抗平铺权重/三级 LOD 尺度：
+
+- **CPU / push**：`SceneObject` 新增 `DetailOriginHi/Lo`（`anchor / scale` 在 double 里拆成 `hi=(float)v`、`lo=(float)(v-hi)`；
+  天体球填 0）。C# `ObjectConstants` 与 GLSL `Push` 在 `baseColor` 后各加两个 `float4/vec4`（偏移 80/96，`emissive` 到 112，
+  总长 196 字节，std430 与 C# 实测一致）；`VulkanRenderer` 建 `_pipelineLayout` 前检查设备 `MaxPushConstantsSize`。
+- **顶点 varying**：PBR 新增 location 6 `vLocalOffset = position`（锚点相对小偏移，避免插值 ~1.0 的 `vLocalPosition`）。
+  `vLocalPosition` 保留给宏观球面 uv / `sphereTangent`（2.2 km/纹素宏观图用 float32 足够）。
+- **片元双单精度**（纯 float32 + `fma` 的 `dsTwoSum/dsTwoProd/dsAdd/dsMul/dsDiv/dsSqrt/dsFloor`）：
+  `positionDs = anchorDs(hi/lo) + offsetDs` → `dsNormalizeV3` 得高精度单位方向 → `detailPosDs = localDs * detailScale`。
+  逐位 float32 Python 模拟实测：`detailPosition` 与 float64 真值最大误差 **2.05e-9 瓦片 ≈ 4e-8 m（40 nm）**；1 cm 间隔扫描
+  `rel` 与 `uvFrac` 均 **101/101 唯一连续**；导数 `dFdx(hi)+dFdx(lo)` 误差 ~1e-10（纯 hi 的 `dFdx` 在同样 3 cm 步长下为 0）。
+- **采样前归约**：`DetailCellSplit` 算出全局精确整数格号 `baseCell`、格内小数 `rel` 与小范围 `uvFrac`（`fract` 双单精度值）；
+  `DetailAlbedoPlane / DetailNormalPlane` 改为接收 `(baseCell, rel, uvFrac, ...)`，`sampleUv` 用 `uvFrac`（与全局 uv 只差整数瓦片，
+  90° 旋转后仍是整数差，Repeat 采样同一批纹素），格哈希 `cell = baseCell + (di, dj)` 与之前完全一致 → 无新接缝、视觉相位不变。
+
+### 46.3 验证（本机 RTX 2060 SUPER，1280×720，high 画质，固定 dt=1/60 s）
+
+在 `_scratch` 建三个隔离源码副本注入完全相同的临时钩子（恒定 dt、相机相对地面沿体固连水平方向匀速平移、100–111 帧连拍），
+不触碰工作区原文件版本状态：
+
+- **A**：HEAD `c7c2d47`（DeepSeek 锚点修复后的原版）；**B**：当前体固连渲染帧工作区 + 旧 float32 细节贴图路径；**C**：本方案。
+- **1.0 m/s 水平运动，逐帧屏幕横向位移 dx（像素/帧，前 6 对）**：
+  - A：`[-0.26, -0.27, +1.45, -0.13, -0.14, +1.49]` —— 走两帧停一下、第三帧跳 1.5 px，`std(dx)=0.833 px`；
+  - B：`[-0.32, -0.28, +1.36, -0.22, +1.42, -0.18]` —— 同样走停跳变，`std(dx)=0.755 px`（证明只改体固连帧不够）；
+  - C：`[-0.21, -0.20, -0.20, -0.21, -0.22, -0.21]` —— 匀速，`std(dx)=0.006 px`（比 A 小 ~130 倍，逐帧幅度 0.202–0.221）。
+- **0.25 m/s 水平运动**：`std(dx)` A 0.101 / B 0.124 → C **0.004 px**（约 30 倍改善），C 每帧稳定 -0.04 px。
+- **0 m/s 贴地静止**：地面帧间 MAD A 1.794 → B 0.355 → C **0.010**（比 A 小 ~180 倍，几乎逐像素静止），`dx` 标准差 0.000 px。
+- 目检截图 `artifacts/screenshots/precision_fix_ground.png`：细节颗粒、色彩与 patch 接缝正常。
+- 回归：`tests/TSP.Render.Smoke` 新增 2 项（push 196 字节与 std430 偏移 80/96/112；细节着色器双单精度 + 预归约路径且无旧大量级路径）。
+- 干净最终构建（移除全部临时诊断钩子后）实机复验：地面 1080p、草地 ~576 m（L0→L1 过渡带）、20 km 俯视（L1/L2）、
+  60 km 与 5000 km 远距简化天体球（`DetailOrigin=0`）截图均无接缝、mip 斑块或布局异常，正常退出
+  （`artifacts/screenshots/jitfix_*.png`）。全量 `dotnet build TSP.slnx -c Release` 0 错误。
+- 回归测试现状（如实记录）：
+  - `tests/TSP.Render.Smoke` 本次新增 2 项全部通过；全套仅有 1 项**历史既有失败**（HEAD `c7c2d47` 自带，相关文件
+    本次未改动）：`the atmosphere follows the layered USSA76 profile...` 报 12000 m 密度跳变（0.254643 → 0.235409）。
+  - `dotnet test tests/TSP.Core.Tests` 在启动 testhost 时即失败退出（未跑任何用例）：`testhost.exe` 抛
+    `Win32Exception (5): 拒绝访问`（`SetParentProcessExitCallback` → `OpenProcess`），与 physics plan §8 追加 6 记录的
+    本机环境限制一致；本次未修改任何 `TSP.Core` 代码。

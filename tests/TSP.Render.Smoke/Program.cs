@@ -575,6 +575,51 @@ Check("plume push block stays inside the device's push constant budget", () =>
     return null;
 });
 
+Check("scene push block carries hi/lo detail origin at exact std430 offsets", () =>
+{
+    var type = typeof(VulkanRenderer).GetNestedType(
+        "ObjectConstants",
+        System.Reflection.BindingFlags.NonPublic);
+    if (type is null)
+        return "VulkanRenderer.ObjectConstants not found";
+
+    var instance = System.Activator.CreateInstance(type)!;
+    var size = System.Runtime.InteropServices.Marshal.SizeOf(instance);
+    int Offset(string name) => System.Runtime.InteropServices.Marshal.OffsetOf(type, name).ToInt32();
+
+    // DetailOriginHi/Lo sit right after BaseColor (80, 96, both 16-aligned), pushing Emissive to 112 (also 16-aligned).
+    if (Offset("DetailOriginHi") != 80 || Offset("DetailOriginLo") != 96 || Offset("Emissive") != 112)
+        return $"std430 mismatch: hi={Offset("DetailOriginHi")}, lo={Offset("DetailOriginLo")}, emissive={Offset("Emissive")}";
+
+    if (size != 196 || size > 256)
+        return $"scene push block is {size} bytes, expected 196 (<= 256 desktop budget)";
+
+    return null;
+});
+
+Check("terrain detail UV uses anchored double-single coordinates and pre-reduced sample uv", () =>
+{
+    var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+    var vs = (string)st.GetField("PbrVertex", flags)!.GetValue(null)!;
+    var fs = (string)st.GetMethod("PbrFragment", flags)!.Invoke(null, new object[] { false })!;
+
+    if (!vs.Contains("layout(location = 6) out vec3 vLocalOffset;") ||
+        !vs.Contains("vLocalOffset = position;") ||
+        !fs.Contains("layout(location = 6) in vec3 vLocalOffset;"))
+        return "PBR vertex/fragment stages must pass anchor-relative position through varying location 6";
+
+    if (!fs.Contains("dsTwoSum") || !fs.Contains("dsTwoProd") || !fs.Contains("DetailCellSplit") ||
+        !fs.Contains("dFdx(detailPosDs.hi) + dFdx(detailPosDs.lo)") ||
+        !fs.Contains("RotateQuarter(uvFrac + random.xy, quarter)"))
+        return "detail shader is missing double-single position/derivative or reduced sample uv path";
+
+    if (fs.Contains("vec3 detailPosition =") || fs.Contains("sampleUv = RotateQuarter(uv +"))
+        return "legacy large-magnitude float32 detailPosition/sampleUv path reappeared";
+
+    return null;
+});
+
 Check("terrain impact follows the nozzle, the height and the direction", () =>
 {
     var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 4, 0), new float3(0, -1, 0));

@@ -140,6 +140,77 @@ public sealed class BepuContactTests
             $"maxAngular={maxAngular:E2} maxTorque={maxTorque:F1}");
     }
 
+    /// <summary>
+    /// 静置锁：贴地静止后刚体位姿必须被原样保持（不只是把速度清零），任何残余的接触/气动微力
+    /// 都不能再让它缓慢滑动或左右摇摆；给油门时锁必须立刻释放，否则无法起飞。
+    /// </summary>
+    [Fact]
+    public void BepuSolver_RestLock_ShouldHoldPoseUntilThrust()
+    {
+        (StarSystem system, CelestialBody tulth) = World();
+        TerrainSurface surface = FlatSurface(tulth.Radius);
+        Vessel vessel = NewVessel(tulth);
+
+        vessel.PlaceOnSurface(surface, Double3.UnitY, time: 0.0);
+
+        using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
+        solver.Rebuild(Double3.UnitY, vessel.TotalMass, vessel.PositionAt(0.0), vessel.Attitude.Orientation);
+        vessel.ContactSolver = solver;
+
+        vessel.SyncTo(system, 2.0);
+        Assert.True(solver.RestLocked, "贴地静置 2 秒后应已进入静置锁");
+
+        Double3 lockedPosition = solver.Position;
+        Quat lockedOrientation = solver.Orientation;
+
+        // 10 秒没有任何操作：位姿必须逐位不变（旧的"清零速度"做法在缓坡上会 ratchet 滑动）。
+        vessel.SyncTo(system, 12.0);
+        Assert.True(solver.RestLocked, "无指令时静置锁不应自己解开");
+        Assert.True((solver.Position - lockedPosition).Length < 1e-9,
+            $"静置锁期间位置发生了漂移：{(solver.Position - lockedPosition).Length:E3} m");
+        Assert.True((solver.Orientation.Rotate(Double3.UnitY) - lockedOrientation.Rotate(Double3.UnitY)).Length < 1e-9,
+            "静置锁期间姿态发生了变化");
+
+        // 开油门必须释放锁并正常离地。
+        vessel.Control.Throttle = 1.0;
+        vessel.SyncTo(system, 13.5);
+        Assert.False(solver.RestLocked, "给油门后静置锁必须释放");
+        Assert.False(vessel.IsOnSurface, "解锁后满油门应当离地");
+    }
+
+    /// <summary>
+    /// 渲染位置必须与地形处在同一自转相位：StateAt 按当前速度外推到展示时刻，而不是晚一个 tick 的插值。
+    /// 旧实现下，赤道附近静止的船在地固系里会整体落后地表 Ω×r·dt（约 2~4 m），
+    /// 相当于火箭不在自己的落脚点上。
+    /// </summary>
+    [Fact]
+    public void RenderedPosition_ShouldShareTerrainRotationPhase()
+    {
+        (StarSystem system, CelestialBody tulth) = World();
+        TerrainSurface surface = FlatSurface(tulth.Radius);
+        Vessel vessel = NewVessel(tulth);
+
+        vessel.PlaceOnSurface(surface, Double3.UnitX, time: 0.0);
+
+        using var solver = new BepuContactWorld(surface, HullWidth(vessel), -vessel.LowestContactOffset);
+        solver.Rebuild(Double3.UnitX, vessel.TotalMass, vessel.PositionAt(0.0), vessel.Attitude.Orientation);
+        vessel.ContactSolver = solver;
+
+        vessel.SyncTo(system, 2.0);
+
+        // 静止点选在赤道：Ω×R 最大（Tulth 约 212 m/s），晚一个 tick 就是米级错位。
+        Double3 baseline = tulth.WorldToBody(vessel.StateAt(2.0).Position, 2.0);
+        double[] phases = [0.0, 0.25 * Vessel.PhysicsStep, 0.5 * Vessel.PhysicsStep, 0.75 * Vessel.PhysicsStep];
+        foreach (double lead in phases)
+        {
+            double time = 2.0 + lead;
+            Double3 displayed = tulth.WorldToBody(vessel.StateAt(time).Position, time);
+            double horizontal = (displayed - baseline).Length;
+            Assert.True(horizontal < 5e-3,
+                $"展示位置在帧相位 {lead / Vessel.PhysicsStep:F2} tick 处偏离静置位置 {horizontal:F3} m（展示时刻与地形相位不一致）");
+        }
+    }
+
     // ─────────────────────────────────────────────────────────
 
     private static double HullWidth(Vessel vessel) => 2.4;

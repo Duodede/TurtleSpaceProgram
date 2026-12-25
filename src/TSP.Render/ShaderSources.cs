@@ -91,6 +91,10 @@ internal static partial class ShaderSources
         {
             mat4 model;
             vec4 baseColor;
+            // Detail/spherical texture origin in model-local scale units (patch anchor / model scale),
+            // split into hi/lo floats; zero for meshes whose position is already model-origin-relative.
+            vec4 detailOriginHi;
+            vec4 detailOriginLo;
             vec3 emissive;
             float metallic;
             float roughness;
@@ -131,6 +135,7 @@ internal static partial class ShaderSources
         layout(location = 3) out vec4 vTangent;
         layout(location = 4) out vec3 vColor;
         layout(location = 5) out vec3 vLocalPosition;
+        layout(location = 6) out vec3 vLocalOffset;
 
         void main()
         {
@@ -141,9 +146,10 @@ internal static partial class ShaderSources
             vNormal = mat3(pc.model) * normal;
             vUv = uv;
             vColor = color;
-            // Planet-centred position: terrain patches anchor their vertices locally for float precision,
-            // so the spherical mapping (macro UV + detail triplanar) must not derive its direction from position.
+            // Macro spherical mapping still reads the model-space direction; fine ground detail uses the
+            // small anchor-relative position varying (location 6) plus the hi/lo anchor push constant.
             vLocalPosition = localPosition;
+            vLocalOffset = position;
 
             vec3 tangentWorld = mat3(pc.model) * tangent.xyz;
             vTangent = vec4(tangentWorld, tangent.w);
@@ -167,6 +173,7 @@ internal static partial class ShaderSources
         layout(location = 3) in vec4 vTangent;
         layout(location = 4) in vec3 vColor;
         layout(location = 5) in vec3 vLocalPosition;
+        layout(location = 6) in vec3 vLocalOffset;
         """;
 
     private const string PbrFragmentBody = """
@@ -546,16 +553,159 @@ internal static partial class ShaderSources
             return vec2(p.y, -p.x);
         }
 
+        // Double-single (float-float) arithmetic: each number is a pair (hi, lo) with ~48-bit mantissa.
+        // Terrain detail tiles repeat every ~19.4 m at scale 150000 per unit direction, so detailPosition
+        // reaches ~1.5e5 where one float32 ULP is 0.015625 tiles (~0.30 m) and sampleUv only keeps ~64
+        // fractional positions per tile. Interpolating unanchored unit directions in float32 adds ~0.17 m
+        // steps on top of that, and dFdx of the rounded coordinate collapses to 0 on most quads and jumps
+        // to ~16 texels on boundary quads (random mip changes / salt-and-pepper ground shimmer). Keeping
+        // the hi/lo anchor separate from the small anchor-relative vertex offset until the fragment shader
+        // combines them in double-single keeps ground texture coordinates and derivatives smooth.
+        struct DsVec3
+        {
+            vec3 hi;
+            vec3 lo;
+        };
+
+        vec2 dsTwoSum(float a, float b)
+        {
+            float s = a + b;
+            float bb = s - a;
+            float err = (a - (s - bb)) + (b - bb);
+            return vec2(s, err);
+        }
+
+        vec2 dsTwoProd(float a, float b)
+        {
+            float p = a * b;
+            float e = fma(a, b, -p);
+            return vec2(p, e);
+        }
+
+        vec2 dsAdd(vec2 a, vec2 b)
+        {
+            vec2 s = dsTwoSum(a.x, b.x);
+            float l = a.y + b.y;
+            float t = s.y + l;
+            return dsTwoSum(s.x, t);
+        }
+
+        vec2 dsMulF(vec2 a, float b)
+        {
+            vec2 p = dsTwoProd(a.x, b);
+            float e = (a.y * b) + p.y;
+            return dsTwoSum(p.x, e);
+        }
+
+        vec2 dsMul(vec2 a, vec2 b)
+        {
+            vec2 p = dsTwoProd(a.x, b.x);
+            float e = ((a.x * b.y) + (a.y * b.x)) + p.y;
+            return dsTwoSum(p.x, e);
+        }
+
+        vec2 dsDiv(vec2 a, vec2 b)
+        {
+            float q1 = a.x / b.x;
+            vec2 p1 = dsTwoProd(q1, b.x);
+            vec2 r1 = dsAdd(a, vec2(-p1.x, -p1.y));
+            float q2 = (r1.x + r1.y) / b.x;
+            return dsTwoSum(q1, q2);
+        }
+
+        vec2 dsSqrt(vec2 a)
+        {
+            float x = sqrt(a.x);
+            vec2 xx = dsTwoProd(x, x);
+            vec2 r = dsAdd(a, vec2(-xx.x, -xx.y));
+            float c = (r.x + r.y) / (2.0 * x);
+            return dsTwoSum(x, c);
+        }
+
+        DsVec3 dsAddV3(DsVec3 a, DsVec3 b)
+        {
+            vec2 x = dsAdd(vec2(a.hi.x, a.lo.x), vec2(b.hi.x, b.lo.x));
+            vec2 y = dsAdd(vec2(a.hi.y, a.lo.y), vec2(b.hi.y, b.lo.y));
+            vec2 z = dsAdd(vec2(a.hi.z, a.lo.z), vec2(b.hi.z, b.lo.z));
+            return DsVec3(vec3(x.x, y.x, z.x), vec3(x.y, y.y, z.y));
+        }
+
+        DsVec3 dsScaleDsV3(DsVec3 a, vec2 b)
+        {
+            vec2 x = dsMul(vec2(a.hi.x, a.lo.x), b);
+            vec2 y = dsMul(vec2(a.hi.y, a.lo.y), b);
+            vec2 z = dsMul(vec2(a.hi.z, a.lo.z), b);
+            return DsVec3(vec3(x.x, y.x, z.x), vec3(x.y, y.y, z.y));
+        }
+
+        DsVec3 dsScaleV3(DsVec3 a, float b)
+        {
+            vec2 x = dsMulF(vec2(a.hi.x, a.lo.x), b);
+            vec2 y = dsMulF(vec2(a.hi.y, a.lo.y), b);
+            vec2 z = dsMulF(vec2(a.hi.z, a.lo.z), b);
+            return DsVec3(vec3(x.x, y.x, z.x), vec3(x.y, y.y, z.y));
+        }
+
+        DsVec3 dsNormalizeV3(DsVec3 v)
+        {
+            vec2 l2 = dsMul(vec2(v.hi.x, v.lo.x), vec2(v.hi.x, v.lo.x));
+            l2 = dsAdd(l2, dsMul(vec2(v.hi.y, v.lo.y), vec2(v.hi.y, v.lo.y)));
+            l2 = dsAdd(l2, dsMul(vec2(v.hi.z, v.lo.z), vec2(v.hi.z, v.lo.z)));
+            vec2 invLen = dsDiv(vec2(1.0, 0.0), dsSqrt(l2));
+            return dsScaleDsV3(v, invLen);
+        }
+
+        float dsFloor(vec2 a)
+        {
+            float f = floor(a.x);
+            if (((a.x - f) + a.y) < 0.0)
+                f -= 1.0;
+            return f;
+        }
+
+        float dsFrac(vec2 a, float f)
+        {
+            vec2 r = dsTwoSum(a.x - f, a.y);
+            return r.x + r.y;
+        }
+
+        // Splits one tile-space coordinate (hi/lo, scaled by an exact power-of-two level scale) into exact
+        // global lattice cell indices plus small [0,1) fractional and wrapped sampling coordinates. Wrapping
+        // uv by an integer vector only shifts sampleUv by integers (and quarter turns keep integers integers),
+        // which samples identical texels under Repeat wrap while keeping sampleUv inside [0,3).
+        void DetailCellSplit(
+            vec2 uHi,
+            vec2 uLo,
+            float levelScale,
+            out ivec2 baseCell,
+            out vec2 rel,
+            out vec2 uvFrac
+        )
+        {
+            vec2 x = vec2(uHi.x * levelScale, uLo.x * levelScale);
+            vec2 y = vec2(uHi.y * levelScale, uLo.y * levelScale);
+            vec2 s = dsAdd(x, dsMulF(y, -HexInvSqrt3));
+            vec2 t = dsMulF(y, HexTwoInvSqrt3);
+            float sf = dsFloor(s);
+            float tf = dsFloor(t);
+            baseCell = ivec2(int(sf), int(tf));
+            rel = vec2(dsFrac(s, sf), dsFrac(t, tf));
+            uvFrac = vec2(dsFrac(x, dsFloor(x)), dsFrac(y, dsFloor(y)));
+        }
+
         // Blends the three nearest rotated/offset cells of one projected detail albedo map.
         // Variance is restored around the measured layer mean so blending three unrelated
         // crops does not wash out the detail contrast in the transition zones.
-        vec4 DetailAlbedoPlane(int index, vec2 uv, vec2 duvDx, vec2 duvDy, vec3 mean)
+        vec4 DetailAlbedoPlane(
+            int index,
+            ivec2 baseCell,
+            vec2 rel,
+            vec2 uvFrac,
+            vec2 duvDx,
+            vec2 duvDy,
+            vec3 mean
+        )
         {
-            float s = uv.x - (uv.y * HexInvSqrt3);
-            float t = uv.y * HexTwoInvSqrt3;
-            float sf = floor(s);
-            float tf = floor(t);
-            vec2 rel = vec2(s - sf, t - tf);
             vec2 relUv = vec2(rel.x + (0.5 * rel.y), rel.y * HexHalfSqrt3);
 
             vec4 sum = vec4(0.0);
@@ -572,10 +722,10 @@ internal static partial class ShaderSources
                     float w = 1.0 - r2;
                     w *= w;
 
-                    ivec2 cell = ivec2(int(sf) + di, int(tf) + dj);
+                    ivec2 cell = baseCell + ivec2(di, dj);
                     vec3 random = DetailCellRandom(cell);
                     int quarter = int(random.z);
-                    vec2 sampleUv = RotateQuarter(uv + random.xy, quarter);
+                    vec2 sampleUv = RotateQuarter(uvFrac + random.xy, quarter);
                     sum += textureGrad(
                         materialTextures[index],
                         sampleUv,
@@ -596,18 +746,15 @@ internal static partial class ShaderSources
         // normals are rotated back into the projection's tangent frame before blending.
         void DetailNormalPlane(
             int index,
-            vec2 uv,
+            ivec2 baseCell,
+            vec2 rel,
+            vec2 uvFrac,
             vec2 duvDx,
             vec2 duvDy,
             out vec2 normalXY,
             out float roughness
         )
         {
-            float s = uv.x - (uv.y * HexInvSqrt3);
-            float t = uv.y * HexTwoInvSqrt3;
-            float sf = floor(s);
-            float tf = floor(t);
-            vec2 rel = vec2(s - sf, t - tf);
             vec2 relUv = vec2(rel.x + (0.5 * rel.y), rel.y * HexHalfSqrt3);
 
             vec2 normalSum = vec2(0.0);
@@ -625,10 +772,10 @@ internal static partial class ShaderSources
                     float w = 1.0 - r2;
                     w *= w;
 
-                    ivec2 cell = ivec2(int(sf) + di, int(tf) + dj);
+                    ivec2 cell = baseCell + ivec2(di, dj);
                     vec3 random = DetailCellRandom(cell);
                     int quarter = int(random.z);
-                    vec2 sampleUv = RotateQuarter(uv + random.xy, quarter);
+                    vec2 sampleUv = RotateQuarter(uvFrac + random.xy, quarter);
                     vec4 texel = textureGrad(
                         materialTextures[index],
                         sampleUv,
@@ -694,7 +841,8 @@ internal static partial class ShaderSources
             int first0,
             int first1,
             int first2,
-            vec2 uv,
+            vec2 uHi,
+            vec2 uLo,
             vec2 duvDx,
             vec2 duvDy,
             vec3 mean
@@ -711,14 +859,24 @@ internal static partial class ShaderSources
 
             if (first0 >= 0 && level.x > 0.0)
             {
-                sum += DetailAlbedoPlane(first0 + layer, uv, duvDx, duvDy, mean) * level.x;
+                ivec2 cell;
+                vec2 rel;
+                vec2 uvFrac;
+                DetailCellSplit(uHi, uLo, 1.0, cell, rel, uvFrac);
+                sum += DetailAlbedoPlane(first0 + layer, cell, rel, uvFrac, duvDx, duvDy, mean) * level.x;
                 weights += level.x;
             }
             if (first1 >= 0 && level.y > 0.0)
             {
+                ivec2 cell;
+                vec2 rel;
+                vec2 uvFrac;
+                DetailCellSplit(uHi, uLo, DetailLevelScale1, cell, rel, uvFrac);
                 sum += DetailAlbedoPlane(
                     first1 + layer,
-                    uv * DetailLevelScale1,
+                    cell,
+                    rel,
+                    uvFrac,
                     duvDx * DetailLevelScale1,
                     duvDy * DetailLevelScale1,
                     mean
@@ -727,9 +885,15 @@ internal static partial class ShaderSources
             }
             if (first2 >= 0 && level.z > 0.0)
             {
+                ivec2 cell;
+                vec2 rel;
+                vec2 uvFrac;
+                DetailCellSplit(uHi, uLo, DetailLevelScale2, cell, rel, uvFrac);
                 sum += DetailAlbedoPlane(
                     first2 + layer,
-                    uv * DetailLevelScale2,
+                    cell,
+                    rel,
+                    uvFrac,
                     duvDx * DetailLevelScale2,
                     duvDy * DetailLevelScale2,
                     mean
@@ -747,7 +911,8 @@ internal static partial class ShaderSources
             int first0,
             int first1,
             int first2,
-            vec2 uv,
+            vec2 uHi,
+            vec2 uLo,
             vec2 duvDx,
             vec2 duvDy,
             out vec2 normalXY,
@@ -768,16 +933,26 @@ internal static partial class ShaderSources
 
             if (first0 >= 0 && level.x > 0.0)
             {
-                DetailNormalPlane(first0 + layer, uv, duvDx, duvDy, planeNormal, planeRoughness);
+                ivec2 cell;
+                vec2 rel;
+                vec2 uvFrac;
+                DetailCellSplit(uHi, uLo, 1.0, cell, rel, uvFrac);
+                DetailNormalPlane(first0 + layer, cell, rel, uvFrac, duvDx, duvDy, planeNormal, planeRoughness);
                 normalSum += planeNormal * level.x;
                 roughnessSum += planeRoughness * level.x;
                 weights += level.x;
             }
             if (first1 >= 0 && level.y > 0.0)
             {
+                ivec2 cell;
+                vec2 rel;
+                vec2 uvFrac;
+                DetailCellSplit(uHi, uLo, DetailLevelScale1, cell, rel, uvFrac);
                 DetailNormalPlane(
                     first1 + layer,
-                    uv * DetailLevelScale1,
+                    cell,
+                    rel,
+                    uvFrac,
                     duvDx * DetailLevelScale1,
                     duvDy * DetailLevelScale1,
                     planeNormal,
@@ -789,9 +964,15 @@ internal static partial class ShaderSources
             }
             if (first2 >= 0 && level.z > 0.0)
             {
+                ivec2 cell;
+                vec2 rel;
+                vec2 uvFrac;
+                DetailCellSplit(uHi, uLo, DetailLevelScale2, cell, rel, uvFrac);
                 DetailNormalPlane(
                     first2 + layer,
-                    uv * DetailLevelScale2,
+                    cell,
+                    rel,
+                    uvFrac,
                     duvDx * DetailLevelScale2,
                     duvDy * DetailLevelScale2,
                     planeNormal,
@@ -818,7 +999,8 @@ internal static partial class ShaderSources
             int first1,
             int first2,
             int layer,
-            vec3 p,
+            vec3 pHi,
+            vec3 pLo,
             vec3 dpdx,
             vec3 dpdy,
             vec3 blend
@@ -829,17 +1011,17 @@ internal static partial class ShaderSources
             float weightSum = 0.0;
             if (blend.x > DetailPlaneCutoff)
             {
-                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, p.yz, dpdx.yz, dpdy.yz, mean) * blend.x;
+                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, pHi.yz, pLo.yz, dpdx.yz, dpdy.yz, mean) * blend.x;
                 weightSum += blend.x;
             }
             if (blend.y > DetailPlaneCutoff)
             {
-                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, p.xz, dpdx.xz, dpdy.xz, mean) * blend.y;
+                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, pHi.xz, pLo.xz, dpdx.xz, dpdy.xz, mean) * blend.y;
                 weightSum += blend.y;
             }
             if (blend.z > DetailPlaneCutoff)
             {
-                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, p.xy, dpdx.xy, dpdy.xy, mean) * blend.z;
+                sum += DetailAlbedoPlaneLevels(layer, first0, first1, first2, pHi.xy, pLo.xy, dpdx.xy, dpdy.xy, mean) * blend.z;
                 weightSum += blend.z;
             }
             return sum / max(weightSum, 1.0e-5);
@@ -850,7 +1032,8 @@ internal static partial class ShaderSources
             int first1,
             int first2,
             int layer,
-            vec3 p,
+            vec3 pHi,
+            vec3 pLo,
             vec3 dpdx,
             vec3 dpdy,
             vec3 blend,
@@ -866,21 +1049,21 @@ internal static partial class ShaderSources
 
             if (blend.x > DetailPlaneCutoff)
             {
-                DetailNormalPlaneLevels(layer, first0, first1, first2, p.yz, dpdx.yz, dpdy.yz, planeNormal, planeRoughness);
+                DetailNormalPlaneLevels(layer, first0, first1, first2, pHi.yz, pLo.yz, dpdx.yz, dpdy.yz, planeNormal, planeRoughness);
                 normalSum += vec3(0.0, planeNormal.x, planeNormal.y) * blend.x;
                 roughnessSum += planeRoughness * blend.x;
                 weightSum += blend.x;
             }
             if (blend.y > DetailPlaneCutoff)
             {
-                DetailNormalPlaneLevels(layer, first0, first1, first2, p.xz, dpdx.xz, dpdy.xz, planeNormal, planeRoughness);
+                DetailNormalPlaneLevels(layer, first0, first1, first2, pHi.xz, pLo.xz, dpdx.xz, dpdy.xz, planeNormal, planeRoughness);
                 normalSum += vec3(planeNormal.x, 0.0, planeNormal.y) * blend.y;
                 roughnessSum += planeRoughness * blend.y;
                 weightSum += blend.y;
             }
             if (blend.z > DetailPlaneCutoff)
             {
-                DetailNormalPlaneLevels(layer, first0, first1, first2, p.xy, dpdx.xy, dpdy.xy, planeNormal, planeRoughness);
+                DetailNormalPlaneLevels(layer, first0, first1, first2, pHi.xy, pLo.xy, dpdx.xy, dpdy.xy, planeNormal, planeRoughness);
                 normalSum += vec3(planeNormal.x, planeNormal.y, 0.0) * blend.z;
                 roughnessSum += planeRoughness * blend.z;
                 weightSum += blend.z;
@@ -960,10 +1143,18 @@ internal static partial class ShaderSources
             if (spherical && hasDetailAlbedo &&
                 (pc.detailStrength > 0.0 || pc.detailNormalStrength > 0.0))
             {
-                vec3 local = normalize(vLocalPosition);
-                vec3 detailPosition = local * pc.detailScale;
-                vec3 detailDx = dFdx(detailPosition);
-                vec3 detailDy = dFdy(detailPosition);
+                // Reconstruct the planet-centred model-space position from the patch's hi/lo anchor and the
+                // interpolated small anchor-relative offset (attribute 0) in double-single precision.
+                // vLocalPosition is only precise to ~0.17-0.35 m on the ground and must not drive detail UV.
+                DsVec3 positionDs = dsAddV3(
+                    DsVec3(pc.detailOriginHi.xyz, pc.detailOriginLo.xyz),
+                    DsVec3(vLocalOffset, vec3(0.0)));
+                DsVec3 localDs = dsNormalizeV3(positionDs);
+                DsVec3 detailPosDs = dsScaleV3(localDs, pc.detailScale);
+                vec3 local = localDs.hi;
+                // Derivatives of hi and lo sum linearly, cancelling the float32 ULP steps on hi (~1e5).
+                vec3 detailDx = dFdx(detailPosDs.hi) + dFdx(detailPosDs.lo);
+                vec3 detailDy = dFdy(detailPosDs.hi) + dFdy(detailPosDs.lo);
                 vec3 detailWeights = pow(abs(local), vec3(4.0));
                 detailWeights /= max(detailWeights.x + detailWeights.y + detailWeights.z, 1.0e-5);
 
@@ -985,13 +1176,13 @@ internal static partial class ShaderSources
 
                     if (biome.x > 0.01)
                     {
-                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 0, detailPosition, detailDx, detailDy, detailWeights);
+                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 0, detailPosDs.hi, detailPosDs.lo, detailDx, detailDy, detailWeights);
                         detailTint += (a.rgb / DetailAlbedoMean[0]) * biome.x;
                         if (hasDetailNormal)
                         {
                             vec3 layerNormal;
                             float layerRough;
-                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 0, detailPosition, detailDx, detailDy, detailWeights,
+                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 0, detailPosDs.hi, detailPosDs.lo, detailDx, detailDy, detailWeights,
                                 layerNormal, layerRough);
                             normalSum += layerNormal * biome.x;
                             roughnessSum += layerRough * biome.x;
@@ -999,13 +1190,13 @@ internal static partial class ShaderSources
                     }
                     if (biome.y > 0.01)
                     {
-                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 1, detailPosition, detailDx, detailDy, detailWeights);
+                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 1, detailPosDs.hi, detailPosDs.lo, detailDx, detailDy, detailWeights);
                         detailTint += (a.rgb / DetailAlbedoMean[1]) * biome.y;
                         if (hasDetailNormal)
                         {
                             vec3 layerNormal;
                             float layerRough;
-                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 1, detailPosition, detailDx, detailDy, detailWeights,
+                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 1, detailPosDs.hi, detailPosDs.lo, detailDx, detailDy, detailWeights,
                                 layerNormal, layerRough);
                             normalSum += layerNormal * biome.y;
                             roughnessSum += layerRough * biome.y;
@@ -1013,13 +1204,13 @@ internal static partial class ShaderSources
                     }
                     if (biome.z > 0.01)
                     {
-                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 2, detailPosition, detailDx, detailDy, detailWeights);
+                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 2, detailPosDs.hi, detailPosDs.lo, detailDx, detailDy, detailWeights);
                         detailTint += (a.rgb / DetailAlbedoMean[2]) * biome.z;
                         if (hasDetailNormal)
                         {
                             vec3 layerNormal;
                             float layerRough;
-                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 2, detailPosition, detailDx, detailDy, detailWeights,
+                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 2, detailPosDs.hi, detailPosDs.lo, detailDx, detailDy, detailWeights,
                                 layerNormal, layerRough);
                             normalSum += layerNormal * biome.z;
                             roughnessSum += layerRough * biome.z;
@@ -1027,13 +1218,13 @@ internal static partial class ShaderSources
                     }
                     if (biome.w > 0.01)
                     {
-                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 3, detailPosition, detailDx, detailDy, detailWeights);
+                        vec4 a = DetailAlbedoTriplanar(pc.detailTexture, pc.detailTextureLevel1, pc.detailTextureLevel2, 3, detailPosDs.hi, detailPosDs.lo, detailDx, detailDy, detailWeights);
                         detailTint += (a.rgb / DetailAlbedoMean[3]) * biome.w;
                         if (hasDetailNormal)
                         {
                             vec3 layerNormal;
                             float layerRough;
-                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 3, detailPosition, detailDx, detailDy, detailWeights,
+                            DetailNormalTriplanar(pc.detailNormalTexture, pc.detailNormalTextureLevel1, pc.detailNormalTextureLevel2, 3, detailPosDs.hi, detailPosDs.lo, detailDx, detailDy, detailWeights,
                                 layerNormal, layerRough);
                             normalSum += layerNormal * biome.w;
                             roughnessSum += layerRough * biome.w;

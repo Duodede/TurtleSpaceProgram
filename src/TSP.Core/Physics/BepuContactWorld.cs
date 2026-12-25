@@ -43,6 +43,25 @@ public sealed class BepuContactWorld : IDisposable
     private bool _hasBody;
     private bool _hasGround;
 
+    /// <summary>
+    /// Rest lock: when the vessel is at rest on the ground (see <see cref="SettleResidualMotion"/>),
+    /// the body pose is frozen here and the solver is skipped until a command or external change arrives.
+    /// Zeroing velocity alone is not enough: the soft contact solver keeps exchanging tiny tangential
+    /// impulses with gravity on a slope, and the old periodic reset turned that into a stick-slip creep
+    /// (millimetres per second of horizontal drift / rocking). Holding the pose makes rest exactly still;
+    /// thrust, control torque, a bounce, an alignment or a rebuild release the lock.
+    /// </summary>
+    private bool _restLocked;
+    private RigidPose _restPose;
+
+    /// <summary>
+    /// 推力/力矩必须超过这个量级才解除静置锁；不能写 `> 0`——静止时气动/接触残差产生的
+    /// 1e-2 N / 0.1 N·m 级微力也会命中，锁每 tick 被解开、静置摇摆照旧。
+    /// 主发动机 60 kN、RCS/反作用轮上千 N·m，10 N / 20 N·m 远低于任何真实操控输入。
+    /// </summary>
+    private const float RestLockReleaseForceSquared = 100.0f;     // 10 N
+    private const float RestLockReleaseTorqueSquared = 400.0f;    // 20 N·m
+
     private Double3 _origin;
     private Double3 _centerDirection;
     private Vector3 _gravity;
@@ -311,6 +330,7 @@ public sealed class BepuContactWorld : IDisposable
             BodyDescription.CreateDynamic(pose, bodyInertia, collidable, new BodyActivityDescription(-1f, 0)));
 
         _hasBody = true;
+        _restLocked = false;
 
         if (velocity is { } v)
         {
@@ -387,11 +407,17 @@ public sealed class BepuContactWorld : IDisposable
 
     /// <summary>设置本步的推力（世界坐标，N）。</summary>
     public void SetThrust(Double3 thrust)
-        => _thrust = new Vector3((float)thrust.X, (float)thrust.Y, (float)thrust.Z);
+    {
+        _thrust = new Vector3((float)thrust.X, (float)thrust.Y, (float)thrust.Z);
+        if (_thrust.LengthSquared() > RestLockReleaseForceSquared) _restLocked = false;
+    }
 
     /// <summary>设置本步的控制力矩（世界坐标，N·m）。SAS/手动/RCS 都走这条。</summary>
     public void SetControlTorque(Double3 torque)
-        => _controlTorque = new Vector3((float)torque.X, (float)torque.Y, (float)torque.Z);
+    {
+        _controlTorque = new Vector3((float)torque.X, (float)torque.Y, (float)torque.Z);
+        if (_controlTorque.LengthSquared() > RestLockReleaseTorqueSquared) _restLocked = false;
+    }
 
     /// <summary>
     /// 把刚体的姿态对齐到外部姿态。
@@ -405,6 +431,7 @@ public sealed class BepuContactWorld : IDisposable
     {
         if (!IsReady) return;
 
+        _restLocked = false;
         BodyReference body = _simulation.Bodies[_body];
         RigidPose pose = body.Pose;
         pose.Orientation = ToQuaternion(orientation.Normalized);
@@ -417,6 +444,7 @@ public sealed class BepuContactWorld : IDisposable
     {
         if (!IsReady) return;
 
+        _restLocked = false;
         BodyReference body = _simulation.Bodies[_body];
 
         // 体 → 世界：Bepu 的 Angular 是世界坐标。
@@ -445,6 +473,7 @@ public sealed class BepuContactWorld : IDisposable
     {
         if (!IsReady || restitution <= 0.0) return;
 
+        _restLocked = false;
         BodyReference body = _simulation.Bodies[_body];
         Double3 velocity = new(body.Velocity.Linear.X, body.Velocity.Linear.Y, body.Velocity.Linear.Z);
         Double3 angularWorld = new(body.Velocity.Angular.X, body.Velocity.Angular.Y, body.Velocity.Angular.Z);
@@ -516,6 +545,9 @@ public sealed class BepuContactWorld : IDisposable
             }
         }
 
+        // Do NOT skip the timestep while locked: the contact solver must keep seeing a consistent
+// state every tick (skipping leaves stale warm-start impulses that kick the body when the lock
+// later releases). Instead, step normally and then pin the pose/velocity back to the rest snapshot.
         const float step = (float)PhysicsConstants.FixedDt;
 
         if (_controlTorque.LengthSquared() > 0f)
@@ -539,6 +571,14 @@ public sealed class BepuContactWorld : IDisposable
 
         _simulation.Timestep(step);
         _contactState.EndStep();
+
+        if (_restLocked)
+        {
+            BodyReference lockedBody = _simulation.Bodies[_body];
+            lockedBody.Pose = _restPose;
+            lockedBody.Velocity = default;
+            lockedBody.Awake = true;
+        }
     }
 
     /// <summary>
@@ -551,8 +591,14 @@ public sealed class BepuContactWorld : IDisposable
     {
         if (!IsReady) return;
         BodyReference body = _simulation.Bodies[_body];
+        _restPose = body.Pose;
         body.Velocity = default;
+        body.Awake = true;
+        _restLocked = true;
     }
+
+    /// <summary>刚体当前是否被静置锁冻结（诊断/测试用）。</summary>
+    public bool RestLocked => _restLocked;
 
     /// <summary>当前刚体是否处于 Bepu 睡眠状态。睡眠已禁用，恒为 false（保留供诊断读取）。</summary>
     public bool BodySleeping => false;

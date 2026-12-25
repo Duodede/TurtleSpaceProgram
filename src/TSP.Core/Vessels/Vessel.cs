@@ -998,53 +998,43 @@ public sealed class Vessel
         if (IsBurning || _onSurface || _stateAuthoritative || ContactSolver is not null || _localFlightMode)
         {
             var current = new OrbitState(_position, _velocity);
-            if (!_hasPreviousState) return current;
 
-            // 固定 tick 插值（标准 accumulator 语义）：
-            // current 在 _clock，previous 在 _clock - FixedDt；target 在 [_clock, _clock + FixedDt)。
-            // alpha = remainder / FixedDt 让插值后的展示时刻恒为 target - FixedDt（恒定延迟一 tick），
-            // 不会随帧相位在 0..2·FixedDt 之间摆动。
-            // 旧写法用 1 - remainder/dt 会把展示时刻变成 target - 2·remainder：
-            // 贴地时地表随自转以 ~200 m/s 运动，相位每帧变化就被放大成米级的横向抖动。
-            double remainder = Math.Clamp(time - _clock, 0.0, PhysicsStep);
-            double alpha = Math.Clamp(remainder / PhysicsStep, 0.0, 1.0);
-            if (alpha <= 1e-6) return _previousState;
+            // 物理状态在固定 tick 边界 _clock；展示时刻 target 落在 [_clock, _clock + FixedDt)。
+            // 用当前速度外推到 target（最多一个 tick），不再取晚一个 tick 的插值：
+            // 行星自转时（Tulth 赤道 ~212 m/s）晚一个 tick 的位置会整体落后地表 Ω×r·dt
+            // （约 1.8 m 的水平错位），火箭看起来不在自己的落脚点/接触阴影上，并随帧相位放大成横向晃动。
+            // 外推的弧长误差是 O((ω·dt)²·R) ≈ 1e-6 m。旧写法（alpha = remainder/dt 在 prev→current 间插值）
+            // 展示时刻恒为 target - FixedDt，正是这个固定错位的来源。
+            double lead = Math.Clamp(time - _clock, 0.0, PhysicsStep);
+            if (lead <= 1e-9) return current;
 
             return new OrbitState(
-                _previousState.Position + (current.Position - _previousState.Position) * alpha,
-                _previousState.Velocity + (current.Velocity - _previousState.Velocity) * alpha);
+                current.Position + current.Velocity * lead,
+                current.Velocity);
         }
 
         return Orbit.StateAt(time);
     }
 
-    /// <summary>渲染用：姿态在两个 tick 之间插值（四元数球面插值）。</summary>
+    /// <summary>
+    /// 渲染用：把姿态从物理 tick 边界外推到展示时刻（与 <see cref="StateAt"/> 同一口径，
+    /// 最多一个固定 tick）。体坐标角速度 ω 作用在右侧：Q(t) = Q(clock) ⊗ exp(ω·lead)。
+    /// </summary>
     public AttitudeState PresentationAttitudeAt(double time)
     {
+        AttitudeState attitude = Attitude;
         if (!_hasPreviousState || !(IsBurning || _onSurface || _stateAuthoritative || ContactSolver is not null || _localFlightMode))
-            return Attitude;
+            return attitude;
 
-        double remainder = Math.Clamp(time - _clock, 0.0, PhysicsStep);
-        double alpha = Math.Clamp(remainder / PhysicsStep, 0.0, 1.0);
-        if (alpha <= 1e-6) return _previousAttitude;
+        double lead = Math.Clamp(time - _clock, 0.0, PhysicsStep);
+        if (lead <= 1e-9) return attitude;
 
-        Quat interpolated = InterpolateOrientation(_previousAttitude.Orientation, Attitude.Orientation, alpha);
-        Double3 angular = _previousAttitude.AngularVelocity +
-                          (Attitude.AngularVelocity - _previousAttitude.AngularVelocity) * alpha;
-        return new AttitudeState { Orientation = interpolated, AngularVelocity = angular };
-    }
-
-    private static Quat InterpolateOrientation(Quat a, Quat b, double alpha)
-    {
-        double dot = a.X * b.X + a.Y * b.Y + a.Z * b.Z + a.W * b.W;
-        if (dot < 0.0) { b = new Quat(-b.X, -b.Y, -b.Z, -b.W); dot = -dot; }
-
-        Quat result = new(
-            a.X + (b.X - a.X) * alpha,
-            a.Y + (b.Y - a.Y) * alpha,
-            a.Z + (b.Z - a.Z) * alpha,
-            a.W + (b.W - a.W) * alpha);
-        return result.Normalized;
+        Quat delta = Quat.FromRotationVector(attitude.AngularVelocity * lead);
+        return new AttitudeState
+        {
+            Orientation = (attitude.Orientation * delta).Normalized,
+            AngularVelocity = attitude.AngularVelocity,
+        };
     }
 
     /// <summary>相对当前天体的位置。</summary>
@@ -2237,8 +2227,8 @@ public sealed class Vessel
         // 地形采样净空可以是 0.4 m 量级（> 0.15 阈值），于是贴地静止的船永远不进睡眠，
         // Bepu 软接触的残余横向抖动被相机放大成"地面左右抖"。LastContactCount > 0 才是真接触。
         bool touching = ContactSolver.LastContactCount > 0;
-        bool still = relativeVelocity.Length < 0.08
-                     && relativeAngular.Length < 0.08
+        bool still = relativeVelocity.Length < 0.15
+                     && relativeAngular.Length < 0.15
                      && touching;
 
         _restTicks = still ? _restTicks + 1 : 0;

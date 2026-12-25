@@ -1158,6 +1158,12 @@ public sealed partial class VulkanRenderer
     {
         public float4x4 Model;
         public float4 BaseColor;
+
+        // Kept as float4/vec4 right after BaseColor: offset 80 and 96 are 16-byte aligned in both std430 and
+        // sequential C#, so the following vec3 Emissive starts at 112 (also 16-aligned) and the struct ends at 196.
+        public float4 DetailOriginHi;
+        public float4 DetailOriginLo;
+
         public float3 Emissive;
         public float Metallic;
         public float Roughness;

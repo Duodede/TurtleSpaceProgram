@@ -79,7 +79,12 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
   `Lines` + `LineCount`、`Sky`、`Background`、`EclipseSphere`（行星遮挡球：xyz 渲染空间球心、w 半径，
   ≤0 关闭）、`ShadowCenter` / `ShadowRadius` / `ShadowRadiusFar` / `ShadowCascadeCount` / `ShadowStrength`（太阳阴影级联的中心、
   近/远半宽、级数（1..4，默认 4，半径几何递增）与强度，默认原点/12 m/0（关闭外圈）/4/1；viewer 把中心设在飞船中点并开启 1 km 级联，见 §3.8），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
-- `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）。
+- `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）
+  + `DetailOriginHi` / `DetailOriginLo`（球面细节纹理原点 `anchor / scale` 的 hi/lo 双 float 拆分；地形 patch 填锚点比，
+  天体球等模型原点已在球心的网格填 0，见 §3.9 的高精度细节坐标）。
+- **场景 push 常量块（C# `ObjectConstants` ↔ GLSL `Push`）为 196 字节**（`DetailOriginHi/Lo` 两个 `vec4` 紧跟
+  `baseColor` 放在偏移 80/96，`emissive` 顺移到 112）：C# 与 GLSL std430 必须逐字节一致，启动时检查设备
+  `MaxPushConstantsSize`（桌面 GPU 均为 256）。改字段只准在 16 字节对齐边界插 `vec4`，冒烟测试锁偏移。
 - `Material`：金属度-粗糙度（glTF 2.0 参数化）。`BaseColorTexture` / `MetallicRoughnessTexture` / `NormalTexture`
   是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 48（构造时传入 `TextureSource[]`）。
   `AlphaMode`（Opaque / Mask / Blend）、`DoubleSided`、三个反射开关（`PlanarReflection` / `ReflectionProbe` /
@@ -162,6 +167,10 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - **世界 → 渲染的相对化只准在一处做**：`CameraRelative.ToLocal(world, focus)`（`CameraRelative.cs`）。
   它先减焦点、再窄化成 float；批量版 `ToLocal(ReadOnlySpan<double3>, in double3, Span<float3>)` 用于提取循环。
   别处不许出现第二套坐标换算——浮点原点方案能审计，正是因为只有这一处。
+  **飞行视图默认在体固连渲染帧**（`RenderExtract.BeginFrame(..., frameRotation: RotationAngleAt(simTime))`，地图视图传 0）：
+  用 `CameraRelative.ToLocal(world, focus, frameRotation)` / `ToLocalDouble`（先减焦点再绕 +Y 转 `-frameRotation`）和
+  `DirectionToLocal` 旋转相机基/太阳/方向；地形模型旋转角相应改为 `rotationAngle - _frameRotation`，使贴地相机、飞船、
+  地形的 double 输入恒定，float 矩阵不随自转每帧重新舍入。
 - `Camera`（`Camera.cs`）是右手系透视：`Position/Target/Up/FieldOfView/Near/Far`，行向量矩阵（`p * M`），
   投影里 `Y.Y = -Y.Y` 翻 Y 以匹配 Vulkan 裁剪空间。**翻 Y 只发生在投影矩阵里，顶点数据不跟着翻。**
 - **主场景深度是 reversed-Z**（`Camera.ProjectionReversed` / `ViewProjectionReversed`）：近平面 → 1、远平面 → 0，
@@ -394,8 +403,23 @@ solver plume ladder（仅 PlumeStyle.Solver）
   陆地调色板（否则混合后半段仍是蓝色，台阶依旧）；配色/法线/ORM 的计算全部保持原有 biome 规则。
   改动生成公式时 bump `GeneratorVersion`（当前 23）；首次启动重建 8192×4096 三张 PNG（本机约 8 s，之后读盘；
   三张 RGBA8 + 完整 mip 链约占 536 MiB 显存）。
-- `Material.SphericalMapping`（push `materialFlags` bit 5）让 PBR 片元用 `vLocalPosition` 逐像素解析球面 uv 与梯度
-  （`textureGrad`，避免经线接缝取到巨大导数糊一 mip），不用改核心 `MeshVertex` 或复制接缝顶点。地形 patch 与球体共用它。
+- `Material.SphericalMapping`（push `materialFlags` bit 5）让 PBR 片元逐像素解析球面映射：宏观球面 uv、导数与
+  `sphereTangent` 仍用 `vLocalPosition`（`textureGrad` 避免经线接缝取到巨大导数糊一 mip；宏观图 8192²、2.2 km/纹素，
+  float32 精度足够），不用改核心 `MeshVertex` 或复制接缝顶点。地形 patch 与球体共用它。
+  **精细细节三平面（`detailScale ≈ 150000`）不能直接用 float32 `vLocalPosition` / `detailPosition`**：
+  `local * 150000` 分量达 ~1.5e5，float32 ULP 为 0.015625 瓦片 ≈ **0.30 m**（19.4 m 周期），`sampleUv` 小数只剩 64 档，
+  且 `dFdx` 在量化坐标上求导会让绝大多数像素块导数为 0、跨阶块突跳 16 纹素（随机跳 mip 形成盐椒噪点与水平 ~0.3 m
+  走停抖动，decision-log §46）。现行高精度链路：
+  - 地形 patch 模型矩阵的 `position` 属性本来就是 `(v − anchor) / scale` 的小量（量级 ~1e-3，float32 插值精度
+    亚毫米级），经 varying location 6 `vLocalOffset` 直通片元（不插值 ~1.0 的单位方向 `vLocalPosition`）；
+  - `RenderExtract.AddTerrainPatch` 用同一个 `slot.Anchor / scale` 在 double 里算好并拆成 `hi = (float)v`、
+    `lo = (float)(v - hi)`，填进 `SceneObject.DetailOriginHi/Lo`（push 的 `detailOriginHi/Lo`）；天体球为 0；
+  - PBR 片元用**双单精度（float-float hi/lo，`dsTwoSum`/`dsTwoProd` 走 `fma`）**合成 `anchorDs + offsetDs` 并
+    `dsNormalizeV3` 归一，乘 `detailScale` 得到 ~40 nm 精度的瓦片坐标 `detailPosDs(hi, lo)`；导数用线性抵消
+    `dFdx(hi) + dFdx(lo)`（在 `if (spherical ...)` 一致控制流内、biome 分支之前算好）；
+  - `DetailCellSplit` 在进三格抗平铺前把坐标拆成精确整数格号 `baseCell`、格内小数 `rel` 与按整数瓦片取模的
+    `uvFrac`（levelScale 1、1/16、1/64 都是 2 的幂，对 hi/lo 分别乘是精确的）；`sampleUv = RotateQuarter(uvFrac + random.xy, quarter)`
+    只在小数部分变化（与全局 uv 只差整数倍瓦片，Repeat wrap 下采样同一批纹素），抗平铺格哈希与视觉图案不变、无跨 patch 接缝。
   **真实 PBR 细节**由 `TerrainDetailPbrAssets.Load` 从 `data/terrain/detail` 读取（每层 1024²，缺失/尺寸错会抛异常，
   不静默回退）：`grass / rock / sand / snow` 各一张 sRGB albedo（`*-albedo.png`）和一张 OpenGL 切线空间法线
   （`*-normal.png`，RGB 法线、alpha 乘 roughness）。素材来自 Poly Haven CC0，来源与处理写在
@@ -438,7 +462,8 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - 贴图上到渲染器固定的 48 槽纹理表（`RenderHost` 构造函数传入 `TextureSource[]`，`VulkanRenderer` 构造时上传）：
   Tulth 占 27 槽（albedo / normal / ORM + 3 级 × (4 细节 albedo + 4 细节 normal)）；其余天体仍是顶点色球体。
   旧的 `TerrainDetailAssets` 512² 灰度图集生成器保留为早期工具/测试，但渲染路径不再上传它。
-- 地形 patch 的顶点色在带贴图的天体上置白（避免贴图×顶点色双重着色），顶点位置仍是半径比（约 1.0）。
+- 地形 patch 的顶点色在带贴图的天体上置白（避免贴图×顶点色双重着色）。顶点属性 `Position` 是**减锚点后的半径比小量**
+  （`(v-anchor)/scale`，供模型矩阵与 `vLocalOffset`），`LocalPosition` 才是未减锚点的半径比（~1.0，仅供宏观球面 uv）。
 - **默认选独显、不要取第一个 Vulkan 设备**（`VulkanRenderer` 构造）：混合显卡笔记本上 Vulkan 枚举通常是
   `#0 Intel 核显`、`#1 NVIDIA 独显`，按枚举顺序取首个会直接跑在核显上（症状：8K 贴图上传/IBL 启动
   十几秒，4×MSAA + 27 张细节贴图只有个位数帧率、严重卡顿）。现在按 `VkPhysicalDeviceType` 评分

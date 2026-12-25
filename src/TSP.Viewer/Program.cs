@@ -1775,7 +1775,11 @@ static unsafe void Run()
             // 相机交给渲染器时位置恒为原点：进 GPU 的一切都已经是相机相对坐标。
             // 视图模式决定背景——地图视图是旧的纯色清屏，飞行视图是黑底 + 星空线层。
             Log.Stage("extract begin");
-            extract.BeginFrame(camera, fovY, near, far, flightView);
+            // 飞行视图把渲染空间定在当前地形天体的**体固连系**（体固连 → 渲染帧 = Ry(-θ)）：
+            // 相机站在地面上不动时，地形 patch、飞船、相机基、阴影中心的 double 输入全部恒定，
+            // float 模型/视图矩阵不再随自转每帧重新舍入（否则近地高精度细节贴图会被放大成持续微抖）。
+            double renderFrameRotation = flightView ? terrainBody.RotationAngleAt(simTime) : 0.0;
+            extract.BeginFrame(camera, fovY, near, far, flightView, renderFrameRotation);
 
             // 大气散射按相机高度与天体表面密度连续积分，不再有"多少公里以下算大气"的开关：
             // 上升时空气柱随密度指数变薄，蓝天渐暗、星光渐显，进入太空只是密度趋零的极限。
@@ -1992,15 +1996,19 @@ static unsafe void Run()
             // 关闭时退回"朝推力方向/速度方向"的旧行为。
             bool useAttitude = vessel.AttitudePhysicsEnabled;
 
+            // 渲染姿态与渲染位置用同一个展示时刻（外推到 simTime，见 Vessel.PresentationAttitudeAt），
+            // 不能一个在 tick 边界、一个外推一个 tick，否则行星自转下船体与落点/地形相位差一帧。
+            AttitudeState displayAttitude = vessel.PresentationAttitudeAt(simTime);
+
             Double3 shipAxis = useAttitude
-                ? vessel.Attitude.ThrustAxisWorld
+                ? displayAttitude.ThrustAxisWorld
                 : vessel.ActiveThrustDirection;
 
             if (shipAxis.LengthSquared < 0.5)
                 shipAxis = vessel.Orbit.StateAt(simTime).Velocity.Normalized;
 
             Double3 shipRollAxis = useAttitude
-                ? vessel.Attitude.ToWorld(Double3.UnitZ)
+                ? displayAttitude.ToWorld(Double3.UnitZ)
                 : radialNow;
 
             // 天体球：两种视图都画，全部天体都画（不只是当前这个）——从 Tulth 轨道上能看到
@@ -2065,7 +2073,7 @@ static unsafe void Run()
                 {
                     Double3 observerRelative = camera.Eye - terrainCenterNow;
                     // 地形网格存的是体固连坐标，LOD 选择/诊断方向也要在体固连系里做；
-                    // 绘制时模型矩阵绕 +Y 转回自转相位。
+                    // 渲染帧就是该体固连系，所以 patch 的模型矩阵旋转角为 terrainRotation - renderFrameRotation = 0。
                     double terrainRotation = terrainBody.RotationAngleAt(simTime);
                     Double3 observerBody = terrainBody.WorldToBody(observerRelative, simTime);
                     terrainSelectWatch.Restart();

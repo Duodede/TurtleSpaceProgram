@@ -23,6 +23,8 @@ public sealed partial class VulkanRenderer
         {
             Model = sceneObject.Model,
             BaseColor = material.BaseColor,
+            DetailOriginHi = new float4(sceneObject.DetailOriginHi, 0f),
+            DetailOriginLo = new float4(sceneObject.DetailOriginLo, 0f),
             Emissive = material.Emissive,
             Metallic = material.Metallic,
             Roughness = material.Roughness,

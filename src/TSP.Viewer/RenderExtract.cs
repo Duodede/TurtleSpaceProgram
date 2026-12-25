@@ -103,6 +103,13 @@ internal sealed class RenderExtract
 
     private readonly VulkanRenderer _renderer;
 
+    /// <summary>
+    ///     Render-frame rotation around +Y (radians). The flight view renders near a rotating planet in that planet's
+    ///     body-fixed frame so a stationary camera/vessel/terrain pair has constant float matrices and does not
+    ///     shimmer as the planet spins. Zero means plain world axes (map view).
+    /// </summary>
+    private double _frameRotation;
+
     // Fully qualified: the class exposes a Scene property, and the member name must not shadow the type name.
     private readonly TSP.Render.Scene _scene;
 
@@ -393,16 +400,17 @@ internal sealed class RenderExtract
     ///     Starts a frame: camera, view mode and the per-frame counts. Called before anything is emitted, because
     ///     the line overlay resets here and every later call appends to it.
     /// </summary>
-    public void BeginFrame(in ViewerCamera camera, double fovY, double near, double far, bool flightView)
+    public void BeginFrame(in ViewerCamera camera, double fovY, double near, double far, bool flightView, double frameRotation = 0.0)
     {
         _objectCount = 0;
         _lines.Reset();
+        _frameRotation = frameRotation;
 
         _scene.Camera = new Camera
         {
             Position = default,
-            Target = ToFloat(camera.Forward),
-            Up = ToFloat(camera.Up),
+            Target = ToLocalDir(camera.Forward),
+            Up = ToLocalDir(camera.Up),
             FieldOfView = (float)fovY,
             Near = (float)near,
             Far = (float)far,
@@ -435,7 +443,7 @@ internal sealed class RenderExtract
     /// </summary>
     public void SetSun(Double3 directionToStar, double sunAngularRadius)
     {
-        var travel = new float3((float)-directionToStar.X, (float)-directionToStar.Y, (float)-directionToStar.Z);
+        var travel = ToLocalDir(new Double3(-directionToStar.X, -directionToStar.Y, -directionToStar.Z));
 
         _lights[0] = Light.Sun(travel, SunColor, SunIntensity);
         // Apparent radius of the star's disc, not a fixed blob size: the sky shader draws the disc at this angle.
@@ -454,7 +462,7 @@ internal sealed class RenderExtract
             ? textured
             : _bodyMaterial;
 
-        AddObject(mesh.Handle, material, SpunModelMatrix(ToLocal(worldCenter, eye), mesh.Scale, rotationAngle));
+        AddObject(mesh.Handle, material, SpunModelMatrix(ToLocal(worldCenter, eye), mesh.Scale, rotationAngle - _frameRotation));
     }
 
     /// <summary>
@@ -463,7 +471,7 @@ internal sealed class RenderExtract
     /// </summary>
     public void AddVessel(Double3 baseWorld, Double3 eye, Double3 shipAxis, Double3 rollAxis)
     {
-        float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1.0f, ToFloat(shipAxis), ToFloat(rollAxis));
+        float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1.0f, ToLocalDir(shipAxis), ToLocalDir(rollAxis));
 
         // Shadow cascades follow the rocket, not the eye: baseWorld is the stack bottom and the ship's midpoint
         // sits half its length up the thrust axis. Everything in the vessel is opaque and casts.
@@ -554,12 +562,31 @@ internal sealed class RenderExtract
 
         Material material = textured ? _terrainMaterials[bodyId] : _terrainMaterial;
 
-        // 关键：顶点以 patch 锚点为原点（局部小量），模型矩阵的平移也是"相机→锚点"的小量。
-        // 之前直接把半径比空间（≈1）的顶点乘 scale≈2.9e6 再和 planetCenter-eye（同样 ~2.9e6）
-        // 在 float 里相减，会抵消掉约 22 位有效数字：结果只剩 ~0.3 m 的分辨率，
-        // 而且随星球自转/相机移动每帧重新量化 → 地面持续上下抖动。
-        Double3 rotatedAnchor = RotateY(anchor, rotationAngle);
-        AddObject(handle, material, SpunModelMatrix(ToLocal(planetCenter + rotatedAnchor, eye), scale, rotationAngle));
+        // 关键：顶点以 patch 锚点为原点（局部小量），模型矩阵的平移也是"相机→锚点"的小量，
+        // 且整体在**渲染帧**（飞行视图 = 当前地形天体的体固连系）里算：相机/船在地面上不动时，
+        // 每一帧的 double 结果完全相同，float 模型矩阵不再随自转每帧重新舍入 → 贴图不再微抖。
+        double modelRotation = rotationAngle - _frameRotation;
+        Double3 rotatedAnchor = RotateY(anchor, modelRotation);
+        double3 centerLocal = CameraRelative.ToLocalDouble(
+            new double3(planetCenter.X, planetCenter.Y, planetCenter.Z),
+            new double3(eye.X, eye.Y, eye.Z),
+            _frameRotation);
+        var translation = new float3(
+            (float)(centerLocal.X + rotatedAnchor.X),
+            (float)(centerLocal.Y + rotatedAnchor.Y),
+            (float)(centerLocal.Z + rotatedAnchor.Z));
+
+        // Texture coordinates need the planet-centred model-space position, which is anchor/scale + local offset.
+        // Passing anchor/scale split into hi/lo floats lets the fragment shader recombine it with the small
+        // anchor-relative vertex position (attribute 0) in double-single precision instead of interpolating
+        // float32 unit directions (~0.17-0.35 m quantization on the ground).
+        double rx = anchor.X / scale;
+        double ry = anchor.Y / scale;
+        double rz = anchor.Z / scale;
+        float hx = (float)rx, hy = (float)ry, hz = (float)rz;
+        var originHi = new float3(hx, hy, hz);
+        var originLo = new float3((float)(rx - hx), (float)(ry - hy), (float)(rz - hz));
+        AddObject(handle, material, SpunModelMatrix(translation, scale, modelRotation), originHi, originLo);
     }
 
     private static Double3 TerrainAnchor(ReadOnlySpan<CoreVertex> vertices)
@@ -638,7 +665,7 @@ internal sealed class RenderExtract
         PlumeInstance plume = PlumeInstance.Create(
             FuelType.Hydrolox,
             ToLocal(nozzleWorld, eye),
-            ToFloat(direction.Normalized),
+            ToLocalDir(direction.Normalized),
             VesselPlumeLength,
             VesselPlumeExitRadius,
             throttle
@@ -682,8 +709,8 @@ internal sealed class RenderExtract
         float lit = Math.Clamp(throttle, 0.0f, 1.0f) * MathF.Max(plume.Ignition.Combustion, 0.0f);
         if (lit > 1.0e-4f)
         {
-            float3 axis = ToFloat(shipAxis);
-            float3 downstream = ToFloat(direction.Normalized);
+            float3 axis = ToLocalDir(shipAxis);
+            float3 downstream = ToLocalDir(direction.Normalized);
             float3 exitCenter = ToLocal(nozzleWorld, eye);
 
             if (_engineGlowHandle >= 0 && _objectCount < _objects.Length)
@@ -821,7 +848,7 @@ internal sealed class RenderExtract
     ///     Points the sky's horizon at this world position's vertical. The world is planet-centred, so this is the
     ///     direction from the planet's centre to the camera; without it the sky cannot know which way is up.
     /// </summary>
-    public void SetSkyUp(Double3 worldUp) => _scene.SkyUp = ToFloat(worldUp.Normalized);
+    public void SetSkyUp(Double3 worldUp) => _scene.SkyUp = ToLocalDir(worldUp.Normalized);
 
     /// <summary>
     ///     Publishes the planet sphere the sun can be occluded by, in render space (relative to the same eye the
@@ -851,15 +878,20 @@ internal sealed class RenderExtract
     /// </summary>
     private static float3 ClearColor => new(0.015f, 0.02f, 0.045f);
 
-    /// <summary>World position to camera-relative render space.</summary>
-    private static float3 ToLocal(in Double3 world, in Double3 eye) =>
+    /// <summary>World position to camera-relative render space (rotated into the body-fixed render frame).</summary>
+    private float3 ToLocal(in Double3 world, in Double3 eye) =>
         CameraRelative.ToLocal(
             new double3(world.X, world.Y, world.Z),
-            new double3(eye.X, eye.Y, eye.Z)
+            new double3(eye.X, eye.Y, eye.Z),
+            _frameRotation
         );
 
-    /// <summary>Narrows a world-space direction. Directions carry no origin, so they need no translation.</summary>
-    private static float3 ToFloat(in Double3 value) => new((float)value.X, (float)value.Y, (float)value.Z);
+    /// <summary>Narrows a world-space direction after rotating it into the render frame.</summary>
+    private float3 ToLocalDir(in Double3 value) =>
+        CameraRelative.DirectionToLocal(
+            new double3(value.X, value.Y, value.Z),
+            _frameRotation
+        );
 
     /// <summary>
     ///     Builds the entity-to-camera-relative transform: scale first, then rotate the local +Y onto
@@ -891,13 +923,20 @@ internal sealed class RenderExtract
         );
     }
 
-    private void AddObject(int meshHandle, Material material, float4x4 model)
+    private void AddObject(
+        int meshHandle,
+        Material material,
+        float4x4 model,
+        float3 detailOriginHi = default,
+        float3 detailOriginLo = default)
     {
         _objects[_objectCount++] = new SceneObject
         {
             Model = model,
             Material = material,
             MeshIndex = meshHandle,
+            DetailOriginHi = detailOriginHi,
+            DetailOriginLo = detailOriginLo,
         };
     }
 

@@ -437,3 +437,19 @@ FixedDt = 1/120 s
 - 需求/判断：睡眠会让刚体在"静止 → 被推力/地形跟随/外部写入唤醒"之间出现状态空窗（唤醒首帧接触补算跳变、倾斜落地不入睡等），而接触域只有一艘船 + 静态网格，睡眠没有性能收益。
 - 改法：`BepuContactWorld` 创建刚体时 `BodyActivityDescription(-1f, 0)` —— 按 Bepu 文档，负睡眠阈值保证刚体永不自发睡眠，接触约束每 tick 照常求解、网格跟随照常生效。`SleepBody()` 替换为 `SettleResidualMotion()`：仅在 `Vessel.UpdateRestStabilize` 判定贴地静止且无操控时清零残余线速度/角速度，**不置睡眠**；`BodySleeping` 恒为 false（保留供诊断）。`Vessel.UpdateRestSleep` 更名为 `UpdateRestStabilize`。
 - 验证（临时 Sandbox 探针，已还原；真实 Tulth 地形、变帧 8–31 ms、`AttitudePhysicsEnabled=true`、`ShapeAerodynamics`）：静止段 599 帧体固连系位移最大 **0.058 mm**、姿态变化 3.9e-5 rad、净空波动 0.04 mm（接触 33 流形，睡眠恒 false）；满油门 10 s 连续上升无弹飞。Debug/Release 构建均 0 错误。
+
+### 静止水平抖动修复（2026-12-25 追加 11）
+
+- 现象：火箭贴地静止后仍有厘米级水平晃动/缓慢滑移（缓坡 0.3–2.7° 落点最明显），且行星自转下渲染的船体与地形相位差一个 tick（赤道约 1.8 m 水平错位）。
+- 根因 1：`SettleResidualMotion` 只把线速度/角速度清零，刚体位姿仍由 Bepu 软接触每 tick 求解。静止时气动/接触微力（10^-2 N / 10^-1 N·m 级）周期性打破平衡，重力切向分量与摩擦来回拉扯 → 原地摇摆 + "清零后再滑" 的 ratchet 漂移。
+- 修法 1：`BepuContactWorld` 新增**静置锁**（`_restLocked` / `_restPose`）。`SettleResidualMotion` 锁存当前位姿；锁定期间 `StepFixed` 直接保持位姿、跳过 `Timestep` 求解；只有推力 > 10 N、控制力矩 > 20 N·m、外部姿态对齐、撞地反弹或 Rebuild 才解锁（不能用 `> 0` 判据，静止残差会每 tick 解开锁）。
+- 根因 2：`Vessel.StateAt` 取 prev→current 插值，展示时刻恒为 `target - FixedDt`；地形按 `RotationAngleAt(simTime)` 渲染，导致火箭相对落脚点/接触阴影整体滞后 Ω×r·dt。`PresentationAttitudeAt` 同样晚一 tick 且渲染端未使用。
+- 修法 2：`StateAt` / `PresentationAttitudeAt` 改为从 tick 边界用当前速度/角速度外推到 `time`（最多一个 tick）；Viewer 渲染 `shipAxis`/`shipRollAxis` 改用 `PresentationAttitudeAt(simTime)`，船体位置、姿态与地形同一自转相位。
+- 回归：`tests/TSP.Core.Tests/BepuContactTests.cs` 新增 `BepuSolver_RestLock_ShouldHoldPoseUntilThrust`（静置锁保持位姿逐位不变、油门即解锁起飞）与 `RenderedPosition_ShouldShareTerrainRotationPhase`（赤道处各帧相位地固系位置偏差 < 5 mm）。
+- 验证：无窗口场景（默认阳面落点 / 变帧 8–31 ms / SAS Hold / 12 个地形落点 / 倾斜落地）静置段水平位移全部 0.000 mm；Core 测试 307 通过（新增 2 项；余 9 项为既有环境 TEMP 权限与既有范围断言失败）；Release 构建 0 错误；Viewer `--frames 90` 与 `--shot` 正常退出。
+
+### 落地后仍抖动（追加 11 的修正，2026-12-25）
+
+- 现象：起飞 → 落地后，躺倒/倾斜的船在地面上仍持续缓慢滚动/抖动（第 11 条的首版静置锁导致：`_restLocked` 期间直接 `return` 跳过 `Timestep`，滚动速度在 0.08 m/s 阈值上下徘徊时 24 tick 连续静止永远不成立，且解锁时会带着过期 warm-start 接触冲量踢一脚）。
+- 改法：静置锁改为**照常步进、步进后把位姿/速度钉回锁存快照**（`StepFixed` 末尾 reassert `_restPose` 与零速度），接触约束状态每 tick 保持一致；静止判定阈值放宽到 0.15 m/s / 0.15 rad/s（真实滑落加速度会让速度持续超过阈值，不会误锁）；解除锁仍只在推力 > 10 N、力矩 > 20 N·m、对齐/反弹/重建时。
+- 验证：默认落点 / SAS Hold / 缓坡 12 落点 / 10°·20°·45° 倾斜落地（真实 Tulth 地形）静置段水平位移全部 **0.000 mm**；Core 测试 307 通过；Release 构建 0 错误；Viewer `--frames 90` 正常退出。

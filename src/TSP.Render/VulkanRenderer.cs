@@ -1252,11 +1252,20 @@ public sealed partial class VulkanRenderer : IDisposable
         );
 
         // One pipeline layout for every pass: same descriptors, same push constants.
+        var objectPushBytes = (int)ByteSize.Of<ObjectConstants>().Bytes;
+        var maxPushConstants = (int)_physicalDevice.GetProperties().Limits.MaxPushConstantsSize;
+        if (maxPushConstants < objectPushBytes)
+        {
+            throw new InvalidOperationException(
+                $"This device allows {maxPushConstants} bytes of push constants but scene passes need {objectPushBytes} "
+                + "(includes the double-single spherical texture origin for precision-free ground detail).");
+        }
+
         var pushRange = new VkPushConstantRange
         {
             StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
             Offset = new ByteSize32(0),
-            Size = new ByteSize32((uint)ByteSize.Of<ObjectConstants>().Bytes),
+            Size = new ByteSize32((uint)objectPushBytes),
         };
         var setLayoutHandle = _setLayout;
         var bloomSetLayoutHandle = _bloomSetLayout;

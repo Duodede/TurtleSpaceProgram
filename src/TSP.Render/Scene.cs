@@ -11,6 +11,17 @@ public struct SceneObject
 
     /// <summary>Handle returned by <see cref="VulkanRenderer.AddMesh" />, not an array index.</summary>
     public int MeshIndex;
+
+    /// <summary>
+    ///     Model-space texture origin split into float hi/lo parts (terrain patch anchor divided by model scale).
+    ///     The fragment shader adds the anchor-relative local vertex offset in double-single precision so
+    ///     spherical/detail texture coordinates never round at planetary magnitudes. Leave zero when vertex
+    ///     positions are already model-origin-relative (e.g. the unit body sphere).
+    /// </summary>
+    public float3 DetailOriginHi;
+
+    /// <summary>Low residual of <see cref="DetailOriginHi" /> (exact anchor minus hi part).</summary>
+    public float3 DetailOriginLo;
 }
 
 /// <summary>
