@@ -110,12 +110,12 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkDescriptorSetLayout _setLayout;
     private readonly ImageEx _shadowImage;
     private readonly VkSampler _shadowSampler;
-    private readonly ImageViewEx _shadowView;
-    private readonly ImageEx _shadowFarImage;
-    private readonly ImageViewEx _shadowFarView;
+    private readonly ImageViewEx[] _shadowCascadeViews;
+    private readonly ImageViewEx _shadowArrayView;
     private readonly VkPipeline _shadowPipeline;
     private readonly VkPipeline _shadowFarPipeline;
     private readonly VkPipeline _shadowMaskedPipeline;
+    private readonly VkPipeline _shadowMaskedFarPipeline;
     private readonly ShaderStages _shadowMaskedStages;
     private readonly GpuTexture[] _textures;
     private readonly int _textureCount;
@@ -400,15 +400,17 @@ public sealed partial class VulkanRenderer : IDisposable
         // Swapchain-backed resources are rebuilt on resize; the ctor just does the first pass.
         CreateSwapchainResources(window.FramebufferSize.X, window.FramebufferSize.Y);
 
+        // Sun shadow cascades: one D32F 2D array, one 2048² layer per cascade (near -> far). Every layer is
+        // rendered through its own 2D view and sampled through the array view at binding 1.
         _shadowImage = _device.CreateImage(
             new ImageEx.CreateInfo
             {
-                Name = "shadow-map",
+                Name = "shadow-cascades",
                 ImageType = VkImageType._2D,
                 ImageFormat = VkFormat.D32SFloat,
                 ImageExtent = new VkExtent3D(ShadowMapSize, ShadowMapSize, 1),
                 ImageMipLevels = 1,
-                ImageArrayLayers = 1,
+                ImageArrayLayers = Scene.MaxShadowCascades,
                 ImageSamples = VkSampleCountFlags._1Bit,
                 ImageTiling = VkImageTiling.Optimal,
                 ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit | VkImageUsageFlags.SampledBit,
@@ -416,32 +418,26 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInitialLayout = VkImageLayout.Undefined,
             }
         );
-        _shadowView = _shadowImage.CreateImageView(
-            VkImageViewType._2D,
-            _shadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
-            null
-        );
+        _shadowCascadeViews = new ImageViewEx[Scene.MaxShadowCascades];
+        for (var cascade = 0; cascade < Scene.MaxShadowCascades; cascade++)
+        {
+            _shadowCascadeViews[cascade] = _shadowImage.CreateImageView(
+                VkImageViewType._2D,
+                new VkImageSubresourceRange
+                {
+                    AspectMask = VkImageAspectFlags.DepthBit,
+                    BaseMipLevel = 0,
+                    LevelCount = 1,
+                    BaseArrayLayer = cascade,
+                    LayerCount = 1,
+                },
+                null
+            );
+        }
 
-        // Far sun cascade: same 2048² format, a ~1 km box around the same centre as the near cascade.
-        _shadowFarImage = _device.CreateImage(
-            new ImageEx.CreateInfo
-            {
-                Name = "shadow-map-far",
-                ImageType = VkImageType._2D,
-                ImageFormat = VkFormat.D32SFloat,
-                ImageExtent = new VkExtent3D(ShadowMapSize, ShadowMapSize, 1),
-                ImageMipLevels = 1,
-                ImageArrayLayers = 1,
-                ImageSamples = VkSampleCountFlags._1Bit,
-                ImageTiling = VkImageTiling.Optimal,
-                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit | VkImageUsageFlags.SampledBit,
-                ImageSharingMode = VkSharingMode.Exclusive,
-                ImageInitialLayout = VkImageLayout.Undefined,
-            }
-        );
-        _shadowFarView = _shadowFarImage.CreateImageView(
-            VkImageViewType._2D,
-            _shadowFarImage.GetFullRange(VkImageAspectFlags.DepthBit),
+        _shadowArrayView = _shadowImage.CreateImageView(
+            VkImageViewType._2DArray,
+            _shadowImage.GetFullRange(VkImageAspectFlags.DepthBit),
             null
         );
 
@@ -660,10 +656,10 @@ public sealed partial class VulkanRenderer : IDisposable
 
         // Meshes are registered by the frame loop through AddMesh, so the constructor does not need a static list.
 
-        // Descriptors: frame uniforms, shadows, material textures, IBL, the resolved HDR colour, the per-frame
-        // particle buffer, the scene depth (soft particles), the mirror output, the reflection probe, the
-        // screen-space reflection result and the far sun shadow map.
-        var bindings = new VkDescriptorSetLayoutBinding[18];
+        // Descriptors: frame uniforms, shadow cascades, material textures, IBL, the resolved HDR colour, the
+        // per-frame particle buffer, the scene depth (soft particles), the mirror output, the reflection probe
+        // and the screen-space reflection result.
+        var bindings = new VkDescriptorSetLayoutBinding[17];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -762,14 +758,6 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
-        bindings[17] = new VkDescriptorSetLayoutBinding
-        {
-            Binding = 17,
-            DescriptorType = VkDescriptorType.CombinedImageSampler,
-            DescriptorCount = 1,
-            StageFlags = VkShaderStageFlags.FragmentBit,
-        };
-
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -780,7 +768,7 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 3 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (15 + MaxTextures) },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (14 + MaxTextures) },
             new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 3 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
@@ -833,14 +821,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var imageInfo = new VkDescriptorImageInfo
         {
             Sampler = _shadowSampler,
-            ImageView = _shadowView.VkImageView,
-            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
-        };
-
-        var shadowFarInfo = new VkDescriptorImageInfo
-        {
-            Sampler = _shadowSampler,
-            ImageView = _shadowFarView.VkImageView,
+            ImageView = _shadowArrayView.VkImageView,
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
@@ -983,7 +964,6 @@ public sealed partial class VulkanRenderer : IDisposable
             default, // transparent layer
             default, // plume colour table
             default, // plume noise
-            default, // far sun shadow map
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -1123,15 +1103,6 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&plumeNoiseInfo,
             };
 
-            writes[17] = new VkWriteDescriptorSet
-            {
-                DstSet = _descriptorSet,
-                DstBinding = 17,
-                DescriptorCount = 1,
-                DescriptorType = VkDescriptorType.CombinedImageSampler,
-                ImageInfo = (VkDescriptorImageInfo*)&shadowFarInfo,
-            };
-
             _device.UpdateDescriptorSets(writes, []);
         }
 
@@ -1139,7 +1110,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // a different camera without duplicating every binding by hand.
         _mirrorDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var descriptorCopies = new VkCopyDescriptorSet[18];
+        var descriptorCopies = new VkCopyDescriptorSet[17];
         for (var binding = 0; binding < descriptorCopies.Length; binding++)
         {
             descriptorCopies[binding] = new VkCopyDescriptorSet
@@ -1178,7 +1149,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Probe capture set: another copy of the frame set, backed by the probe's own uniform buffer.
         _probeDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var probeCopies = new VkCopyDescriptorSet[18];
+        var probeCopies = new VkCopyDescriptorSet[17];
         for (var binding = 0; binding < probeCopies.Length; binding++)
         {
             probeCopies[binding] = new VkCopyDescriptorSet
@@ -1295,7 +1266,7 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
-        var vertexInput = new VertexInput(1, 5).AddBindingWithAttributes<MeshVertex>(0, 0, VkVertexInputRate.Vertex);
+        var vertexInput = new VertexInput(1, 6).AddBindingWithAttributes<MeshVertex>(0, 0, VkVertexInputRate.Vertex);
 
         var viewport = new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 };
         var scissor = new VkRect2D(_extent);
@@ -1378,7 +1349,8 @@ public sealed partial class VulkanRenderer : IDisposable
         var noCullRaster = mainRaster;
         noCullRaster.CullMode = VkCullModeFlags.None;
 
-        // Shadow pass: front-face culling plus a constant bias keeps the acne off the receiver.
+        // Shadow cascades: front-face culling plus a constant bias keeps the acne off the near cascade's
+        // receivers; the terrain cascades swap to back-face culling (see shadowFarRaster below).
         var shadowRaster = new VkPipelineRasterizationStateCreateInfo
         {
             PolygonMode = VkPolygonMode.Fill,
@@ -1390,8 +1362,8 @@ public sealed partial class VulkanRenderer : IDisposable
             DepthBiasSlopeFactor = 1.75f,
         };
 
-        // Far cascade: terrain is single-sided heightfield geometry, so front-face culling would remove it
-        // from the depth map and there would be no terrain shadows. Render its outward faces instead; the
+        // Terrain cascades: terrain is single-sided heightfield geometry, so front-face culling would remove
+        // it from the depth map and there would be no terrain shadows. Render its outward faces instead; the
         // shader's world-scaled normal offset + bias keep the heightfield's own slopes from self-shadowing.
         var shadowFarRaster = shadowRaster;
         shadowFarRaster.CullMode = VkCullModeFlags.BackBit;
@@ -1429,6 +1401,7 @@ public sealed partial class VulkanRenderer : IDisposable
         var shadowPipeline = VkPipeline.NullHandle;
         var shadowFarPipeline = VkPipeline.NullHandle;
         var shadowMaskedPipeline = VkPipeline.NullHandle;
+        var shadowMaskedFarPipeline = VkPipeline.NullHandle;
         var pointShadowPipeline = VkPipeline.NullHandle;
         var skyPipeline = VkPipeline.NullHandle;
         var particlePipeline = VkPipeline.NullHandle;
@@ -1546,6 +1519,14 @@ public sealed partial class VulkanRenderer : IDisposable
         shadowMaskedInfo.StageCount = _shadowMaskedStages.Count;
         shadowMaskedInfo.Stages = _shadowMaskedStages;
         shadowMaskedPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, shadowMaskedInfo, null);
+
+        var shadowMaskedFarInfo = shadowMaskedInfo;
+        shadowMaskedFarInfo.RasterizationState = &shadowFarRaster;
+        shadowMaskedFarPipeline = _device.CreateGraphicsPipeline(
+            VkPipelineCache.NullHandle,
+            shadowMaskedFarInfo,
+            null
+        );
 
         var cubeShadowInfo = shadowInfo;
         // StageCount is a separate field from Stages: copying the create info leaves it at the sun
@@ -2008,6 +1989,7 @@ public sealed partial class VulkanRenderer : IDisposable
         _shadowPipeline = shadowPipeline;
         _shadowFarPipeline = shadowFarPipeline;
         _shadowMaskedPipeline = shadowMaskedPipeline;
+        _shadowMaskedFarPipeline = shadowMaskedFarPipeline;
         _pointShadowPipeline = pointShadowPipeline;
         _skyPipeline = skyPipeline;
         _particlePipeline = particlePipeline;
@@ -2055,7 +2037,7 @@ public sealed partial class VulkanRenderer : IDisposable
             $"{_deviceName} | "
             + $"{_extent.Width}x{_extent.Height}, {_images.Length} swapchain images, {_format}, "
             + $"HDR {FormatName(_hdrFormat)} scene target + ACES tonemap + {BloomLevels}-level bloom, "
-            + $"PBR + 2x{ShadowMapSize}px sun shadow cascades + 6x{PointShadowSize}px point shadow + particles, "
+            + $"PBR + {Scene.MaxShadowCascades}x{ShadowMapSize}px sun shadow cascades + 6x{PointShadowSize}px point shadow + particles, "
             + (_supportsAnisotropy ? "8x anisotropic sampling" : "no anisotropic sampling")
             + ", "
             + sampleText
@@ -2360,6 +2342,7 @@ public sealed partial class VulkanRenderer : IDisposable
 
     // Preallocated so the frame loop stays allocation free.
     private readonly float4x4[] _pointShadowMatrices = new float4x4[PointShadow.FaceCount];
+    private readonly float4x4[] _shadowCascadeMatrices = new float4x4[Scene.MaxShadowCascades];
     private readonly float4x4[] _probeMatrices = new float4x4[6];
 
     // Blend-mode draw order, filled and insertion-sorted every frame (see TransparentOrder).
@@ -2395,45 +2378,76 @@ public sealed partial class VulkanRenderer : IDisposable
 
         var aspect = (float)_extent.Width / _extent.Height;
 
-        // Shadow caster: the first directional light, or none. Its frustum is an orthographic box around the origin.
+        // Shadow caster: the first directional light, or none. Cascades are centred on ShadowCenter, share
+        // the light direction and grow geometrically from ShadowRadius to ShadowRadiusFar (see ShadowCascades);
+        // a far radius at or below the near radius leaves a single cascade.
         var caster = scene.ShadowCaster;
-        var radius = scene.ShadowRadius;
-        var farRadius = scene.ShadowRadiusFar;
-        var lightViewProjection = float4x4.Identity;
-        var farLightViewProjection = float4x4.Identity;
+        var cascadeCount = 0;
         var shadowStrength = 0.0f;
+        Span<float> cascadeRadii = stackalloc float[Scene.MaxShadowCascades];
+        cascadeRadii.Clear();
 
         if (caster is { } shadowLight)
         {
-            var lightDirection = float3.Normalize(shadowLight.Direction);
-            var eye = scene.ShadowCenter - (lightDirection * (radius * 2.0f));
-            var lightView = float4x4.CreateLookTo(eye, lightDirection, new float3(0, 1, 0));
-            var lightProjection = float4x4.CreateOrthographicOffCenter(
-                -radius,
-                radius,
-                -radius,
-                radius,
-                0.1f,
-                radius * 4.0f
+            cascadeCount = ShadowCascades.ComputeRadii(
+                scene.ShadowRadius,
+                scene.ShadowRadiusFar,
+                scene.ShadowCascadeCount,
+                cascadeRadii
             );
 
-            lightViewProjection = lightView * lightProjection;
-            shadowStrength = scene.ShadowStrength;
-
-            // Far cascade: same centre and depth layout, larger box. It is the one that covers terrain.
-            if (farRadius > 0.0f)
+            if (cascadeCount > 0)
             {
-                var farEye = scene.ShadowCenter - (lightDirection * (farRadius * 2.0f));
-                var farView = float4x4.CreateLookTo(farEye, lightDirection, new float3(0, 1, 0));
-                var farProjection = float4x4.CreateOrthographicOffCenter(
-                    -farRadius,
-                    farRadius,
-                    -farRadius,
-                    farRadius,
-                    0.1f,
-                    farRadius * 4.0f
+                var lightDirection = float3.Normalize(shadowLight.Direction);
+                shadowStrength = scene.ShadowStrength;
+                // A zenith sun is parallel to (0,1,0); any other up would make CreateLookTo degenerate.
+                var lightUp = MathF.Abs(lightDirection.Y) > 0.99f
+                    ? new float3(1, 0, 0)
+                    : new float3(0, 1, 0);
+
+                // Quantise the shared centre to the nearest cascade's texel grid in world space: a lattice
+                // that follows the receiver would make every shadow edge crawl as the ship moves. All
+                // cascades use the same snapped centre so their boxes stay nested and the blend bands line up.
+                var center = scene.ShadowCenter;
+                var nearView = float4x4.CreateLookTo(
+                    center - (lightDirection * (cascadeRadii[0] * 2.0f)),
+                    lightDirection,
+                    lightUp
                 );
-                farLightViewProjection = farView * farProjection;
+                float4x4.Invert(nearView, out var invNearView);
+                var rightWorld = new float4(1, 0, 0, 0) * invNearView;
+                var upWorld = new float4(0, 1, 0, 0) * invNearView;
+                var lightRight = new float3(rightWorld.X, rightWorld.Y, rightWorld.Z);
+                var lightUpAxis = new float3(upWorld.X, upWorld.Y, upWorld.Z);
+                var texelWorld = cascadeRadii[0] * 2.0f / ShadowMapSize;
+                var centerRight = float3.Dot(center, lightRight);
+                var centerUp = float3.Dot(center, lightUpAxis);
+                var snappedCenter = center
+                    + (lightRight * ((MathF.Round(centerRight / texelWorld) * texelWorld) - centerRight))
+                    + (lightUpAxis * ((MathF.Round(centerUp / texelWorld) * texelWorld) - centerUp));
+
+                for (var cascade = 0; cascade < Scene.MaxShadowCascades; cascade++)
+                {
+                    if (cascade >= cascadeCount)
+                    {
+                        _shadowCascadeMatrices[cascade] = float4x4.Identity;
+                        continue;
+                    }
+
+                    var radius = cascadeRadii[cascade];
+                    var eye = snappedCenter - (lightDirection * (radius * 2.0f));
+                    var lightView = float4x4.CreateLookTo(eye, lightDirection, lightUp);
+                    var lightProjection = float4x4.CreateOrthographicOffCenter(
+                        -radius,
+                        radius,
+                        -radius,
+                        radius,
+                        0.1f,
+                        radius * 4.0f
+                    );
+
+                    _shadowCascadeMatrices[cascade] = lightView * lightProjection;
+                }
             }
         }
 
@@ -2472,9 +2486,8 @@ public sealed partial class VulkanRenderer : IDisposable
         var uniforms = new FrameUniforms
         {
             ViewProjection = viewProjection,
-            LightViewProjection = lightViewProjection,
             CameraPosition = new float4(scene.Camera.Position, 1),
-            ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, 0, MathF.Max(radius, 1.0e-3f)),
+            ShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, cascadeCount, 0),
             Ambient = new float4(scene.Ambient, 0),
             LightCount = new float4(_lightCountScratch, 0, 0, 0),
             CameraForward = new float4(forward, MathF.Tan(camera.FieldOfView * 0.5f)),
@@ -2528,9 +2541,15 @@ public sealed partial class VulkanRenderer : IDisposable
                 SkyModel.DepthTrustDistance(scene.Camera.Near)
             ),
             EclipseSphere = scene.EclipseSphere,
-            FarLightViewProjection = farLightViewProjection,
-            FarShadowParams = new float4(1.0f / ShadowMapSize, shadowStrength, farRadius, 0),
+            ShadowCascadeRadii = new float4(cascadeRadii[0], cascadeRadii[1], cascadeRadii[2], cascadeRadii[3]),
         };
+
+        // The uniforms live on the stack, so the fixed buffer is already pinned.
+        var shadowMatrixDestination = uniforms.ShadowViewProjections;
+        for (var cascade = 0; cascade < Scene.MaxShadowCascades; cascade++)
+            *(float4x4*)(shadowMatrixDestination + (cascade * 16)) = cascade < cascadeCount
+                ? _shadowCascadeMatrices[cascade]
+                : float4x4.Identity;
 
         // First point light owns the cube shadow map; the pass below renders it before the main pass.
         var pointLightIndex = -1;
@@ -2689,9 +2708,8 @@ public sealed partial class VulkanRenderer : IDisposable
             if (scene.Plume == PlumeStyle.Solver)
                 RecordPlumeLadder(scene);
 
-            RecordShadowPass(scene, far: false);
-            if (farRadius > 0.0f)
-                RecordShadowPass(scene, far: true);
+            for (var cascade = 0; cascade < cascadeCount; cascade++)
+                RecordShadowPass(scene, cascade);
             RecordPointShadowPass(scene, pointLightIndex);
             if (probeEnabled)
                 RecordProbeCapturePass(scene);

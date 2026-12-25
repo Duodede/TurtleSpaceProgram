@@ -110,7 +110,7 @@ public sealed partial class VulkanRenderer
         // The cone mesh carries the standard MeshVertex layout (position, normal, uv, tangent). The shader skips
         // the normal attribute and rebuilds the surface normal analytically, but the binding stays identical to
         // every other mesh in the renderer.
-        var vertexInput = new VertexInput(1, 5).AddBindingWithAttributes<MeshVertex>(
+        var vertexInput = new VertexInput(1, 6).AddBindingWithAttributes<MeshVertex>(
             0,
             0,
             VkVertexInputRate.Vertex

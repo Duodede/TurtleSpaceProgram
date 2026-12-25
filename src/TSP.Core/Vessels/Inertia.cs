@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using TSP.Core.Numerics;
 using TSP.Core.Parts;
 
@@ -80,9 +81,11 @@ public readonly struct InertiaTensor
         // 第一遍：算含推进剂的总质量与质心高度
         double totalMass = 0.0;
         double moment = 0.0;
+        IReadOnlyList<PartInstance> parts = assembly.Parts;
 
-        foreach (PartInstance instance in assembly.Parts)
+        for (int i = 0; i < parts.Count; i++)
         {
+            PartInstance instance = parts[i];
             double mass = PartMass(instance, clampedPropellant, capacity);
             totalMass += mass;
             moment += mass * instance.CenterOffset;
@@ -96,8 +99,9 @@ public readonly struct InertiaTensor
         double axial = 0.0;
         double transverse = 0.0;
 
-        foreach (PartInstance instance in assembly.Parts)
+        for (int i = 0; i < parts.Count; i++)
         {
+            PartInstance instance = parts[i];
             double mass = PartMass(instance, clampedPropellant, capacity);
             if (mass <= 0.0) continue;
 
@@ -122,8 +126,9 @@ public readonly struct InertiaTensor
         if (totalCapacity > 0.0 && propellantMass > 0.0)
         {
             double share = 0.0;
-            foreach (PartModule module in instance.Definition.Modules)
-                if (module is TankModule tank) share += tank.Capacity;
+            IReadOnlyList<PartModule> modules = instance.Definition.Modules;
+            for (int i = 0; i < modules.Count; i++)
+                if (modules[i] is TankModule tank) share += tank.Capacity;
 
             mass += propellantMass * (share / totalCapacity);
         }

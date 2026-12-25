@@ -128,6 +128,9 @@ public sealed class Scene
     /// <summary>Matches the fixed-size light array in the frame uniform block and the shader.</summary>
     public const int MaxLights = 8;
 
+    /// <summary>Upper bound on sun-shadow cascades; each cascade is one layer of the 2048² shadow array.</summary>
+    public const int MaxShadowCascades = 4;
+
     public required SceneObject[] Objects { get; init; }
 
     /// <summary>
@@ -228,20 +231,29 @@ public sealed class Scene
     /// </summary>
     public bool PointShadowDebug { get; set; }
 
-    /// <summary>Half-extent of the near orthographic sun-shadow cascade, in metres.</summary>
+    /// <summary>Half-extent of the nearest orthographic sun-shadow cascade, in metres.</summary>
     public float ShadowRadius { get; set; } = 12.0f;
 
     /// <summary>
-    ///     Half-extent of the secondary far shadow cascade (terrain / kilometric surroundings), 0 disables it.
-    ///     Both cascades share <see cref="ShadowCenter" /> and the same 2048² map layout; the near cascade keeps
-    ///     the ship crisp and the far cascade carries terrain self-shadowing out to this radius.
+    ///     Half-extent of the farthest sun-shadow cascade (terrain / kilometric surroundings), in metres.
+    ///     Radii grow geometrically from <see cref="ShadowRadius" /> to this value across
+    ///     <see cref="ShadowCascadeCount" /> cascades; a value at or below <see cref="ShadowRadius" /> (the 0
+    ///     default) leaves only the near cascade. All cascades share <see cref="ShadowCenter" /> and the same
+    ///     2048² map layout; the near cascade keeps the ship crisp and the far one carries terrain self-shadowing.
     /// </summary>
     public float ShadowRadiusFar { get; set; }
 
     /// <summary>
-    ///     Centre of the orthographic shadow frustum in render space. Zero is the camera eye; a viewer that
-    ///     wants a shadow around a focused vessel places it on the vessel instead (the box is only 24 m across,
-    ///     so at the default orbit distance the eye-centred box misses the ship entirely).
+    ///     Number of sun-shadow cascades, clamped to 1..<see cref="MaxShadowCascades" />. Each cascade is one
+    ///     layer of the shadow array; toward its border it cross-fades into the next (coarser) cascade over a
+    ///     blend band, so neighbouring resolutions hand over gradually instead of stepping.
+    /// </summary>
+    public int ShadowCascadeCount { get; set; } = MaxShadowCascades;
+
+    /// <summary>
+    ///     Centre of the orthographic shadow cascades in render space. Zero is the camera eye; a viewer that
+    ///     wants shadows around a focused vessel places it on the vessel instead (the nearest cascade is only
+    ///     24 m across, so at the default orbit distance eye-centred boxes miss the ship entirely).
     /// </summary>
     public float3 ShadowCenter { get; set; }
 

@@ -2481,3 +2481,62 @@ SAS 仍按轨道系转。
   断言进入 0.57° 后最大回摆 < 0.02 rad、最终误差 < 0.01 rad、角速度 < 0.01 rad/s。
 - Core 全量 **297/297**（排除既有 `TerrainDetailLodAssetsTests` 历史失败）；Viewer 构建 0 错误并部署
   `bin/Release`，冒烟 `--orbit --alt 200 --quality low --frames 60` 正常退出。
+
+---
+
+## 44. 太阳阴影从两级改为 4 级联（2026-12-25）
+
+**反馈**：两级（12 m 近 + 1000 m 远）切换太突兀：纹素尺寸差 83×，近级边缘淡出时阴影清晰度/偏置突变。
+
+**改法**：
+- 新增 `TSP.Render/ShadowCascades.ComputeRadii(near, far, count, span)`：半径按几何级数在 `ShadowRadius` 与
+  `ShadowRadiusFar` 间插值，首尾精确（viewer 12 m/1000 m/4 级 → 12 / 52.4 / 229 / 1000 m，约 1.2 cm / 5.1 cm /
+  22 cm / 98 cm 每 texel）；`far <= near` 或 `near <= 0` 退化为单级/关闭。`Scene` 新增
+  `MaxShadowCascades = 4`、`ShadowCascadeCount`（默认 4）。
+- 阴影图从两张 2D 改为一张 2048²×4 层 D32F **2D array**：每层 2D view 作附件，整体 2DArray view 绑到 binding 1
+  （`sampler2DArray shadowMaps`），删除 binding 17；描述符 layout 0..16、池 `3*(14+MaxTextures)`、复制集合 17。
+  每层 `RecordShadowPass(scene, cascadeIndex)` 独立子资源 barrier（该层 Undefined→DepthAttachmentOptimal→
+  ShaderReadOnlyOptimal）；层 0 用 FrontBit 管线（纯顶点），层 1..3 用 BackBit 管线，Masked 各配一套
+  （`_shadowMaskedFarPipeline`）。
+- `FrameUniforms`/GLSL `Frame`：`lightViewProj` + 末尾 `farLightViewProjection`/`farShadowParams` →
+  `mat4 shadowViewProj[4]`（紧跟 `viewProj`）+ 末尾 `vec4 shadowCascadeRadii`；`shadowParams` 变为
+  (1/mapSize, strength, cascadeCount, 0)。`ShadowVertex`/`ShadowMaskedVertex` 按 `shadowMatrixIndex`
+  （-1..-4 层级联，≥0 点光/探针面）取矩阵；Masked 顶点顺带补上远级矩阵选择。
+- 稳定性：所有级联共用吸附后的 `ShadowCenter`（按最近级 texel 世界尺寸在光空间 x/y 轴 round），防移动爬行；
+  `|lightDir.Y| > 0.99` 时换 up 轴防 `CreateLookTo` 退化。
+- 采样：`SampleSunShadow` 从细到粗找首个覆盖级联（边缘<1、z∈(0,1)），边缘 `[0.72,0.96]` `smoothstep` 混到下一级
+  （`mix(coarser, finer, weight)`），最后一级 `[0.88,1.0]` 淡到受光；每级仍 5×5 PCF，世界尺度偏置公式不变。
+- 摘要：`4x2048px sun shadow cascades`；`RenderExtract` 保持 `ShadowRadius=12`、`ShadowRadiusFar=1000`。
+
+**验证**：
+- 构建 `dotnet build TSP.slnx -c Release`：0 警告 0 错误。
+- `TSP.Render.Smoke`：**SMOKE PASS**（59 项 ok，新增「sun shadow cascades split geometrically and collapse to the
+  near cascade」覆盖等比递增、首尾半径、关闭/单级、级数钳制、near<=0 关闭）。
+- Viewer 实机（RTX 2060 SUPER，low，1280×720）：`--shot csm-4level.png`（默认地面视角，船底接触阴影与箭体
+  自阴影正常、无 acne）与 `--distance 400 --pitch 0.55`（`csm-4level-wide.png`）正常出图退出；日志摘要
+  `PBR + 4x2048px sun shadow cascades`，无 error/warn。
+- 说明：本机 `dotnet test TSP.Core.Tests` 因沙箱拦截 testhost socket（`SocketServer` disposed / testhost.exe 退出）
+  无法运行；本次未改 Core 任何代码。
+
+**遗留**：
+- 4 级级联 = 每帧 4 趟全场景不透明深度 pass（原先 2 趟），未做 CPU 视锥剔除；如 1050 档吃紧可把
+  `ShadowCascadeCount` 调低或后续加级间距离剔除。
+- 未用实景山体/低太阳角截图逐帧目检级间 blend band；平坦地面视角已确认无接缝/无 acne。
+
+---
+
+## 45. 级联 1/2 之间仍有突兀切换：深度面硬切口（2026-12-25）
+
+**反馈**：4 级联上方案后，第一级（12 m）到第二级（52 m）之间切换仍有些突兀。
+
+**根因**：`SampleSunShadow` 选级只按投影横向边缘 `max(|x|,|y|)` 淡出，`projected.z` 越出 `(0,1)` 时直接 `continue`
+跳下一级级联、**没有混合带**。每级正交盒深度是 `0.1..4R`（中心两侧各 2R），低太阳角时平坦地面沿光轴方向先撞上
+深度面而非横向边缘（级联 0 为 ±24 m 光轴深度），该处硬切换分辨率/偏置；近级还叠加几何偏移差异，视觉上就是第一/
+二级的突兀线。
+
+**改法**（`ShaderSources.cs::SampleSunShadow`）：
+- 盒边界统一归一化：`depthEdge = abs(projected.z * 2.0 - 1.0)` 把深度面折到与横向相同的 [-1,1] 尺度，
+  `edge = max(max(|x|, |y|), depthEdge)`；`depthEdge >= 1` 才跳过该级。横向/深度六个面走同一条 `smoothstep`
+  混合带，深度面在边界前 0.04 已完全淡出到下一级（或末级受光）。
+- 非末级淡出带 `[0.72, 0.96]` → `[0.70, 0.96]`（带宽 26%）；船体最远点约 0.68R 仍在纯近级清晰区内。
+- 文档同步 AGENTS.md §3.8。按要求只编译验证，未启动 Viewer/冒烟。

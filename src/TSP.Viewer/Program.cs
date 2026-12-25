@@ -880,6 +880,8 @@ static unsafe void Run()
     // 默认开启；--no-attitude 回到"推力直接沿节点方向"的旧行为（排查用）。
     vessel.AttitudePhysicsEnabled = !Environment.GetCommandLineArgs().Contains("--no-attitude");
     vessel.Control.RcsEnabled = true;
+    // 按火箭外形计算升力/阻力/压心力矩（FAR 风格轴对称体模型）；真空中自动零力。
+    vessel.Aerodynamics = ShapeAerodynamics.Instance;
 
     // 初始姿态：船头朝当前速度方向（背朝天顶，导航球地平线水平）。
     // 不这么做的话，第一次点火前要先转 90°，玩家一上来就看见火箭横着飞。
@@ -989,7 +991,10 @@ static unsafe void Run()
                                         - ship.Body.SurfaceVelocityAt(worldPosition);
         Double3 bodyVelocity = ship.Body.WorldToBody(worldRelativeVelocity, time);
         var bodyOrientation = ship.Body.WorldOrientationToBody(ship.Attitude.Orientation, time);
-        solver.Rebuild(bodyUp, ship.TotalMass, bodyPosition, bodyOrientation, bodyVelocity);
+        if (solver.UsesCompoundShape)
+            solver.Rebuild(bodyUp, ship.MassProperties, bodyPosition, bodyOrientation, bodyVelocity);
+        else
+            solver.Rebuild(bodyUp, ship.TotalMass, bodyPosition, bodyOrientation, bodyVelocity);
     }
 
     if (startOnGround)
@@ -1024,16 +1029,15 @@ static unsafe void Run()
         // 用 CenterOfMassHeight 会把船垫高一米多（踩过）。
         if (useBepu)
         {
-            bepuWorld = new BepuContactWorld(
-                terrainSurface,
-                hullWidth: 2.4,
-                hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
+            bepuWorld = vessel.Assembly is { } assemblyForSolver
+                ? new BepuContactWorld(terrainSurface, assemblyForSolver, vessel.PropellantMass)
+                : new BepuContactWorld(terrainSurface, hullWidth: 2.4, hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
 
             RebuildSolverInBodyFrame(bepuWorld, vessel, landingDirection, simTime);
             vessel.ContactSolver = bepuWorld;
 
-            Log.Info($"[ground] 接触求解器：Bepu（半高 {-vessel.LowestContactOffset:F2} m，" +
-                     $"网格 {(int)bepuWorld.Extent * 2} m / {bepuWorld.Cells}² 格）");
+            Log.Info($"[ground] 接触求解器：Bepu（{(bepuWorld.UsesCompoundShape ? "零件复合凸体" : "单盒")}，" +
+                     $"\u6e7f\u8d28\u5fc3 {vessel.CenterOfMassHeight:F2} m）");
         }
         else
         {
@@ -1408,7 +1412,7 @@ static unsafe void Run()
             // 我们的自动驾驶需要在节点前把船对准，所以改成"一直可转"，
             // 但转速仍受真实作动力矩限制，不会因为 warp 1e5 就瞬间转头。
             // 暂停菜单打开时整个仿真冻结（包括姿态），否则菜单里船还会继续被 SAS 转动。
-            if (!menuOpen)
+            if (!menuOpen && vessel.ContactSolver is null && !vessel.IsBurning)
                 vessel.StepAttitude(frameSecondsForControl);
 
             // 地面状态转换只打一行：落地/起飞是否真的发生，比看画面可靠。
@@ -1432,10 +1436,10 @@ static unsafe void Run()
                 if (groundState == 1 && useBepu && vessel.ContactSolver is null)
                 {
                     // 地形在本次运行内不变，求解器建一次就复用；只有还没建过才创建。
-                    bepuWorld ??= new BepuContactWorld(
-                        terrainSurface,
-                        hullWidth: 2.4,
-                        hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
+                    bepuWorld ??= vessel.Assembly is { } assemblyForSolver
+                        ? new BepuContactWorld(terrainSurface, assemblyForSolver, vessel.PropellantMass)
+                        : new BepuContactWorld(terrainSurface, hullWidth: 2.4,
+                            hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
 
                     Double3 contactUp = vessel.PositionAt(simTime).Normalized;
 
@@ -1782,7 +1786,7 @@ static unsafe void Run()
             double skyRadius = vessel.HasTerrainForCurrentBody ? terrainSurface.MeanRadius : vessel.Body.Radius;
             // 地表大气密度：Tulth 为 1，无大气天体（Tunar 等）为 0。天空散射与尾焰环境气压共用这一个值，
             // 不能让无大气天体上的尾焰仅凭低海拔就读到 exp(-h/8km) 的收缩/扩张曲线。
-            float atmosphereDensity = vessel.Body.Id == "tulth" ? 1.0f : 0.0f;
+            float atmosphereDensity = (float)vessel.Body.Atmosphere.SurfaceDensityScale;
             if (flightView)
             {
                 Double3 skyOffset = camera.Eye - planetCenterNow;
@@ -2181,7 +2185,7 @@ static unsafe void Run()
 
                 // 飞船零件：装配体原点是船体最底部，把质心对齐到轨道位置——
                 // 否则飞船会绕着屁股转，点火时看起来像在翻跟头。
-                Double3 baseWorld = vesselWorld - shipAxis * assembly.CenterOfMassHeight;
+                Double3 baseWorld = vesselWorld - shipAxis * vessel.CenterOfMassHeight;
                 extract.AddVessel(baseWorld, camera.Eye, shipAxis, shipRollAxis);
 
                 // 尾焰：只在这个视图里出现（地图视图里它只有亚像素大）。

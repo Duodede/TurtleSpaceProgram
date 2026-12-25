@@ -31,9 +31,11 @@ internal static partial class ShaderSources
         layout(set = 0, binding = 0) uniform Frame
         {
             mat4 viewProj;
-            mat4 lightViewProj;
+            // One view-projection per sun-shadow cascade, near -> far (see ShadowCascades); entries past
+            // shadowParams.z stay identity.
+            mat4 shadowViewProj[4];
             vec4 cameraPosition;
-            vec4 shadowParams;   // x: 1/shadowMapSize, y: strength, z: unused, w: near frustum half-extent (m)
+            vec4 shadowParams;   // x: 1/shadowMapSize, y: strength, z: cascade count, w: unused
             vec4 ambient;        // rgb: constant ambient
             vec4 lightCount;     // x: active light count
             vec4 cameraForward;  // xyz: forward, w: tan(fov/2)
@@ -79,10 +81,8 @@ internal static partial class ShaderSources
             // Planet occluder for the sun: xyz sphere centre in render space, w radius (m, <= 0 disables).
             vec4 eclipseSphere;
 
-            // Far sun shadow cascade (terrain out to ~1 km), same depth layout and map size as the near cascade.
-            mat4 farLightViewProjection;
-            // x: 1/shadowMapSize, y: strength, z: far frustum half-extent (m, <= 0 disables), w: unused.
-            vec4 farShadowParams;
+            // x..w: orthographic half-extent (m) of each sun-shadow cascade, near -> far; unused slots are 0.
+            vec4 shadowCascadeRadii;
         } frame;
         """;
 
@@ -98,7 +98,7 @@ internal static partial class ShaderSources
             int metallicRoughnessTexture;
             int normalTexture;
             float normalScale;
-            int shadowMatrixIndex; // -1 = directional/sun, 0..5 = cube face of the point light or probe
+            int shadowMatrixIndex; // -1..-4 = sun cascade layer, 0..5 = cube face of the point light or probe
             int materialFlags;     // bits 0-1: alpha mode; bit 2: planar reflection; bit 3: reflection probe
             float alphaCutoff;     // coverage threshold for masked materials
             int detailTexture;       // first of four triplanar detail albedo slots, -1 = none
@@ -141,7 +141,9 @@ internal static partial class ShaderSources
             vNormal = mat3(pc.model) * normal;
             vUv = uv;
             vColor = color;
-            vLocalPosition = position;
+            // Planet-centred position: terrain patches anchor their vertices locally for float precision,
+            // so the spherical mapping (macro UV + detail triplanar) must not derive its direction from position.
+            vLocalPosition = localPosition;
 
             vec3 tangentWorld = mat3(pc.model) * tangent.xyz;
             vTangent = vec4(tangentWorld, tangent.w);
@@ -168,10 +170,8 @@ internal static partial class ShaderSources
         """;
 
     private const string PbrFragmentBody = """
-        layout(set = 0, binding = 1) uniform sampler2D shadowMap;
-
-        // Far shadow cascade: kilometric terrain coverage; sampled only when farShadowParams.z > 0.
-        layout(set = 0, binding = 17) uniform sampler2D shadowMapFar;
+        // Sun shadow cascades: one 2048² depth layer per cascade, near -> far.
+        layout(set = 0, binding = 1) uniform sampler2DArray shadowMaps;
 
         // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
         layout(set = 0, binding = 2) uniform sampler2D materialTextures[48];
@@ -280,16 +280,15 @@ internal static partial class ShaderSources
             return smoothstep(radius - penumbra, radius + penumbra, offset);
         }
 
-        // One cascade of the sun shadow map. The orthographic box covers [-radius, +radius] over a depth
-        // range of 4*radius, so one shadow texel is 2*radius/mapSize across: express offsets in world
-        // metres and let the projection own the scale. A fixed NDC bias would be fractions of a metre on
-        // the near box (12 m) and kilometres on the far box (1 km). The normal offset moves the receiver
-        // sample off its own surface; the slope term widens it at grazing angles. Front-face culling keeps
-        // the near map free of self-shadowing solids; the far map rasterises terrain with back-face culling
-        // and needs this offset to keep its slopes from shadowing themselves.
+        // One cascade of the sun shadow map, stored in one layer of shadowMaps. The orthographic box covers
+        // [-radius, +radius] over a depth range of 4*radius (depth 0.1..4*radius), so one shadow texel is
+        // 2*radius/mapSize across: express offsets in world metres and let the projection own the scale. The
+        // normal offset moves the receiver sample off its own surface; the slope term widens it at grazing
+        // angles. The near cascade rasterises front-face culled solids; the outer terrain cascades rasterise
+        // the single-sided heightfield with back-face culling and need the offset to keep their slopes from
+        // shadowing themselves.
         float SampleShadowCascade(
-            sampler2D shadowMapCascade,
-            mat4 lightViewProjection,
+            int cascade,
             vec3 worldPosition,
             vec3 geometricNormal,
             float nDotL,
@@ -299,7 +298,7 @@ internal static partial class ShaderSources
             float texel = frame.shadowParams.x;
             float texelWorld = 2.0 * radius * texel;
             vec3 offsetPosition = worldPosition + geometricNormal * (texelWorld * (1.0 + (1.5 * (1.0 - nDotL))));
-            vec4 lightSpace = lightViewProjection * vec4(offsetPosition, 1.0);
+            vec4 lightSpace = frame.shadowViewProj[cascade] * vec4(offsetPosition, 1.0);
             vec3 projected = lightSpace.xyz / lightSpace.w;
 
             if (projected.z <= 0.0 || projected.z >= 1.0)
@@ -317,51 +316,98 @@ internal static partial class ShaderSources
             for (int x = -2; x <= 2; x++)
             for (int y = -2; y <= 2; y++)
             {
-                float stored = texture(shadowMapCascade, uv + vec2(x, y) * texel).r;
+                float stored = texture(
+                    shadowMaps,
+                    vec3(uv + vec2(x, y) * texel, float(cascade))
+                ).r;
                 occluded += (projected.z - bias) > stored ? 0.0 : 1.0;
             }
 
             return occluded / 25.0;
         }
 
-        // Two sun cascades share ShadowCenter: the near map (ShadowRadius) keeps the ship's self-shadowing
-        // and contact shadow crisp; the far map (ShadowRadiusFar) covers terrain out to ~1 km. Inside the
-        // near box the near term fades into the far term toward the border so the handover has no seam.
+        // Half-extent of one cascade; a switch keeps this free of dynamic vec4 indexing across drivers.
+        float CascadeRadius(int cascade)
+        {
+            if (cascade == 0)
+                return frame.shadowCascadeRadii.x;
+            if (cascade == 1)
+                return frame.shadowCascadeRadii.y;
+            if (cascade == 2)
+                return frame.shadowCascadeRadii.z;
+            return frame.shadowCascadeRadii.w;
+        }
+
+        // Cascaded sun shadow. The cascades share ShadowCenter and the light direction, so their boxes nest;
+        // the finest box that contains the receiver is sampled. Toward every face of that cascade's box
+        // (left/right, bottom/top and near/far) the result cross-fades into the next coarser cascade over a
+        // blend band, which turns the resolution handover into a gradual transition instead of a step. The
+        // last cascade fades into unshadowed at its border.
         float SampleSunShadow(vec3 worldPosition, vec3 geometricNormal, float nDotL)
         {
-            float nearWeight = 0.0;
-            vec4 nearClip = frame.lightViewProj * vec4(worldPosition, 1.0);
-            if (nearClip.w > 0.0)
+            int count = min(int(frame.shadowParams.z + 0.5), 4);
+            if (count <= 0)
+                return 1.0;
+
+            int cascade = -1;
+            float edge = 2.0;
+            for (int i = 0; i < 4; i++)
             {
-                vec3 nearProjected = nearClip.xyz / nearClip.w;
-                float edge = max(abs(nearProjected.x), abs(nearProjected.y));
-                if (nearProjected.z > 0.0 && nearProjected.z < 1.0 && edge < 1.0)
-                    nearWeight = 1.0 - smoothstep(0.72, 0.96, edge);
+                if (i >= count)
+                    break;
+                vec4 clip = frame.shadowViewProj[i] * vec4(worldPosition, 1.0);
+                if (clip.w <= 0.0)
+                    continue;
+                vec3 projected = clip.xyz / clip.w;
+
+                // The orthographic box is [-R, R] across x/y but spans 4R in depth (2R either side of the
+                // centre), so bring depth to the same [-1, 1] scale before taking the border distance.
+                // Skipping on projected.z alone clipped the near cascade along the light direction with a
+                // hard step (glaring on flat ground at grazing sun angles) instead of fading into the next one.
+                float depthEdge = abs((projected.z * 2.0) - 1.0);
+                if (depthEdge >= 1.0)
+                    continue;
+
+                float candidate = max(max(abs(projected.x), abs(projected.y)), depthEdge);
+                if (candidate >= 1.0)
+                    continue;
+
+                cascade = i;
+                edge = candidate;
+                break;
             }
 
-            float nearShadow = 1.0;
-            if (nearWeight > 0.0)
-                nearShadow = SampleShadowCascade(
-                    shadowMap,
-                    frame.lightViewProj,
-                    worldPosition,
-                    geometricNormal,
-                    nDotL,
-                    frame.shadowParams.w
-                );
+            if (cascade < 0)
+                return 1.0;
 
-            float farShadow = 1.0;
-            if (frame.farShadowParams.z > 0.0 && nearWeight < 1.0)
-                farShadow = SampleShadowCascade(
-                    shadowMapFar,
-                    frame.farLightViewProjection,
-                    worldPosition,
-                    geometricNormal,
-                    nDotL,
-                    frame.farShadowParams.z
-                );
+            bool last = cascade == count - 1;
+            float fadeStart = last ? 0.88 : 0.70;
+            float fadeEnd = last ? 1.0 : 0.96;
+            float weight = 1.0 - smoothstep(fadeStart, fadeEnd, edge);
 
-            return mix(1.0, mix(farShadow, nearShadow, nearWeight), frame.shadowParams.y);
+            float shadow = SampleShadowCascade(
+                cascade,
+                worldPosition,
+                geometricNormal,
+                nDotL,
+                CascadeRadius(cascade)
+            );
+
+            if (weight < 1.0)
+            {
+                float coarser = 1.0;
+                if (!last)
+                    coarser = SampleShadowCascade(
+                        cascade + 1,
+                        worldPosition,
+                        geometricNormal,
+                        nDotL,
+                        CascadeRadius(cascade + 1)
+                    );
+                shadow = mix(coarser, shadow, weight);
+            }
+
+            return mix(1.0, shadow, frame.shadowParams.y);
         }
 
         // Equirectangular lookup; v = 0 is the bottom of the map, matching IblMaps.DirectionFromUv.
@@ -1301,10 +1347,11 @@ internal static partial class ShaderSources
 
         void main()
         {
-            // -1: near sun cascade; -2: far sun cascade; >= 0: one cube face of the point light or probe.
-            mat4 shadowViewProj = pc.shadowMatrixIndex >= 0
-                ? frame.pointShadowMatrices[pc.shadowMatrixIndex]
-                : (pc.shadowMatrixIndex == -2 ? frame.farLightViewProjection : frame.lightViewProj);
+            // -1..-4: sun cascade layers (near -> far); >= 0: one cube face of the point light or probe.
+            int index = pc.shadowMatrixIndex;
+            mat4 shadowViewProj = index >= 0
+                ? frame.pointShadowMatrices[index]
+                : frame.shadowViewProj[min(-index - 1, 3)];
 
             vShadowWorld = (pc.model * vec4(position, 1.0)).xyz;
 
@@ -1377,7 +1424,8 @@ internal static partial class ShaderSources
             // The sky pass draws only the celestial background here: the sun star and the procedural star field.
             // The atmosphere is added in the composite pass, where it has the scene depth to integrate along each
             // pixel's ray (sky blue, aerial perspective over terrain and the scattering halo on a planet's limb).
-            float airDensity = frame.atmosphereParams.z * exp(-max(frame.atmosphereParams.y, 0.0) / 8000.0);
+            float starScaleHeight;
+            float airDensity = frame.atmosphereParams.z * SkyAirDensity(max(frame.atmosphereParams.y, 0.0), starScaleHeight);
             float starVisibility = SkyStarVisibility(airDensity);
 
             // One pixel edge on the sun disc: d(fovY)/height = 2 tan(fovY/2) / ((1 + tan^2) height).
@@ -1431,7 +1479,8 @@ internal static partial class ShaderSources
                 ? normalize(-frame.lights[0].directionAndRange.xyz)
                 : vec3(0.0, 1.0, 0.0);
 
-            float airDensity = frame.atmosphereParams.z * exp(-max(frame.atmosphereParams.y, 0.0) / 8000.0);
+            float starScaleHeight;
+            float airDensity = frame.atmosphereParams.z * SkyAirDensity(max(frame.atmosphereParams.y, 0.0), starScaleHeight);
             float starVisibility = SkyStarVisibility(airDensity);
 
             vec3 sunRadiance = frame.lightCount.x > 0.5
@@ -1660,10 +1709,10 @@ internal static partial class ShaderSources
     ///         It carries the <c>#version</c> line, so every shader built from it has to put this block first.
     ///     </para>
     ///     <para>
-    ///         The atmosphere is single-scattered Rayleigh + Mie light integrated against one exponential density
-    ///         column: the same 8 km scale height as <see cref="SkyModel.DensityRatio" />. Because the integrated
-    ///         radiance depends directly on that column, climbing thins the blue continuously with pressure;
-    ///         there is no second visibility curve that could snap to a star field at an altitude threshold.
+    ///         The atmosphere is single-scattered Rayleigh + Mie light integrated against the USSA76 density
+    ///         column of <see cref="SkyModel.DensityRatio" /> (zero at 90 km). Because the integrated radiance
+    ///         depends directly on that column, climbing thins the blue continuously with pressure; there is no
+    ///         second visibility curve that could snap to a star field at an altitude threshold.
     ///     </para>
     /// </summary>
     private const string SkyPrelude = """
@@ -1689,22 +1738,85 @@ internal static partial class ShaderSources
         }
 
         // ── Atmospheric scattering ───────────────────────────────────────────────────────────────────────────
-        // Single-scattering Rayleigh + Mie model integrated along the view ray against an exponential density
-        // column. This is the same 8 km density profile the simulation's pressure curve uses (SkyModel), so the
-        // sky thins continuously as the camera climbs: there is no altitude threshold or cross-fade to space.
+        // Single-scattering Rayleigh + Mie model integrated along the view ray against the US Standard
+        // Atmosphere 1976 density profile (mirrors TSP.Render.SkyModel and TSP.Core AtmosphereModel): sea-level
+        // 1.0, layered temperature/density to 86 km, then a smooth fade that reaches zero at 90 km.
         // The composite pass adds this in front of the resolved scene (aerial perspective and planet limb halo)
         // and the IBL bake convolves the same function so reflections and background stay in sync.
-        const float SkyAtmosphereHeight = 100000.0;
-        const float SkyRayleighScaleHeight = 8000.0;
+        const float SkyAtmosphereHeight = 90000.0;
+        const float SkyAtmosphereFadeStart = 86000.0;
+        const float SkyEarthRadius = 6356766.0;
         const float SkyMieScaleHeight = 1200.0;
+        const float SkyGasConstant = 287.05287;
+        const float SkyGravity = 9.80665;
+        const float SkyLapsePerTemperature = SkyGravity / SkyGasConstant;
         const vec3 SkyRayleighCoefficient = vec3(5.8e-6, 13.5e-6, 33.1e-6);
         const float SkyMieCoefficient = 21.0e-6;
         const float SkyMieAnisotropy = 0.76;
         const float SkyScatteringGain = 10.0;
         // Samples per ray, split between the two sides of the closest-approach point. Cubic-warped around that
-        // point (see SkyAtmosphereScattering): 24 points keep the 8 km density layer resolved on limb rays whose
-        // chord is a thousand kilometres long, which 16 uniform steps did not (the halo shimmered with view).
+        // point (see SkyAtmosphereScattering): 24 points keep the dense lower atmosphere resolved on limb rays
+        // whose chord is a thousand kilometres long, which 16 uniform steps did not (the halo shimmered with view).
         const int SkyViewSteps = 24;
+
+        // USSA76 air density ratio (1 = sea level) and local density scale height (metres) at geometric altitude.
+        // Layer base values are precomputed from the same table Constants used by Core/SkyModel.
+        float SkyAirDensity(float geometricAltitude, out float localScaleHeight)
+        {
+            localScaleHeight = 8000.0;
+            if (geometricAltitude >= SkyAtmosphereHeight)
+                return 0.0;
+
+            float z = max(geometricAltitude, 0.0);
+            float h = SkyEarthRadius * z / (SkyEarthRadius + z);
+            float baseH;
+            float baseT;
+            float baseRho;
+            float lapse;
+
+            if (h < 11000.0) { baseH = 0.0; baseT = 288.15; baseRho = 1.0; lapse = -0.0065; }
+            else if (h < 20000.0) { baseH = 11000.0; baseT = 216.65; baseRho = 0.297076; lapse = 0.0; }
+            else if (h < 32000.0) { baseH = 20000.0; baseT = 216.65; baseRho = 0.0718650; lapse = 0.001; }
+            else if (h < 47000.0) { baseH = 32000.0; baseT = 228.65; baseRho = 0.0107959; lapse = 0.0028; }
+            else if (h < 51000.0) { baseH = 47000.0; baseT = 270.65; baseRho = 0.00116533; lapse = 0.0; }
+            else if (h < 71000.0) { baseH = 51000.0; baseT = 270.65; baseRho = 0.000703348; lapse = -0.0028; }
+            else if (h < 84852.0) { baseH = 71000.0; baseT = 214.65; baseRho = 5.24168e-5; lapse = -0.002; }
+            else { baseH = 84852.0; baseT = 186.946; baseRho = 5.67985e-6; lapse = 0.0; }
+
+            float dh = h - baseH;
+            float density;
+            if (abs(lapse) < 1.0e-7)
+            {
+                float scale = SkyGasConstant * baseT / SkyGravity;
+                density = baseRho * exp(-dh / scale);
+                localScaleHeight = scale;
+            }
+            else
+            {
+                float temperature = baseT + (lapse * dh);
+                float exponent = -((SkyGravity / (lapse * SkyGasConstant)) + 1.0);
+                density = baseRho * pow(temperature / baseT, exponent);
+                localScaleHeight = temperature / (SkyLapsePerTemperature + lapse);
+            }
+
+            // Local scale height is in geopotential metres; convert to geometric for the vertical column.
+            float radiusScale = 1.0 + (z / SkyEarthRadius);
+            localScaleHeight *= radiusScale * radiusScale;
+
+            if (z > SkyAtmosphereFadeStart)
+            {
+                float u = clamp(
+                    (z - SkyAtmosphereFadeStart) / (SkyAtmosphereHeight - SkyAtmosphereFadeStart),
+                    0.0,
+                    1.0
+                );
+                float fade = 1.0 - (u * u * (3.0 - (2.0 * u)));
+                density *= fade;
+                localScaleHeight = max(localScaleHeight, 1.0);
+            }
+
+            return density;
+        }
 
         // Stars are point sources far behind the air column; the scattered daylight glare washes the faint ones
         // out long before the geometric extinction would. Keyed on the local density so it fades continuously.
@@ -1793,8 +1905,8 @@ internal static partial class ShaderSources
             if (tEnd <= tStart + 1.0)
                 return vec3(0.0);
 
-            // Air density falls off exponentially over 8 km while the path can run for a thousand kilometres (limb
-            // rays, or a high orbit looking down). Uniform steps over that chord alias badly: neighbouring pixels
+            // Air density falls off over the layered atmosphere while the path can run for a thousand kilometres
+            // (limb rays, or a high orbit looking down). Uniform steps over that chord alias badly: neighbouring pixels
             // put their one dense sample at different heights, so the halo shimmers and the optical depth jumps.
             // Split the chord at the point of closest approach — the densest point, or the endpoint nearest the
             // planet when the surface or scene depth clips the ray — and sample each side with a cubic warp that
@@ -1863,7 +1975,8 @@ internal static partial class ShaderSources
                 float radiusHere = length(point);
                 float height = max(radiusHere - radius, 0.0);
 
-                float densityRayleigh = densityScaleClamped * exp(-height / SkyRayleighScaleHeight);
+                float rayleighScaleHeight;
+                float densityRayleigh = densityScaleClamped * SkyAirDensity(height, rayleighScaleHeight);
                 float densityMie = densityScaleClamped * exp(-height / SkyMieScaleHeight);
 
                 // Midpoint optical depth along the view ray up to this sample.
@@ -1881,7 +1994,7 @@ internal static partial class ShaderSources
                     : dot(up, sun);
                 float horizonFade = smoothstep(-0.10, 0.05, sunCosine);
                 float airMass = min(1.0 / max(sunCosine + 0.05, 0.05), 20.0);
-                float sunTauRayleigh = SkyRayleighScaleHeight * densityRayleigh * airMass;
+                float sunTauRayleigh = rayleighScaleHeight * densityRayleigh * airMass;
                 float sunTauMie = SkyMieScaleHeight * densityMie * airMass;
                 vec3 sunTransmittance = exp(
                     -((SkyRayleighCoefficient * sunTauRayleigh) + vec3(SkyMieCoefficient * sunTauMie))
@@ -2547,9 +2660,10 @@ internal static partial class ShaderSources
 
         void main()
         {
-            mat4 shadowViewProj = pc.shadowMatrixIndex >= 0
-                ? frame.pointShadowMatrices[pc.shadowMatrixIndex]
-                : frame.lightViewProj;
+            int index = pc.shadowMatrixIndex;
+            mat4 shadowViewProj = index >= 0
+                ? frame.pointShadowMatrices[index]
+                : frame.shadowViewProj[min(-index - 1, 3)];
 
             vShadowWorld = (pc.model * vec4(position, 1.0)).xyz;
             vUv = uv;

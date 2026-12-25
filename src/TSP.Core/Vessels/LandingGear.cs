@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using TSP.Core.Numerics;
 using TSP.Core.Parts;
+using TSP.Core.Physics;
 
 namespace TSP.Core.Vessels;
 
@@ -28,7 +29,7 @@ public static class LandingGear
     /// 局部坐标约定与姿态系统一致：+Y 是推力轴（向上），X 右、Z 前。
     /// 返回值里的 Y 已经减去质心高度，所以可以直接乘姿态旋转后加到世界位置上。
     /// </summary>
-    public static Double3[] Build(VesselAssembly? assembly)
+    public static Double3[] Build(VesselAssembly? assembly, double propellantMass = 0.0)
     {
         if (assembly is null || assembly.Parts.Count == 0)
         {
@@ -37,7 +38,8 @@ public static class LandingGear
         }
 
         var points = new List<Double3>(assembly.Parts.Count * RingsPerPart * RingPoints);
-        double centerOfMass = assembly.CenterOfMassHeight;
+        // 接触点相对**当前湿质心**（含推进剂），与 MassProperties / Bepu / 姿态共用同一个原点。
+        double centerOfMass = MassProperties.FromAssembly(assembly, propellantMass).CenterOfMassHeight;
 
         for (int i = 0; i < assembly.Parts.Count; i++)
         {

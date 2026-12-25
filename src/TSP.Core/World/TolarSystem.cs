@@ -1,5 +1,6 @@
 using System;
 using TSP.Core.Orbital;
+using TSP.Core.Physics;
 
 namespace TSP.Core.World;
 
@@ -75,7 +76,8 @@ public static class TolarSystem
                     meanAnomalyAtEpoch: 0.0),
                 TolarMu,
                 epoch: 0.0),
-            rotationPeriod: 1.0 * Days);
+            rotationPeriod: 1.0 * Days,
+            atmosphere: AtmosphereModel.EarthLike);
 
         double tunarSemiMajor = 3.844e8 * Scale;
         double tunarSoi = CelestialBody.ComputeSphereOfInfluence(tunarSemiMajor, TunarMu, TulthMu);

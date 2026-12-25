@@ -251,6 +251,42 @@ Check("transparent draws sort back to front and keep indices in step", () =>
     }
 });
 
+Check("sun shadow cascades split geometrically and collapse to the near cascade", () =>
+{
+    Span<float> radii = stackalloc float[Scene.MaxShadowCascades];
+    var count = ShadowCascades.ComputeRadii(12.0f, 1000.0f, Scene.MaxShadowCascades, radii);
+    if (count != Scene.MaxShadowCascades)
+        return $"expected {Scene.MaxShadowCascades} cascades, got {count}";
+
+    if (MathF.Abs(radii[0] - 12.0f) > 1e-4f || MathF.Abs(radii[count - 1] - 1000.0f) > 1e-2f)
+        return $"endpoints drifted: {radii[0]} .. {radii[count - 1]}";
+
+    var ratio = radii[1] / radii[0];
+    for (var i = 1; i < count; i++)
+    {
+        if (radii[i] <= radii[i - 1])
+            return $"cascade {i} radius {radii[i]} is not larger than {radii[i - 1]}";
+
+        var step = radii[i] / radii[i - 1];
+        if (MathF.Abs(step - ratio) > 1e-3f * ratio)
+            return $"cascade ratio {step} at {i} differs from {ratio}";
+    }
+
+    // A far radius at or below the near radius leaves the single near cascade (the old two-level off state).
+    count = ShadowCascades.ComputeRadii(12.0f, 0.0f, Scene.MaxShadowCascades, radii);
+    if (count != 1 || MathF.Abs(radii[0] - 12.0f) > 1e-4f)
+        return $"disabled far radius should leave one 12 m cascade, got {count} x {radii[0]}";
+
+    // An out-of-range cascade count clamps to the array capacity instead of overflowing.
+    count = ShadowCascades.ComputeRadii(12.0f, 1000.0f, 99, radii);
+    if (count != Scene.MaxShadowCascades)
+        return $"cascade count 99 clamped to {count}, expected {Scene.MaxShadowCascades}";
+
+    return ShadowCascades.ComputeRadii(0.0f, 1000.0f, 4, radii) == 0
+        ? null
+        : "zero near radius should disable the sun shadow";
+});
+
 Check("BRDF LUT carries energy and a grazing response", () =>
 {
     // Only the LUT is CPU generated now: the sky, irradiance and prefiltered chain are GPU bakes.
@@ -276,23 +312,47 @@ Check("BRDF LUT carries energy and a grazing response", () =>
 });
 
 
-Check("the atmosphere thins continuously with the same exponential density as pressure", () =>
+Check("the atmosphere follows the layered USSA76 profile and reaches zero at 90 km", () =>
 {
-    // The sky is integrated from the same 8 km density column the plume reacts to, so there is no separate
-    // altitude gate (the old gaussian "air factor" was what made the sky snap to a star field on the climb).
+    // The sky, the plume ambient pressure and the Core aerodynamic model share one USSA76 table:
+    // sea level 1 atm, layered lapse rates to 86 km, smooth fade to exactly zero at 90 km.
     if (MathF.Abs(SkyModel.DensityRatio(0.0) - 1.0f) > 1.0e-6f)
         return $"density ratio at the surface is {SkyModel.DensityRatio(0.0):F4}, expected 1";
 
     if (MathF.Abs(SkyModel.PressureAtAltitude(0.0) - 1.0f) > 1.0e-6f)
         return $"sea-level pressure is {SkyModel.PressureAtAltitude(0.0):F4}, expected 1";
 
-    if (MathF.Abs(SkyModel.PressureAtAltitude(8_000.0) - MathF.Exp(-1.0f)) > 1.0e-5f)
-        return $"density at one scale height is {SkyModel.PressureAtAltitude(8_000.0):F5}, expected 1/e";
+    if (MathF.Abs((float)SkyModel.AtmosphereHeight - 90_000.0f) > 1.0e-3f)
+        return $"atmosphere altitude is {SkyModel.AtmosphereHeight:F0} m, expected 90000";
 
-    if (!(SkyModel.AtmosphereHeight >= 100_000.0) || !(SkyModel.DefaultPlanetRadius > 0.0))
-        return "the atmosphere shell or default planet radius is not a usable positive scale";
+    if (!(SkyModel.DefaultPlanetRadius > 0.0))
+        return "default planet radius is not a usable positive scale";
 
-    // Monotone, finite, and never above one: climbing can only thin the column, never step it.
+    // Standard atmosphere checkpoints: pressure ratio differs from density ratio because temperature varies.
+    foreach ((double altitude, double pressure, double density) in new[]
+             {
+                 (8_000.0, 0.351854, 0.429213),
+                 (10_000.0, 0.261533, 0.337559),
+                 (20_000.0, 0.0545700, 0.0725794),
+                 (50_000.0, 0.000787354, 0.000838264),
+             })
+    {
+        if (MathF.Abs(SkyModel.PressureAtAltitude(altitude) - (float)pressure) > 3.0e-4f * (float)MathF.Max(1.0f, (float)(pressure * 100.0f)))
+            return $"pressure at {altitude:F0} m is {SkyModel.PressureAtAltitude(altitude):F6}, expected {pressure:F6}";
+        if (MathF.Abs(SkyModel.DensityRatio(altitude) - (float)density) > 3.0e-4f * (float)MathF.Max(1.0f, (float)(density * 100.0f)))
+            return $"density at {altitude:F0} m is {SkyModel.DensityRatio(altitude):F6}, expected {density:F6}";
+    }
+
+    if (!(SkyModel.DensityRatio(89_000.0) > 0.0f))
+        return "density already vanished below the 90 km top";
+
+    if (SkyModel.PressureAtAltitude(90_000.0) != 0.0f || SkyModel.DensityRatio(90_000.0) != 0.0f)
+        return "pressure and density must be exactly zero at 90 km";
+
+    if (SkyModel.PressureAtAltitude(100_000.0) != 0.0f || SkyModel.DensityRatio(100_000.0) != 0.0f)
+        return "pressure and density must stay zero above the 90 km top";
+
+    // Monotone, finite, and never above one: climbing only thins the column.
     var previousDensity = 1.1f;
     for (var altitude = 0.0; altitude <= 200_000.0; altitude += 500.0)
     {
@@ -300,39 +360,23 @@ Check("the atmosphere thins continuously with the same exponential density as pr
         if (!float.IsFinite(density) || density < 0.0f || density > 1.0f)
             return $"density ratio at {altitude:F0} m is {density}";
 
-        if (density >= previousDensity)
+        if (altitude < 86_000.0 && density >= previousDensity)
             return $"density ratio did not thin from {previousDensity:F6} to {density:F6} at {altitude:F0} m";
+
+        if (altitude >= 90_000.0 && density != 0.0f)
+            return $"density above 90 km is {density:E2}, expected exactly zero";
 
         previousDensity = density;
     }
 
-    // No threshold anywhere: one 500 m step changes density by at most exp(500/8000) ~ 6.5% at the surface.
-    var maxStep = MathF.Exp(500.0f / (float)SkyModel.DensityScaleHeight);
-    for (var altitude = 0.0; altitude <= 110_000.0; altitude += 2_000.0)
+    // One 500 m step never jumps by more than ~5% where the air still matters.
+    for (var altitude = 0.0; altitude <= 80_000.0; altitude += 2_000.0)
     {
         var low = SkyModel.DensityRatio(altitude);
         var high = SkyModel.DensityRatio(altitude + 500.0);
-        if (low > 1.0e-7f && low / MathF.Max(high, 1.0e-12f) > maxStep * 1.001f)
+        if (low > 1.0e-5f && low / MathF.Max(high, 1.0e-12f) > 1.08f)
             return $"density jumped at {altitude:F0} m ({low:F6} -> {high:F6})";
     }
-
-    // Sampled checkpoints from the same curve the shader integrates: 10 km is still a third of the air, 20 km is
-    // under a tenth, 50 km under 0.2%, and orbit is vacuum.
-    if (!(SkyModel.DensityRatio(10_000.0) > 0.25f))
-        return $"10 km still holds only {SkyModel.DensityRatio(10_000.0):F4} of sea-level density";
-
-    if (!(SkyModel.DensityRatio(20_000.0) < 0.10f))
-        return $"20 km holds {SkyModel.DensityRatio(20_000.0):F4} of sea-level density, expected < 0.1";
-
-    if (!(SkyModel.DensityRatio(50_000.0) < 0.01f))
-        return $"50 km still holds {SkyModel.DensityRatio(50_000.0):F5} of sea-level density";
-
-    if (!(SkyModel.DensityRatio(100_000.0) < 0.00001f))
-        return $"100 km still holds {SkyModel.DensityRatio(100_000.0):E2} of sea-level density";
-
-    // The pressure the plume reads is exactly this density ratio: two curves would let the sky and the jet disagree.
-    if (MathF.Abs(SkyModel.PressureAtAltitude(20_000.0) - SkyModel.DensityRatio(20_000.0)) > 1.0e-6f)
-        return "pressure and sky density use different altitude curves";
 
     // The composite may only trust the 24-bit depth buffer up to the distance where its quantisation error stays
     // under 0.1% of the distance. At the old 2% budget a 60 km downward view put the terrain in the depth-based

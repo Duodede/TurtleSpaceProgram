@@ -977,10 +977,10 @@ public sealed partial class VulkanRenderer
         DisposeIbl();
 
         _device.DestroySampler(_shadowSampler, null);
-        _shadowView.Dispose();
+        foreach (var cascadeView in _shadowCascadeViews)
+            cascadeView.Dispose();
+        _shadowArrayView.Dispose();
         _shadowImage.Dispose();
-        _shadowFarView.Dispose();
-        _shadowFarImage.Dispose();
 
         _device.DestroySampler(_pointShadowSampler, null);
         foreach (var faceView in _pointShadowFaceViews)
@@ -1039,6 +1039,7 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_shadowPipeline, null);
         _device.DestroyPipeline(_shadowFarPipeline, null);
         _device.DestroyPipeline(_shadowMaskedPipeline, null);
+        _device.DestroyPipeline(_shadowMaskedFarPipeline, null);
         _shadowMaskedStages.Dispose();
         _device.DestroyPipeline(_pointShadowPipeline, null);
         _device.DestroyPipeline(_skyPipeline, null);
@@ -1093,8 +1094,13 @@ public sealed partial class VulkanRenderer
     private unsafe struct FrameUniforms
     {
         public float4x4 ViewProjection;
-        public float4x4 LightViewProjection;
+
+        // One view-projection per sun-shadow cascade (near -> far); matches mat4 shadowViewProj[4] in GLSL.
+        public fixed float ShadowViewProjections[Scene.MaxShadowCascades * 16];
+
         public float4 CameraPosition;
+
+        // x: 1/shadowMapSize, y: strength, z: cascade count, w: unused.
         public float4 ShadowParams;
         public float4 Ambient;
         public float4 LightCount;
@@ -1143,9 +1149,8 @@ public sealed partial class VulkanRenderer
         // Planet occluder for the sun: xyz sphere centre in render space, w radius (m, <= 0 disables).
         public float4 EclipseSphere;
 
-        // Far sun cascade: same centre, larger orthographic box for terrain shadows out to ~1 km.
-        public float4x4 FarLightViewProjection;
-        public float4 FarShadowParams;
+        // x..w: orthographic half-extent (m) of each sun-shadow cascade, near -> far (unused slots stay 0).
+        public float4 ShadowCascadeRadii;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>

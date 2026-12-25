@@ -7,6 +7,9 @@ using TSP.Core.Physics;
 using TSP.Core.Terrain;
 using TSP.Core.World;
 
+using TSP.Core.Vessels;
+using MassProps = TSP.Core.Physics.MassProperties;
+
 namespace TSP.Core.Vessels;
 
 /// <summary>飞船的燃烧阶段。</summary>
@@ -45,11 +48,17 @@ public enum BurnPhase
 /// </summary>
 public sealed class Vessel
 {
-    /// <summary>物理积分步长（s）。50 Hz 对 200 km 轨道足够，RK4 误差在厘米级。</summary>
-    public const double PhysicsStep = 0.05;
+    /// <summary>物理积分步长（s）：固定 1/120，与 PhysicsConstants.FixedDt 同源。</summary>
+    public const double PhysicsStep = PhysicsConstants.FixedDt;
 
     /// <summary>一次 SyncTo 里最多走多少物理步，防止时间跳跃时卡死。</summary>
     public const int MaxStepsPerSync = 400_000;
+
+    /// <summary>进入 LocalFlight 的大气密度阈值（kg/m³，USSA76 下 Tulth 约 67 km）。</summary>
+    public const double AtmosphereSimulationDensity = 1.0e-4;
+
+    /// <summary>离开 LocalFlight 的迟滞阈值（kg/m³，USSA76 下 Tulth 约 89 km；大气顶界 90 km）。</summary>
+    public const double AtmosphereExitDensity = 1.0e-6;
 
     public string Id { get; }
 
@@ -129,6 +138,7 @@ public sealed class Vessel
     private TerrainSurface? _surface;
     private CelestialBody? _surfaceBody;
     private Double3[] _contactPoints = Array.Empty<Double3>();
+    private double _contactPointsPropellant;
     private int _airborneSteps;
     private double _surfaceAltitude = double.PositiveInfinity;
     private int _surfaceContactCount;
@@ -191,6 +201,117 @@ public sealed class Vessel
     /// </summary>
     private Double3 _burnDirection;
     private bool _burnJustCompleted;
+
+    // ── 固定 tick / 物理域 / 气动基础 ─────────────────────────
+    private OrbitState _previousState = new(Double3.Zero, Double3.Zero);
+    private AttitudeState _previousAttitude = AttitudeState.Identity;
+    private bool _hasPreviousState;
+
+    /// <summary>本 tick 的力/力矩累积器；所有力源只写它，积分器统一消费。</summary>
+    private ForceAccumulator _forces = new();
+    private VehicleGeometry? _vehicleGeometry;
+    private VesselAssembly? _vehicleGeometryAssembly;
+    private MassProps _massPropertiesCache;
+    private double _massPropertiesPropellant = double.NaN;
+    private AirData _airData;
+    private double _lastSolverMass = -1.0;
+    private double _lastSolverPropellant = -1.0;
+    private bool _localFlightMode;
+    private int _restTicks;
+
+    /// <summary>最近一次采样的空气状态（Heads-up / 气动模型用）。</summary>
+    public AirData AirData => _airData;
+
+    /// <summary>气动力模型。默认真空零力；后续空气动力学只需注入实现。</summary>
+    public IAerodynamicModel Aerodynamics { get; set; } = NoAerodynamics.Instance;
+
+    /// <summary>当前油门比例（0..1），供气动底部阻力做喷流遮蔽修正。</summary>
+    private double AerodynamicThrottleFraction
+    {
+        get
+        {
+            if (!IsBurning || Thrust <= 0.0 || PropellantMass <= 1e-12) return 0.0;
+            return _manualBurn ? Math.Clamp(Control.Throttle, 0.0, 1.0) : 1.0;
+        }
+    }
+
+    /// <summary>
+    /// 采样当前大气并按船体姿态求一次气动力/力矩（世界系力、船体系力矩）。
+    /// 空气密度低于局部模拟阈值时直接返回 false（零力）。
+    /// </summary>
+    private bool EvaluateAerodynamics(double dt, out Double3 forceWorld, out Double3 torqueBody)
+    {
+        forceWorld = Double3.Zero;
+        torqueBody = Double3.Zero;
+
+        double referenceRadius = HasTerrainForCurrentBody ? _surface!.MeanRadius : Body.Radius;
+        _airData = AirData.Sample(Body, _position, _velocity, referenceRadius);
+        if (!_airData.Valid || _airData.Density <= AtmosphereSimulationDensity)
+            return false;
+
+        _forces.Clear();
+        var context = new AeroContext(
+            _airData,
+            MassProperties,
+            VehicleGeometry,
+            Attitude.Orientation,
+            _clock,
+            dt,
+            Attitude.AngularVelocity,
+            AerodynamicThrottleFraction);
+        Aerodynamics.Accumulate(context, ref _forces);
+
+        forceWorld = _forces.Force;
+        torqueBody = Attitude.ToBody(_forces.Torque);
+        return true;
+    }
+
+    /// <summary>当前模拟域。</summary>
+    public PhysicsRegime Regime => (_onSurface || ContactSolver is not null)
+        ? PhysicsRegime.LocalContact
+        : (IsBurning || _stateAuthoritative || _localFlightMode)
+            ? PhysicsRegime.LocalFlight
+            : PhysicsRegime.OnRails;
+
+    /// <summary>当前质量属性（湿质心 + 惯量）：姿态、接触、渲染与气动的唯一来源。</summary>
+    public MassProps MassProperties
+    {
+        get
+        {
+            if (Assembly is not { } assembly)
+                return new MassProps(TotalMass, 0.0, InertiaTensor.Zero);
+
+            double propellant = PropellantMass;
+            if (propellant != _massPropertiesPropellant)
+            {
+                _massPropertiesCache = MassProps.FromAssembly(assembly, propellant);
+                _massPropertiesPropellant = propellant;
+            }
+
+            return _massPropertiesCache;
+        }
+    }
+
+    /// <summary>湿质心距船底高度（m）。</summary>
+    public double CenterOfMassHeight => MassProperties.CenterOfMassHeight;
+
+    /// <summary>
+    /// 装配体外形几何摘要（迎风/侧面积、压心、参考面积），按装配体引用缓存。
+    /// 形状与推进剂装载无关；随油耗变化的质心请读 <see cref="MassProperties" />。
+    /// </summary>
+    public VehicleGeometry VehicleGeometry
+    {
+        get
+        {
+            if (_vehicleGeometry is null || !ReferenceEquals(_vehicleGeometryAssembly, Assembly))
+            {
+                _vehicleGeometry = VehicleGeometry.FromAssembly(Assembly, PropellantMass);
+                _vehicleGeometryAssembly = Assembly;
+            }
+
+            return _vehicleGeometry;
+        }
+    }
 
     /// <summary>
     /// 当前这次点火是**手动油门**驱动的，还是机动节点驱动的。
@@ -451,9 +572,10 @@ public sealed class Vessel
 
         Attitude = AttitudeState.PointingAlong(surfaceNormal, LocalFrame.EastAt(up));
 
-        // 船体原点在质心，底环在质心下方 CenterOfMassHeight。
+        // 船体原点在质心，底环在质心下方湿质心高度。
         // 初始留 5 cm 净空，让接触求解器自己压实，不靠“硬塞进地面”获得支撑。
-        double centerOfMassHeight = Assembly?.CenterOfMassHeight ?? 0.0;
+        RebuildContactPoints();
+        double centerOfMassHeight = MassProperties.CenterOfMassHeight;
         _position = up * (radiusHere + 0.05) + surfaceNormal * centerOfMassHeight;
         // 放在自转天体表面 = 随地面一起转：惯性速度是 Ω×r，相对地面速度为 0。
         // 姿态的惯性角速度也带随转分量（体固连系里相对角速度为 0）。
@@ -471,6 +593,8 @@ public sealed class Vessel
         _airborneSteps = 0;
         _surfaceAltitude = 0.05;
         _surfaceContactCount = 0;
+        _localFlightMode = false;
+        ResetInterpolation(_position, _velocity);
 
         // 地面模式不接受机动节点：节点是轨道上的东西，落地后继续执行只会
         // 在起飞瞬间把船拽向一个过期方向。
@@ -709,10 +833,12 @@ public sealed class Vessel
         // 所以点火期间两者共用一个时钟（PhysicsStep），外面再推一次就是双倍。
         if (IsBurning) return 0.0;
 
-        return IntegrateAttitude(dt);
+        // 自由飞行：把气动力矩（含压心稳定项与气动阻尼）和姿控力矩一起积分。
+        EvaluateAerodynamics(dt, out _, out Double3 aeroTorqueBody);
+        return IntegrateAttitude(dt, aeroTorqueBody);
     }
 
-    private double IntegrateAttitude(double dt)
+    private double IntegrateAttitude(double dt, Double3 aeroTorqueBody = default)
     {
         InertiaTensor inertia = Inertia;
         if (!inertia.IsPositive) return 0.0;
@@ -807,6 +933,7 @@ public sealed class Vessel
             double load = rcsTorque.Length / (withRcs.RcsTorque * Math.Sqrt(3.0));
             double propellantUsed = withRcs.RcsMassFlow * Math.Clamp(load, 0.0, 1.0) * dt;
             PropellantMass = Math.Max(0.0, PropellantMass - propellantUsed);
+            RefreshMassDependentState();
         }
 
         // ── 发动机矢量 ──
@@ -837,7 +964,7 @@ public sealed class Vessel
             Gimbal = gimbal;
         }
 
-        Double3 totalTorque = wheelTorque + rcsTorque + gimbalTorque;
+        Double3 totalTorque = wheelTorque + rcsTorque + gimbalTorque + aeroTorqueBody;
         LastAttitudeTorque = totalTorque.Length;
 
         // 有求解器时不在这里积分姿态：力矩交给刚体的角冲量，和接触一起解算。
@@ -866,10 +993,59 @@ public sealed class Vessel
     /// 某时刻相对当前天体的状态。
     /// 点火期间只能取"当前"（物理积分没有解析解），所以返回最近一步的结果。
     /// </summary>
-    public OrbitState StateAt(double time) => IsBurning || _onSurface || _stateAuthoritative
-        // 点火/地面接触/退化轨道期间解析轨道不可信（位置被数值积分推着走），用物理状态。
-        ? new OrbitState(_position, _velocity)
-        : Orbit.StateAt(time);
+    public OrbitState StateAt(double time)
+    {
+        if (IsBurning || _onSurface || _stateAuthoritative || ContactSolver is not null || _localFlightMode)
+        {
+            var current = new OrbitState(_position, _velocity);
+            if (!_hasPreviousState) return current;
+
+            // 固定 tick 插值（标准 accumulator 语义）：
+            // current 在 _clock，previous 在 _clock - FixedDt；target 在 [_clock, _clock + FixedDt)。
+            // alpha = remainder / FixedDt 让插值后的展示时刻恒为 target - FixedDt（恒定延迟一 tick），
+            // 不会随帧相位在 0..2·FixedDt 之间摆动。
+            // 旧写法用 1 - remainder/dt 会把展示时刻变成 target - 2·remainder：
+            // 贴地时地表随自转以 ~200 m/s 运动，相位每帧变化就被放大成米级的横向抖动。
+            double remainder = Math.Clamp(time - _clock, 0.0, PhysicsStep);
+            double alpha = Math.Clamp(remainder / PhysicsStep, 0.0, 1.0);
+            if (alpha <= 1e-6) return _previousState;
+
+            return new OrbitState(
+                _previousState.Position + (current.Position - _previousState.Position) * alpha,
+                _previousState.Velocity + (current.Velocity - _previousState.Velocity) * alpha);
+        }
+
+        return Orbit.StateAt(time);
+    }
+
+    /// <summary>渲染用：姿态在两个 tick 之间插值（四元数球面插值）。</summary>
+    public AttitudeState PresentationAttitudeAt(double time)
+    {
+        if (!_hasPreviousState || !(IsBurning || _onSurface || _stateAuthoritative || ContactSolver is not null || _localFlightMode))
+            return Attitude;
+
+        double remainder = Math.Clamp(time - _clock, 0.0, PhysicsStep);
+        double alpha = Math.Clamp(remainder / PhysicsStep, 0.0, 1.0);
+        if (alpha <= 1e-6) return _previousAttitude;
+
+        Quat interpolated = InterpolateOrientation(_previousAttitude.Orientation, Attitude.Orientation, alpha);
+        Double3 angular = _previousAttitude.AngularVelocity +
+                          (Attitude.AngularVelocity - _previousAttitude.AngularVelocity) * alpha;
+        return new AttitudeState { Orientation = interpolated, AngularVelocity = angular };
+    }
+
+    private static Quat InterpolateOrientation(Quat a, Quat b, double alpha)
+    {
+        double dot = a.X * b.X + a.Y * b.Y + a.Z * b.Z + a.W * b.W;
+        if (dot < 0.0) { b = new Quat(-b.X, -b.Y, -b.Z, -b.W); dot = -dot; }
+
+        Quat result = new(
+            a.X + (b.X - a.X) * alpha,
+            a.Y + (b.Y - a.Y) * alpha,
+            a.Z + (b.Z - a.Z) * alpha,
+            a.W + (b.W - a.W) * alpha);
+        return result.Normalized;
+    }
 
     /// <summary>相对当前天体的位置。</summary>
     public Double3 PositionAt(double time) => StateAt(time).Position;
@@ -920,6 +1096,7 @@ public sealed class Vessel
             AngularVelocity = angularVelocity ?? Double3.Zero,
         };
         _onSurface = false;
+        _localFlightMode = false;
         _stateAuthoritative = true;
     }
 
@@ -1141,6 +1318,26 @@ public sealed class Vessel
             return;
         }
 
+        // 大气内的局部模拟域（LocalFlight）：固定 tick 推进，重力/推力/未来气动力统一走力累积器。
+        if (_localFlightMode)
+        {
+            if (!IsBurning)
+                TryBeginManualThrust(time);
+
+            if (IsBurning)
+                AdvanceBurn(time);
+            else
+                AdvanceFreeFlight(time);
+
+            if (!_onSurface)
+            {
+                UpdateSoi(system, time);
+                TryExitLocalFlight(time);
+            }
+
+            return;
+        }
+
         if (IsBurning)
         {
             AdvanceBurn(time);
@@ -1197,6 +1394,13 @@ public sealed class Vessel
             return;
         }
 
+        // 进入大气：把解析轨道状态交接给固定 tick 的 LocalFlight（气动力的作用窗口）。
+        if (TryEnterAtmosphere(time))
+        {
+            AdvanceFreeFlight(time);
+            return;
+        }
+
         // 高速再入/撞地：解析轨道一步跨过地表时，把状态交接到接触求解器。
         // 先接管再切 SOI——贴着地面时空域归属由当前天体决定，不应在地表上跳帧。
         if (TryEnterSurface(time))
@@ -1206,6 +1410,46 @@ public sealed class Vessel
         }
 
         UpdateSoi(system, time);
+    }
+
+    /// <summary>解析轨道是否进入有空气的局部模拟域（按密度阈值，带迟滞在离域时判）。</summary>
+    private bool TryEnterAtmosphere(double time)
+    {
+        if (!Body.Atmosphere.HasAtmosphere)
+            return false;
+
+        OrbitState state = StateAt(time);
+        double referenceRadius = HasTerrainForCurrentBody ? _surface!.MeanRadius : Body.Radius;
+        double altitude = state.Position.Length - referenceRadius;
+        double density = Body.Atmosphere.DensityAtAltitude(altitude);
+        if (density <= AtmosphereSimulationDensity)
+            return false;
+
+        _position = state.Position;
+        _velocity = state.Velocity;
+        _clock = time;
+        _localFlightMode = true;
+        _stateAuthoritative = true;
+        _onSurface = false;
+        ResetInterpolation(_position, _velocity);
+        _airData = AirData.Sample(Body, _position, _velocity, referenceRadius);
+        return true;
+    }
+
+    private void TryExitLocalFlight(double time)
+    {
+        if (!_localFlightMode || _onSurface || ContactSolver is not null)
+            return;
+
+        double referenceRadius = HasTerrainForCurrentBody ? _surface!.MeanRadius : Body.Radius;
+        double altitude = _position.Length - referenceRadius;
+        double density = Body.Atmosphere.DensityAtAltitude(altitude);
+        if (density > AtmosphereExitDensity)
+            return;
+
+        _localFlightMode = false;
+        _stateAuthoritative = true;
+        RefitOrbit();
     }
 
     /// <summary>
@@ -1233,6 +1477,7 @@ public sealed class Vessel
         _clock = time;
         _onSurface = true;
         _airborneSteps = 0;
+        _localFlightMode = false;
 
         // 节点驱动的点火撞地就中止：节点属于轨道，落在新天体/地面上后
         // 继续执行只会把船按一个过期方向推着走。手动油门保留，允许原地起飞。
@@ -1362,19 +1607,23 @@ public sealed class Vessel
 
     private void AdvanceBurn(double target)
     {
-        if (target > _clock)
+        int guard = 0;
+        while (_clock + PhysicsStep <= target + 1e-12 && BurnPhase == BurnPhase.Burning && guard++ < MaxStepsPerSync)
         {
-            int guard = 0;
-            while (_clock < target - 1e-12 && BurnPhase == BurnPhase.Burning && guard++ < MaxStepsPerSync)
-            {
-                double step = Math.Min(PhysicsStep, target - _clock);
-                StepPhysics(step);
-            }
+            SnapshotTick();
+            StepPhysics(PhysicsStep);
         }
 
         // 点火结束后不再需要每步拟合，但当前这一步必须拟合一次，
         // 否则 Orbit 的历元还停在更早的时刻，画出的轨道会错位。
         RefitOrbit();
+    }
+
+    private void SnapshotTick()
+    {
+        _previousState = new OrbitState(_position, _velocity);
+        _previousAttitude = _attitude;
+        _hasPreviousState = true;
     }
 
     /// <summary>单个物理步：RK4 积分引力 + 推力。</summary>
@@ -1403,22 +1652,31 @@ public sealed class Vessel
 
         // 本步能烧掉的 Δv
         double dvCapacity = ExhaustVelocity * Math.Log(mass / Math.Max(mass - massFlow * dt, 1e-12));
+        double burned = massFlow * dt;
 
-        // 剩余 Δv 不足一步的容量 → 缩短步长，正好烧完。
-        // 不缩的话最后一步会超烧，远点会比计划高出一截，玩家会以为是"节点算错了"。
-        // 手动点火不适用：它没有目标 Δv，烧到没油为止。
+        // 固定 tick 下不缩短步长：节点剩余 Δv 不足一个 tick 时，
+        // 按剩余 Δv 反解本 tick 应烧掉的质量（等价于本 tick 部分油门），
+        // 动力学与记账仍用同一个 Δv，步长永远是 FixedDt。
         if (!_manualBurn && BurnRemainingDeltaV < dvCapacity)
         {
-            double needed = RemainingBurnTime(BurnRemainingDeltaV);
-            if (needed <= 1e-9)
+            if (BurnRemainingDeltaV <= 1e-9)
             {
                 FinishBurn();
                 return;
             }
 
-            dt = Math.Min(dt, needed);
+            burned = mass * (1.0 - Math.Exp(-BurnRemainingDeltaV / ExhaustVelocity));
+            if (burned <= 0.0 || burned >= mass)
+            {
+                FinishBurn();
+                return;
+            }
+
             dvCapacity = BurnRemainingDeltaV;
         }
+
+        // 气动力/力矩：每个 tick 采样一次，力矩与本 tick 的姿控一起积分，力进 RK4。
+        EvaluateAerodynamics(dt, out Double3 aeroForceWorld, out Double3 aeroTorqueBody);
 
         // 点火期间姿态与轨迹共用一个时钟（见 StepAttitude 的说明）。
         // 目标方向必须按**当前**状态重算：跟顺行意味着目标自己在转。
@@ -1427,11 +1685,12 @@ public sealed class Vessel
             if (!_manualBurn && Sas == SasMode.TrackDirection && Node is { IsEmpty: false } aimNode)
                 SasTargetDirection = DirectionFor(aimNode);
 
-            IntegrateAttitude(dt);
+            IntegrateAttitude(dt, aeroTorqueBody);
         }
 
         Double3 direction = ThrustDirection();
         double mu = Body.GravitationalParameter;
+        Double3 aeroAcceleration = aeroForceWorld / mass;
 
         // 本步的平均推力加速度：必须由**本步消耗的 Δv** 反推，而不是 Thrust / mass。
         //
@@ -1448,7 +1707,7 @@ public sealed class Vessel
         double half = dt * 0.5;
 
         Double3 Accel(Double3 position, Double3 velocity) =>
-            Gravity(position, mu) + direction * thrustAcceleration;
+            Gravity(position, mu) + direction * thrustAcceleration + aeroAcceleration;
 
         Double3 a1 = Accel(r, v);
         Double3 v1 = v;
@@ -1467,10 +1726,11 @@ public sealed class Vessel
 
         _clock += dt;
 
-        double burned = massFlow * dt;
         PropellantMass = Math.Max(0.0, PropellantMass - burned);
+        RefreshMassDependentState();
 
-        BurnRemainingDeltaV -= dvCapacity;
+        double usedDv = dvCapacity;
+        BurnRemainingDeltaV -= usedDv;
         BurnElapsedTime += dt;
 
         if (BurnRemainingDeltaV <= 1e-9 || PropellantMass <= 0.0)
@@ -1514,14 +1774,14 @@ public sealed class Vessel
         // 弹起瞬间 _onSurface 会变 false，但船仍在物理气泡内，必须继续由求解器推进，
         // 否则空中翻滚的那一段没有力矩，姿态会冻住（见 SyncTo 的注释）。
         // 没有求解器时退回老判据，保证 --no-bepu 路径不受影响。
-        while ((ContactSolver is not null || _onSurface) && _clock < target - 1e-12)
+        while ((ContactSolver is not null || _onSurface) && _clock + PhysicsStep <= target + 1e-9)
         {
             // 时间加速下 target 可能跳很远；地面模式在 Viewer 里已被压到 1x，
             // 这里再兜一道，防止异常输入把主循环卡死。
             if (++guard > 20_000) break;
 
-            double step = Math.Min(PhysicsStep, target - _clock);
-            StepSurfacePhysics(step);
+            SnapshotTick();
+            StepSurfacePhysics(PhysicsStep);
         }
     }
 
@@ -1534,15 +1794,22 @@ public sealed class Vessel
     {
         int guard = 0;
 
-        while (!_onSurface && _clock < target - 1e-12)
+        while (!_onSurface && _clock + PhysicsStep <= target + 1e-9)
         {
             if (++guard > 20_000) break;
 
-            double step = Math.Min(PhysicsStep, target - _clock);
-            StepBallistic(step);
+            SnapshotTick();
+            StepBallistic(PhysicsStep);
 
             if (TryEnterSurface(_clock))
                 return;
+        }
+
+        // 大气内的自由落体/再入：进入 LocalFlight 域，用固定 tick 推进（未来气动力的落点）。
+        if (_onSurface || _clock + PhysicsStep <= target + 1e-9)
+        {
+            RefitOrbit();
+            return;
         }
 
         RefitOrbit();
@@ -1613,16 +1880,23 @@ public sealed class Vessel
         Double3 v = _velocity;
         double half = dt * 0.5;
 
-        Double3 a1 = Gravity(r, mu);
+        // 每个 tick 采样大气并求气动力（默认模型为真空零力）。
+        EvaluateAerodynamics(dt, out Double3 aeroForceWorld, out _);
+        double mass = Math.Max(TotalMass, 1e-9);
+        Double3 aeroAcceleration = aeroForceWorld / mass;
+
+        Double3 Accel(Double3 position) => Gravity(position, mu) + aeroAcceleration;
+
+        Double3 a1 = Accel(r);
         Double3 v1 = v;
 
-        Double3 a2 = Gravity(r + v1 * half, mu);
+        Double3 a2 = Accel(r + v1 * half);
         Double3 v2 = v + a1 * half;
 
-        Double3 a3 = Gravity(r + v2 * half, mu);
+        Double3 a3 = Accel(r + v2 * half);
         Double3 v3 = v + a2 * half;
 
-        Double3 a4 = Gravity(r + v3 * dt, mu);
+        Double3 a4 = Accel(r + v3 * dt);
         Double3 v4 = v + a3 * dt;
 
         _position = r + (v1 + (v2 + v3) * 2.0 + v4) * (dt / 6.0);
@@ -1657,12 +1931,48 @@ public sealed class Vessel
             Double3 spinOmega = Body.AngularVelocity;
             Double3 positionBody = Body.WorldToBody(_position, clockAtStart);
 
+            // 本 tick 的推力必须按**扣推进剂之前**的点火状态取值：
+            // 若先 FinishBurn 再取 SolverThrustForce，最后一个 tick 的推力会变成 0。
             Double3 solverThrust = SolverThrustForce;
             LastSolverThrust = solverThrust.Length;
+
+            // 接触域里点火也要扣推进剂、更新质量/惯量/剩余 Δv，否则质量账与动力学脱节。
+            if (IsBurning && Thrust > 0.0 && PropellantMass > 1e-12)
+            {
+                double throttle = _manualBurn ? Math.Clamp(Control.Throttle, 0.0, 1.0) : 1.0;
+                if (throttle > 1e-9)
+                {
+                    double massBefore = TotalMass;
+                    double burned = Math.Min(MassFlowRate * throttle * dt, PropellantMass);
+                    double massAfterStep = Math.Max(massBefore - burned, 1e-9);
+                    double dvThisTick = ExhaustVelocity * Math.Log(massBefore / massAfterStep);
+
+                    if (!_manualBurn && BurnRemainingDeltaV < dvThisTick)
+                    {
+                        burned = massBefore * (1.0 - Math.Exp(-Math.Max(BurnRemainingDeltaV, 0.0) / ExhaustVelocity));
+                        dvThisTick = Math.Max(BurnRemainingDeltaV, 0.0);
+                    }
+
+                    PropellantMass = Math.Max(0.0, PropellantMass - burned);
+                    BurnRemainingDeltaV = Math.Max(0.0, BurnRemainingDeltaV - dvThisTick);
+                    BurnElapsedTime += dt;
+
+                    if (BurnRemainingDeltaV <= 1e-9 || PropellantMass <= 0.0)
+                        FinishBurn();
+                }
+            }
+
+            RefreshMassDependentState();
 
             // 每物理步重算一次控制力矩：SAS 的目标随姿态变化，不能只按帧算。
             if (AttitudePhysicsEnabled)
                 IntegrateAttitude(dt);
+
+            // 接触域里的气动力/力矩：直接叠加到求解器的推力与角冲量通道。
+            // 空气随天体自转，所以必须以惯性速度采样（EvaluateAerodynamics 内部处理）。
+            EvaluateAerodynamics(dt, out Double3 solverAeroForce, out Double3 solverAeroTorque);
+            Double3 totalForceWorld = solverThrust + solverAeroForce;
+            Double3 totalTorqueWorld = Attitude.ToWorld(_solverControlTorque + solverAeroTorque);
 
             // ── 撞地反弹 ──
             // 必须在 Step **之前**给：Bepu 的接触只把法向速度消到 0，一旦解算完，
@@ -1688,10 +1998,10 @@ public sealed class Vessel
             Double3 coriolis = Double3.Cross(spinOmega, velocityRel) * -2.0;
             Double3 centrifugal = Double3.Cross(spinOmega, Double3.Cross(spinOmega, positionBody)) * -1.0;
             ContactSolver.SetGravity(gravityBody + coriolis + centrifugal);
-            ContactSolver.SetThrust(Body.WorldToBody(solverThrust, clockAtStart));
+            ContactSolver.SetThrust(Body.WorldToBody(totalForceWorld, clockAtStart));
             // _solverControlTorque 是**体坐标**（反作用轮/RCS 都按体轴算），
             // 而 Bepu 的 ApplyAngularImpulse 要它所在的世界坐标（这里 = 体固连系）。
-            ContactSolver.SetControlTorque(Body.WorldToBody(Attitude.ToWorld(_solverControlTorque), clockAtStart));
+            ContactSolver.SetControlTorque(Body.WorldToBody(totalTorqueWorld, clockAtStart));
 
             // 姿态**由求解器独占**：IntegrateAttitude 只负责把输入变成 _solverControlTorque，
             // 真正的角速度与姿态演化在接触求解里完成（这样才能和接触力矩互相拉扯）。
@@ -1703,7 +2013,7 @@ public sealed class Vessel
                 _attitudeDirty = false;
             }
 
-            ContactSolver.Step(dt);
+            ContactSolver.StepFixed();
 
             // 体固连系 → 惯性系：位置/速度/姿态都加上这一 dt 的随转量。
             double newClock = clockAtStart + dt;
@@ -1722,6 +2032,7 @@ public sealed class Vessel
             // 时钟必须先走：ApplySolverState 里的 ProbeSurface 用 _clock 决定地形自转相位。
             _clock = newClock;
             ApplySolverState(newPosition, newVelocity, attitude);
+            UpdateRestStabilize(dt);
             return;
         }
 
@@ -1732,6 +2043,11 @@ public sealed class Vessel
         Double3 acceleration = Gravity(_position, Body.GravitationalParameter);
         Double3 force = acceleration * mass;
         Double3 torqueWorld = Double3.Zero;
+
+        // 气动力/力矩（旧弹簧-接触路径；Bepu 路径在上面的分支单独处理）。
+        EvaluateAerodynamics(dt, out Double3 aeroForceWorld, out Double3 aeroTorqueBody);
+        force += aeroForceWorld;
+        torqueWorld += Attitude.ToWorld(aeroTorqueBody);
 
         // ── 推力 ──
         if (IsBurning)
@@ -1744,24 +2060,26 @@ public sealed class Vessel
             }
             else
             {
-                // 节点驱动残余点火（撞地前没烧完）要按剩余 Δv 截断步长，
-                // 否则会在一步里烧过头、把速度算大。
+                // 固定 tick：不缩短步长；节点剩余 Δv 不足时按剩余量反解本 tick 烧掉的质量。
+                double massFlow = MassFlowRate * throttle;
+                double burned = massFlow * dt;
+                double dvCapacity = ExhaustVelocity * Math.Log(mass / Math.Max(mass - burned, 1e-9));
+
                 if (!_manualBurn)
                 {
-                    double needed = RemainingBurnTime(BurnRemainingDeltaV);
-                    if (needed <= 1e-9)
+                    if (BurnRemainingDeltaV <= 1e-9)
+                    {
                         FinishBurn();
-                    else if (needed < dt)
-                        dt = needed;
+                    }
+                    else if (BurnRemainingDeltaV < dvCapacity)
+                    {
+                        burned = mass * (1.0 - Math.Exp(-BurnRemainingDeltaV / ExhaustVelocity));
+                        dvCapacity = BurnRemainingDeltaV;
+                    }
                 }
 
                 if (IsBurning && dt > 0.0)
                 {
-                    double massFlow = MassFlowRate * throttle;
-                    double burned = massFlow * dt;
-                    double remainingMass = Math.Max(mass - burned, 1e-9);
-                    double dvCapacity = ExhaustVelocity * Math.Log(mass / remainingMass);
-
                     Double3 thrustDirection = ThrustDirection();
                     force += thrustDirection * (dvCapacity / dt * mass);
 
@@ -1831,6 +2149,7 @@ public sealed class Vessel
         // ── 积分 ──
         _velocity += force * (dt / mass);
         _position += _velocity * dt;
+        RefreshMassDependentState();
 
         if (contactCount > 0 && inertia.IsPositive)
         {
@@ -1892,6 +2211,44 @@ public sealed class Vessel
         }
     }
 
+    /// <summary>
+    /// 贴地静止判定：连续若干个 tick 相对地面线速度与相对角速度都足够小、
+    /// 且没有推力/姿控力矩时，清零 Bepu 刚体的残余速度（**不进入睡眠**，
+    /// 刚体始终活跃，避免睡眠导致的状态空窗/唤醒跳变）。
+    /// 防止接触软约束在静止时的残余微动被渲染成持续抖动。
+    /// </summary>
+    private void UpdateRestStabilize(double dt)
+    {
+        if (ContactSolver is null) return;
+
+        bool commanding = IsBurning || _solverControlTorque.LengthSquared > 1e-10
+                          || Math.Abs(Control.Throttle) > 1e-6;
+        if (commanding)
+        {
+            _restTicks = 0;
+            return;
+        }
+
+        Double3 relativeVelocity = _velocity - Body.SurfaceVelocityAt(_position);
+        Double3 relativeAngular = Attitude.AngularVelocity - Attitude.ToBody(Body.AngularVelocity);
+
+        // 接触判据用求解器自己的接触流形计数，不要用 ProbeSurface 的净空/接触点：
+        // 倾斜/侧躺落地时真实碰撞体（喷管外壳、贮箱侧面）与 LandingGear 的采样环点不重合，
+        // 地形采样净空可以是 0.4 m 量级（> 0.15 阈值），于是贴地静止的船永远不进睡眠，
+        // Bepu 软接触的残余横向抖动被相机放大成"地面左右抖"。LastContactCount > 0 才是真接触。
+        bool touching = ContactSolver.LastContactCount > 0;
+        bool still = relativeVelocity.Length < 0.08
+                     && relativeAngular.Length < 0.08
+                     && touching;
+
+        _restTicks = still ? _restTicks + 1 : 0;
+        if (_restTicks >= 24)
+        {
+            ContactSolver.SettleResidualMotion();
+            _restTicks = 0;
+        }
+    }
+
     /// <summary>船体所有接触点相对地表的最小净空与接触点数。地形按 <paramref name="time" /> 的自转相位采样。</summary>
     private void ProbeSurface(
         Double3 position,
@@ -1934,7 +2291,32 @@ public sealed class Vessel
             ? Body.DirectionToWorld(_surface.NormalAt(Body.DirectionToBody(worldDirection, time)), time)
             : worldDirection.Normalized;
 
-    private void RebuildContactPoints() => _contactPoints = LandingGear.Build(Assembly);
+    private void RebuildContactPoints()
+    {
+        _contactPoints = LandingGear.Build(Assembly, PropellantMass);
+        _contactPointsPropellant = PropellantMass;
+    }
+
+    private void ResetInterpolation(Double3 position, Double3 velocity)
+    {
+        _previousState = new OrbitState(position, velocity);
+        _hasPreviousState = true;
+    }
+
+    /// <summary>推进剂消耗后更新接触点（相对湿质心）并把新惯量热更新给 Bepu。</summary>
+    private void RefreshMassDependentState(bool forceContactPoints = false)
+    {
+        if (forceContactPoints || Math.Abs(PropellantMass - _contactPointsPropellant) > 1.0)
+            RebuildContactPoints();
+
+        if (ContactSolver is not null &&
+            (Math.Abs(TotalMass - _lastSolverMass) > 1e-6 || Math.Abs(PropellantMass - _lastSolverPropellant) > 1e-6))
+        {
+            ContactSolver.UpdateMassProperties(TotalMass, Inertia);
+            _lastSolverMass = TotalMass;
+            _lastSolverPropellant = PropellantMass;
+        }
+    }
 
     /// <summary>
     /// "本次点火刚刚结束"的一次性标志。

@@ -60,17 +60,28 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
-    ///     Renders the sun shadow map. <paramref name="far" /> selects the far cascade (same 2048² size,
-    ///     larger orthographic box, outward faces including terrain) instead of the near cascade around
-    ///     the ship. The near vertex shader selects frame.lightViewProj for index -1 and the far matrix
-    ///     for index -2.
+    ///     Renders one sun-shadow cascade layer. Layer 0 is the near box around the ship (front-face culling
+    ///     keeps the ship's self-shadowing crisp); the outer layers cover terrain and use back-face culling
+    ///     so the single-sided heightfield stays in the depth map. The vertex shader selects
+    ///     frame.shadowViewProj[-shadowMatrixIndex - 1] for negative indices.
     /// </summary>
-    private unsafe void RecordShadowPass(Scene scene, bool far)
+    private unsafe void RecordShadowPass(Scene scene, int cascadeIndex)
     {
-        var shadowImage = (far ? _shadowFarImage : _shadowImage).VkImage;
-        var shadowTarget = far ? _shadowFarImage : _shadowImage;
-        var shadowView = far ? _shadowFarView : _shadowView;
-        var shadowMatrixIndex = far ? -2 : -1;
+        var shadowImage = _shadowImage.VkImage;
+        var shadowView = _shadowCascadeViews[cascadeIndex];
+        var shadowMatrixIndex = -(cascadeIndex + 1);
+        var terrainCascade = cascadeIndex > 0;
+        var solidPipeline = terrainCascade ? _shadowFarPipeline : _shadowPipeline;
+        var maskedPipeline = terrainCascade ? _shadowMaskedFarPipeline : _shadowMaskedPipeline;
+        // Only this layer changes layout: each cascade is rendered and parked in ShaderReadOnly on its own.
+        var shadowLayerRange = new VkImageSubresourceRange
+        {
+            AspectMask = VkImageAspectFlags.DepthBit,
+            BaseMipLevel = 0,
+            LevelCount = 1,
+            BaseArrayLayer = cascadeIndex,
+            LayerCount = 1,
+        };
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.EarlyFragmentTestsBit,
             VkPipelineStageFlags.EarlyFragmentTestsBit,
@@ -87,7 +98,7 @@ public sealed partial class VulkanRenderer
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     Image = shadowImage,
-                    SubresourceRange = shadowTarget.GetFullRange(VkImageAspectFlags.DepthBit),
+                    SubresourceRange = shadowLayerRange,
                 },
             ]
         );
@@ -119,7 +130,7 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.BindPipeline(
             VkPipelineBindPoint.Graphics,
-            far ? _shadowFarPipeline : _shadowPipeline
+            solidPipeline
         );
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
@@ -166,7 +177,7 @@ public sealed partial class VulkanRenderer
 
             if (!maskedPipelineBound)
             {
-                _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _shadowMaskedPipeline);
+                _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, maskedPipeline);
                 maskedPipelineBound = true;
             }
 
@@ -215,7 +226,7 @@ public sealed partial class VulkanRenderer
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     Image = shadowImage,
-                    SubresourceRange = shadowTarget.GetFullRange(VkImageAspectFlags.DepthBit),
+                    SubresourceRange = shadowLayerRange,
                 },
             ]
         );

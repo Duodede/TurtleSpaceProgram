@@ -77,8 +77,8 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 - `Scene`（`Scene.cs`）：扁平数组，无场景图。`Objects` + `ObjectCount`、`Camera`、`Lights`（≤ `MaxLights` = 8）、
   `Ambient`、`Exposure`（默认 0.7）、bloom 三参数、`Particles` + `ParticleCount`、`Plumes` + `PlumeCount` + `PlumeTime`、
   `Lines` + `LineCount`、`Sky`、`Background`、`EclipseSphere`（行星遮挡球：xyz 渲染空间球心、w 半径，
-  ≤0 关闭）、`ShadowCenter` / `ShadowRadius` / `ShadowRadiusFar` / `ShadowStrength`（太阳阴影近/远两级联的中心、
-  半宽与强度，默认原点/12 m/0（关闭）/1；viewer 把中心设在飞船中点并开启 1 km 远级联，见 §3.8），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
+  ≤0 关闭）、`ShadowCenter` / `ShadowRadius` / `ShadowRadiusFar` / `ShadowCascadeCount` / `ShadowStrength`（太阳阴影级联的中心、
+  近/远半宽、级数（1..4，默认 4，半径几何递增）与强度，默认原点/12 m/0（关闭外圈）/4/1；viewer 把中心设在飞船中点并开启 1 km 级联，见 §3.8），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
 - `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）。
 - `Material`：金属度-粗糙度（glTF 2.0 参数化）。`BaseColorTexture` / `MetallicRoughnessTexture` / `NormalTexture`
   是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 48（构造时传入 `TextureSource[]`）。
@@ -99,7 +99,7 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 
 ```
 solver plume ladder（仅 PlumeStyle.Solver）
-→ 太阳阴影        RecordShadowPass ×2       近/远两级 2048² 深度图，纯顶点管线，5×5 PCF
+→ 太阳阴影        RecordShadowPass ×N       最多 4 级 2048² D32F 深度层（2D array，N=ShadowCascadeCount），纯顶点管线，5×5 PCF
 → 点光阴影        RecordPointShadowPass     第一盏点光的 6×512² 2D-array 深度图，写线性距离/range
 → 探针捕获        RecordProbeCapturePass    6 面 256² HDR array，捕获后 blit 出 mip
 → 平面反射        RecordReflectionPass      镜像相机，半分辨率，不透明几何 + 天空
@@ -286,7 +286,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
   **合成 pass** 里现算（`ShaderSources.CompositeFragment`）：从 `frame.invViewProj` 与深度重建每条像素的视线/表面距离，
   对空气柱做 Rayleigh + Mie 单次散射积分（24 步、解析太阳透射），得到白天的蓝天、晨昏线、地形气透视和轨道上看行星边缘的
   蓝色光晕。**散射结果直接乘到场景色上**，所以地形/天体/飞船与背景同一天空函数，且没有"多少公里以下算大气"的开关。
-- 积分的 24 步不是均匀铺在弦上：8 km 标高的指数密度在 1000 km 级弦长上均匀采样会锯齿/闪烁。积分器在**最近地心点**
+- 积分的 24 步不是均匀铺在弦上：分层大气（对流层密度标高约 10 km）在 1000 km 级弦长上均匀采样会锯齿/闪烁。积分器在**最近地心点**
   （或表面/场景深度截断的端点，`tPeak = clamp(-b, tStart, tEnd)`）把路径分成两段，按两段长度比例分配步数，
   每段用 `u³` 曲率把采样堆到 `tPeak` 附近（`SkyAtmosphereScattering`）。行星命中像素全部步数给近侧，
   掠射/天空像素两侧各占一半。
@@ -297,17 +297,20 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - 大气高度输入必须是**相机相对参考球面（平均半径）的高度**：`RenderExtract.SetSkyFromAltitude` 的 `altitude`
   在 `Program.cs` 里由 `(camera.Eye - 天体中心).Length - MeanRadius` 算出，`SetSkyUp` 同传该径向。
   **不要用 `vessel.SurfaceAltitude`**：那是船底接触点相对当地地形的净空，轨道上会随脚下 15 km 起伏的山与海面
-  来回跳，8 km 指数下密度差十几倍，会给天空亮度打出来自地形的闪烁。尾焰的 `AtmosphericPressure` 用同一口径
+  来回跳，低空密度变化快，会给天空亮度打出来自地形的闪烁。尾焰的 `AtmosphericPressure` 用同一口径
   （`SetVesselPlume` 的 `radialAltitude` 参数），不再用相对地形的净空。
 - **尾焰环境气压必须乘天体表面大气密度**（`SetVesselPlume(..., atmosphereDensityScale)`，Program 里与天空共用
   同一个 `vessel.Body.Id == "tulth" ? 1 : 0`）：无大气天体（Tunar 等）任意高度都是真空 0，发动机只做单调扩张；
   不能只按高度套 `SkyModel.PressureAtAltitude`，否则无大气的卫星低空也会出现大气里的收缩/激波节。
 - 大气输入在 `Scene`：`SkyAltitude`（相机离参考球面高度，m）、`SkyPlanetRadius`（行星平均半径，m）、`SkyDensityScale`
   （表面大气密度系数：Tulth 1、气航天体 0；`Space` / `None` 在渲染器里强制为 0）。提取层每帧用
-  `RenderExtract.SetSkyFromAltitude(altitude, radius, density)` 写入。密度曲线只有一条：`SkyModel.DensityRatio(h)`
-  （指数，`DensityScaleHeight = 8 km`）——**气压与天空散射共用它**；`SkyModel.PressureAtAltitude` 是它的别名，给
-  `PlumeInstance.AtmosphericPressure` 用（乘上述表面大气密度）。旧的 `Scene.SkyAir` 高斯 40 km 曲线和
-  `SkyModel.AirFactor` 已删除。
+  `RenderExtract.SetSkyFromAltitude(altitude, radius, density)` 写入。大气轮廓只有一条（USSA76 分层大气：
+  海平面 101325 Pa / 288.15 K / 1.225 kg/m³，0–86 km 标准递减率，86–90 km 平滑衰减，**90 km 起气压与密度严格为 0**）：
+  `SkyModel.DensityRatio(h)`（归一化密度）与 `SkyModel.PressureAtAltitude(h)`（归一化气压，随温度变化不再等于密度比）；
+  天空散射着色器用 `SkyAirDensity` 同一张 8 层表（含当地标高，用于太阳透射）。Core 侧权威是
+  `TSP.Core.Physics.AtmosphereModel.EarthLike`（`DensityAtAltitude` / `PressureAtAltitude` / `DensityRatio` / `PressureRatio` /
+  `SpeedOfSoundAtAltitude` / `TopAltitude = 90 km`），改表必须两边同步。旧的 `Scene.SkyAir` 高斯 40 km 曲线和
+  `SkyModel.AirFactor` 已删除；`DensityScaleHeight = 8 km` 仅作名义参考常数保留。
 - 天空的"上"是 `Scene.SkyUp`：世界是行星中心的，**+Y 不是任何地方的地垂线**。提取层每帧传当地径向
   （`RenderExtract.SetSkyUp`），大气壳的球心/相机位置由它与 `SkyAltitude/SkyPlanetRadius` 决定。
 - IBL 分两半：CPU 算 split-sum BRDF LUT（`IblMaps.CreateBrdfLut`，64²，128 采样，8 位数据贴图）；
@@ -330,22 +333,34 @@ solver plume ladder（仅 PlumeStyle.Solver）
   即阴影；半影宽 `postParams.w·tca`，`smoothstep(R-penumbra, R+penumbra, 光轴到球心距离)`），并同样乘进
   `skyDaylight`（夜面飞船的竖直侧面也要按位置压掉，不能只看法线朝向太阳方位）。这是球近似，不含地形剪影/日食环；只影响 PBR
   物体，尾焰/粒子是加性自发光不受本影影响（夜里仍发光）。IBL 旋转/本影不改任何纹理表、push 或 pass 顺序。
-- **太阳阴影（两级联）**：viewer 开启 `ShadowStrength = 1.0`，两级都以 `Scene.ShadowCenter`（`RenderExtract.AddVessel`
-  设为船底 + 船轴 × 半长）为中心、各占一张 2048² D32F 深度图（绑定 1 与 17）：
-  - 近级联 `ShadowRadius = 12 m`（约 1.2 cm/texel）：FrontBit 剔除 + 纯顶点管线，只写背面深度，保住火箭自身
-    自阴影与船底接触阴影；覆盖整艘 13.2 m 船体。
-  - 远级联 `ShadowRadiusFar = 1000 m`（约 1 m/texel，`BeginFrame` 重置 0、`AddVessel` 开启、地图视图不跑）：
-    BackBit 剔除（**不能**用 FrontBit，否则单面地形被剔掉没有地形自阴影），地形/山体自阴影和飞船长投影
-    覆盖到 1 km 外。`RenderExtract` 同时渲染前向地形 patch。
-  - 两级用同一深度布局（box ±R、深度 0.1..4R），每级在 `ShadowVertex` 里按 push 的 `shadowMatrixIndex`
-    选矩阵（-1 近、-2 远、0..5 点光/探针；`FrameUniforms.FarLightViewProjection` / GLSL 同名块字段）。
-  - 偏置按**世界尺度**算：`texelWorld = 2R/mapSize`，法线偏移 `texelWorld·(1 + 1.5·(1-nDotL))`，深度偏置
-    NDC `0.25·texel`（半世界纹素）；**不能再写死 NDC 0.0008**（R=12 时约 4 cm，R=1 km 时变 3.2 m，阴影直接
-    浮空/消失）。5×5 PCF 不变。
-  - 级联切换：近级联投影边缘 `max(|x|,|y|) ∈ [0.72,0.96]` 内 `smoothstep` 淡到远级联，船体最远点约 0.68R
-    全部落在近级联内（保持清晰自阴影）。
-  - 已知代价：远级联每帧多一趟全场景不透明深度 pass（地形 patch 也进顶点阶段）；1 m/texel 下地形长影边缘
-    约 5 m 软化、低太阳角法线偏移会带来米级阴影位移；超出 1 km 的接收面按受光处理。
+- **太阳阴影（多级联）**：viewer 开启 `ShadowStrength = 1.0`，所有级联都以 `Scene.ShadowCenter`（`RenderExtract.AddVessel`
+  设为船底 + 船轴 × 半长）为中心、共用光照方向，半宽由 `ShadowCascades.ComputeRadii` 在 `ShadowRadius` 与
+  `ShadowRadiusFar` 之间按**几何级数**生成（数量 `Scene.ShadowCascadeCount`，1..`Scene.MaxShadowCascades = 4`，默认 4；
+  `ShadowRadiusFar <= ShadowRadius`、`BeginFrame` 把它重置 0、或地图视图时退化为单级近级联）。viewer 参数 12 m / 1000 m →
+  4 级约 12 / 52.4 / 229 / 1000 m（2048² 下 1.2 cm / 5.1 cm / 22 cm / 98 cm 每 texel）：
+  - 存储：一张 2048²×4 层 D32F **2D array**（`_shadowImage`）；每层一个 2D view 作为渲染附件（`_shadowCascadeViews`），
+    整体一个 2DArray view 绑到描述符 **binding 1**（GLSL `sampler2DArray shadowMaps`）。原 binding 17 已删除：
+    描述符 layout 0..16、池 `3*(14+MaxTextures)`、镜像/探针复制集合 17 个。
+  - 管线：层 0（近级联）FrontBit 剔除 + 纯顶点管线（只写背面）保住船体自阴影与接触阴影；层 1..3 用 BackBit 剔除
+    （**不能**用 FrontBit，否则单面地形被剔掉没有地形自阴影），Masked 材质对应两套管线（`_shadowMaskedPipeline` /
+    `_shadowMaskedFarPipeline`）。每层独立 barrier 只转换自己的子资源范围（Undefined → DepthAttachmentOptimal →
+    ShaderReadOnlyOptimal）。
+  - 矩阵：`ShadowVertex` 与 `ShadowMaskedVertex` 按 push 的 `shadowMatrixIndex` 选矩阵：`-1..-4` = 级联层 0..3
+    （`frame.shadowViewProj[min(-index-1, 3)]`），`0..5` = 点光/探针面。`FrameUniforms` / GLSL `Frame` 里
+    `mat4 shadowViewProj[4]`（取代 `lightViewProj` 与 `farLightViewProjection`）、末尾 `vec4 shadowCascadeRadii`
+    （x..w 各级半宽）、`shadowParams` = (1/mapSize, strength, cascadeCount, 0)。
+  - 稳定性：所有级联共用**同一次吸附**的 `ShadowCenter`——按最近级联的 texel 世界尺寸 `2R₀/mapSize` 在光空间 x/y 轴向上
+    round 对齐（轴由 `float4(1,0,0,0)*invNearView` 得），避免船移动时阴影纹素爬行闪烁；`lightUp` 在 `|dir.Y|>0.99` 时
+    换 `(1,0,0)` 防 `CreateLookTo` 退化。
+  - 采样与过渡：`SampleSunShadow` 从细到粗找第一个包含接收点的级联（盒边界统一归一化到 [-1,1]：
+    `edge = max(|x|, |y|, |2z-1|)`，其中 `|2z-1|` 把 0.1..4R 的深度面折算到与 ±R 横向相同的尺度；**不能只看 z∈(0,1)
+    跳过深度面**，否则低太阳角下地面会沿光方向被近级联硬切出一圈跳变）；在边缘 `[0.70,0.96]` 内 `smoothstep`
+    淡到下一级（`mix(coarser, finer, weight)`，4 级相邻比约 4.4，band 内下一级权重为 1）；最后一级 `[0.88,1.0]`
+    淡到受光。每级深度布局相同（box ±R、深度 0.1..4R），5×5 PCF 与偏置公式不变：
+    `texelWorld = 2R/mapSize`，法线偏移 `texelWorld·(1+1.5·(1-nDotL))`，深度偏置 NDC `0.25·texel`（世界尺度，
+    **不能写死 NDC 0.0008**）。
+  - 已知代价：每帧 N 趟全场景不透明深度 pass（默认 4 趟，地形 patch 也进顶点阶段；未做 CPU 视锥剔除）；级数由
+    `Scene.ShadowCascadeCount` 可调，地图视图 far=0 只跑近级。
 - 太阳盘（`SkySunDisc`）按**真实视半径**画：`Scene.SkySunAngularRadius`（弧度，默认 0.00465 ≈ 太阳/母星比值）
   经 `postParams.w` 传给天空 pass 与探针天空；提取层 `SetSun(toSunNow, sunAngularRadius)` 每帧由
   `asin(恒星半径 / 飞船到恒星距离)` 写入（Tolar 在 Tulth 处 ≈0.266° 半径，太阳从地球看同量级）。盘面边缘是
@@ -756,8 +771,9 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
   星空/太阳盘，没有合成大气。
 - 行星本影已覆盖 PBR 物体（`Scene.EclipseSphere` → 方向光 + `skyDaylight`，§3.8）：夜面飞船/部件不再被
   直射阳光照亮，剩余极暗环境色/尾焰自发光；但本影用平均半径的球近似，不含山体/飞船自身投影，也不作用于
-  尾焰/粒子（有意保留夜间发光）。太阳阴影为飞船周围两级联（§3.8）：12 m 近级联保船体自身/接触阴影，
-  1 km 远级联含地形自阴影与长投影；再远超过 1 km 无阴影，远级联 1 m/texel 的软边和法线偏移未做自适应细化。
+  尾焰/粒子（有意保留夜间发光）。太阳阴影为飞船周围 4 级联（§3.8，12→1000 m 几何递增、级间混合带过渡）：
+  近级保船体自身/接触阴影，外级含地形自阴影与长投影；超过 1 km 无阴影，最外圈 98 cm/texel 的软边和法线偏移
+  未做自适应细化。
 - 星球皮肤贴图是程序生成的（4096×2048 高度/彩色图派生 8192×4096 albedo/normal/ORM，2× 过采样），
   法线强度系数是目检调的手工值；近地面使用 4 套真实 CC0 PBR detail（草地/岩石/沙地/雪地，1024² albedo +
   normal/roughness，三平面投影），不再是无颜色、无法线的程序灰度噪声。只有 Tulth 配了贴图，
