@@ -111,11 +111,18 @@ public sealed class BepuContactTests
 
         double maxAngular = 0.0;
         double maxTorque = 0.0;
+        Double3 angularAtPeak = Double3.Zero;
 
         for (int i = 0; i < 20; i++)
         {
             vessel.SyncTo(system, (i + 1) * 0.05);
-            maxAngular = Math.Max(maxAngular, vessel.Attitude.AngularVelocity.Length);
+            double angularSpeed = vessel.Attitude.AngularVelocity.Length;
+            if (angularSpeed > maxAngular)
+            {
+                maxAngular = angularSpeed;
+                angularAtPeak = vessel.Attitude.AngularVelocity;
+            }
+
             maxTorque = Math.Max(maxTorque, vessel.LastAttitudeTorque);
         }
 
@@ -124,10 +131,13 @@ public sealed class BepuContactTests
 
         // Pitch 应当绕**体 X 轴**。力矩用错坐标系时，转的是别的轴——
         // 表现就是"按 W/S 船在滚转"。
-        Double3 angular = vessel.Attitude.AngularVelocity;
+        // 取角速度峰值时刻判方向：加了头锥后整船惯量/质心上移，接触摩擦在 1 s 末
+        // 已把残余角速度压到 ~1e-4 量级，末帧的方向噪声大，不能代表力矩轴。
+        Double3 angular = angularAtPeak;
 
         Assert.True(Math.Abs(angular.X) > Math.Abs(angular.Y) * 3.0,
-            $"Pitch 应当主要绕体 X 转，实际角速度 (x={angular.X:E2}, y={angular.Y:E2}, z={angular.Z:E2})");
+            $"Pitch 应当主要绕体 X 转，峰值角速度 (x={angular.X:E3}, y={angular.Y:E3}, z={angular.Z:E3}) " +
+            $"maxAngular={maxAngular:E2} maxTorque={maxTorque:F1}");
     }
 
     // ─────────────────────────────────────────────────────────
