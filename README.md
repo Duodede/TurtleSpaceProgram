@@ -70,12 +70,25 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--quality low` | 开发用低画质档（`TSP_QUALITY=low` 等效）：4K 皮肤、细节远层 256²、地形 patch 8、关 MSAA，并并行加载素材；观感接近高画质、启动快约一半 |
 | `--predict <n>` | 预测轨道最多段数（含当前段，1–8，默认 4；等价于 ESC → SETTINGS 里调整） |
 | `--menu` / `--settings` / `--track` | 调试用：启动即打开暂停菜单 / 设置页 / 地图视图镜头跟踪飞船（正常用 ESC、地图视图 F） |
-| `--no-node-markers` | 调试用：关闭升/降交点（AN/DN）标记（等价于设置页开关；Ap/Pe 不受影响） |
+| `--node-markers` | 调试用：强制打开升/降交点（AN/DN）标记（默认关闭；设置页 `AN / DN markers` 开关，Ap/Pe 始终显示） |
+| `--map-yaw <弧度>` / `--map-pitch <弧度>` | 调试用：指定地图视图初始机位（目检标记遮挡等） |
 | `--minimize-test` | 调试用：第 60 帧最小化、第 150 帧恢复（配 `--frames 240` 回归最小化/恢复不崩） |
+| `--time <秒>` | 调试用：初始游戏时刻（如 `21600` = 6 小时后，目检自转相位/落点） |
+| `--speed-orbit` | 调试用：速度读数启动即 ORBIT 口径（默认 SURFACE，点击可切） |
 
 运行中按键：`ESC` 打开暂停菜单（继续 / 设置 / 退出，打开即暂停）；地图视图 `F` 切换镜头跟踪航天器；
-轨道上的 Ap / Pe / AN / DN 标记**仅地图视图显示**；设置页 `AN / DN markers` 只开关升/降交点（Ap/Pe 始终显示）；悬停显示数值
-（AN/DN 额外显示轨道倾角 `inc`），左键常驻（再点取消）；高度/速度与导航球在地图视图也显示。
+轨道上的 Pe / Ap 标记与 SOI 进/出界点（`Enter SOI` / `Exit SOI`）**仅地图视图显示**；`AN / DN` 标记默认关闭，
+可在设置页 `AN / DN markers` 单独打开（Ap/Pe 始终显示）；悬停显示数值（AN/DN 额外显示轨道倾角 `inc`），
+左键常驻（再点取消）；标记的字符会被行星/天体遮挡，也会被左侧信息栏与导航球等 UI 覆盖；
+高度/速度与导航球在地图视图也显示。
+
+轨道预测按 KSP 的 patched conics 风格绘制：Tulth 转移到 Tunar 时，Tunar 的飞掠双曲线贴在 **Tunar 当前所在位置**，
+并标出进入/离开 Tunar SOI 的两个点与时间（悬停/常驻可看）。
+
+天体自转：Tulth 24 h、Tunar 潮汐锁定（= 公转周期）、Tolar 25.4 天；地图球体与飞行视图地形随自转转动。
+HUD 速度读数点击在 **SURFACE（相对自转地面 v−Ω×r；贴地静止为 0）** 与 **ORBIT（相对天体中心惯性速度）** 之间切换，
+导航球的速度标记与 **SAS 六个方向模式（Prograde/Retrograde/Normal/AntiNormal/RadialOut/RadialIn）** 都跟随所选口径
+（SURFACE 用相对地面速度 v−Ω×r，ORBIT 用相对轨道/中心惯性速度；机动节点跟踪仍用轨道系）。
 
 截图验收只认 `--shot` 的回读结果（不依赖窗口是否被遮挡），统一落在 `artifacts/screenshots/`；
 `tools/TSP.Shot` 可以裁剪放大，`TSP.Shot --diff a.png b.png` 给出变化像素占比与差异图。

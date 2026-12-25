@@ -179,73 +179,193 @@ public struct ReactionWheelState
 }
 
 /// <summary>
+/// 姿态控制器的执行器能力。
+///
+/// 旧版只把"角度误差 → 期望角加速度"的 PD 输出交给 Vessel 硬限幅，
+/// 但本船横轴惯量约 2.2e4 kg·m²、反作用轮 4000 N·m·s 预算在满力矩下 0.8 s 就饱和、
+/// 之后只剩 RCS 2000 N·m（约 0.09 rad/s²）。按 1.6/2.4 的 PD 算，90° 机动会冲到
+/// 0.46 rad/s，而 0.09 rad/s² 刹停它要 66°，于是明显超调。
+///
+/// 所以控制器需要知道"这时到底能刹多快"，把转动做成：
+///   目标角速度 = min(角度增益限速, 制动距离曲线 sqrt(2·a_brake·θ), 巡航上限, 轮子动量预算)
+///   力矩 = 惯量 · RateGain · (目标角速度 − 当前角速度)
+/// 制动曲线用**最坏情况下仍有保证**的减速度：
+///   · RCS 开着 → 只按 RCS 的力矩算（轮子饱和时它仍然在）；
+///   · RCS 关着 → 按轮子一半力矩算，同时把角速度上限压到轮子一半动量预算内，
+///     否则冲过饱和点后轮子双向都没力矩，再也刹不住。
+/// 这样制动段不会超调；小角度时曲线退化为线性，仍是临界阻尼。
+/// </summary>
+public readonly struct AttitudeAuthority
+{
+    /// <summary>每轴保证可用于减速的角加速度（rad/s²，体轴 X/Y/Z）。</summary>
+    public readonly Double3 BrakeAcceleration;
+
+    /// <summary>每轴允许的角速度上限（rad/s）；正无穷表示只受巡航/制动曲线约束。</summary>
+    public readonly Double3 RateCap;
+
+    public AttitudeAuthority(Double3 brakeAcceleration, Double3 rateCap)
+    {
+        BrakeAcceleration = brakeAcceleration;
+        RateCap = rateCap;
+    }
+
+    /// <summary>在没有执行器信息时的保守默认：按 0.1 rad/s² 减速度、0.5 rad/s 上限。</summary>
+    public static AttitudeAuthority Conservative => new(
+        new Double3(0.1, 0.1, 0.1),
+        new Double3(0.5, 0.5, 0.5));
+
+    public static AttitudeAuthority From(
+        Double3 wheelAvailable,
+        Double3 rcsAvailable,
+        double wheelMaxTorque,
+        double wheelMomentumCapacity,
+        in InertiaTensor inertia,
+        bool rcsEnabled)
+    {
+        var inertiaAxis = new Double3(inertia.Transverse, inertia.Axial, inertia.Transverse);
+        bool useRcs = rcsEnabled && rcsAvailable.LengthSquared > 1e-12;
+
+        if (useRcs)
+        {
+            // 轮子动量预算很小，大机动中途必然饱和；只有 RCS 力矩全程可用。
+            var brake = new Double3(
+                rcsAvailable.X / inertiaAxis.X,
+                rcsAvailable.Y / inertiaAxis.Y,
+                rcsAvailable.Z / inertiaAxis.Z);
+            var infinite = new Double3(
+                double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity);
+            return new AttitudeAuthority(brake, infinite);
+        }
+
+        // 无 RCS：轮子没有外部卸动量手段，可用力矩随动量线性衰减。
+        // 把峰值角速度限制在动量预算的 15% 内，保证到达峰值时力矩至少还有 ~85%
+        // （减速时轮子动量回落，力矩只会更大）；同时按当前可用力矩的一半作为制动能力。
+        double budgetFraction = 0.30;
+        double halfTorque = 0.5 * wheelMaxTorque;
+        var wheelBrake = new Double3(
+            halfTorque / inertiaAxis.X,
+            halfTorque / inertiaAxis.Y,
+            halfTorque / inertiaAxis.Z);
+        double momentumBudget = budgetFraction * wheelMomentumCapacity;
+        var wheelCap = new Double3(
+            momentumBudget / inertiaAxis.X,
+            momentumBudget / inertiaAxis.Y,
+            momentumBudget / inertiaAxis.Z);
+        return new AttitudeAuthority(wheelBrake, wheelCap);
+    }
+}
+
+/// <summary>
 /// 姿态控制器。把手动输入或"保持/跟踪"目标，变成三轴力矩需求。
 ///
-/// 用 PD 而不是 PID：积分项在姿态控制里几乎总是帮倒忙——一旦执行器饱和
-/// （反作用轮到顶、RCS 推进剂耗尽），积分项会累积成巨大的"欠账"，
-/// 松手后飞船会突然猛转。KSA 的做法更彻底：解析开关曲线（bang-bang），
-/// 死区 + 速率限制，完全不要积分。我们先用 PD + 死区，够用且好调。
+/// 用串级 P/P（角度误差 → 目标角速度 → 角加速度）而不是直接 PD：
+/// 直接 PD 在力矩限幅下等效增益随饱和点漂移，大角度机动会冲过头；
+/// 串级形式可以显式塞进制动距离曲线。不要积分项——执行器饱和时积分会累积成
+/// 巨大的"欠账"，松手后飞船会突然猛转（KSA 的做法是彻底不要积分）。
 /// </summary>
 public static class AttitudeController
 {
-    /// <summary>比例增益（1/s²）。乘以角度误差得到角加速度量级。</summary>
-    public const double ProportionalGain = 1.6;
+    /// <summary>角度误差 → 目标角速度的比例（1/s）。小角度时 ω_des = AngleGain·θ。</summary>
+    public const double AngleGain = 1.6;
 
-    /// <summary>微分增益（1/s）。负责把角速度刹住，避免绕着目标来回摆。</summary>
-    public const double DerivativeGain = 2.4;
+    /// <summary>角速度跟踪带宽（1/s）。取 4·AngleGain 时小角度闭环为临界阻尼。</summary>
+    public const double RateGain = 4.0 * AngleGain;
 
-    /// <summary>死区（rad）：误差小于它就不再修正，否则推进剂会被无意义的抖动烧光。</summary>
+    /// <summary>巡航角速度上限（rad/s）：再大的机动也不超过它。</summary>
+    public const double MaxRate = 0.9;
+
+    /// <summary>制动距离曲线余量：按"理论制动距离的 70%"限速，留给离散采样和跟踪滞后。</summary>
+    public const double BrakeMargin = 0.70;
+
+    /// <summary>死区（rad）：误差与角速度都小于它时才停机，否则推进剂会被无意义的抖动烧光。</summary>
     public const double Deadband = 0.004;
+
+    /// <summary>
+    /// 按误差方向生成期望角速度：角度大时限速在制动曲线内，接近目标时退化为线性。
+    /// 逐轴处理（X/Y/Z 用各自的制动加速度与动量上限），因为横轴惯量是纵轴的好几倍。
+    /// </summary>
+    private static Double3 ShapeDesiredRate(in Double3 errorBody, in AttitudeAuthority authority)
+    {
+        return new Double3(
+            ShapeAxis(errorBody.X, authority.BrakeAcceleration.X, authority.RateCap.X),
+            ShapeAxis(errorBody.Y, authority.BrakeAcceleration.Y, authority.RateCap.Y),
+            ShapeAxis(errorBody.Z, authority.BrakeAcceleration.Z, authority.RateCap.Z));
+    }
+
+    private static double ShapeAxis(double error, double brakeAcceleration, double rateCap)
+    {
+        double magnitude = Math.Abs(error);
+        if (magnitude < 1e-12) return 0.0;
+
+        double rate = AngleGain * magnitude;
+        if (brakeAcceleration > 0.0)
+            rate = Math.Min(rate, Math.Sqrt(2.0 * brakeAcceleration * BrakeMargin * magnitude));
+        else
+            rate = 0.0;
+
+        rate = Math.Min(rate, MaxRate);
+        if (rateCap > 0.0)
+            rate = Math.Min(rate, rateCap);
+
+        return error < 0.0 ? -rate : rate;
+    }
 
     /// <summary>
     /// 计算把飞船转到 <paramref name="targetDirection"/>（世界系）所需的体坐标力矩。
     ///
     /// 只控制推力轴（体 +Y）指向目标，滚转不参与——这是 KSP 里"指向顺行"的行为。
-    /// 需要控制滚转时（对接、着陆）会另外给一个滚转目标。
     /// </summary>
     public static Double3 TorqueToAlign(
         in AttitudeState attitude,
         in InertiaTensor inertia,
-        Double3 targetDirection)
+        Double3 targetDirection,
+        in AttitudeAuthority authority)
     {
         Double3 target = targetDirection.Normalized;
         if (target.LengthSquared < 1e-12 || !inertia.IsPositive) return Double3.Zero;
 
         Double3 current = attitude.ThrustAxisWorld;
-
-        // 误差轴 = current × target（世界系），角度 = 夹角；再转回体坐标
-        Double3 axisWorld = Double3.Cross(current, target);
-        double sin = axisWorld.Length;
+        Double3 cross = Double3.Cross(current, target);
+        double sin = cross.Length;
         double cos = Math.Clamp(Double3.Dot(current, target), -1.0, 1.0);
         double angle = Math.Atan2(sin, cos);
+        Double3 omega = attitude.AngularVelocity;
 
-        // 死区只用来压掉"完全静止"时的噪声；角速度还很大时必须继续阻尼，
-        // 否则松手时目标刚好等于当前指向（角度误差≈0）会直接返回零力矩——
-        // 船带着残余角速度一直转下去，看起来就像 SAS 没刹住。
-        if (angle < Deadband && attitude.AngularVelocity.Length < Deadband) return Double3.Zero;
+        // 死区只在"误差小且角速度也小"时生效，否则会放走残余角速度。
+        if (angle < Deadband && omega.Length < Deadband) return Double3.Zero;
 
-        Double3 axisBody = sin > 1e-12
-            ? attitude.ToBody(axisWorld / sin)
-            : Double3.Zero;
+        Double3 axisBody;
+        if (sin > 1e-9)
+        {
+            axisBody = attitude.ToBody(cross / sin);
+        }
+        else if (cos < 0.0)
+        {
+            // 正好反向（180°）时叉积为零、旋转轴欠定。旧实现会把误差轴算成零向量、
+            // 完全不出力矩，卡死在反向姿态；这里任选一个垂直轴（体 X）转出去。
+            axisBody = Double3.UnitX;
+        }
+        else
+        {
+            axisBody = Double3.Zero;
+        }
 
-        // PD：α = kp·θ − kd·ω，再乘惯量换成力矩
-        Double3 desiredAcceleration = axisBody * (ProportionalGain * angle)
-                                     - attitude.AngularVelocity * DerivativeGain;
-
+        Double3 errorBody = axisBody * angle;
+        Double3 desiredRate = ShapeDesiredRate(errorBody, authority);
+        Double3 desiredAcceleration = (desiredRate - omega) * RateGain;
         return inertia.Apply(desiredAcceleration);
     }
 
     /// <summary>
     /// 把飞船的**完整姿态**（含滚转）锁到 <paramref name="targetOrientation"/>。
-    /// 稳定模式（Hold）用：松手时把目标记成当前姿态，PD 会把残余角速度刹住并拉回该姿态。
-    ///
-    /// 误差四元数用 当前⁻¹·目标，旋转向量自然落在体坐标系（右乘是局部旋转），
-    /// 直接乘增益再经惯量张量换成体轴力矩。
+    /// 稳定模式（Hold）用：松手时把目标记成当前姿态，控制器会把残余角速度刹住并拉回该姿态。
+    /// 误差四元数用 当前⁻¹·目标，旋转向量自然落在体坐标系（右乘是局部旋转）。
     /// </summary>
     public static Double3 TorqueToHoldOrientation(
         in AttitudeState attitude,
         in InertiaTensor inertia,
-        Quat targetOrientation)
+        Quat targetOrientation,
+        in AttitudeAuthority authority)
     {
         if (!inertia.IsPositive) return Double3.Zero;
 
@@ -256,7 +376,8 @@ public static class AttitudeController
         if (errorBody.Length < Deadband && omega.Length < Deadband)
             return Double3.Zero;
 
-        Double3 desiredAcceleration = errorBody * ProportionalGain - omega * DerivativeGain;
+        Double3 desiredRate = ShapeDesiredRate(errorBody, authority);
+        Double3 desiredAcceleration = (desiredRate - omega) * RateGain;
         return inertia.Apply(desiredAcceleration);
     }
 

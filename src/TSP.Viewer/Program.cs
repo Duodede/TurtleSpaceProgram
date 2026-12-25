@@ -431,9 +431,22 @@ static unsafe void Run()
     double pitch = 0.45;
     double distance = SuggestedViewDistance(focus, system);
 
+    // --map-yaw <弧度> / --map-pitch <弧度>：地图视图初始机位（无人值守目检标记遮挡用）。
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int mapYawIndex = Array.IndexOf(argv, "--map-yaw");
+        if (mapYawIndex >= 0 && mapYawIndex + 1 < argv.Length)
+            yaw = double.Parse(argv[mapYawIndex + 1], CultureInfo.InvariantCulture);
+        int mapPitchIndex = Array.IndexOf(argv, "--map-pitch");
+        if (mapPitchIndex >= 0 && mapPitchIndex + 1 < argv.Length)
+            pitch = Math.Clamp(double.Parse(argv[mapPitchIndex + 1], CultureInfo.InvariantCulture),
+                MapPitchMin, MapPitchMax);
+    }
+
     // HUD 显示口径。跨帧保留：总师点一下切换，之后一直用这个口径。
     bool altitudeAgl = true;   // true = AGL（离地净空），false = ASL（离平均半径）
-    int speedFrame = 0;        // 0 = SURFACE（相对地表），1 = INERTIAL（世界惯性）
+    int speedFrame = Environment.GetCommandLineArgs().Contains("--speed-orbit") ? 1 : 0;
+    // 0 = SURFACE（相对自转地面 v−Ω×r），1 = ORBIT（相对天体中心惯性速度）。--speed-orbit 启动即 ORBIT（截图用）。
 
     // 真实视图（KSP 里叫 Flight View，轨道视图是 Map View）。
     // 两套相机状态分开存，切换视图时各自的取景不会被对方覆盖。
@@ -537,6 +550,13 @@ static unsafe void Run()
 
     double simTime = 0.0;
 
+    // --time <秒>：无人值守目检用，直接从指定的游戏时刻开始（例如 21600 = 6 小时后看天体自转相位）。
+    {
+        int timeIndex = Array.IndexOf(Environment.GetCommandLineArgs(), "--time");
+        if (timeIndex >= 0 && timeIndex + 1 < Environment.GetCommandLineArgs().Length)
+            simTime = double.Parse(Environment.GetCommandLineArgs()[timeIndex + 1], CultureInfo.InvariantCulture);
+    }
+
     // 时间加速档位，键位对齐 KSP：, 降档 / . 升档 / / 暂停。
     // 默认 1x（正常速度），玩家自己按 . 提升。
     // 5x 单独占一挡：发动机开启时最高只允许 5x（见 EngineWarpCapIndex），
@@ -575,9 +595,9 @@ static unsafe void Run()
         }
     }
 
-    // 升交点 / 降交点（AN/DN）标记开关：只控制这两个点，Ap/Pe 不受影响；仅地图视图显示。
-    // --no-node-markers 方便无人值守验证关闭后的画面。
-    bool showNodeMarkers = !Environment.GetCommandLineArgs().Contains("--no-node-markers");
+    // 升交点/降交点（AN/DN）标记开关：只控制这两个点，Ap/Pe 不受影响；默认关闭（减少低轨图上的拥挤）。
+    // 设置页可开；--node-markers 为无人值守截图强制打开。
+    bool showNodeMarkers = Environment.GetCommandLineArgs().Contains("--node-markers");
 
     bool paused = false;
     // ESC 菜单：menuOpen 期间整个仿真暂停、隐藏 HUD/面板、屏蔽游戏键位；settingsOpen 是菜单里的设置页。
@@ -958,13 +978,30 @@ static unsafe void Run()
 
     vessel.AttachSurface(terrainSurface);
 
+    // Bepu 求解器内部跑在**随天体自转的体固连系**里（地形网格固定不动）。
+    // 把飞船的惯性位置/速度/姿态换算到体固连系再 Rebuild：初始放置与以后落地共用。
+    void RebuildSolverInBodyFrame(BepuContactWorld solver, Vessel ship, Double3 worldUp, double time)
+    {
+        Double3 worldPosition = ship.PositionAt(time);
+        Double3 bodyUp = ship.Body.DirectionToBody(worldUp, time);
+        Double3 bodyPosition = ship.Body.WorldToBody(worldPosition, time);
+        Double3 worldRelativeVelocity = ship.StateAt(time).Velocity
+                                        - ship.Body.SurfaceVelocityAt(worldPosition);
+        Double3 bodyVelocity = ship.Body.WorldToBody(worldRelativeVelocity, time);
+        var bodyOrientation = ship.Body.WorldOrientationToBody(ship.Attitude.Orientation, time);
+        solver.Rebuild(bodyUp, ship.TotalMass, bodyPosition, bodyOrientation, bodyVelocity);
+    }
+
     if (startOnGround)
     {
         // 放到"阳面"：从 Tulth 指向太阳的方向就是当地正午点。
         // 再从正午点向外螺旋搜索陆地——正午点可能正好是海面，
         // 那样飞船会停在水下地形上，看起来像穿模。
         Double3 towardSun = (system.Root.AbsolutePositionAt(simTime) - terrainBody.AbsolutePositionAt(simTime)).Normalized;
-        Double3 landingDirection = FindSunlitLandingSpot(terrainSurface, towardSun);
+        // 地形在体固连系里：把太阳方向转进去找"体固连地表上的阳面陆地"，再转回世界方向放置。
+        Double3 towardSunBody = terrainBody.DirectionToBody(towardSun, simTime);
+        Double3 landingDirection = terrainBody.DirectionToWorld(
+            FindSunlitLandingSpot(terrainSurface, towardSunBody), simTime);
 
         vessel.PlaceOnSurface(terrainSurface, landingDirection, simTime);
 
@@ -992,12 +1029,7 @@ static unsafe void Run()
                 hullWidth: 2.4,
                 hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
 
-            bepuWorld.Rebuild(
-                landingDirection,
-                vessel.TotalMass,
-                vessel.PositionAt(simTime),
-                vessel.Attitude.Orientation,
-                vessel.StateAt(simTime).Velocity);
+            RebuildSolverInBodyFrame(bepuWorld, vessel, landingDirection, simTime);
             vessel.ContactSolver = bepuWorld;
 
             Log.Info($"[ground] 接触求解器：Bepu（半高 {-vessel.LowestContactOffset:F2} m，" +
@@ -1361,6 +1393,9 @@ static unsafe void Run()
             if (burnSeconds >= 0.0)
                 vessel.Control.Throttle = simTime < burnSeconds ? 1.0 : 0.0;
 
+            // SAS 方向模式跟随 HUD 的速度口径：SURFACE 用相对地面速度（v−Ω×r），ORBIT 用相对轨道速度。
+            vessel.SasFrame = speedFrame == 0 ? SasReferenceFrame.Surface : SasReferenceFrame.Orbit;
+
             vessel.SyncTo(system, simTime);
 
             // 点火可能就在 SyncTo 里开始：马上把挡位和"实际倍率"都收紧，后面的状态日志/面板同一帧就一致。
@@ -1404,12 +1439,7 @@ static unsafe void Run()
 
                     Double3 contactUp = vessel.PositionAt(simTime).Normalized;
 
-                    bepuWorld.Rebuild(
-                        contactUp,
-                        vessel.TotalMass,
-                        vessel.PositionAt(simTime),
-                        vessel.Attitude.Orientation,
-                        vessel.StateAt(simTime).Velocity);
+                    RebuildSolverInBodyFrame(bepuWorld, vessel, contactUp, simTime);
 
                     vessel.ContactSolver = bepuWorld;
 
@@ -2012,7 +2042,8 @@ static unsafe void Run()
                 if (flightView && !terrainFarNow && ReferenceEquals(body, terrainBody))
                     continue;
 
-                extract.AddBody(body.Id, body.AbsolutePositionAt(simTime), camera.Eye);
+                extract.AddBody(body.Id, body.AbsolutePositionAt(simTime), camera.Eye,
+                    body.RotationAngleAt(simTime));
             }
 
             if (flightView)
@@ -2029,8 +2060,12 @@ static unsafe void Run()
                 if (!terrainFarNow)
                 {
                     Double3 observerRelative = camera.Eye - terrainCenterNow;
+                    // 地形网格存的是体固连坐标，LOD 选择/诊断方向也要在体固连系里做；
+                    // 绘制时模型矩阵绕 +Y 转回自转相位。
+                    double terrainRotation = terrainBody.RotationAngleAt(simTime);
+                    Double3 observerBody = terrainBody.WorldToBody(observerRelative, simTime);
                     terrainSelectWatch.Restart();
-                    terrainLodState.Select(terrainSurface, observerRelative, terrainLodSettings, terrainLeaves);
+                    terrainLodState.Select(terrainSurface, observerBody, terrainLodSettings, terrainLeaves);
                     terrainSelectWatch.Stop();
                     terrainSelectTotalMs += terrainSelectWatch.Elapsed.TotalMilliseconds;
 
@@ -2078,7 +2113,8 @@ static unsafe void Run()
                             terrainCenterNow,
                             camera.Eye,
                             terrainScratch,
-                            rebuild);
+                            rebuild,
+                            terrainRotation);
 
                         terrainVertexCount += terrainScratch.Length;
                         terrainPatchCount++;
@@ -2099,7 +2135,7 @@ static unsafe void Run()
                     // （uv 落在雪区）、高度映射错了（elev 为 0）、还是颜色贴图没加载。
                     if (Log.Frame == 1)
                     {
-                        Double3 down = (camera.Eye - terrainCenterNow).Normalized;
+                        Double3 down = observerBody.Normalized;
                         TerrainSurface.ToUv(down, out float downU, out float downV);
 
                         Float3 downColor = terrainSurface.ColorAt(down);
@@ -2194,9 +2230,11 @@ static unsafe void Run()
                     shipAxis,
                     shipRollAxis,
                     radialNow,
-                    vessel.VelocityAt(simTime),
+                    // 速度标记跟随速度口径：SURFACE 用相对自转地面的速度（落地时归零，标记不画），
+                    // ORBIT 用相对天体中心的惯性速度。两者都在同一惯性坐标系轴下表达。
+                    speedFrame == 0 ? vessel.GroundVelocityAt(simTime) : vessel.VelocityAt(simTime),
                     nodeDirection,
-                    // 自转轴：当前所有天体绕世界 +Y 自西向东自转（未来接入自转参考系时改传参考系里的北极）。
+                    // 自转轴：所有天体绕世界 +Y 自西向东自转。
                     Double3.UnitY,
                     host.Width,
                     host.Height,
@@ -2208,7 +2246,8 @@ static unsafe void Run()
                 // 轨道事件标记（Ap/Pe/AN/DN）：悬停看数值，左键常驻，再点取消。仅地图视图显示，
                 // 飞行视图里折线点与标签都不画（切过去不会残留字母）。
                 if (!flightView)
-                    DrawOrbitMarkerOverlay(orbitMarkers, simTime, host.Width, host.Height, uiScale);
+                    DrawOrbitMarkerOverlay(orbitMarkers, system, camera.Eye, simTime,
+                        host.Width, host.Height, uiScale);
             }
 
             Log.Stage("imgui render");
@@ -2826,18 +2865,16 @@ static void DrawHud(
         width - navRadius - (NavBallRenderer.BallMargin * scale),
         height - navRadius - (NavBallRenderer.BallMargin * scale));
 
-    // 两种口径：
-    //   SURFACE  = 相对地表（地形坐标系）。地形当前不自转，所以它就等于相对天体中心；
-    //              等天体自转进物理后，这里会自然变成 v − ω×r，落地静止才是 0。
-    //   INERTIAL = 世界惯性系，含 Tulth 绕 Tolar 的公转（约 30 km/s）。
-    // 把 INERTIAL 而不是"Orbit"放进来：没有自转时 Orbit 与 SURFACE 完全相等，
-    // 切换会看起来像没生效；这两个则是真实存在差异的两个参考系。
+    // 两种口径（天体已接入自转，SURFACE 是随转参考系）：
+    //   SURFACE = 相对地面：v − Ω×r（Ω 沿 +Y，r 相对当前天体中心）。贴地静止时为零；
+    //             轨道上等于惯性速度减去天体表面自转速度（赤道低轨约差 465~530 m/s）。
+    //   ORBIT   = 相对轨道 / 相对天体中心的惯性速度（开普勒轨道用的就是它）。
     double speed = speedFrame == 0
-        ? velocity.Length
-        : vessel.WorldVelocityAt(simTime).Length;
+        ? vessel.GroundVelocityAt(simTime).Length
+        : velocity.Length;
 
     string speedText = FormatSpeed(speed);
-    string speedMode = speedFrame == 0 ? "SURFACE" : "INERTIAL";
+    string speedMode = speedFrame == 0 ? "SURFACE" : "ORBIT";
 
     float speedFontSize = 32f * scale;
     float speedY = navCenter.Y - navRadius - (50f * scale);
@@ -3062,35 +3099,50 @@ static void SasButton(Vessel vessel, SasMode mode, string label, float2 size)
 }
 
 // ─────────────────────────────────────────────────────────
-// 轨道事件标记（Ap / Pe / AN / DN）与 patched conic 轨迹绘制
+// 轨道事件标记（Ap / Pe / AN / DN）+ SOI 进/出界点 + patched conic 轨迹绘制
 // ─────────────────────────────────────────────────────────
 
-static float3 OrbitEventColor(OrbitEventKind kind) => kind switch
+static float3 OrbitMarkerColor(OrbitMarkerKind kind) => kind switch
 {
-    OrbitEventKind.Periapsis => new float3(0.48f, 0.90f, 1.00f),
-    OrbitEventKind.Apoapsis => new float3(0.72f, 0.82f, 1.00f),
-    OrbitEventKind.AscendingNode => new float3(0.55f, 1.00f, 0.62f),
-    OrbitEventKind.DescendingNode => new float3(1.00f, 0.58f, 0.70f),
+    OrbitMarkerKind.Periapsis => new float3(0.48f, 0.90f, 1.00f),
+    OrbitMarkerKind.Apoapsis => new float3(0.72f, 0.82f, 1.00f),
+    OrbitMarkerKind.AscendingNode => new float3(0.55f, 1.00f, 0.62f),
+    OrbitMarkerKind.DescendingNode => new float3(1.00f, 0.58f, 0.70f),
+    OrbitMarkerKind.SoiEntry => new float3(0.98f, 0.92f, 0.46f),
+    OrbitMarkerKind.SoiExit => new float3(1.00f, 0.64f, 0.34f),
     _ => new float3(1.0f),
 };
 
-static string OrbitEventShortLabel(OrbitEventKind kind) => kind switch
+static string OrbitMarkerShortLabel(OrbitMarkerKind kind) => kind switch
 {
-    OrbitEventKind.Periapsis => "Pe",
-    OrbitEventKind.Apoapsis => "Ap",
-    OrbitEventKind.AscendingNode => "AN",
-    OrbitEventKind.DescendingNode => "DN",
+    OrbitMarkerKind.Periapsis => "Pe",
+    OrbitMarkerKind.Apoapsis => "Ap",
+    OrbitMarkerKind.AscendingNode => "AN",
+    OrbitMarkerKind.DescendingNode => "DN",
+    OrbitMarkerKind.SoiEntry => "Enter SOI",
+    OrbitMarkerKind.SoiExit => "Exit SOI",
     _ => "?",
 };
 
-static string OrbitEventLongLabel(OrbitEventKind kind) => kind switch
+static string OrbitMarkerLongLabel(OrbitMarkerKind kind, string? subject)
 {
-    OrbitEventKind.Periapsis => "Periapsis",
-    OrbitEventKind.Apoapsis => "Apoapsis",
-    OrbitEventKind.AscendingNode => "Ascending node",
-    OrbitEventKind.DescendingNode => "Descending node",
-    _ => "Orbit event",
-};
+    string body = string.IsNullOrEmpty(subject) ? string.Empty : " " + subject;
+    return kind switch
+    {
+        OrbitMarkerKind.Periapsis => "Periapsis",
+        OrbitMarkerKind.Apoapsis => "Apoapsis",
+        OrbitMarkerKind.AscendingNode => "Ascending node",
+        OrbitMarkerKind.DescendingNode => "Descending node",
+        OrbitMarkerKind.SoiEntry => $"Enter{body} SOI",
+        OrbitMarkerKind.SoiExit => $"Exit{body} SOI",
+        _ => "Orbit event",
+    };
+}
+
+static string OrbitBodyDisplayName(CelestialBody body) =>
+    string.IsNullOrEmpty(body.Id)
+        ? "body"
+        : char.ToUpperInvariant(body.Id[0]) + body.Id[1..];
 
 static ImColor8 DisplayColor(float3 color, byte alpha = 255) => new(
     (byte)Math.Clamp((int)MathF.Round(color.X * 255f), 0, 255),
@@ -3143,14 +3195,45 @@ static void EmitPatchedTrajectory(
     IReadOnlyList<TrajectorySegment> segments = trajectory.Segments;
     if (segments.Count == 0) return;
 
-    // 显示钉在起始天体（当前显示位置）上：
-    //   · 中心是自身/后代时：中心位置 = 起始天体当前显示位置 + 后代在**该点时刻**相对起始天体的位移；
-    //     这样 Tulth 系内绕 Tulth 的椭圆焦点始终在 Tulth 上，Tunar 段沿 Tunar 轨道移动并在两个 SOI
-    //     边界上与前后 Tulth 段精确相接（不会因 Tunar 飞行期间走了多远而整体漂移）。
-    //   · 若轨迹向上离开到祖先天体 SOI（如 Tulth→Tolar）：改用该祖先天体作为新的显示锚点（其当前显示位置），
-    //     让父天体轨道焦点也落在真实天体上；这是跨层级时不可避免的换锚点。
+    // 显示位置（KSP 风格）：每一段都叠在**它所属中心天体的当前显示位置**上：
+    //   · 中心是锚点本身 → 偏移 0（Tulth 椭圆焦点严格在 Tulth 上）；
+    //   · 中心是锚点后代 → 用 simTime 时刻的相对位移（Tunar 的飞掠双曲线就贴在当前 Tunar 所在位置，
+    //     而不是遭遇时刻的未来位置——玩家在图上能直接看出这条弧绕的是哪颗星）；
+    //   · 向上越过祖先 SOI（如 Tulth→Tolar）才把锚点切到该祖先的当前位置。
     CelestialBody anchorBody = segments[0].Center;
     Double3 anchorOrigin = initialOrigin;
+    // 本地函数不能捕获 in 参数（camera），拷一份按值用。
+    ViewerCamera cameraLocal = camera;
+
+    void AddBoundaryMarker(
+        OrbitMarkerKind kind, Double3 localPoint, Double3 centerOffset, double time,
+        double radius, double centerRadius, string? subject, int segmentIndex, int slot)
+    {
+        Double3 world = anchorOrigin + centerOffset + localPoint;
+        if (!LineOverlay.Project(world, cameraLocal, aspect, out float2 ndc)) return;
+
+        float px = ((ndc.X * 0.5f) + 0.5f) * width;
+        float py = ((ndc.Y * 0.5f) + 0.5f) * height;
+        if (px < -16f || px > width + 16f || py < -16f || py > height + 16f) return;
+
+        float3 markerColor = OrbitMarkerColor(kind);
+        lines.Marker(ndc, 4.5f * uiScale, width, height, markerColor, withCross: false,
+            depth: LineOverlay.DepthAt(world, cameraLocal, near, far));
+
+        markers.Add(new OrbitMarkerInfo
+        {
+            Key = (keyPrefix << 12) | (segmentIndex << 4) | slot,
+            Kind = kind,
+            Screen = new float2(px, py),
+            Time = time,
+            Radius = radius,
+            CenterRadius = centerRadius,
+            Inclination = 0.0,
+            World = world,
+            Subject = subject,
+            Color = markerColor,
+        });
+    }
 
     for (int s = 0; s < segments.Count; s++)
     {
@@ -3163,17 +3246,13 @@ static void EmitPatchedTrajectory(
         }
 
         bool centerIsAnchor = ReferenceEquals(segment.Center, anchorBody);
-        double[]? pointTimes = segment.PointTimes;
+        Double3 centerOffset = centerIsAnchor
+            ? Double3.Zero
+            : RelativePositionUnderAnchor(anchorBody, segment.Center, simTime);
 
         Double3 previousWorld = default;
         for (int i = 0; i < segment.Points.Length; i++)
         {
-            double time = pointTimes is not null && i < pointTimes.Length
-                ? pointTimes[i]
-                : segment.StartTime;
-            Double3 centerOffset = centerIsAnchor
-                ? Double3.Zero
-                : RelativePositionUnderAnchor(anchorBody, segment.Center, time);
             Double3 world = anchorOrigin + centerOffset + segment.Points[i];
 
             if (i > 0)
@@ -3183,6 +3262,56 @@ static void EmitPatchedTrajectory(
         }
 
         if (!showMarkers) continue;
+
+        // ── SOI 进/出界点（KSP 的 Enter SOI / Exit SOI）──
+        // 只有本段中心有有限 SOI、且折线确实被截在 SOI 半径上时才存在边界点。
+        double soi = segment.Center.SphereOfInfluence;
+        bool hasSoi = double.IsFinite(soi) && double.IsFinite(segment.ClipRadius) &&
+                      Math.Abs(segment.ClipRadius - soi) <= (soi * 1e-6) + 1e-3;
+
+        if (hasSoi && segment.Points.Length > 0)
+        {
+            double firstRadius = segment.Points[0].Length;
+            bool startsOnSoi = Math.Abs(firstRadius - soi) <= (soi * 1e-4) + 1e-3;
+            bool prevEnteredChild = s > 0 && segments[s - 1].EntersChild &&
+                                    ReferenceEquals(segments[s - 1].NextBody, segment.Center);
+
+            // 段起点就是进入本中心 SOI 的点：上一段切进来的新段（入界点），
+            // 或首段本身是绕本天体的双曲线（Points[0] 是真实的入界点，时间在过去）。
+            // 首段若只是越界椭圆（从内部出发的逃逸弧），它的"入界点"是外推出来的、并非真实进入，不标。
+            bool initialHyperbolicEntry = s == 0 && segment.Orbit.Elements.IsHyperbolic &&
+                                          !segment.IsClosed && startsOnSoi;
+            if (prevEnteredChild || initialHyperbolicEntry)
+            {
+                AddBoundaryMarker(
+                    OrbitMarkerKind.SoiEntry, segment.Points[0], centerOffset,
+                    prevEnteredChild ? segment.StartTime : double.NaN,
+                    soi, segment.Center.Radius, OrbitBodyDisplayName(segment.Center), s, 4);
+            }
+
+            // 段末点是离开本天体 SOI 的点（离开子天体回父天体 / 逃离本天体 / 越界）。
+            if (segment.EndsAtSoiExit)
+            {
+                double lastRadius = segment.Points[^1].Length;
+                if (Math.Abs(lastRadius - soi) <= (soi * 1e-4) + 1e-3)
+                {
+                    AddBoundaryMarker(
+                        OrbitMarkerKind.SoiExit, segment.Points[^1], centerOffset,
+                        segment.EndTime, soi, segment.Center.Radius,
+                        OrbitBodyDisplayName(segment.Center), s, 5);
+                }
+            }
+
+            // 预测被段数上限截断在入界点：没有下一段承接入口，就在本段末点补一个进入子天体 SOI 的标记。
+            if (segment.EntersChild && segment.NextBody is { } nextBody && s + 1 >= segments.Count &&
+                double.IsFinite(nextBody.SphereOfInfluence))
+            {
+                AddBoundaryMarker(
+                    OrbitMarkerKind.SoiEntry, segment.Points[^1], centerOffset,
+                    segment.EndTime, nextBody.SphereOfInfluence, nextBody.Radius,
+                    OrbitBodyDisplayName(nextBody), s, 4);
+            }
+        }
 
         for (int k = 0; k < 4; k++)
         {
@@ -3200,29 +3329,29 @@ static void EmitPatchedTrajectory(
                 if (ev.Time < segment.StartTime - 1e-3 || ev.Time > segment.EndTime + 1e-3) continue;
             }
 
-            Double3 eventOffset = centerIsAnchor
-                ? Double3.Zero
-                : RelativePositionUnderAnchor(anchorBody, segment.Center, ev.Time);
-            Double3 world = anchorOrigin + eventOffset + ev.Position;
+            Double3 world = anchorOrigin + centerOffset + ev.Position;
             if (!LineOverlay.Project(world, camera, aspect, out float2 ndc)) continue;
 
             float px = ((ndc.X * 0.5f) + 0.5f) * width;
             float py = ((ndc.Y * 0.5f) + 0.5f) * height;
             if (px < -16f || px > width + 16f || py < -16f || py > height + 16f) continue;
 
-            float3 eventColor = OrbitEventColor(kind);
+            OrbitMarkerKind markerKind = (OrbitMarkerKind)(int)kind;
+            float3 eventColor = OrbitMarkerColor(markerKind);
             lines.Marker(ndc, 4.5f * uiScale, width, height, eventColor, withCross: false,
                 depth: LineOverlay.DepthAt(world, camera, near, far));
 
             markers.Add(new OrbitMarkerInfo
             {
                 Key = (keyPrefix << 12) | (s << 4) | k,
-                Kind = kind,
+                Kind = markerKind,
                 Screen = new float2(px, py),
                 Time = ev.Time,
                 Radius = ev.Radius,
                 CenterRadius = segment.Center.Radius,
                 Inclination = segment.Orbit.Elements.Inclination,
+                World = world,
+                Subject = null,
                 Color = eventColor,
             });
         }
@@ -3234,16 +3363,63 @@ static void EmitPatchedTrajectory(
 ///   · 悬停：显示名称、高度与到达时间；
 ///   · 左键点击：常驻/取消常驻（pinned 集合跨帧保留）。
 /// </summary>
-static void DrawOrbitMarkerOverlay(OrbitMarkerSet markers, double simTime, int width, int height, float scale)
+/// <summary>
+/// 相机 → 标记点的射线是否被某个天体球挡住。ImGui 文字没有深度测试，只能这样近似场景遮挡：
+/// 只考虑球体（地图视图的星球就是预烘焙贴图球，半径 = body.Radius）。
+/// 相机在球内、或点本身在球内时不把该球算作遮挡。
+/// </summary>
+static bool IsOrbitMarkerOccluded(StarSystem system, Double3 eye, Double3 world, double simTime)
+{
+    Double3 d = world - eye;
+    double a = d.LengthSquared;
+    if (a <= 1e-12) return false;
+
+    foreach (CelestialBody body in system.All)
+    {
+        Double3 center = body.AbsolutePositionAt(simTime);
+        double rSq = body.Radius * body.Radius;
+        Double3 oc = center - eye;
+        double c = oc.LengthSquared - rSq;
+        if (c <= 0.0) continue;   // 相机在该球内
+        if ((world - center).LengthSquared <= rSq) continue;   // 标记点本身在球内
+
+        double b = Double3.Dot(oc, d);
+        double discriminant = (b * b) - (a * c);
+        if (discriminant <= 0.0) continue;
+
+        double t0 = (b - Math.Sqrt(discriminant)) / a;
+        if (t0 > 1e-4 && t0 < 1.0)
+            return true;
+    }
+
+    return false;
+}
+
+static void DrawOrbitMarkerOverlay(
+    OrbitMarkerSet markers,
+    StarSystem system,
+    Double3 eye,
+    double simTime,
+    int width,
+    int height,
+    float scale)
 {
     if (markers.Count == 0) return;
 
-    ImDrawListPtr list = ImGui.GetForegroundDrawList();
+    // 标签/悬停框画在**背景** draw list 上：左侧信息栏（ImGui 窗口）与导航球/ HUD（前景 draw list）都排在它上面，
+    // 能自然遮住落进 UI 区域的字符。场景里的星球不是 ImGui 层，需要下面的射线遮挡判定单独处理。
+    ImDrawListPtr list = ImGui.GetBackgroundDrawList();
     ImFontPtr font = ImGui.GetFont();
     float2 mouse = ImGui.GetIO().MousePos;
     bool mouseFree = !ImGui.GetIO().WantCaptureMouse;
     float radius = 11f * scale;
     float radiusSq = radius * radius;
+
+    for (int i = 0; i < markers.Count; i++)
+    {
+        OrbitMarkerInfo m = markers.Items[i];
+        markers.Occluded[i] = IsOrbitMarkerOccluded(system, eye, m.World, simTime);
+    }
 
     int hoveredIndex = -1;
     float bestDistSq = float.MaxValue;
@@ -3251,6 +3427,7 @@ static void DrawOrbitMarkerOverlay(OrbitMarkerSet markers, double simTime, int w
     {
         for (int i = 0; i < markers.Count; i++)
         {
+            if (markers.Occluded[i]) continue;
             OrbitMarkerInfo m = markers.Items[i];
             float dx = mouse.X - m.Screen.X;
             float dy = mouse.Y - m.Screen.Y;
@@ -3275,6 +3452,10 @@ static void DrawOrbitMarkerOverlay(OrbitMarkerSet markers, double simTime, int w
 
     for (int i = 0; i < markers.Count; i++)
     {
+        // 被星球（或其他天体）挡住的标记：短标签、悬停框都不画，也不响应悬停。
+        // pinned 集合保留，等标记重新露出时恢复显示。
+        if (markers.Occluded[i]) continue;
+
         OrbitMarkerInfo m = markers.Items[i];
         bool hovered = i == hoveredIndex;
         bool pinned = markers.Pinned.Contains(m.Key);
@@ -3282,14 +3463,16 @@ static void DrawOrbitMarkerOverlay(OrbitMarkerSet markers, double simTime, int w
         ImColor8 textColor = new(240, 246, 255, 255);
         ImColor8 dimColor = new(160, 196, 236, 255);
 
-        string shortLabel = OrbitEventShortLabel(m.Kind);
-        // 四类标记在近圆/近赤道轨道会落在同一点：短标签按种类分到四角，避免叠成一团。
+        string shortLabel = OrbitMarkerShortLabel(m.Kind);
+        // 近圆/近赤道/同位置事件会叠在一起：短标签按种类分到四角，避免叠成一团。
         float2 labelPos = m.Kind switch
         {
-            OrbitEventKind.Periapsis => new float2(m.Screen.X - (24f * scale), m.Screen.Y - (18f * scale)),
-            OrbitEventKind.Apoapsis => new float2(m.Screen.X + (7f * scale), m.Screen.Y - (18f * scale)),
-            OrbitEventKind.AscendingNode => new float2(m.Screen.X - (24f * scale), m.Screen.Y + (5f * scale)),
-            OrbitEventKind.DescendingNode => new float2(m.Screen.X + (7f * scale), m.Screen.Y + (5f * scale)),
+            OrbitMarkerKind.Periapsis => new float2(m.Screen.X - (24f * scale), m.Screen.Y - (18f * scale)),
+            OrbitMarkerKind.Apoapsis => new float2(m.Screen.X + (7f * scale), m.Screen.Y - (18f * scale)),
+            OrbitMarkerKind.AscendingNode => new float2(m.Screen.X - (24f * scale), m.Screen.Y + (5f * scale)),
+            OrbitMarkerKind.DescendingNode => new float2(m.Screen.X + (7f * scale), m.Screen.Y + (5f * scale)),
+            OrbitMarkerKind.SoiEntry => new float2(m.Screen.X - (68f * scale), m.Screen.Y - (20f * scale)),
+            OrbitMarkerKind.SoiExit => new float2(m.Screen.X + (8f * scale), m.Screen.Y + (3f * scale)),
             _ => new float2(m.Screen.X + (7f * scale), m.Screen.Y - (18f * scale)),
         };
         list.AddText(font, labelSize, labelPos, color, shortLabel);
@@ -3298,14 +3481,14 @@ static void DrawOrbitMarkerOverlay(OrbitMarkerSet markers, double simTime, int w
             continue;
 
         string altitude = FormatDistance(m.Radius - m.CenterRadius);
-        string longLabel = OrbitEventLongLabel(m.Kind);
+        string longLabel = OrbitMarkerLongLabel(m.Kind, m.Subject);
         string line1 = $"{longLabel}  alt {altitude}";
         double delta = m.Time - simTime;
         string timeLabel = double.IsFinite(delta) && delta > -1.0
             ? $"in {FormatDuration(Math.Max(0.0, delta))}"
             : "already passed";
         // 升/降交点额外给出轨道倾角（相对参考平面），这是选这两个点时最常和高度一起看的值。
-        string line2 = m.Kind is OrbitEventKind.AscendingNode or OrbitEventKind.DescendingNode
+        string line2 = m.Kind is OrbitMarkerKind.AscendingNode or OrbitMarkerKind.DescendingNode
             ? $"inc {m.Inclination * (180.0 / Math.PI):F2} deg  |  {timeLabel}"
             : timeLabel;
 
@@ -3717,16 +3900,31 @@ sealed class ViewerState
     }
 }
 
+/// <summary>地图上可悬停/可常驻的标记种类：四个轨道事件 + SOI 进/出界点（KSP 的 Enter/Exit SOI）。</summary>
+/// <remarks>值 0..3 与 <see cref="OrbitEventKind" /> 一一对应（事件循环用 (int) 转换）。</remarks>
+enum OrbitMarkerKind
+{
+    Periapsis,
+    Apoapsis,
+    AscendingNode,
+    DescendingNode,
+    SoiEntry,
+    SoiExit,
+}
+
 /// <summary>一帧里可悬停/可常驻的轨道事件标记（屏幕像素位置 + 数值来源）。</summary>
 struct OrbitMarkerInfo
 {
     public int Key;
-    public OrbitEventKind Kind;
+    public OrbitMarkerKind Kind;
     public float2 Screen;
     public double Time;
     public double Radius;
     public double CenterRadius;
     public double Inclination;
+    public Double3 World;
+    /// <summary>SOI 边界标记的天体显示名（如 "Tunar"）；Pe/Ap/AN/DN 为 null。</summary>
+    public string? Subject;
     public float3 Color;
 }
 
@@ -3736,6 +3934,8 @@ sealed class OrbitMarkerSet
     public const int Capacity = 96;
 
     public readonly OrbitMarkerInfo[] Items = new OrbitMarkerInfo[Capacity];
+    /// <summary>本帧每个标记是否被天体球遮挡（按同一下标；由 DrawOrbitMarkerOverlay 填写）。</summary>
+    public readonly bool[] Occluded = new bool[Capacity];
     public int Count;
     public readonly HashSet<int> Pinned = new();
 

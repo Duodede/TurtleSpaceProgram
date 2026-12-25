@@ -32,6 +32,18 @@ public class SasModeTests
         return new Vessel("sas", "SAS probe", tulth, orbit, VesselAssembly.Default(), 1_500.0);
     }
 
+    private static Vessel CreateInclinedVessel()
+    {
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
+
+        var orbit = new Orbit(
+            new OrbitalElements(ParkingRadius, 0.0, 0.5, 0.0, 0.0, 0.0),
+            tulth.GravitationalParameter);
+
+        return new Vessel("sas", "SAS probe", tulth, orbit, VesselAssembly.Default(), 1_500.0);
+    }
+
     private static double AngleBetween(Double3 a, Double3 b) =>
         Math.Atan2(Double3.Cross(a, b).Length, Double3.Dot(a, b));
 
@@ -186,5 +198,66 @@ public class SasModeTests
 
         Assert.True(vessel.Attitude.AngularVelocity.Length < 1e-9,
             $"没有速度时顺行模式不该产生力矩：ω={vessel.Attitude.AngularVelocity.Length:E3}");
+    }
+
+    [Fact]
+    public void SAS表面参考系按相对地面速度定向并与轨道口径区分()
+    {
+        // 用 30° 倾角轨道：赤道顺行圆轨的速度与地面随转速度同向，只剩大小差（方向 0°），
+        // 测不出"指向对不对"；倾斜轨道才有明显方向差。
+        Vessel vessel = CreateInclinedVessel();
+        vessel.AttitudePhysicsEnabled = true;
+        CelestialBody tulth = vessel.Body;
+
+        OrbitState at = vessel.Orbit.StateAt(0.0);
+        Double3 orbitVelocity = at.Velocity;
+        Double3 surfaceVelocity = orbitVelocity - tulth.SurfaceVelocityAt(at.Position);
+        Double3 orbitPrograde = orbitVelocity.Normalized;
+        Double3 surfacePrograde = surfaceVelocity.Normalized;
+
+        // 200 km 赤道低轨：≈3500 m/s 相对自转地面 ≈530 m/s，方向差约 8°，必须能分辨出来。
+        Assert.True(AngleBetween(orbitPrograde, surfacePrograde) > 0.03,
+            $"轨道顺行与地面顺行太接近（{AngleBetween(orbitPrograde, surfacePrograde) * 180.0 / Math.PI:F1}°），测试无意义");
+
+        vessel.AlignThrustAxis(new Double3(0.2, 0.9, 0.3).Normalized);
+        vessel.Sas = SasMode.Prograde;
+        vessel.SasFrame = SasReferenceFrame.Surface;
+
+        for (int i = 0; i < 2_000; i++)
+            vessel.StepAttitude(0.01);
+
+        double toSurface = AngleBetween(vessel.Attitude.ThrustAxisWorld, surfacePrograde);
+        double toOrbit = AngleBetween(vessel.Attitude.ThrustAxisWorld, orbitPrograde);
+
+        Assert.True(toSurface < 0.03,
+            $"SURFACE 参考系下 Prograde 没有指向相对地面顺行：误差 {toSurface * 180.0 / Math.PI:F2}°");
+        Assert.True(toOrbit > 0.03,
+            $"SURFACE 参考系下 Prograde 仍指向轨道顺行（差 {toOrbit * 180.0 / Math.PI:F2}°），参考系没有生效");
+    }
+
+    [Fact]
+    public void SAS切回轨道参考系后指向轨道顺行()
+    {
+        Vessel vessel = CreateInclinedVessel();
+        vessel.AttitudePhysicsEnabled = true;
+
+        OrbitState at = vessel.Orbit.StateAt(0.0);
+        Double3 orbitPrograde = at.Velocity.Normalized;
+        Double3 surfacePrograde = (at.Velocity - vessel.Body.SurfaceVelocityAt(at.Position)).Normalized;
+
+        vessel.AlignThrustAxis(new Double3(0.2, 0.9, 0.3).Normalized);
+        vessel.Sas = SasMode.Prograde;
+        vessel.SasFrame = SasReferenceFrame.Orbit;
+
+        for (int i = 0; i < 2_000; i++)
+            vessel.StepAttitude(0.01);
+
+        double toOrbit = AngleBetween(vessel.Attitude.ThrustAxisWorld, orbitPrograde);
+        double toSurface = AngleBetween(vessel.Attitude.ThrustAxisWorld, surfacePrograde);
+
+        Assert.True(toOrbit < 0.03,
+            $"ORBIT 参考系下 Prograde 没有指向轨道顺行：误差 {toOrbit * 180.0 / Math.PI:F2}°");
+        Assert.True(toSurface > 0.03,
+            $"ORBIT 参考系下 Prograde 却指向地面顺行（差 {toSurface * 180.0 / Math.PI:F2}°）");
     }
 }

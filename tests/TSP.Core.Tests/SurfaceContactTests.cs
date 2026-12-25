@@ -138,13 +138,16 @@ public sealed class SurfaceContactTests
  
         // 按 20 Hz 逐帧推进，模拟真实主循环；一口气跳到 20 s 会跨过撞击瞬间，
         // 测不出“进入接触模式后能不能稳住”。
-        for (double t = 0.05; t <= 20.0; t += 0.05)
+        // 注意天体在自转：赤道地面相对惯性系有约 465 m/s 的随转速度，落地后会先在摩擦下
+        // 滑行一段（μ·g ≈ 7.8 m/s²，约 1 分钟）才被地面带成共转，所以这里要推到 100 s。
+        for (double t = 0.05; t <= 100.0; t += 0.05)
             falling.SyncTo(system, t);
 
         Assert.True(falling.IsOnSurface, "自由落体应该被地形接住");
         Assert.InRange(falling.SurfaceAltitude, -0.10, 0.20);
-        Assert.True(falling.StateAt(20.0).Velocity.Length < 0.20,
-            $"撞地后应该停住，实际速度 {falling.StateAt(20.0).Velocity.Length:F2} m/s");
+        // 天体在自转：撞地后相对地面静止，但惯性系里带着随转速度 Ω×r（赤道约 465 m/s）。
+        Assert.True(falling.GroundVelocityAt(100.0).Length < 0.20,
+            $"撞地后应该相对地面停住，实际相对地面速度 {falling.GroundVelocityAt(100.0).Length:F2} m/s");
     }
 
     private static (StarSystem System, CelestialBody Tulth) World()

@@ -445,7 +445,7 @@ internal sealed class RenderExtract
     }
 
     /// <summary>Queues one celestial body sphere. Both views draw every body; the terrain shell is added separately.</summary>
-    public void AddBody(string bodyId, Double3 worldCenter, Double3 eye)
+    public void AddBody(string bodyId, Double3 worldCenter, Double3 eye, double rotationAngle = 0.0)
     {
         if (!_bodyMeshes.TryGetValue(bodyId, out BodyMesh mesh) || _objectCount >= _objects.Length)
             return;
@@ -454,7 +454,7 @@ internal sealed class RenderExtract
             ? textured
             : _bodyMaterial;
 
-        AddObject(mesh.Handle, material, ModelMatrix(ToLocal(worldCenter, eye), mesh.Scale, float3.UnitY, float3.UnitZ));
+        AddObject(mesh.Handle, material, SpunModelMatrix(ToLocal(worldCenter, eye), mesh.Scale, rotationAngle));
     }
 
     /// <summary>
@@ -514,7 +514,8 @@ internal sealed class RenderExtract
         Double3 planetCenter,
         Double3 eye,
         ReadOnlySpan<CoreVertex> vertices,
-        bool rebuild)
+        bool rebuild,
+        double rotationAngle = 0.0)
     {
         ArgumentNullException.ThrowIfNull(surface);
 
@@ -548,7 +549,21 @@ internal sealed class RenderExtract
         _patches[id] = new PatchSlot(handle, _frame);
 
         Material material = textured ? _terrainMaterials[bodyId] : _terrainMaterial;
-        AddObject(handle, material, ModelMatrix(ToLocal(planetCenter, eye), scale, float3.UnitY, float3.UnitZ));
+        AddObject(handle, material, SpunModelMatrix(ToLocal(planetCenter, eye), scale, rotationAngle));
+    }
+
+    /// <summary>
+    /// 天体（球面/地形壳）的模型矩阵：单位球/体固连坐标绕 +Y 自转 angle 后平移到视点相对位置。
+    /// <c>ModelMatrix</c> 的 forward 参数决定绕 up 的滚转；把 UnitZ 绕 +Y 转 angle 即得到
+    /// 转过的 +X/+Z 基（+Y 不变），模型矩阵因此整体绕 +Y 旋转 angle，球面贴图与地形一起转。
+    /// </summary>
+    private static float4x4 SpunModelMatrix(float3 translation, float scale, double rotationAngle)
+    {
+        float c = (float)Math.Cos(rotationAngle);
+        float s = (float)Math.Sin(rotationAngle);
+        // 与 CelestialBody.RotationAngleAt 同一约定：+X 朝 −Z（东向）转（Ry 公式：x'=cx+sz, z'=−sx+cz）。
+        var forward = new float3(s, 0f, c);
+        return ModelMatrix(translation, scale, float3.UnitY, forward);
     }
 
     /// <summary>

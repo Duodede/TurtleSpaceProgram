@@ -2088,6 +2088,50 @@ Tunar 的 SOI 入界位置后，返回 Tulth 的段再把 Tunar 端偏移带回�
 `fix_nodes_on.png`（默认）中心四个标签齐全；`fix_nodes_off.png`（`--no-node-markers`）AN/DN 标签消失、
 Ap/Pe 标记保留；`fix_settings2.png` 设置页文案与开关正常。未改 Core，测试基线不变（284/284）。
 
+### 33.5 标记字符遮挡：星球 / 导航球 / 左侧信息栏都能盖住标签（2026-12-24）
+
+**反馈**：轨道点的字符在被遮挡时仍渲染在顶层（星球、导航球、左侧信息栏都挡不住）。
+
+**根因**：短标签与悬停框画在 `ImGui.GetForegroundDrawList()`（最顶层），3D 深度测试和 UI 窗口层都管不到它。
+
+**修法**：
+- `DrawOrbitMarkerOverlay` 改画在 **`ImGui.GetBackgroundDrawList()`**：左侧信息栏窗口与前景 HUD/导航球/SAS 按钮
+  排在它之上，天然覆盖字符。
+- 星球遮挡（ImGui 层在 3D 之上，需要自己判）：`IsOrbitMarkerOccluded(system, eye, world, simTime)` 用
+  相机→标记点的射线对各 `CelestialBody` 球的 `body.Radius` 求最近交，`t∈(0,1)` 即被挡；相机或点在球内时跳过该球。
+  `OrbitMarkerInfo` 增加 `World`，`OrbitMarkerSet` 增加预分配的 `Occluded[]`；被挡标记不画短标签/悬停框、
+  不参与悬停命中（`Pinned` 保留，露出后恢复）。
+- 调试参数 `--map-yaw <弧度>` / `--map-pitch <弧度>`（地图视图初始机位，用于把标记转到星球背面或面板/导航球下）。
+
+**验证**：`crop_before.png`（改前中心四标签全显示）vs `crop_def2.png`（改后 Ap/DN 被星球遮挡只剩 Pe/AN）；
+`fix_occ_track.png`、`fix_occ_ui_left.png`（标签落到面板右缘被窗口盖住，只剩面板外的圆点）；构建 0 错误。
+
+### 33.6 AN/DN 默认关闭 + 当前天体位置锚定（KSP 风格）+ SOI 进/出界点（2026-12-24）
+
+**需求**：① 升/降交点默认不显示（设置页可开）；② 如 Tulth 低轨转移 Tunar 时，飞掠 Tunar 的双曲线要显示在
+**Tunar 当前位置**，并标出进入/离开 SOI 的点（KSP 风格）。
+
+**实现**：
+- `showNodeMarkers` 默认改为 `false`；`--node-markers`（替代旧 `--no-node-markers`）调试强制开启。设置页
+  `AN / DN markers` 初始 OFF；Ap/Pe 不受影响。
+- `EmitPatchedTrajectory` 的后代段偏移从"按顶点时刻"改为**固定 `simTime`**：
+  `RelativePositionUnderAnchor(anchorBody, segment.Center, simTime)`——Tulth 段焦点在 Tulth 当前位置，
+  Tunar 飞掠双曲线整段刚性贴在 Tunar 当前位置（不再悬在遭遇时刻的未来位置）；事件标记偏移同步改；
+  越过祖先 SOI 仍换锚点。`PointTimes` 保留在 Core（测试用），不再用于显示位置。
+- 新增 Viewer 枚举 `OrbitMarkerKind`（Pe/Ap/AN/DN + SoiEntry/SoiExit；0..3 与 `OrbitEventKind` 同序）；
+  `OrbitMarkerInfo` 增加 `Subject`（SOI 点的天体名）与 `Kind` 换类型；`OrbitMarkerColor/ShortLabel/LongLabel` 同步。
+- SOI 边界点：只在中心有有限 SOI 且 `ClipRadius == SOI` 时登记。入界：上一段 `EntersChild` 切进来的新段首点
+  （时间 = `StartTime`，标识 `Enter <Body> SOI`）；首段本身是双曲线时 `Points[0]` 是真实入界点（时间 `NaN` →
+  `already passed`；**越界椭圆不标**，那是从内部外推的假入界）。出界：`EndsAtSoiExit` 且末点在 SOI 半径
+  （`Exit <Body> SOI`，时间 `EndTime`）。段数上限截断在入界时，在父段末点补子天体入界标记。
+  短标签 `Enter SOI` / `Exit SOI`，悬停/常驻框显示 `Enter Tunar SOI  alt ...` + 到达时间。
+  标记同时进 `OrbitMarkerSet`（受遮挡与 `Pinned` 机制约束），并使用真实深度的 3D 圆点。
+
+**验证**：`r2_settings.png`（`AN / DN markers` 初始 OFF）、`r2_map_default.png`（低轨默认只显示 Pe/Ap）、
+`r2_node_markers_on.png`（`--node-markers` 后 AN/DN 出现）、`r2_demo_hold2.png` 与裁剪
+`crop_demo_soi.png`（`--demo --hold --map`：Tunar 飞掠双曲线贴在 Tunar 当前所在位置，`Enter SOI` 与
+`Exit SOI` 两个圆点/标签分列两侧、Pe 在中间）；Core 284/284；构建 0 错误并部署 `bin/Release`。
+
 ---
 
 ## 34. 零件占位模型：glTF 2.0 + GitHub Releases 资产管线
@@ -2335,3 +2379,105 @@ body 贴图做平面投影，看到的还是侧壁的面板格/色带，不像�
 - 远级联每帧多一趟全场景 Opaque 深度 pass（地形 patch 都进顶点阶段），未做 CPU 视锥剔除。
 - 本次默认落点是平坦正午平原、低轨试验落在海面，**未在带山体/低太阳角的实景地形截图里直接验证地形自阴影**；
   逻辑与无伪影已测，建议在实机飞到晨昏线山地上空再目检一次。
+
+---
+
+## 41. 天体自转 + 速度 HUD 区分相对轨道 / 相对地面（2026-12-24）
+
+**需求**：给星球加自转并给三颗星定合适自转速度；速度显示区分**相对轨道**与**相对地面**，可切换。
+
+**自转参数**（`TolarSystem.Create`）：
+- Tolar：25.4 天（类太阳慢转）；
+- Tulth：1 个太阳日 86400 s（赤道线速度 ≈ 465 m/s，24 h 昼夜）；
+- Tunar：潮汐锁定 —— `rotationPeriod = tunarOrbit.Period`（等于公转周期，永远同一面朝母星）。
+
+**Core**：
+- `CelestialBody` 接入自转：`RotationRate = 2π/RotationPeriod`、`RotationAngleAt(t)`、`AngularVelocity = (0,rad,0)`、
+  `SurfaceVelocityAt(r) = Ω×r`、`BodyToWorld/WorldToBody`（绕 +Y 的 Ry(±θ)，+X 朝 −Z = 东）、
+  `DirectionToBody/ToWorld`、`WorldOrientationToBody/BodyOrientationToWorld`。
+- `Vessel` 状态保持惯性（相对天体中心）：新增 `GroundVelocityAt(t) = v − Ω×r`；`PlaceOnSurface` 初始惯性速度 = Ω×r、
+  姿态角速度带随转分量；`SetSurfaceVelocity` 语义变为相对地面（自动叠 Ω×r）；`ProbeSurface`/`SurfaceRadiusAt`/`SurfaceNormalAt`
+  用世界方向经 `DirectionToBody(direction, time)` 采样体固连地形、法线转回世界，`SurfaceAltitudeAt(time)` 传时间。
+- **Bepu 求解器改为在随天体自转的体固连系里运行**（地形网格固定）：`StepSurfacePhysics` 求解器分支每步换算
+  重力/推力/控制力矩、加科氏 + 离心、姿态角速度减 `QᵀΩ`，`Step` 后按新时刻 θ 换回惯性并叠加 `Ω×r` / `Ω`；
+  Program 两个 `Rebuild` 点（地面开局、空降落地）统一走 `RebuildSolverInBodyFrame`（世界→体固连）。
+- 自研弹簧路径（`--no-bepu`）：接触点相对速度改为 `v_point − Ω×worldPoint`，摩擦把船带成共转。
+
+**Viewer**：
+- `RenderExtract.AddBody/AddTerrainPatch` 增加 `rotationAngle`，新增 `SpunModelMatrix`（`ModelMatrix(trans,scale,UnitY,(sinθ,0,cosθ))`
+  绕 +Y 旋转；球面 UV 来自本地位置随模型一起转）；地形 LOD 选择与诊断方向改用**体固连观察者**
+  `Body.WorldToBody(camera.Eye−center, simTime)`；开局阳面落点 `FindSunlitLandingSpot` 在体固连系里找再转回世界。
+- HUD 速度口径：`speedFrame=0` → **SURFACE**（`GroundVelocityAt`，贴地 0），`1` → **ORBIT**（`VelocityAt` 相对天体中心），
+  点击切换；导航球速度标记跟随所选口径。调试开关 `--time <秒>`（初始时刻）与 `--speed-orbit`。
+
+**验证**：
+- Core `289/289`（排除既有 `TerrainDetailLodAssetsTests` 失败项）；新增 `RotationTests`（三颗星周期合理/Tunar 潮汐锁定、
+  赤道随转速度方向与大小、体固连旋转自洽、贴地相对地面速度 0、在轨 `GroundVelocityAt = v − Ω×r` 且两者差 >100 m/s）。
+  `SurfaceContactTests.ImpactingOrbit_ShouldSwitchToSurfaceMode` 改为断言 `GroundVelocityAt` 并把滑行时间推到 100 s
+  （赤道落地后需约 1 min 摩擦才被地面带成共转，物理正确；惯性速度仍带 Ω×r）。
+- `TSP.Render.Smoke`：SMOKE PASS。
+- 截图：`rot_sphere_0.png` vs `rot_sphere_6h.png`（`--map --inspect tulth --distance 25000000 --time 0/21600`）——球面贴图
+  明显转过 90°，星空/光照不变；`rot_ground.png`（地面开局，HUD `0 m/s SURFACE`、`landed`、Bepu 稳定）、
+  `rot_ground_12h.png`（`--time 43200` 落地仍稳）、`rot_orbit_surface.png`（在轨 SURFACE 3274 m/s）vs
+  `rot_orbit_orbit.png`（同轨 ORBIT 3500 m/s）、`rot_ground_orbit.png`（贴地 ORBIT 212 m/s = 当地 Ω×r）。
+- 地面默认 Bepu 跑 600 帧：无 error，`landed` 无抖动，正常退出。
+
+---
+
+## 42. SAS 方向模式跟随速度参考系（2026-12-25）
+
+**反馈**：SAS 指向要和参考系一致（HUD 速度已分 SURFACE / ORBIT 可切换）。
+
+**根因**：`ResolveSasTargetDirection` 一直用 `StateAt(_syncTime).Velocity`（相对天体中心的惯性速度），
+与 HUD 的 SURFACE 口径（`v − Ω×r`）和导航球所传速度标记不一致；切到 SURFACE 后屏幕读数/标记是地面系，
+SAS 仍按轨道系转。
+
+**实现**：
+- 新增 `TSP.Core/Vessels/SasReferenceFrame.cs`：`enum SasReferenceFrame { Orbit, Surface }`。
+- `Vessel.SasFrame`（默认 `Orbit`）只作用于 `ResolveSasTargetDirection` 的六个方向模式：
+  `referenceVelocity = SasFrame == Surface ? now.Velocity − Body.SurfaceVelocityAt(now.Position) : now.Velocity`；
+  Prograde/Retrograde、Normal=`normalize(r × referenceVelocity)`、轨道径向=`Prograde × Normal` 全部由这一个
+  速度推出（不会出现顺行用地面系、法向用轨道系的混搭）。速度 ≤ 5 cm/s 仍退回当前船头保持（如贴地静止）。
+  `SasMode.TrackDirection`（机动节点 Δv）与 `DirectionFor`/节点规划保持惯性/轨道系。
+- Viewer 主循环在 `vessel.SyncTo(system, simTime)` 之前同步
+  `vessel.SasFrame = speedFrame == 0 ? SasReferenceFrame.Surface : SasReferenceFrame.Orbit`；
+  HUD 速度读数、导航球速度/法向/径向标记、SAS 指向三者使用同一参考系。
+
+**验证**：
+- Core `291/291`（排除既有 `TerrainDetailLodAssetsTests` 历史失败）；`SasModeTests` 新增两条：
+  • `SAS表面参考系按相对地面速度定向并与轨道口径区分`（30° 倾角 200 km 轨道，Surface 顺行 = `(v−Ω×r)` 方向，
+    与轨道顺行明显不同，2 000 步后船头对准地面顺行）；
+  • `SAS切回轨道参考系后指向轨道顺行`（`Orbit` 口径对准 `v` 而不是 `v−Ω×r`）。
+  原有 9 条 SAS 测试（默认 `Orbit`）全过；`RotationTests` 5 条全过。
+- 构建：独立 `artifacts/chk15` 0 错误并冒烟 (`--orbit --alt 200 --quality low --frames 20`) 正常。
+  正式 `bin/Release` 当时被运行中的 Viewer（PID 476）锁住未能覆盖，需用户关闭游戏后重新构建/重启（构建前 `dotnet build`）。
+- 注：赤道顺行圆轨的轨道顺行与地面顺行同向（只差大小），所以测试用倾斜轨道制造方向差。
+
+## 43. 姿态控制超调修正：串级 P/P + 制动曲线（2026-12-25）
+
+**反馈**：SAS 姿态控制超调明显。
+
+**实测根因**（探针：Hold 30/90/150/180°，默认 Tulsat-1 装配 I_transverse=21961 kg·m²、I_axial=3938，
+反作用轮 5000 N·m / 4000 N·m·s、RCS 2000 N·m）：
+- 旧版直接 PD（Kp=1.6, Kd=2.4）把期望角加速度交给 Vessel 硬限幅。轮子满力矩 0.8 s 就饱和，
+  之后只剩 RCS 约 0.091 rad/s²（横轴）；PD 在饱和区仍持续给出加速/减速需求，
+  90° 机动峰值角速度 0.46 rad/s，按 0.09 rad/s² 刹不回来，过零点后超调 11.8°，150° 超调 47°。
+- 另发现 `TorqueToAlign` 在正好 180° 反向时 `current × target ≈ 0`，误差轴变零向量、力矩恒 0，直接卡死。
+
+**改法**（`src/TSP.Core/Vessels/AttitudeControl.cs` + `Vessel.IntegrateAttitude`）：
+- 新增 `AttitudeAuthority`：`Vessel` 每步按执行器状态构造，给出每轴保证可用的减速度与角速度上限。
+  RCS 开：制动按 RCS 2000 N·m（轮子可能已饱和）；RCS 关：制动按轮子半力矩，角速度限在动量预算 30% 内
+  （超预算后轮子双向都没力矩，必须留余量）。
+- 控制器改为串级 P/P：`ω_target_i = clamp(AngleGain·e_i, ±sqrt(2·BrakeAcceleration_i·0.7·|e_i|),
+  MaxRate=0.9, RateCap_i)`，`α = RateGain·(ω_target − ω)`；`AngleGain=1.6, RateGain=6.4` 小角度临界阻尼。
+  逐轴用各自的制动加速度（横/纵惯量差 5 倍以上）。`TorqueToAlign` 180° 回退用体 X 轴旋转。
+- 死区语义不变（误差与角速度都小于 0.004 rad / rad/s 才归零）。
+
+**验证**：
+- 探针实测（RCS 开）：30° 3.57 s / 90° 8.68 s / 150° 10.22 s / 180° 10.57 s 进入 1° 内；
+  误差过零后不再回摆（< 0.2° 死区抖动）。无 RCS：30° 9.2 s / 90° 26.9 s / 150° 37.5 s / 180° 57.4 s，
+  同样无超调（更慢是因为轮子动量预算只有 4000 N·m·s，属物理约束）。
+- 新增 `tests/TSP.Core.Tests/AttitudeOvershootTests.cs`：带 RCS 30/90/150/180°、无 RCS 90/180°，
+  断言进入 0.57° 后最大回摆 < 0.02 rad、最终误差 < 0.01 rad、角速度 < 0.01 rad/s。
+- Core 全量 **297/297**（排除既有 `TerrainDetailLodAssetsTests` 历史失败）；Viewer 构建 0 错误并部署
+  `bin/Release`，冒烟 `--orbit --alt 200 --quality low --frames 60` 正常退出。

@@ -362,7 +362,7 @@ public sealed class Vessel
     public double SurfaceAltitudeAt(double time)
     {
         OrbitState state = StateAt(time);
-        ProbeSurface(state.Position, Attitude, out double clearance, out _);
+        ProbeSurface(state.Position, Attitude, out double clearance, out _, time);
         return clearance;
     }
 
@@ -433,8 +433,21 @@ public sealed class Vessel
         // 姿态与 KSP 发射台一致：前部（+Y）朝上（地表法线）、右部（+X）朝当地东向、
         // 背（+Z = X×Y）朝当地南向。滚转参考传的是"体 +X 要对准的世界方向"（见 PointingAlong），
         // 所以传东向。这样自西向东发射时按 D（朝右偏航）就是把船头往东压。
-        Double3 surfaceNormal = surface?.NormalAt(up) ?? up;
-        double radiusHere = surface?.RadiusAt(up) ?? Body.Radius;
+        // 地形在体固连系里（随天体自转）：把世界方向换算到体固连方向再采样，
+        // 采样得到的法线再转回世界。非地形天体（球面）本来就没有自转纹理细节，法线就是径向。
+        Double3 surfaceNormal;
+        double radiusHere;
+        if (surface is not null)
+        {
+            Double3 bodyUp = Body.DirectionToBody(up, time);
+            surfaceNormal = Body.DirectionToWorld(surface.NormalAt(bodyUp), time);
+            radiusHere = surface.RadiusAt(bodyUp);
+        }
+        else
+        {
+            surfaceNormal = up;
+            radiusHere = Body.Radius;
+        }
 
         Attitude = AttitudeState.PointingAlong(surfaceNormal, LocalFrame.EastAt(up));
 
@@ -442,7 +455,14 @@ public sealed class Vessel
         // 初始留 5 cm 净空，让接触求解器自己压实，不靠“硬塞进地面”获得支撑。
         double centerOfMassHeight = Assembly?.CenterOfMassHeight ?? 0.0;
         _position = up * (radiusHere + 0.05) + surfaceNormal * centerOfMassHeight;
-        _velocity = Double3.Zero;
+        // 放在自转天体表面 = 随地面一起转：惯性速度是 Ω×r，相对地面速度为 0。
+        // 姿态的惯性角速度也带随转分量（体固连系里相对角速度为 0）。
+        _velocity = Body.SurfaceVelocityAt(_position);
+        Attitude = new AttitudeState
+        {
+            Orientation = Attitude.Orientation,
+            AngularVelocity = Attitude.Orientation.Conjugate.Rotate(Body.AngularVelocity),
+        };
         _clock = time;
         _syncTime = time;
 
@@ -522,6 +542,14 @@ public sealed class Vessel
     }
 
     private SasMode _sas = SasMode.Manual;
+
+    /// <summary>
+    /// SAS 六个方向模式（Prograde/Normal/Radial 等）使用的速度参考系，默认
+    /// <see cref="SasReferenceFrame.Orbit" />（相对天体中心惯性）。Viewer 让它跟随 HUD 的
+    /// 速度口径（SURFACE/ORBIT），SAS 指向才和屏幕上的速度读数/导航球标记是同一个参考系。
+    /// <see cref="SasMode.TrackDirection" />（机动节点）始终是惯性/轨道系，不受影响。
+    /// </summary>
+    public SasReferenceFrame SasFrame { get; set; } = SasReferenceFrame.Orbit;
 
     /// <summary>TrackDirection 模式下要跟踪的世界方向（单位向量）。</summary>
     public Double3 SasTargetDirection { get; set; }
@@ -611,11 +639,18 @@ public sealed class Vessel
         OrbitState now = StateAt(_syncTime);
         Double3 fallback = Attitude.ThrustAxisWorld;
 
-        double speed = now.Velocity.Length;
+        // 六个方向模式的速度矢量跟随 SAS 参考系：ORBIT = 相对天体中心惯性速度；
+        // SURFACE = 相对自转表面（v − Ω×r，与 HUD SURFACE 读数、导航球标记同一口径）。
+        // 法向 / 轨道径向都从这一个速度推出，避免出现"顺行用地面速度、法向用轨道速度"的混搭。
+        Double3 referenceVelocity = SasFrame == SasReferenceFrame.Surface
+            ? now.Velocity - Body.SurfaceVelocityAt(now.Position)
+            : now.Velocity;
+
+        double speed = referenceVelocity.Length;
         if (speed <= SasMinSpeed)
             return fallback;
 
-        Double3 prograde = now.Velocity / speed;
+        Double3 prograde = referenceVelocity / speed;
         if (Sas is SasMode.Prograde or SasMode.Retrograde)
             return Sas == SasMode.Prograde ? prograde : -prograde;
 
@@ -723,6 +758,16 @@ public sealed class Vessel
             _holdPiloted = false;
         }
 
+        // 姿态控制器需要的执行器能力：RCS 开着时用 RCS 力矩作为"保证能刹住"的减速度
+        // （轮子动量预算很小，大机动中途会饱和）；RCS 关着时用轮子的一半力矩 + 一半动量上限。
+        AttitudeAuthority authority = AttitudeAuthority.From(
+            wheelAvailable,
+            rcsAvailable,
+            wheelMax,
+            wheelCapacity,
+            inertia,
+            Control.RcsEnabled);
+
         // SAS 辅助不该抢走玩家的手动操纵：手动模式与任何有输入的时刻都走手动。
         // 方向模式（Prograde 等）松手后会继续跟踪该方向；Hold 松手停在松手处（见上）。
         if (Sas == SasMode.Manual || pilotInput)
@@ -732,14 +777,14 @@ public sealed class Vessel
         else if (Sas == SasMode.Hold)
         {
             // 稳定模式锁完整姿态（含滚转）：松开后角速度刹到零、停在松手处。
-            demand = AttitudeController.TorqueToHoldOrientation(Attitude, inertia, _holdOrientation);
+            demand = AttitudeController.TorqueToHoldOrientation(Attitude, inertia, _holdOrientation, authority);
         }
         else
         {
             // TrackDirection / Prograde / Retrograde / Normal / AntiNormal / RadialOut / RadialIn：
             // 目标每步重算，因此会跟着轨道/速度方向变化。
             demand = AttitudeController.TorqueToAlign(
-                Attitude, inertia, ResolveSasTargetDirection());
+                Attitude, inertia, ResolveSasTargetDirection(), authority);
         }
 
         // ── 反作用轮 ──
@@ -832,6 +877,16 @@ public sealed class Vessel
     /// <summary>相对当前天体的速度。</summary>
     public Double3 VelocityAt(double time) => StateAt(time).Velocity;
 
+    /// <summary>
+    /// 相对地面的速度（惯性系轴下表示）：<c>v − Ω×r</c>，Ω 为当前天体自转角速度（绕 +Y）。
+    /// 不自转天体上等于 <see cref="VelocityAt" />；贴地静止时为零。
+    /// </summary>
+    public Double3 GroundVelocityAt(double time)
+    {
+        OrbitState state = StateAt(time);
+        return state.Velocity - Body.SurfaceVelocityAt(state.Position);
+    }
+
     /// <summary>相对根天体（恒星）的绝对位置。</summary>
     public Double3 WorldPositionAt(double time) => Body.AbsolutePositionAt(time) + PositionAt(time);
 
@@ -884,11 +939,11 @@ public sealed class Vessel
     internal Double3 SolverControlTorque => _solverControlTorque;
 
     /// <summary>
-    /// 调试/测试用：给已落地的飞船一个相对天体的速度。
-    /// 用来复现"贴地滑行/横向加速"这类场景——正常玩法里速度由接触解算产生，
-    /// 不需要手动设。
+    /// 调试/测试用：给已落地的飞船一个**相对地面**的速度（随天体自转的 Ω×r 会自动叠加上）。
+    /// 用来复现"贴地滑行/横向加速"这类场景——正常玩法里速度由接触解算产生，不需要手动设。
     /// </summary>
-    public void SetSurfaceVelocity(Double3 velocity) => _velocity = velocity;
+    public void SetSurfaceVelocity(Double3 velocity) =>
+        _velocity = Body.SurfaceVelocityAt(_position) + velocity;
 
     /// <summary>调试用：最近一次交给求解器的推力大小（N）。</summary>
     public double LastSolverThrust { get; private set; }
@@ -1169,7 +1224,7 @@ public sealed class Vessel
         if (state.Position.Length > roughGround)
             return false;
 
-        ProbeSurface(state.Position, Attitude, out double clearance, out _);
+        ProbeSurface(state.Position, Attitude, out double clearance, out _, time);
         if (clearance > 0.0)
             return false;
 
@@ -1197,7 +1252,7 @@ public sealed class Vessel
                 _velocity -= up * radialSpeed * 0.85;
         }
 
-        ProbeSurface(_position, Attitude, out double clampedClearance, out int clampedContacts);
+        ProbeSurface(_position, Attitude, out double clampedClearance, out int clampedContacts, time);
         _surfaceAltitude = clampedClearance;
         _surfaceContactCount = clampedContacts;
         return true;
@@ -1592,8 +1647,16 @@ public sealed class Vessel
 
         // 有 Bepu 求解器时，地面物理整段交给它：重力、接触、姿态演化都在那边。
         // 这里直接返回，避免同一帧两套积分把位置推两次。
+        //
+        // ⚠️ 求解器内部跑在**随天体自转的体固连系**（地形网格在那里固定不动）。
+        // 进出这段时把 Vessel 的惯性态（_position/_velocity/Attitude，均为相对天体中心的惯性系）
+        // 与体固连系互换；否则落地后船会被"脚下 465 m/s 的地面"拖着跑。
         if (ContactSolver is not null)
         {
+            double clockAtStart = _clock;
+            Double3 spinOmega = Body.AngularVelocity;
+            Double3 positionBody = Body.WorldToBody(_position, clockAtStart);
+
             Double3 solverThrust = SolverThrustForce;
             LastSolverThrust = solverThrust.Length;
 
@@ -1604,11 +1667,9 @@ public sealed class Vessel
             // ── 撞地反弹 ──
             // 必须在 Step **之前**给：Bepu 的接触只把法向速度消到 0，一旦解算完，
             // 速度里已经没有"往下钻"的分量，再反弹就无从下手。
-            //
-            // 判据是"这一步会穿过地面"（当前净空 + 径向速度×步长 <= 0），
-            // 不能用"净空很小"：快撞时一步能跨过一两米，用固定阈值会漏；
-            // 也不能用"净空 < 3 m"，那会在离地三米时就弹回去，变成悬空反弹。
-            double radialSpeedNow = Double3.Dot(_velocity, _position.Normalized);
+            // 判据用**相对地面**的径向速度（自转表面的径向分量本身就是 0，但统一口径）。
+            Double3 surfaceRelative = _velocity - Body.SurfaceVelocityAt(_position);
+            double radialSpeedNow = Double3.Dot(surfaceRelative, _position.Normalized);
             double predictedClearance = _surfaceAltitude + radialSpeedNow * dt;
 
             if (!_bounceArmed && _surfaceAltitude > 0.0 && predictedClearance <= 0.0 && radialSpeedNow < -1.0)
@@ -1621,39 +1682,46 @@ public sealed class Vessel
                 _bounceArmed = false;
             }
 
-            ContactSolver.SetGravity(Gravity(_position, Body.GravitationalParameter));
-            ContactSolver.SetThrust(solverThrust);
+            // 旋转系里的等效重力 = 引力 + 科里奥利 + 离心（都在体固连系下）。
+            Double3 velocityRel = ContactSolver.Velocity;
+            Double3 gravityBody = Body.WorldToBody(Gravity(_position, Body.GravitationalParameter), clockAtStart);
+            Double3 coriolis = Double3.Cross(spinOmega, velocityRel) * -2.0;
+            Double3 centrifugal = Double3.Cross(spinOmega, Double3.Cross(spinOmega, positionBody)) * -1.0;
+            ContactSolver.SetGravity(gravityBody + coriolis + centrifugal);
+            ContactSolver.SetThrust(Body.WorldToBody(solverThrust, clockAtStart));
             // _solverControlTorque 是**体坐标**（反作用轮/RCS 都按体轴算），
-            // 而 Bepu 的 ApplyAngularImpulse 要世界坐标。不转换的话，
-            // "绕体 X 抬头"会被当成"绕世界 X 转"——W/S 看起来像滚转，别的轴全乱。
-            ContactSolver.SetControlTorque(Attitude.ToWorld(_solverControlTorque));
+            // 而 Bepu 的 ApplyAngularImpulse 要它所在的世界坐标（这里 = 体固连系）。
+            ContactSolver.SetControlTorque(Body.WorldToBody(Attitude.ToWorld(_solverControlTorque), clockAtStart));
 
             // 姿态**由求解器独占**：IntegrateAttitude 只负责把输入变成 _solverControlTorque，
             // 真正的角速度与姿态演化在接触求解里完成（这样才能和接触力矩互相拉扯）。
-            //
-            // 但有一个例外必须处理：外部（放置、测试、瞬移）直接改过 Vessel 姿态时，
-            // 求解器里的刚体还停在旧姿态上，两边会打架。用 _attitudeDirty 标记，
-            // 只在"Vessel 被外部改过"的那一步同步一次，之后完全以求解器为准。
             if (_attitudeDirty)
             {
-                ContactSolver.AlignOrientation(Attitude.Orientation);
-                ContactSolver.AlignAngularVelocity(Attitude.AngularVelocity);
+                ContactSolver.AlignOrientation(Body.WorldOrientationToBody(Attitude.Orientation, clockAtStart));
+                // 相对旋转系的角速度（船体系）= 惯性角速度 − 天体自转在船体系的分量
+                ContactSolver.AlignAngularVelocity(Attitude.AngularVelocity - Attitude.ToBody(Body.AngularVelocity));
                 _attitudeDirty = false;
             }
 
             ContactSolver.Step(dt);
 
+            // 体固连系 → 惯性系：位置/速度/姿态都加上这一 dt 的随转量。
+            double newClock = clockAtStart + dt;
+            Double3 newPosition = Body.BodyToWorld(ContactSolver.Position, newClock);
+            Double3 newVelocity = Body.BodyToWorld(ContactSolver.Velocity, newClock)
+                                  + Body.SurfaceVelocityAt(newPosition);
+            Quat newOrientation = Body.BodyOrientationToWorld(ContactSolver.Orientation, newClock);
             var attitude = new AttitudeState
             {
-                Orientation = ContactSolver.Orientation,
-                AngularVelocity = ContactSolver.AngularVelocityBody,
+                Orientation = newOrientation,
+                // 惯性角速度（船体系）= 相对旋转系角速度 + 天体自转在本体系的分量
+                AngularVelocity = ContactSolver.AngularVelocityBody
+                                  + newOrientation.Conjugate.Rotate(Body.AngularVelocity),
             };
 
-            ApplySolverState(ContactSolver.Position, ContactSolver.Velocity, attitude);
-
-            // 时钟必须跟着走：AdvanceSurface 靠 _clock 判断退出条件，
-            // 忘了这一步会让它空转 20000 次，船被连续推 20000 个步长直接飞走。
-            _clock += dt;
+            // 时钟必须先走：ApplySolverState 里的 ProbeSurface 用 _clock 决定地形自转相位。
+            _clock = newClock;
+            ApplySolverState(newPosition, newVelocity, attitude);
             return;
         }
 
@@ -1720,15 +1788,19 @@ public sealed class Vessel
             if (worldPoint.LengthSquared < 1e-9) continue;
 
             Double3 direction = worldPoint.Normalized;
-            double groundRadius = SurfaceRadiusAt(direction);
+            double groundRadius = SurfaceRadiusAt(direction, _clock);
             double clearance = worldPoint.Length - groundRadius;
 
             if (clearance < minClearance) minClearance = clearance;
             if (clearance > 0.0) continue;
 
-            Double3 normal = SurfaceNormalAt(direction);
+            Double3 normal = SurfaceNormalAt(direction, _clock);
             Double3 pointVelocity = _velocity + Double3.Cross(omegaWorld, rWorld);
-            double normalSpeed = Double3.Dot(pointVelocity, normal);
+            // 接触点的**相对地面**速度：地面随天体自转，速度是 Ω × r_world。
+            // 用惯性速度直接算摩擦会把静止的船当成以 465 m/s 滑行（赤道）。
+            Double3 groundSurfaceVelocity = Body.SurfaceVelocityAt(worldPoint);
+            Double3 relativeVelocity = pointVelocity - groundSurfaceVelocity;
+            double normalSpeed = Double3.Dot(relativeVelocity, normal);
 
             // 弹簧只负责“顶出去”，阻尼只负责“别弹飞”。
             // 分离时 normalSpeed > 0，阻尼项不再拉船，否则船会被黏在地上。
@@ -1739,7 +1811,7 @@ public sealed class Vessel
 
             if (normalForce <= 0.0) continue;
 
-            Double3 tangentVelocity = pointVelocity - normal * normalSpeed;
+            Double3 tangentVelocity = relativeVelocity - normal * normalSpeed;
             double tangentSpeed = tangentVelocity.Length;
             Double3 friction = Double3.Zero;
 
@@ -1820,13 +1892,15 @@ public sealed class Vessel
         }
     }
 
-    /// <summary>船体所有接触点相对地表的最小净空与接触点数。</summary>
+    /// <summary>船体所有接触点相对地表的最小净空与接触点数。地形按 <paramref name="time" /> 的自转相位采样。</summary>
     private void ProbeSurface(
         Double3 position,
         in AttitudeState attitude,
         out double minClearance,
-        out int contactCount)
+        out int contactCount,
+        double? time = null)
     {
+        double sampleTime = time ?? _clock;
         minClearance = double.PositiveInfinity;
         contactCount = 0;
 
@@ -1836,7 +1910,7 @@ public sealed class Vessel
             if (worldPoint.LengthSquared < 1e-9) continue;
 
             Double3 direction = worldPoint.Normalized;
-            double clearance = worldPoint.Length - SurfaceRadiusAt(direction);
+            double clearance = worldPoint.Length - SurfaceRadiusAt(direction, sampleTime);
 
             if (clearance < minClearance) minClearance = clearance;
             if (clearance <= 0.0) contactCount++;
@@ -1847,18 +1921,18 @@ public sealed class Vessel
     }
 
     /// <summary>
-    /// 某方向的地表半径。只有“当前天体 == 挂地形时的天体”才用真实高度场，
-    /// 否则用天体平均半径——飞船切了 SOI 后不能继续拿母星地形去碰撞。
+    /// 某**世界方向**的地表半径。世界方向先转进天体固连系（地形随天体自转），
+    /// 只有“当前天体 == 挂地形时的天体”才用真实高度场，否则用天体平均半径。
     /// </summary>
-    private double SurfaceRadiusAt(Double3 direction) =>
+    private double SurfaceRadiusAt(Double3 worldDirection, double time) =>
         _surface is not null && ReferenceEquals(Body, _surfaceBody)
-            ? _surface.RadiusAt(direction)
+            ? _surface.RadiusAt(Body.DirectionToBody(worldDirection, time))
             : Body.Radius;
 
-    private Double3 SurfaceNormalAt(Double3 direction) =>
+    private Double3 SurfaceNormalAt(Double3 worldDirection, double time) =>
         _surface is not null && ReferenceEquals(Body, _surfaceBody)
-            ? _surface.NormalAt(direction)
-            : direction;
+            ? Body.DirectionToWorld(_surface.NormalAt(Body.DirectionToBody(worldDirection, time)), time)
+            : worldDirection.Normalized;
 
     private void RebuildContactPoints() => _contactPoints = LandingGear.Build(Assembly);
 

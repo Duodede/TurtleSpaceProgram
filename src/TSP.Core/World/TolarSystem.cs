@@ -43,13 +43,17 @@ public static class TolarSystem
         double tulthRadius = 6.371e6 * Scale;
         double tunarRadius = 1.7374e6 * Scale;
 
+        // 自转：绕 +Y 自西向东（与公转、入轨同向）。
+        //   Tolar：约 25.4 天（类太阳恒星赤道自转，慢到肉眼看不出转动）；
+        //   Tulth：1 个太阳日（86400 s，赤道表面速度约 465 m/s，24 h 昼夜交替）；
+        //   Tunar：潮汐锁定 —— 自转周期 = 绕 Tulth 的公转周期（永远同一面朝母星）。
         var tolar = new CelestialBody(
             id: "tolar",
             displayName: "Tolar",
             radius: tolarRadius,
             gravitationalParameter: TolarMu,
             sphereOfInfluence: double.PositiveInfinity,
-            rotationPeriod: 27.0 * Days);
+            rotationPeriod: 25.4 * Days);
 
         double tulthSemiMajor = 1.496e11 * Scale;
         double tulthSoi = CelestialBody.ComputeSphereOfInfluence(tulthSemiMajor, TulthMu, TolarMu);
@@ -76,6 +80,17 @@ public static class TolarSystem
         double tunarSemiMajor = 3.844e8 * Scale;
         double tunarSoi = CelestialBody.ComputeSphereOfInfluence(tunarSemiMajor, TunarMu, TulthMu);
 
+        Orbit tunarOrbit = new(
+            new OrbitalElements(
+                semiMajorAxis: tunarSemiMajor,
+                eccentricity: 0.0549,
+                inclination: 0.0895,
+                ascendingNode: 0.0,
+                argumentOfPeriapsis: 0.0,
+                meanAnomalyAtEpoch: 0.0),
+            TulthMu,
+            epoch: 0.0);
+
         var tunar = new CelestialBody(
             id: "tunar",
             displayName: "Tunar",
@@ -83,17 +98,8 @@ public static class TolarSystem
             gravitationalParameter: TunarMu,
             sphereOfInfluence: tunarSoi,
             parent: tulth,
-            orbitAroundParent: new Orbit(
-                new OrbitalElements(
-                    semiMajorAxis: tunarSemiMajor,
-                    eccentricity: 0.0549,
-                    inclination: 0.0895,
-                    ascendingNode: 0.0,
-                    argumentOfPeriapsis: 0.0,
-                    meanAnomalyAtEpoch: 0.0),
-                TulthMu,
-                epoch: 0.0),
-            rotationPeriod: 27.32 * Days);
+            orbitAroundParent: tunarOrbit,
+            rotationPeriod: tunarOrbit.Period);
 
         return new StarSystem(tolar).Add(tulth).Add(tunar);
     }

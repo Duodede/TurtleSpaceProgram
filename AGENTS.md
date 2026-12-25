@@ -465,7 +465,8 @@ solver plume ladder（仅 PlumeStyle.Solver）
     轨道不可信）；速度 < 5 cm/s 判静止、速度近纯径向时法向无定义，对应标记不画；径向 ± 永远画。
   - 六点配色：速度 ± 绿、径向 ± **淡蓝**（与 KSP 一致）、法向 ± 紫、节点/推力蓝。
   - 自转参考系适配：所有方向参数必须来自**同一个参考系**；经纬网经度零点用参数 `spinAxis`（自转轴，默认世界 +Y）。
-    自转上线时调用方传地表参考系里的径向/速度（或先减自转线速度）并按需传入自转轴，`NavBallRenderer` 本身不用改。
+    自转已接入（2026-12-24）：调用方按当前速度口径传矢量（SURFACE 用 `GroundVelocityAt`，ORBIT 用 `VelocityAt`），
+    自转轴仍是世界 +Y；`NavBallRenderer` 本身不用改。
   - **手写 ImGui 顶点必须带白色像素 UV**：`list.PrimVtx(pos, uv, col)` 的 uv 要用
     `ImGui.GetFontTexUvWhitePixel()`；传 (0,0) 会采到透明像素，整片三角形不可见（踩过，不报错）。
     `ImColor8` 不公开通道字段，alpha/shade 在自有的 `Rgba` 结构里算完再构造。
@@ -495,6 +496,17 @@ solver plume ladder（仅 PlumeStyle.Solver）
       玩家选了 Prograde 等方向模式不被每帧覆盖；节点消失后 TrackDirection 自动回 Manual。
     - `TorqueToAlign` / `TorqueToHoldOrientation` 的死区只在"误差与角速度都小"时归零；
       松手时目标≈当前指向仍有残余角速度，必须继续阻尼才能刹住。
+    - ⚠️ **姿态控制器不要退回直接 PD**：本船横轴惯量约 2.2e4 kg·m²，反作用轮 4000 N·m·s
+      动量预算在 5000 N·m 下 0.8 s 就饱和，之后只剩 RCS 2000 N·m（约 0.09 rad/s²）。
+      旧版直接 PD（1.6/2.4）输出被硬限幅后 90° 机动会超调十几度。
+      现在是串级 P/P + 制动距离曲线：`AttitudeAuthority.From` 由 Vessel 按当前可用力矩算出每轴
+      `BrakeAcceleration` / `RateCap`——RCS 开时刹车按 RCS 力矩（轮子可能已饱和），
+      RCS 关时按轮子半力矩并把角速度限在动量预算 30% 内；控制器
+      `ω_target_i = clamp(AngleGain·e_i, ±sqrt(2·a_brake·0.7·|e_i|), MaxRate, RateCap_i)`、
+      `α = RateGain·(ω_target − ω)`。`AngleGain=1.6, RateGain=4·AngleGain` 小角度临界阻尼。
+      回归：`AttitudeOvershootTests`（30/90/150/180° 带 RCS、90/180° 无 RCS 均要求过零后 < 0.02 rad）。
+      另：`TorqueToAlign` 在正好反向（180°）时叉积为零、旋转轴欠定，回退用体 X 轴转出去，
+      否则会完全不出力矩卡死。
   - ⚠️ **GLFW 按键处理必须把 `GlfwKeyAction.Repeat` 当成"按住"**：轴类键（WASD/QE/Shift/Ctrl）用
     `down = action is Press or Repeat`；一次性开关（T/M/R/G/Z/X/数字键等）只在真正的 `Press` 边沿触发。
     以前把 Repeat 当松开，系统重复延迟（约 0.5 s）后键状态被置 false——按住方向键转一小会儿
@@ -519,11 +531,16 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - **ESC 暂停菜单 / 设置 / 轨道预测与 HUD（2026-12-23）**：
   - `ESC` 不再退出程序：打开 `menuOpen` 暂停菜单（RESUME / SETTINGS / QUIT），菜单期间时间推进与 `StepAttitude`
     都冻结，游戏键位/鼠标拖拽/滚轮全部屏蔽；设置页可调"预测轨道段数"（1–8，默认 4）与
-    `AN / DN markers` 开关（只控制升/降交点标记，默认开；Ap/Pe 始终显示）。
+    `AN / DN markers` 开关（只控制升/降交点标记，**默认关**，`--node-markers` 调试强制开；Ap/Pe 始终显示）。
     ⚠️ 轨道事件标记（圆点 + 短标签 + 悬停框）**只在地图视图显示**：`EmitPatchedTrajectory` 的 `showMarkers`
       在飞行视图为 false（不画圆点、不登记 markers），`DrawOrbitMarkerOverlay` 也只在 `!flightView` 调；
       轨道折线本身两种视图都画。只藏标签不藏圆点/登记会留下不一致的"半套标记"。
       `showNodes` 是设置页的 `AN / DN markers` 开关，只在循环内跳过 `AscendingNode/DescendingNode`。
+    ⚠️ 标记的字符要能被遮挡：`DrawOrbitMarkerOverlay` 画在 **`GetBackgroundDrawList()`**（不是前景），
+      所以左侧信息栏窗口、导航球/SAS/HUD（前景）自然盖住它；星球遮挡靠 `IsOrbitMarkerOccluded`：
+      相机→`OrbitMarkerInfo.World` 的射线对每个天体球（半径 `body.Radius`）求最近交，`t∈(0,1)` 即被挡
+      （相机/点在球内时跳过该球）。被遮挡的标记不画短标签/悬停框、不参与悬停命中；`Pinned` 保留，露出后恢复。
+      用 `--map-yaw <弧度>` / `--map-pitch <弧度>` 可把标记转到星球背面或面板/导航球下目检。
     AN/DN 的悬停框第二行额外显示 `inc <倾角> deg`（来自当前段的 `Orbit.Elements.Inclination`，弧度转度）。
     ⚠️ HUD/导航球/SAS 按钮画在 `GetForegroundDrawList()` 上，**始终盖在 ImGui 窗口之上**——菜单打开时必须跳过
     绘制它们，否则菜单会被 HUD 盖住；设置页/菜单按钮文字用前景 draw list 按字号重绘（默认字体 13px 在 46px 按钮里太小）。
@@ -537,12 +554,17 @@ solver plume ladder（仅 PlumeStyle.Solver）
       Tulth SOI 处只到 6.2e7 m，远没到 4.22e8 m）；椭圆超过 SOI 时只保留入界→近点→出界弧段。
       根天体无有限 SOI，双曲线沿用 20×近点半径。显示轨迹时**首段画完整截断曲线**（椭圆闭合/双曲弧段），
       后续段按 `[StartTime, EndTime]` 时间弧采样（`TrajectorySegment.PointTimes` 保存每个顶点时刻）。
-    - **显示锚定不能逐段串偏移**：曾用"下一段原点 = 上一段末点 − 本段首点"，Tunar 飞掠再返回 Tulth 时，
-      第二段 Tulth 椭圆原点被叠上 `Tunar(t_enter) − Tunar(t_exit)`（飞掠期间 Tunar 在轨道上走了多远），
-      焦点被甩到 Tulth 外面。现在 `EmitPatchedTrajectory` 把整条链钉在**起始天体当前显示位置**上：
-      中心是锚点本身时偏移为 0；中心是后代时按该顶点时刻加 `相对锚点的层级位移`（Tunar 段随 Tunar 轨道移动，
-      两个 SOI 边界仍与前后 Tulth 段精确相接）；若向上越到祖先 SOI（如 Tulth→Tolar）才把锚点换到该祖先的
-      当前显示位置。`IsSameOrDescendant` / `RelativePositionUnderAnchor` 是实现这两个规则的地方。
+    - **显示位置 = 各段中心天体的当前位置（KSP 风格）**：`EmitPatchedTrajectory` 里后代段用
+      `RelativePositionUnderAnchor(anchorBody, segment.Center, simTime)`（固定用当前时刻，不随顶点时间变化）：
+      Tulth 段焦点严格在 Tulth 当前显示位置；Tunar 的飞掠双曲线整段刚性贴在 **Tunar 当前所在位置**；
+      向上越过祖先 SOI（Tulth→Tolar）才把锚点切到该祖先当前位置。事件标记与 SOI 标记用同一偏移。
+      （§33.1 曾按顶点时刻平移使 Tunar 段与前后 Tulth 段在 SOI 边界相接，但这样飞掠段会悬在 Tunar 未来位置、
+      不贴当前 Tunar；现在按总师要求改成当前天体锚定，`PointTimes` 仍保留在 Core 里供连续性测试，不再用于显示位置。）
+    - **SOI 进/出界点**（`OrbitMarkerKind.SoiEntry/SoiExit`，短标签 `Enter SOI` / `Exit SOI`，长标签带天体名）：
+      只有中心有有限 SOI 且 `ClipRadius == SOI` 才有边界点。入界：段起点在 SOI 上（上一段 `EntersChild` 切入的新段，
+      或首段是被 SOI 截断的双曲/越界椭圆，时间 `NaN` 显示 `already passed`）；出界：`EndsAtSoiExit` 且末点在 SOI 半径。
+      段数上限截断在入界时，在父段末点补一个进入子天体 SOI 的标记。`OrbitMarkerInfo.Kind` 是 Viewer 自己的
+      `OrbitMarkerKind`（0..3 与 `OrbitEventKind` 同序），新增 `Subject` 给 SOI 长标签用。
     - 子天体 SOI 进入检测：在父天体轨道上对每个子天体扫 `distance(orbit(t), child(t)) − child.SOI` 的最早
       正→负过零（1024 采样 + 二分），跳过刚离开的子天体避免边界自触发；根天体椭圆只扫一个周期。
     - 视图里节点预测同样走 `Predict`（`node.Time` 起、`node.PredictResult` 轨道）；落地时仍不画轨道。
@@ -554,8 +576,39 @@ solver plume ladder（仅 PlumeStyle.Solver）
   - **地图视图镜头跟踪**：`F` 键或面板 `Track vessel` 按钮切换 `trackVessel`；打开瞬间用
     `SuggestedTrackDistance` 给一个能看全当前轨道/星球的视距；地图相机目标改为 `vesselWorld`，飞行视图本来就绕飞船。
     `trackVessel` 只在非飞行视图响应 F（避免飞行视图里按了却看不出来）。
-  - **地图视图也显示 HUD**：`DrawHud`（高度/速度可点击切 AGL/ASL、SURFACE/INERTIAL）、`NavBallRenderer`、
+  - **地图视图也显示 HUD**：`DrawHud`（高度/速度可点击切 AGL/ASL、SURFACE/ORBIT）、`NavBallRenderer`、
     `DrawSasButtons` 不再包在 `if (flightView)` 里；地图视图同样可看姿态并点 SAS 模式。
+- **天体自转（2026-12-24 接入，`CelestialBody.RotationRate` / `RotationAngleAt`）**：
+  - 周期：Tolar 25.4 天、Tulth 86400 s（赤道约 465 m/s）、Tunar = 公转周期（潮汐锁定）。自转轴固定世界 +Y；
+    体固连系 t=0 与世界重合；`BodyToWorld = Ry(+θ)`（x'=cx+sz, z'=−sx+cz，+X 朝 −Z 东向），`WorldToBody = Ry(−θ)`；
+    `SurfaceVelocityAt(r) = Ω×r = (ω·z, 0, −ω·x)`；世界方向查地形一律经 `DirectionToBody(direction, time)`。
+  - **Vessel 的 `_position/_velocity/Attitude` 始终是惯性（相对天体中心）**；新增 `GroundVelocityAt(time) = v − Ω×r`。
+    `PlaceOnSurface` 置惯性速度 `Ω×r`（贴地静止 = 相对地面 0）并把姿态角速度置为随转 `QᵀΩ`；
+    `SetSurfaceVelocity` 语义是**相对地面**速度（自动叠 `Ω×r`）；`ProbeSurface`/`SurfaceRadiusAt`/`SurfaceNormalAt`
+    接收世界方向/带时间参数，内部转体固连系采样。`SurfaceAltitudeAt(time)` 必须传 time（高度场随自转）。
+  - **Bepu 求解器内部是体固连（随转）系**：地形网格在那里不动。Program 建/重建求解器统一走
+    `RebuildSolverInBodyFrame`（世界位置/速度/姿态 → 体固连：位置 `R(−θ)r`、速度 `R(−θ)(v−Ω×r)`、
+    姿态 `R(−θ)Q`）。Vessel 的 `StepSurfacePhysics` 求解器分支每步换算：重力/推力/控制力矩转进体固连系，
+    重力附加 `−2Ω×v_rel − Ω×(Ω×r)`（科氏 + 离心），姿态相对角速度 `ω_rel = ω_inertial − QᵀΩ`；
+    `Step` 后用新时刻 `t+dt` 的 θ 换回惯性（位置 `R(θ)p`、速度 `R(θ)v_rel + Ω×r`、姿态 `R(θ)Q_b`、
+    角速度 `ω_rel_ship + Q⁻¹Ω`），再 `ApplySolverState`；`_clock` 必须在 `ApplySolverState` 之前更新。
+    ⚠️ 测试里直接 `solver.Rebuild(...)` 传世界量的老写法只在天体不自转或 t=0/极点（`up=UnitY`）等价。
+  - **自研弹簧路径**（`ContactSolver is null`）：接触点相对速度改为 `v_point − Ω×worldPoint` 再算法向/摩擦，
+    地形采样仍走旋转感知的 `SurfaceRadiusAt/NormalAt(direction, _clock)`。赤道落地会先按 μ·g 滑行约 1 分钟
+    才被地面带成共转——物理上正确，测试断言用 `GroundVelocityAt` 而不是惯性 `StateAt.Velocity`。
+  - **渲染**：天体球与地形壳都是体固连网格，`RenderExtract.SpunModelMatrix` 用
+    `ModelMatrix(trans, scale, UnitY, (sinθ, 0, cosθ))` 绕 +Y 旋转（球面 UV 来自 `vLocalPosition`，随模型一起转）。
+    地形 LOD 选择与诊断方向用**体固连的观察者** `Body.WorldToBody(camera.Eye − center, simTime)`；
+    `AddTerrainPatch(..., rotationAngle)` / `AddBody(..., rotationAngle)` 传 `RotationAngleAt(simTime)`。
+  - HUD 速度：`speedFrame == 0` 是 SURFACE（`GroundVelocityAt`，贴地 0），`1` 是 ORBIT（`VelocityAt` 相对天体中心）；
+    点击切换；导航球速度标记传对应口径的速度矢量。`--speed-orbit` 启动即 ORBIT（截图验证），`--time <秒>` 改初始时刻。
+  - **SAS 方向模式跟随速度参考系**：`Vessel.SasFrame`（`SasReferenceFrame.Orbit/Surface`，默认 Orbit）只影响
+    `ResolveSasTargetDirection` 的六个方向模式——`referenceVelocity = SasFrame==Surface ? v − Ω×r : v`，
+    Prograde/Retrograde 取它，Normal = normalize(r × referenceVelocity)，轨道径向 = Prograde × Normal；
+    `SasMode.TrackDirection`（机动节点 Δv）与 `DirectionFor`/节点规划始终是惯性/轨道系，不受影响。
+    Viewer 在主循环 `vessel.SyncTo` 之前按 `speedFrame` 同步 `vessel.SasFrame`（0=SURFACE→Surface，1=ORBIT→Orbit），
+    这样 HUD 读数、导航球六个标记、SAS 指向三者同参考系。SURFACE 口径下速度 < 5 cm/s（例如贴地静止）时
+    Prograde/Normal 等仍按原约定退回当前船头保持（不打转）。
 - `VK_ERROR_OUT_OF_DATE_KHR` 不抛异常：acquire/present 之间窗口改尺寸时置 `SwapchainOutOfDate`，下一帧重建。
 - **窗口最小化时帧缓冲是 0×0，必须整帧跳过**：继续用旧交换链 acquire/present 会把设备打丢
   （实测 `VK_ERROR_DEVICE_LOST`，随后恢复窗口 `vkDeviceWaitIdle` 抛错崩溃；日志里最小化期间每帧刷
@@ -601,8 +654,11 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--quality low` | 低画质档（开发迭代用，启动快）：4K 皮肤、细节远层 256²、地形 patch 8、无 MSAA、并行加载；环境变量 `TSP_QUALITY=low` 等效；默认 `high` |
 | `--predict <n>` | 预测轨道最多段数（含当前段，1–8，默认 4；ESC → SETTINGS 同项） |
 | `--menu` / `--settings` / `--track` | 调试用：启动即打开暂停菜单 / 设置页 / 地图视图跟踪飞船（正常交互：ESC / 地图视图 F） |
-| `--no-node-markers` | 调试用：关闭升/降交点（AN/DN）标记（等价于 ESC → SETTINGS 里的 `AN / DN markers`；Ap/Pe 不受影响） |
+| `--node-markers` | 调试用：强制打开升/降交点（AN/DN）标记（默认关；等价于 ESC → SETTINGS 里的 `AN / DN markers`；Ap/Pe 不受影响） |
+| `--map-yaw <弧度>` / `--map-pitch <弧度>` | 调试用：地图视图初始机位（目检标记遮挡用） |
 | `--minimize-test` | 调试用：第 60 帧最小化、第 150 帧恢复（配 `--frames 240` 回归最小化/恢复不崩） |
+| `--time <秒>` | 调试用：初始游戏时刻（例如 `21600` = 6 h 后；目检自转相位/落点） |
+| `--speed-orbit` | 调试用：速度 HUD 启动即为 ORBIT 口径（默认 SURFACE，点击可切） |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
 | `--shot-frame <n>` | 改截图帧号 |
 | `--size WxH` | 窗口初始尺寸，默认 `1920x1080`（窗口可自由缩放，UI 按高度等比缩放） |
