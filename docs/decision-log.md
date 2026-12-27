@@ -2913,3 +2913,218 @@ Reentry Particle Effect (Renewed)（粒子触发/预算、尾迹滞后坑）与 
   < 60 kN 推力（旧模型无推力同档 Cd 0.658、阻力 475 kN），可正常跨声速；10 km M1.5 51.6 kN、15 km M2 51.7 kN。
 - 单测：Aerodynamics 8→9 项全过（新增 5 km Ma1.2 满推力阻力 <60 kN、Cd∈0.08–0.15）；
   Core 全量 328 passed / 2 既有失败（SurfaceContact、TerrainDetailLod）；冒烟仅既有 USSA76 失败。
+
+**2026-12-27 追加 22（亚声速后快速回温，落地后不再长时间发红）**：用户要求红热只出现在与大气摩擦强烈的
+高速段；速度降到音速以内后要很快恢复常温与原本颜色。原模型冷却只靠 εσT⁴ 辐射，从再入峰值 1200–1500 K
+降到 PBR 红热阈值 380 K 需要几十秒。
+- `ReentryThermalModel.Step` 在每零件温度积分后加入亚声速指数回温：`hasFlow` 且
+  `recoveryGate = 1 - SmoothStep(0.95, 1.25, air.Mach)` > 0 时，
+  `T += (ambient - T) * (1 - exp(-recoveryGate * dt / 0.7))`；Ma≤0.95 满强度、Ma≥1.25 不生效；
+  真空（`hasFlow=false`）仍只走辐射冷却。
+- 单测新增 `Subsonic_RapidlyRecoversToAmbient_ButSupersonicStaysHot`：1200 K 在 Ma0.9 下 2 s 内全部
+  <380 K；Ma2 仍 >1000 K。ReentryThermal 13→14 项全过；构建 0 错误；冒烟仅既有 USSA76 失败。
+
+**2026-12-27 追加 23（取消超声速/亚声速开关，回温改为随摩擦/等离子体连续的渐变）**：用户认为上一版按 Ma 0.95/1.25
+分段降温太突兀，要求整体降温较快、摩擦占主导/有等离子体时降温不占主导、无等离子体摩擦小时降温快，且全程连续。
+- 先在机身级算出 `frictionDominance = max(plasma, fluxGate·machGate·densityGate)`（0..1 连续）：
+  等离子体存在或高马赫+强驻点热流+稠密大气时接近 1；速度下降、热流衰减或进入真空时平滑降到 0。
+- 降温速率 `coolingRate = 1.9 · (1 − SmoothStep(0.10→0.80, frictionDominance))`（1/s），每零件每步
+  `T += (ambient − T)·(1 − exp(−coolingRate·dt))`；删掉 `SubsonicRecoveryTauS/StartMach/EndMach` 三段开关。
+  摩擦主导时回温几乎为 0（保持辐射/烧蚀平衡，不压低峰值温度），摩擦弱后平滑加速到 τ≈0.53 s。
+- 实测 `--reentry`：v1576/plasma0.15 时 Tmax1563 K → v1426/plasma0 1482 K → v1304 964 K → v1157 289 K，
+  约 4 秒内连续退热且无断点；ReentryThermal 14/14（`LowFriction_CoolsFast_PlasmaDominant_StaysHot`）。
+
+**2026-12-27 追加 24（背风面等离子重新扩散拉长，仅攻角时启用）**：用户反馈背风面等离子长度太短，要求扩散更多。
+之前因对齐姿态出现拖尾而彻底停用，但完全关掉后背风面只剩贴壳光晕；改为**只在有攻角时启用扩散云**：
+- `leewardGate = smoothstep(0.06, 0.40, sinAlpha)` 乘到尾流项上——头朝前/发动机朝前（sinAlpha≈0）gate=0，
+  不产生尾流；横飞/大攻角时 full，沿背风面把鞘层等离子平滑延展出去。
+- 拉长加宽软化：`trailLength = 3.6·halfLen+3.4R`、`wakeSoft = R·(0.55+1.50t+1.10t²)`、
+  `wakeCore = R·(0.10+0.35t)`、`trailFade = exp(-0.95t)·start·end/(1+0.7t+0.5t²)`、增益 3.0；
+  `VulkanRenderer.Passes` 的 `trailLength` 同步；起点仍在 `localExit` 之后（无负 b）、smooth-min 截面磨圆角。
+- 验证：构建 0 错误；截图 `reentry_seq_260.png`（45 km：右倾箭体左侧出现更长更宽的淡粉/橙扩散云）、
+  `reentry_trail_zero.png`（对齐仍无尾流）、`reentry_tilt60_view.png`；ReentryThermal 14/14、冒烟仅既有 USSA76 失败。
+
+**2026-12-27 追加 25（按 KSP Firefly 模组原理重构再入/气动/气动加热效果）**：用户要求下载 Firefly 源码作参考，
+并按它的原理重构载入大气等离子、气动与气动加热效果。
+- **参考源码**：`git clone --depth 1 https://github.com/M1rageDev/Firefly.git reference/Firefly`（HEAD `df228d84`，GPL-3.0，
+  加入 `.gitignore` 只作本地参考，不入库）。读的是 `Source/Firefly/AtmoFxModule.cs` 与 `Unity/Assets/Firefly/Shaders/*`
+  （`MainPass/BowshockPass/GlowPass/ParticleShader`、`CommonFunctions.cginc`）以及 `GameData/Firefly/Configs/Default.cfg`。
+- **提炼出的 Firefly 原理**：① 用一台**逆气流方向的正交相机**渲染飞船舷深，给每个顶点/粒子做 `Shadow()` 可见性查询，
+  只有迎风可见壳发光/喷流；② 直接把**船体自身网格**稍微膨胀后重画（不写深度），而不是另建解析体积；③ 主效果 pass
+  把三角形沿 `-wind` 挤出成长条拖尾（迎风顶点不动、rim/背风顶点外拖＋沿法线外扩），噪声在**绕流轴的 `atan2` 角坐标**
+  上滚动、按角度格随机变亮变蓝（streak）；④ 迎风帽整体前移成弓形激波“碗”（Fresnel 权重）；⑤ 还有一层沿流包覆的
+  wrap 层（高 `_FxState` 才开）；⑥ 主信号 `_EntryStrength`（KSP AeroFX FxScalar ≈ 动压×速度，按 `dt·(1+2|Δ|)` 平滑）+
+  `_FxState`（0 低速白雾 → 1 再入等离子）+ `_AngleOfAttack`；配色分档 white → glow → glow_hot → 蓝紫（Default.cfg）。
+- **Core**：`ReentryThermalState` 新增 `EntryStrength`（用原五重连续门控做目标、Firefly 式不对称平滑追踪）、
+  `FxState`（马赫 2→3.5 × 速度 1.0→1.7 km/s 的平滑渐入，指数平滑）、`AngleOfAttackDeg`（`acos(|wind·shipAxis|)`）；
+  `PlasmaStrength` 保留为瞬时门控值（旧测试/HUD 仍用）。新增单测 `FireflySignals_EntryStrength_FxState_And_AoA_FollowFlow`
+  （再入 1.5 s 后 entry>0.9、fx>0.9、AoA≈0°；横飞 AoA>85°；真空 3 s 衰减到 <0.05）→ ReentryThermal 15/15。
+- **Render**：彻底删除旧 raymarch（`ShaderSources.Reentry.cs` 里的 `PlasmaVertex/Fragment`、`PlasmaConstants` 208B、
+  `PlasmaInstance.Profile`、`RenderExtract.BuildPlasmaProfile`、`Scene.MaxPlasmaProfileSegments`）。
+  - 新 descriptor binding 17 = `airstreamMap`（Vertex|Fragment 可见；descriptor layout 0..17、池 3*(15+48)、
+    mirror/probe 拷贝 18 项）；固定 256² R32F `_airstreamImage` + D32 深度附件，`CreateAirstreamResources()`。
+  - 帧常量 `FrameUniforms` / GLSL `Frame` 末尾追加 `airstreamOriginExtent`、`airstreamRange`（near/far/1/size/enabled）与
+    `plasmaData[20]`（4 实例 × 5 vec4：originExtent、windStrength、shapeState、params、axis）。
+  - `RecordAirstreamPass`（阴影 pass 后、点光/探针前）用 `_airstreamPipeline` 画 `SceneObject.PlasmaGroup==1` 网格，
+    `AirstreamVertex` 解析正交投影、片元输出沿流深度；barrier 到 ShaderReadOnly。
+  - `RecordPlasmaPass` 改用 `_plasmaMeshPipeline`（顶点输入 = 标准 MeshVertex，Cull none，`GreaterOrEqual` 逆 Z 测试、
+    不写深度、加性混合；push `PlasmaMeshConstants` 192B ≤ 212）：每实例按 mode 0 glow → 2 bowshock → 1 trails → 3 wrap
+    重画船体网格；`AirstreamVisibility`（3×3 tap）在**原始顶点**求可见性并插值给片元（Firefly 在 GS 里查 base vertex）。
+  - `ReentryPalette`（Glow/Hot/Blue）取 Firefly Default.cfg 的 sRGB 值转线性；`RenderExtract.AddVessel` 给船体对象打
+    `PlasmaGroup = 1`；`SetReentryPlasma` 填 EntryStrength/FxState/Speed/AoA；粒子下限加热乘
+    `SmoothStep(0.08→0.50, EntryStrength)`（Firefly particle_threshold 思路）。HUD/`[reentry]` 日志加 entry/fx/aoa。
+- **调参**：首版轨迹/包覆增益过大直接洗白（截图 `firefly_reentry.png` 首跑），把 glow/bow/trail/wrap 增益降到
+  0.55/0.6/0.9/0.55 并把调色板做 sRGB→线性后，`firefly_reentry_aligned.png`（38.8 km、4.3 km/s、AoA2°）呈橙白头锥 +
+  红热箭体 + 引擎后拉出的橙/蓝紫拖尾与火花；`firefly_reentry_tilt35.png`（46 km、35° 攻角）拖尾随姿态偏转；
+  `firefly_reentry_low.png` low 档正常。
+- **验证**：`dotnet build TSP.slnx -c Release` 0 错误；ReentryThermal 15/15；冒烟新增/替换
+  `firefly-style plasma passes: airstream occlusion, mesh extrusion, palette and push blocks fit` 通过（全套仅剩既有
+  USSA76 失败与 GltfImporterChecks 的 Temp 目录权限崩溃，均为历史环境问题）。
+
+### 47.1 二轮返工：删旧 PBR 黑体热发射 + 忠实移植 Firefly 几何着色器 MainPass（2026-12-27）
+
+用户看第一轮截图后反馈两点：① 看不出"激波和等离子体"；② "不要用旧的，就还是照着 Firefly 的效果来做"。
+
+- **删旧**：`ShaderSources.cs` 里 PBR 的 `if (pc.heat.x > 380.0)` 黑体热发射整段删除（含 `PlumeSpectrum.GlslBlackbody()` include），
+  冒烟断言改为"PBR 不得再含旧黑体发射"。再入可见效果只剩 Firefly 通道。
+- **为何第一轮不行**：旧 trails/wrap 用顶点着色器单次挤出，每顶点只出一条带且方向/形状固定；且 `dot(n,wind)` 对细长箭体侧面只有
+  0–0.2、`glow` 权重 `velDot^2` 几乎为 0 → 整船只剩头部一点光。Firefly 的观感其实来自 **MainPass 的几何着色器**：
+  每个顶点发多条 `triangle_strip` 丝带（rim/背风顶点沿 `-wind` 挤出 + 沿法线外扩 + 宽度沿 `cross(wind,n)`），
+  所以 1:1 移植了它。
+- **GS 端口**：新增 `_plasmaStreakPipeline`（Vertex+Geometry+Fragment，`ShaderKind.GeometryShader`，`max_vertices = 54`；
+  descriptor binding 0 与 push range 的 StageFlags 加 `GeometryBit`）。GS 每顶点三层：layer 0 拖尾丝带（Firefly MainPass）、
+  layer 1 wrap 包覆（`fxState≥0.6`，+0.14 m 法线外推、蓝紫 + streak）、layer 2 迎风环短激波鳍。`_plasmaMeshPipeline`
+  只保留 mode 0（迎风辉光）与 mode 2（弓形激波碗：迎风门放宽到 `dot(n,wind) ≥ 0.04` 吃下整个卵形头锥，`standoff = halfLen·0.30·…`，增益 3.4）。
+- **网格密度归一化**：TSP 每零件 ~20k 三角形（KSP 零件约几百），Firefly 原 α（0.004–0.008/条）会叠成整片白雾（`firefly_a00.png`
+  白曝版）。GS 里用 `Hash11(local+seed)` 只放行 ~4.5%（强背风 `dot(-n,wind)>0.3` 再 ×0.4）顶点，单条 α `0.0035+0.006·vertNoise`，
+  片元噪声项 `n·0.03`；`effectLen` 上限 9 m。
+- **可见性软权重**：Firefly `Shadow()>0.9` 硬门控在细长箭体上几乎整个侧面都被头锥沿流遮挡（只剩发动机一簇丝带）→
+  `visWeight = 0.35+0.65·vis`。
+- **攻角测试的坑**：`--no-attitude` 时 `Program.cs` 的渲染姿态回退成"沿速度方向"，`--reentry-tilt` 的攻角在物理上生效
+  （HUD aoa=23/90）但画面上永远顺气流 → 再入模式改为 `useAttitude = AttitudePhysicsEnabled || reentryMode`。新增 `--reentry-fpa <度>`。
+- **验证**：build 0 错误；ReentryThermal 15/15；冒烟 Firefly 断言通过（仅剩历史 USSA76 失败与 GltfImporter Temp 崩溃）。
+  多角度截图（`artifacts/screenshots/`）：`firefly_aoa00.png`（0°、38 km、4.3 km/s：紫色鞘层 + 头锥蓝白光晕 + 白粉尾流）、
+  `firefly_aoa35.png`（aoa 21°，船体可见倾斜、尾流偏向下风侧）、`firefly_aoa90.png`（横飞：端视、激波环 + 白尾）、
+  `firefly_aoa180.png`（倒飞：发动机迎风最亮、尾流从头锥一侧拖出）、`firefly_fpa05.png`（-5°、54 km、entry 0.84：
+  头锥灰色激波帽 + 粉紫尾流）、`firefly_fpa18.png`（-18°、19 km、1960 K：鞘层与尾流最亮）。
+
+### 47.2 三轮返工：气流遮挡图方向装反（根因）+ 脱离式弓形激波壳 + 恢复 Firefly 原发射门（2026-12-27）
+
+用户反馈"向前压缩空气产生的激波去哪了？等离子堆积起来的效果去哪了？"——回读 Firefly 源码后定位到真正的根因：
+
+- **根因：airstream 深度图前后装反**。Firefly `GetOrthoCameraPosition()` 把正交相机放在 `center + velocity·distance`
+  （**下游、船头前方**）往回看，深度图里"最近的面"是 **s 最大（最迎风）的头锥/前缘**，`Shadow()>0.9` 挑出来的就是迎风可见的
+  前缘环。我们原实现把 `depth01 = (s-near)/(far-near)`（上游 = 0）直接喂给 `LessOrEqual`，留下的是 **s 最小（船尾/发动机）** →
+  整个效果一直在拿"船尾可见"当发射源：引擎被当成唯一迎风件猛喷丝带（白焰），头锥被判成遮挡（没有激波、没有等离子堆积）。
+  上一轮把遮挡门去掉改软权重，只是在错误数据上打补丁。修法：`AirstreamVertex` 与 `AirstreamVisibility` 两处都改成
+  `1 - depth01`（前近后远），bias 0.006；冒烟加断言锁 `vFlowDepth = 1.0 - depth01` 与 `float depth01 = 1.0 -`。
+- **弓形激波改成脱离式壳**（`mode 2`）：不再只是把迎风帽沿 +wind 整体平移一点点，而是按沿流位置 `front²` 加权把
+  鼻尖顶前 `standoff = radius·(0.55+0.65·entry)·clamp(6/max(M−1,2),0.55,1.4)`（≈1.0 m），同时径向放大
+  `1+(0.30+0.10·entry)·front²` → 激波壳脱离头锥并向后张开，轮廓 `fre·(1−0.6·fre)` 亮蓝白 + 0.035 薄填充；增益 2.4。
+- **接回 Firefly MainPass 原发射门**：`dot(-n,wind) > −0.1 && vis > 0.9`（迎风可见前缘环），稠密网格用 `Hash11(local+seed) > 0.25`
+  抽稀（代替上一轮的全局 4.5% 抽稀+软权重），丝带基边沿法线外抬 `radius·0.06`（Firefly 1.05 包络），
+  `lengthMultiplier` 改用 boundRadius（≈1.70），单条 α 回到 Firefly 值（0.0025+0.003·vertNoise，streak ×2），
+  wrap 单独 `0.05·wrapFresnel·min(entrySpeed,0.7)·fxState`，片元 `alpha0=c.a+n·0.05`、`alpha1=c.a−n·c.a·7`。
+- **结果**（`artifacts/screenshots/`，1280×720）：`firefly_a00.png`（40.2 km、4.4 km/s）——头锥前一圈脱离的蓝白激波壳包住鼻锥、
+  船体覆紫红等离子鞘、尾迹向后拖出；`firefly_aoa35.png`（55.7 km、aoa 32°）激波壳随姿态偏到迎风端；
+  `firefly_aoa90.png`（57.9 km、aoa 90°、entry 0.42）激波壳贴在迎风端面、尾迹横拖；`firefly_aoa180.png`（37 km、倒飞）
+  激波壳出现在发动机一侧、尾流从头锥一侧拖出；`firefly_fpa05.png`（54.6 km、entry 0.81）与 `firefly_fpa18.png`
+  （17.9 km、1969 K）分别对应浅/陡再入的激波壳与尾迹强度。
+- **验证**：build 0 错误；ReentryThermal 15/15；冒烟 Firefly 断言更新后通过（仅剩历史 USSA76 失败与 GltfImporter Temp 崩溃）。
+
+### 47.3 四轮返工：激波按外形现算 + GS 改低模代理（卡顿根因）+ 噪声滚动方向（2026-12-27）
+
+用户三条反馈：① 弓形激波不能是"复制外形再放大"，要按外形计算；② 出现卡顿要优化；③ 尾流纹理应向后运动。
+
+- **弓形激波改为按船体外形现算的脱离激波面**（`RenderExtract.CollectHullSamples / RebuildShockMesh`）：启动时取船体点云
+  （`assembly.BuildMeshes(28)`，≤4096 点），每帧/按需投影到流系（`windLocal` 由船轴/滚转轴变换得到，随攻角变），按 rho 分档取每档
+  最大 s 得真实迎风轮廓 `sFront(ρ)`，激波 = 回转面 `s(ρ)=sFront(ρ)+δ0(1−u²)^0.6`，`δ0 = hullR·(0.80+0.90·entry)·clamp(6/max(M−1,2),0.55,1.4)`，
+  `ρEnd = 1.26·hullR+0.05`（封顶：大攻角船体投影是 13 m 椭圆，不限会把回转面炸成巨号喇叭——aoa35 曾拍出大伞）。网格 22×40 存在规范流系，
+  `SceneObject.PlasmaShock=true` 独立对象，`Model` 逐帧按 `center+wind·s+e1·ρcosθ+e2·ρsinθ` 摆放，只在相对风向变 >3° / entry >0.05 /
+  Mach >0.6 时 `UpdateMesh`（冷却 2 帧）；片元 `fre·(1−0.6·fre)` + `mix(0.17,0.035,u)` 前缘光，乘 `1−smoothstep(22°,60°,AoA)` 淡出。
+  着色器里不再有任何平移/放大船体的代码（冒烟锁 `!vs.Contains("standoff")` 与 `SceneObject.PlasmaShock`）。
+- **卡顿根因 = 几何着色器跑在 80k 三角的 glTF 船体上**：分解实测（1080p、用户同参数 `--reentry --distance 24 --warp 2`，420 帧）：
+  全开 39.8 fps；关掉 GS 通道 63.4 fps；关 glow 37.3 fps（无关）；全关 64.0 fps → GS 一趟 ≈9 ms。改为
+  `RenderExtract.BuildPlasmaProxyMesh` 生成整船低模回转代理（24 环×32 段、环向鼻端加密、半径=各站位最大半径，~1.4k 三角，
+  `SceneObject.PlasmaProxy=true`），GS 只画代理；气流图/glow 仍用真实船体（原 1.0 →）`AirstreamVisibility` 3×3 → 2×2 tap、
+  mode 2 不再查气流图。改后同参数 58.2 fps（≈ 无等离子时的 63–64 fps 档）。丝带/包覆层发射门仍用 Firefly 原门 `dot(-n,wind)>−0.1 && vis>0.9`，
+  哈希门放到 1.01（代理已够稀）；silhouette 前缘环来自代理的迎风环（轴向时=鼻肩环）。wrap α 0.035。
+- **噪声滚动方向改正**：`flowS*0.35 + scroll`（原 `− scroll` 让纹理朝船头爬）；shift 后固定屏幕点处相位朝 s 减小方向漂 = 向船尾流。
+- **验证**：build 0 错误；ReentryThermal 15/15；冒烟 Firefly 断言更新后通过（剩历史 USSA76 与 GltfImporter Temp 崩溃）。
+  截图（`artifacts/screenshots/`）：`firefly_aoa00.png`（39.8 km：头锥前脱离式激波壳、亮轮廓、前缘薄光，紫尾流向后）、
+  `firefly_aoa35.png`（54 km、aoa 31°：激波壳缩小并随姿态偏转）、`firefly_aoa90.png`（57.8 km、aoa 90°：激波壳淡出，横飞鞘层）、
+  `firefly_aoa180.png`（39.3 km 倒飞）、`firefly_fpa18.png`（28.6 km、1920 K）。
+
+### 47.4 五轮：弓形激波改为"发光等离子层"着色（不是玻璃壳模型）（2026-12-27）
+
+用户："激波怎么是一个模型呢？它应该是一道压缩的等离子体，应该发光的，而且不应该还有脱体激波吗？"
+
+- 几何仍是按船体轮廓现算的脱离回转面（`RebuildShockMesh`），但把 `standoff0` 提到 `hullR·(1.10+1.10·entry)·machScale`
+  （M13/entry1 ≈ 1.8 m ≈ 1.2 R，激波更明显地脱开鼻尖）。
+- `mode 2` 片元整体重写为**自发光等离子层**：去掉蓝色 Fresnel 玻璃感，改成
+  `limb = pow(1−ndv, 1.6)`（掠视穿过的等离子更厚）+ 沿流/绕流角湍流噪声（与尾流同一坐标、同方向向后滚，`turb = saturate((0.65nA+0.35nB−0.28)·1.9)`）
+  + 前缘权重 `front = (1−u)^1.25`；色阶：驻点白色热核 `vec3(2.4,2.1,1.8)` → `colorHot×3` 橙粉 → `colorBlue×3.4` 紫蓝（u>0.18→0.85 过渡），
+  `alpha = saturate(scaled·aoaFade·entry·fxState·glow)`、`glow = limb·1.4 + (0.30+0.75·front)·(0.25+1.15·turb)`，输出 `col·alpha·1.6`（HDR 交给 bloom）。
+  仍随 AoA>22°→60° 淡出。冒烟断言相应改为锁 `limb = pow(1.0 - ndv`。
+- 图：`artifacts/screenshots/firefly_aoa00.png`（39.7 km：鼻锥前白热激波帽 + 紫红光晕）、`firefly_shock_closeup.png`（近景）。
+- 验证：build 0 错误；冒烟 Firefly 断言通过（剩历史 USSA76 / GltfImporter Temp 崩溃）。
+
+### 47.5 六轮：移除手搓激波壳；按 Firefly 补齐 GlowPass（alpha 混合）与 MainPass 中点遮挡裁剪（2026-12-27）
+
+用户："这个不对，去掉吧。然后你看一下 Firefly 还有没有什么东西是我没实现的？"
+
+- **删除弓形激波壳**：`SceneObject.PlasmaShock`、`RenderExtract` 的激波字段/`BuildShockIndices`/`SampleShockProfile`/`RebuildShockMesh`/
+  `SetReentryPlasma` 里的定向与重建逻辑、`PlasmaMeshVertex/Fragment` 的 mode 2 分支与 `vShockUv`、`RecordPlasmaPass` 的 mode 2 全部移除
+  （`CollectHullSamples`/`_hullSamples` 保留给代理网格半径剖面）。冒烟断言：`SceneObject` 不得有 `PlasmaShock`、mesh pass 只能是 GlowPass
+  （`whiteRatio`/`entryHeat`）、GS 必须含 `discardSegment`。
+- **补齐 GlowPass 原语义**：Firefly GlowPass 是 `Blend SrcAlpha OneMinusSrcAlpha`（把迎风面**盖成**发光等离子），此前近似成加性 tint。
+  新增 `_plasmaGlowPipeline`（同 `_plasmaMeshStages`，预乘混合 `One / OneMinusSrcAlpha`；`_plasmaMeshPipeline` 保留）；
+  片元按 GlowPass.cginc 原式：`entrySpeed=saturate(entry·2800/4000)`、`whiteRatio=saturate(entrySpeed/0.42)`、`faintRatio=saturate(entrySpeed/0.5)/2`、
+  `velDot=saturate(dot(n,wind)+0.2)`、`alpha=saturate(shadow·whiteRatio·velDot·fxState)`、
+  `entryHeat=GetEntryColor(glow,hot,entrySpeed+0.1)·shadow·velDot·lerp(0,4,faintRatio)`（`whiteRatio<2` 时向白混），输出 `vec4(entryHeat·alpha, alpha)`。
+- **补齐 MainPass 中点遮挡裁剪（`discardSegment`）**：层 0 每顶点算完 m0 后在 `mix(b0,m0,mix(0.5,0.1,saturate(entrySpeed−0.5)))` 查
+  `AirstreamVisibility`，<0.9 → layer 传 `−1`，片元 `layer < −0.5` discard。需要 descriptor binding 17 的 StageFlags 加 `GeometryBit`，
+  `PlasmaStreakGeometry` 组合里加 `AirstreamCommon + AirstreamSample`（否则 GS 编译报 `AirstreamVisibility` 未定义）。
+- **核对 Firefly 其余部分**：① Particles（Sparks/Debris/Smoke/AlternateDebris，airstream 遮挡随 lifetime 淡出）——TSP 有自己的烧蚀火星池
+  `ReentryParticlePool`（温度黑体色 + 拖尾），不复刻 Firefly 粒子贴图；② MainPass `fxState = lerp(_FxState, _FxState·0.05, saturate(sign(_Velocity.y)))`
+  上升衰减——源码里该局部变量实际上没有被后续语句使用（名存实亡），无需移植；③ `_RandomnessFactor` 随机彩色 streak 只给 PotatoRoid 小行星，不相关；
+  Config 的 `opacity/wrap_opacity/streak_*` 乘子默认都是 0/1。
+- **验证**：build 0 错误；ReentryThermal 15/15；冒烟 Firefly 断言（已更新）通过。截图 `artifacts/screenshots/firefly_a00.png`（40 km：无激波壳，
+  迎风面橙热辉光覆盖 + 肩部向后紫焰条带 + 火星）。
+
+### 47.6 清掉残留在火箭上的代理网格（2026-12-27）
+
+用户："火箭上面还残留着之前的激波网格"——`SceneObject.PlasmaProxy`（低模回转代理）用的是 `_partMaterial`（Opaque），被
+`RecordScenePass` / 阴影 / 点光阴影 / 平面反射 / 探针捕获一起当普通不透明物体画出来了，等于给火箭套了一层光滑的灰壳（此前
+`PlasmaShock` 对象同理）。修法：所有不透明绘制循环（`RecordShadowPass` 两处、`RecordPointShadowPass`、`RecordScenePass`、
+`RecordReflectionPass`、`RecordProbeCapturePass`）都加 `sceneObject.PlasmaProxy` 跳过；代理只留给 `_plasmaStreakPipeline`。
+截图 `artifacts/screenshots/firefly_aoa00.png`：船体 glTF 自身细节（环带/面板）恢复可见，迎风面橙热覆盖 + 肩部向后紫焰。
+
+### 47.7 迎风面红热 / 背风面弱化（2026-12-27）
+
+用户："红热效果改成迎风面红热、背风面没那么红热，不要整个部件都一样的红热"。GlowPass 片元把 Firefly 的 `velDot = saturate(dot(n,wind)+0.2)`
+（+0.2 偏置会把侧面/背风抬到 0.2，整块可见面几乎均匀发光）改为方向化权重：`facing = dot(n,wind)`、`windward = smoothstep(−0.05, 0.45, facing)`、
+`velDot = mix(0.04, 1.0, windward)`；色温同向：`entryHeat *= mix(vec3(0.45,0.20,0.18), vec3(1.0), windward)`（驻点面白橙、侧/背风面深砖红且很暗）。
+`shadow`（气流图可见性）照旧。截图 `artifacts/screenshots/firefly_aoa00.png`（远景）与 `firefly_dbg_close.png`（近景）：头锥迎风面橙红，储箱/尾段灰冷，尾喷口暗。
+
+### 47.8 尾流分段、温度渐变加热、白刺（2026-12-27）
+
+用户三项反馈：①尾流一节一节（bug）；②迎风面不要单一颜色，要保留原贴图再叠加热色、随温度黄→亮黄→暗沉渐变；③翻转时头锥/发动机处出现白色小尖刺。
+- 尾流分段：根因是 `effectLen` 被我们写成 `(base + n·base·0.9)·LM` 再 `min(…, 9 m)`，Firefly 原式是 `(baseLength + noise²·baseLength·5)·LM`（约 6–37 m，无短截断）；短而各环不等长的条带从每个代理环起步就结束，读成竹节。改回 Firefly 公式并去掉 9 m 帽；中点 alpha 取基值一半（整条渐隐）；`discardSegment` 硬裁剪改为 `midVis` 软权 `mix(0.15,1, smoothstep(0.10,0.85, AirstreamVisibility))`（硬裁剪会让相邻环交替被裁）。
+- 加热色：GlowPass 改加性（`_plasmaMeshPipeline`，One/One）叠加在 PBR 贴图上，不再用 alpha 覆盖；`ModeParams.w` 不再传 `ShockTemperatureK`，改传 `sceneObject.SurfaceTemperatureK`（部件皮温 K）。片元：`t = saturate((T − 650)/850)`，色带 深红(0.55,0.06,0.02) → 橙(1.55,0.45,0.10) → 亮黄白(2.35,1.75,0.60)，强度 `t²`；仍乘 `vVisibility` 与 `windward = smoothstep(−0.05,0.45,dot(n,wind))` 的 `mix(0.05,1,windward)`。`_plasmaGlowPipeline` 保留未绑定。
+- 白刺：几何着色器 layer 2 的 `finOut/finBack/finCol` 激波鳍（`0.42·bowFres·entrySpeed…`，`colorBlue·1.8+0.8`）在翻转时风迎环转到鼻锥/发动机缘，粗代理下成白色三角刺——整段删除，片元 `layer > 1.5` 分支一并删。
+- 冒烟断言同步（`float heatK = pc.modeParams.w`、`ramp`、`windward`、`midVis`、无 `discardSegment`/`finOut`）。截图：`firefly_aoa00.png`、`firefly_dbg_close.png`（鼻尖亮黄白→肩部橙→储箱灰冷）、`firefly_tumble_b.png`（翻转 58° 无白刺）。
+
+### 47.9 加热回到 PBR 表面、删 wrap 鞘、清掉分段（2026-12-27）
+
+用户反馈：尾流仍然一节一节；发光应是"直接在零部件表面叠加（像之前的红光）"，不是复制一层外壳再发亮。
+- 表面加热：移到 `ShaderSources.cs` 的 `PbrFragment`（`color += pc.emissive` 之后）——每片元读取 `pc.heat.x`（部件皮温）与 `frame.reentryWind`：`facing = dot(vNormal, wind)`、`windward = smoothstep(−0.12, 0.35, facing)`、`localTemperature = T·mix(0.50,1,windward)`、`heatT = clamp((localT−600)/800,0,1)`，色带 深红(0.65,0.07,0.02) → 橙(1.70,0.50,0.12) → 亮黄白(2.80,2.10,0.80)，`color += heatRamp·pow(heatT,1.6)·mix(0.05,1,windward)·1.35`（加性叠在 PBR 着色结果上，贴图保留）。`RecordPlasmaPass` 不再画 GlowPass 壳层（`_plasmaMeshPipeline/_plasmaGlowPipeline` 的 mesh 覆盖不再绑定）。
+- 尾流分段根因：几何着色器里 24 环代理每环都发射 Firefly wrap 鞘（大四边形、`wrapLen` 到 85 m、α 0.02 累加 768 层）→ 矩形拼块。已删除 layer 1 wrap 段（`wrapLen/wrapAlpha/wrapMidCol…`），尾流只留 layer 0 丝带（Firefly 公式长度已生效 + 中点 α 减半 + midVis 软权）。冒烟断言改为检查 PBR 表面加热 + 禁止 `wrapLen/wrapAlpha` 回来。
+- 新截图：`firefly_aoa00.png`（远景）、`firefly_dbg_close.png`（近景：鼻尖亮黄白→橙→储箱灰冷，贴图可见）、`firefly_tumble_b.png`（翻转 61° 风迎端黄白热、尾流连续无拼块）。
+
+### 47.10 尾流红↔紫渐变（去阈值跳变）（2026-12-27）
+
+用户："尾流从一开始淡淡的红色切到紫色太突兀，到最后速度慢下来紫色变红也是突变，应该按大气压力渐变。"
+根因：几何着色器 `bool isStreak = streakRand > 0.70 && entrySpeed > 0.35; if (isStreak) { 换蓝紫 ×1.6/×1.5/×1.3；effectLen ×2；alpha ×2 }`——布尔开关在 entrySpeed 跨 0.35 时整批丝带一帧变紫，减速回落时一帧变红。
+改为连续量：`plasmaMix = smoothstep(0.18, 0.55, entrySpeed)`（entrySpeed 由 Core 平滑的 EntryStrength 导出，随大气密度/动压/速度连续变化）、`streakW = smoothstep(0.68, 0.98, streakRand)`、`blueW = saturate(plasmaMix·(0.40+0.60·streakW))`；warm/blue 两套色按 blueW 混合，`streakBoost = 1 + plasmaMix·streakW` 施加到 effectLen 与 alpha（替代 ×2 跳变）。冒烟断言改为检查 `plasmaMix`/`streakBoost` 且不得出现 `bool isStreak`。
+截图：`firefly_seq_260.png`（52.8 km，紫）、`firefly_seq_380.png`（40.2 km，紫白 + 发动机表面金黄热）、`firefly_seq_820.png`/`1200.png`（减速段尾流变淡）——沿时间轴无跳变。

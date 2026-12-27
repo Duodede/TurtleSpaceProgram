@@ -347,6 +347,61 @@ public sealed partial class VulkanRenderer
         _probeSampler = CreateSampler(TextureSampler.Clamped);
     }
 
+    /// <summary>
+    ///     Creates the Firefly-style airstream occlusion map: an R32F image holding the normalised flow depth of
+    ///     the nearest hull surface seen straight down the relative wind, with its own depth attachment. Fixed
+    ///     size (does not follow the swapchain), sampled through descriptor binding 17.
+    /// </summary>
+    private void CreateAirstreamResources()
+    {
+        const int size = ShaderSources.AirstreamMapSize;
+        _airstreamImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "airstream-depth",
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.R32SFloat,
+                ImageExtent = new VkExtent3D(size, size, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _airstreamView = _airstreamImage.CreateImageView(
+            VkImageViewType._2D,
+            _airstreamImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
+        _airstreamDepthImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "airstream-depth-zbuffer",
+                ImageType = VkImageType._2D,
+                ImageFormat = VkFormat.D32SFloat,
+                ImageExtent = new VkExtent3D(size, size, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _airstreamDepthView = _airstreamDepthImage.CreateImageView(
+            VkImageViewType._2D,
+            _airstreamDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+            null
+        );
+
+        _airstreamSampler = CreateSampler(TextureSampler.Clamped);
+    }
+
     /// <summary>Allocates one bloom source set and points it at <paramref name="view" />.</summary>
     private unsafe VkDescriptorSet AllocateBloomSourceSet(DescriptorSetLayoutEx layout, ImageViewEx view)
     {
@@ -1014,6 +1069,12 @@ public sealed partial class VulkanRenderer
         _probeDepthImage.Dispose();
         _device.DestroySampler(_probeSampler, null);
 
+        _airstreamView.Dispose();
+        _airstreamImage.Dispose();
+        _airstreamDepthView.Dispose();
+        _airstreamDepthImage.Dispose();
+        _device.DestroySampler(_airstreamSampler, null);
+
         _ssrView.Dispose();
         _ssrImage.Dispose();
 
@@ -1051,8 +1112,13 @@ public sealed partial class VulkanRenderer
         _plumeGlowStages.Dispose();
         _plumeDistortionStages.Dispose();
         _device.DestroyPipeline(_particlePipeline, null);
-        _device.DestroyPipeline(_plasmaPipeline, null);
-        _plasmaStages.Dispose();
+        _device.DestroyPipeline(_plasmaMeshPipeline, null);
+        _device.DestroyPipeline(_plasmaGlowPipeline, null);
+        _plasmaMeshStages.Dispose();
+        _device.DestroyPipeline(_plasmaStreakPipeline, null);
+        _plasmaStreakStages.Dispose();
+        _device.DestroyPipeline(_airstreamPipeline, null);
+        _airstreamStages.Dispose();
         _device.DestroyPipeline(_atmospherePipeline, null);
         _atmosphereStages.Dispose();
         _device.DestroyPipeline(_compositePipeline, null);
@@ -1154,29 +1220,39 @@ public sealed partial class VulkanRenderer
 
         // xyz: unit relative-airflow direction in render space (w reserved).
         public float4 ReentryWind;
+
+        // Firefly-style airstream occlusion pass: xyz = vessel centre (render space), w = ortho half-extent (m).
+        public float4 AirstreamOriginExtent;
+
+        // x = near flow coordinate s (m), y = far s (m), z = 1/airstream map size, w = 1 when the map is valid.
+        public float4 AirstreamRange;
+
+        // Up to MaxPlasmas entries, five float4 each: originExtent, windStrength, shapeState, params, axis.
+        public fixed float PlasmaData[Scene.MaxPlasmas * 20];
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
     /// <summary>
-    ///     Push block of the shock/plasma shell shader: 208 bytes (13 vec4s) — origin/extent, wind/Mach,
-    ///     shape strengths, time/steps, ship axis + segment count, then up to 8 body-profile segments
-    ///     (y0, y1, r0, r1) so the shock layer hugs the actual ogive/tank/engine silhouette.
+    ///     Push block of the Firefly-style plasma mesh passes: 192 bytes (12 vec4) — mast4 model, vessel
+    ///     origin/extent, mode + signals, wind/speed, shape, time/seed and the three HDR palette colours.
     /// </summary>
-    private struct PlasmaConstants
+    private struct PlasmaMeshConstants
     {
-        public float4 OriginExtent;
-        public float4 WindMach;
-        public float4 Shape;
-        public float4 Params;
-        public float4 ShipAxis;
-        public float4 Segment0;
-        public float4 Segment1;
-        public float4 Segment2;
-        public float4 Segment3;
-        public float4 Segment4;
-        public float4 Segment5;
-        public float4 Segment6;
-        public float4 Segment7;
+        public float4x4 Model;      // 0..64
+        public float4 OriginExtent; // 64..80   xyz: vessel centre, w: airstream half-extent
+        public float4 ModeParams;   // 80..96   x: mode, y: entry strength, z: fx state, w: shock temperature
+        public float4 FlowParams;   // 96..112  xyz: wind, w: speed (m/s)
+        public float4 ShapeParams;  // 112..128 x: radius, y: half length, z: Mach, w: AoA (deg)
+        public float4 TimeSeed;     // 128..144 x: time, y: seed
+        public float4 ColorGlow;    // 144..160
+        public float4 ColorHot;     // 160..176
+        public float4 ColorBlue;    // 176..192
+    }
+
+    /// <summary>Push block of the airstream depth pass: the object model matrix only.</summary>
+    private struct AirstreamConstants
+    {
+        public float4x4 Model;
     }
 
     private struct ObjectConstants

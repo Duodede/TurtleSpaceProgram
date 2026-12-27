@@ -98,3 +98,6 @@ Desktop.ini
 
 # ---- scratch: throwaway experiments, logs, downloads ----
 /_scratch/
+
+# ---- 第三方参考源码（KSP Firefly，GPL-3.0，只作本地参考，不入库）----
+/reference/

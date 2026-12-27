@@ -106,12 +106,13 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 ```
 solver plume ladder（仅 PlumeStyle.Solver）
 → 太阳阴影        RecordShadowPass ×N       最多 4 级 2048² D32F 深度层（2D array，N=ShadowCascadeCount），纯顶点管线，5×5 PCF
+→ 气流深度        RecordAirstreamPass       逆相对气流正交视角画 `PlasmaGroup==1` 船体网格到 256² R32F（binding 17，Firefly `Shadow()`）
 → 点光阴影        RecordPointShadowPass     第一盏点光的 6×512² 2D-array 深度图，写线性距离/range
 → 探针捕获        RecordProbeCapturePass    6 面 256² HDR array，捕获后 blit 出 mip
 → 平面反射        RecordReflectionPass      镜像相机，半分辨率，不透明几何 + 天空
 → 场景 pass       RecordScenePass           Opaque/Mask + 天空，HDR + MSAA；结束即 resolve 到 `_hdrResolve`
 → 大气散射        RecordAtmospherePass      全屏单次散射写回工作 HDR；**在加性特效之前**，粒子/尾焰/等离子不被大气冲淡
-→ 粒子 pass       RecordParticlePass        粒子 + 尾焰 + 等离子（Reentry）；结束时把工作 HDR resolve/拷回 `_hdrResolve`；随后 RecordLinePass 画线
+→ 粒子 pass       RecordParticlePass        粒子 + 尾焰 + 等离子网格 pass（Reentry：glow/bowshock/trails/wrap）；结束时把工作 HDR resolve/拷回 `_hdrResolve`；随后 RecordLinePass 画线
 → 透明 pass       RecordTransparentPass     独立颜色目标（Load 只读深度），片元做屏幕空间折射，再 resolve
 → SSR             RecordSsReflectionPass    屏幕空间光线步进，按 alpha 掩码命中
 → Bloom           RecordBloomPass           半分辨率 5 级链
@@ -511,74 +512,90 @@ solver plume ladder（仅 PlumeStyle.Solver）
 1.4 km/s 归零）、马赫 2.5→5.5、驻点热流 8e3→5e4 W/m²、**大气密度 `SmoothStep(1e-5→2.5e-4 kg/m³)`
 与气压 `SmoothStep(0.6→60 Pa)` 五重连续相乘**——密度/气压随高度平滑淡入（约 70 km 开始微亮、60 km 约 0.2、
 55 km 约 0.6，不再在 60 多 km 突然出现），并对真空/极稀薄大气保证为零；跨声速没有凝结锥发光。
-- **渲染器只认数据**：`SceneObject.SurfaceTemperatureK` + `Scene.ReentryWind` 驱动 PBR 黑体自发光
-  （`ShaderSources.cs` 的 `pc.heat` 分支：迎风面热、背风面 0.78×；阈值 380 K，亮度
-  `clamp((T−380)/1000, 0, 2.2) × 3.8` 近似线性——600 K 已有暗红、1000 K 橙红、1400 K 亮橙不洗白；
-  色度表由 `PlumeSpectrum.GlslBlackbody()` 从 Planck×CIE 生成，64 项 sqrt 均匀 300–11000 K，
-  不占已达 48/48 的纹理槽）；
-  `Scene.Plasmas`（`PlasmaInstance`：位置、风矢量、船体半径/半长、`PlasmaStrength`、`ShockTemperatureK`、
-  `Mach`、`Seed`、`ShipAxis`、`Profile[8]`，上限 4）由 `ShaderSources.Reentry.cs` 在**粒子 pass 内**
-  （大气 pass 之后、resolve 之前）按相机朝向 quad 做解析体积积分：贴体鞘层 + 脱体激波壳 + 尾迹。
-  **激波形状按船体外形剖面与迎风面算**：`RenderExtract.BuildPlasmaProfile` 把 `VehicleGeometry.Parts` 转成以
-  船中点为原点的轴对称剖面（每段 `(y0,y1,r0,r1)`；卵形头锥切 4 段，共 ≤8 段），经 push 常量 `PlasmaConstants`
-  （13 个 vec4 = 208 字节，小于 212 的场景块，复用 `_pipelineLayout`）连同 `ShipAxis` 传入；片元逐采样在船体
-  子午面求到剖面折线的最近点距离 `distanceToHull` 与法线朝向 `facing = clamp(dot(n, wind),0,1)`。
-  `heat = hot × (0.70 + 0.30·facing)`，其中 `hot = smoothstep(hullSMin → hullSMax, s)` 与 `s` 由剖面端点
-  沿风方向的支撑范围 `hullSMin/hullSMax` 决定——因此**任意俯仰/偏航/滚转/横飞/倒飞下，最厚最热的等离子都在
-  实际迎风面，背风面渐薄降温**。鞘层按压缩物理区分两侧：**迎风侧被压缩得更薄、更亮、边缘更锐**——
-`σ = localRadius·mix(0.36,0.15,heat)`，径向衰减指数 `mix(2.0,3.2,heat)`（迎风超高斯硬边），
-`sheathHalo` 宽 `σ·mix(2.1,1.45,heat)`、权重 `mix(0.46,0.18,heat)`（迎风减少发散），核心亮度
-`mix(1.15,1.90,heat)` × `mix(0.58,1.08,heat)` × `mix(0.65,1,sheathHot)`；**背风侧保留较厚高斯+宽 halo
-以便自然解散成尾流**。脱体激波壳向外偏移 `bowStandoff·heat^1.25`
-  （迎风最大、背风塌回鞘层）由常量 `BowShockVisibility` 控制——**当前暂设为 0（暂时隐藏弓形激波，
-  只留贴体鞘层 + 流星拖尾）**，改回 1.0 即可恢复。
-  **流星拖尾（当前已停用）**：用户反馈火箭头朝前/发动机朝前（与气流对齐）时仍然拖出一条尾流，认为像 bug，
-明确要求**删掉拖尾、只保留包覆船体的等离子体扩散**。`PlasmaFragmentBody` 的 `sumPlasma` 现在只累加
-`sheathColor*sheathPart` 与激波项，`trailColor*trailDensity` 已从输出移除（下方拖尾公式与参数保留作历史参考，
-重新启用需把该项加回并恢复对应冒烟断言）。以下为停用前的设计：
-拖尾横截面 = 船体剖面在**风垂直平面**上的投影轮廓
-  （沿 `axis2 = (dot(shipAxis,e1), dot(shipAxis,e2))` 排列的一串圆盘，半径取 `seg.z/seg.w` 的局部船体半径；
-  零攻角时就是整个 2R 底圆，倾斜时横跨整条船体投影长度——不是只从尾喷口中心喷出的一根细柱）。
-  从**局部背风出逸面**（不是垂直于风的 `hullSMin` 平面）之后沿 `-wind` 延伸 `trailLength = 3.6·halfLen + 2.5R`：
-对每个采样点在其横截面 `rr` 上沿风线反解船体剖面（在船轴坐标 `y = c·s + q` 下，对每段线性半径解二次不等式
-`S·s² − 2c·q·s + r² − q² ≤ R(c·s+q)²` 的最小有效 `s`，取各段最小即局部背风出逸；`|c|<0.04` 用横飞极限
-`c·y − R·sinα`），**完全由当前 `shipAxis` 瞬时决定、无时间平滑、无向风垂直平面渐混**——所以火箭旋转时
-尾流起始面与姿态同步转动。否则有攻角时尾流头是垂直迎风面的平面、与斜置箭体之间空出一段或旋转时明显滞后。
-轮廓随距离外扩/软化，指数衰减。轮廓直接用投影轮廓 `silhouette`（**各剖面圆用 smooth-min 并集，`smoothK = 0.34R` 把零件之间的凹角磨圆**）：
-内部锚定，外部用**随距离鼓起的软高斯云**（`wakeSoft = R·(0.32+0.95t+0.65t²)`、`wakeCore = R·(0.08+0.30t)`），
-`trailFade = exp(-2.1t)·trailStart·trailEnd / (1+1.8t+1.6t²)`（半径变大同时单位体积变稀薄），
-`trailLength = 2.0·halfLen + 2.4R`（缩短，避免细长光束）、包围半径 `maxRadius = halfLen·sinα+5.6R+bowStandoff`；
-叠滚动噪声/纵向条纹。颜色温度：**迎风高温偏紫**（`PlasmaColorAt` 高温行线 tint 权重升到 0.85、色偏紫
-`(0.38,0.15,1.0)`），**背风尾流从 `leeTemperature = max(0.17·shock,1400 K)` 红橙开始，沿 `exp(-1.8t)` 冷却到
-`max(0.5·lee,800 K)` 深红，同时密度指数衰减到无色**（增益 1.0）。起点只允许在 `localExit` 之后
-（`trailBehind ≥ 0`）用 `smoothstep(0, 0.65R, b)` 缓入、`trailEnd` 在 `0.55L→L` 收到 0，禁止负 `b`，
-也不要根部倍率增亮；
-尾流与鞘层共用 `PlasmaColorAt(localTemperature)`，不允许再用独立的白/橙色 `trailHotColor` 常量；
-**不要退回固定半径 `wakeRadius` 圆柱，也不要退回只锚在尾尖的窄高斯柱或细长光束**——前者在大攻角下脱离船体
-成硬横线，后者只像喷口小尾焰而不是整船背风面扩散开的尾流。
-色温由 `PlasmaTint(shockTemperature, hotness)` 给出（驻点高温偏紫 → 背风/尾流低温红橙 → 无色淡出），
-  `sheathHot` 让鞘层由内向外降温，`insideMask` 把壳挡在船体表面之外；**鞘层亮度带呼吸**：`sheathNoise`
-  沿 `s` 以 `time*3.2` 滚动，再乘 `sheathPulse = 0.88 + 0.12·sin(time*9 + s*1.9 + rr.x*2.3)`，保持小幅
-  明暗起伏而不改色调。加性混合、深度测试关闭、采样 `sceneDepth` 做软遮挡。积分域是风轴对齐的包围圆柱，
-  半径 `maxRadius = halfLen·sinα + 3.8R + bowStandoff`（`sinα` 是船轴与风轴的夹角正弦）——**必须随攻角扩大**，
-  否则倾斜时鼻尖/肩部伸出固定半径圆柱，等离子会被边界切出一条硬直线缺口；步数同样随攻角增加：
-  High `40 + 16·sinα`（上限 48）、Low `14 + 8·sinα`，以抵消包围圆柱与拖尾变长后的步长变粗；
-  相机朝向 quad 的 extent 必须同时覆盖船体和 `trailLength`（`halfLen + trailLength + 2R + 1`）。
+**连续摩擦回温**：不再按超声速/亚声速切换。`frictionDominance = max(plasma, fluxGate·machGate·densityGate)`
+（有等离子体或高马赫/强驻点热流/稠密大气时接近 1，速度下降/热流衰减/进入真空时连续降到 0）；
+环境回温速率 `coolingRate = 1.9·(1 − SmoothStep(0.10→0.80, frictionDominance))` 1/s，
+每步 `T += (ambient − T)·(1 − exp(−coolingRate·dt))`——摩擦主导时回温几乎为 0（只靠辐射/烧蚀），
+摩擦变弱/等离子体消失后平滑加速到 τ≈0.53 s；实测再入减速段 v1576（plasma .15）Tmax1563 K →
+v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续退热，无分段突变。
+- **渲染器只认数据（2026-12-27 按 Firefly 原理重构）**：**PBR 片元不再有黑体表面热发射**（旧的
+  `pc.heat` 分支与 `PlumeSpectrum.GlslBlackbody()` include 已整段删除，冒烟断言"PBR 不得再含旧黑体发射"；
+  船体在日光下就是普通灰白材质，再入的可视效果全部来自下面的 Firefly 通道）。
+  等离子/激波/拖尾按 **KSP Firefly 模组的原理**（参考源码在 `reference/Firefly`，GPL-3.0 只读参考不入库）：
+  1. **信号（Core）**：`ReentryThermalState.EntryStrength`（Firefly `_EntryStrength`：动压/热流/速度/马赫/密度/气压
+     的连续门控做目标、按 `dt·(1+2|Δ|)` 平滑追踪，渲染全部以它为主输入）、`FxState`（`_FxState`：0 低速白雾 → 1 再入
+     等离子，由马赫/速度连续插值，>0.55 启用包覆层）、`AngleOfAttackDeg`（0 顺轴 → 90 横飞，大攻角增强拖尾）；
+     `PlasmaStrength` 仍是瞬时门控值（测试/HUD）。
+  2. **气流深度图（airstream occlusion）**：`RecordAirstreamPass` 在阴影 pass 之后、场景 pass 之前，把 `PlasmaGroup==1`
+     的船体网格从**正交视角**渲染到 256² R32F `_airstreamImage`（descriptor binding 17），存沿流方向的归一化深度；
+     `AirstreamVertex` 用 `frame.plasmaData[4]` 的风向 + `frame.airstreamOriginExtent/airstreamRange` 解析求 UV/深度，不用矩阵。
+     **方向必须是"前近后远"**（`vFlowDepth = 1 - depth01`，`LessOrEqual` 留下的是 s 最大的面）：Firefly 的相机摆在下游
+     `center + velocity·distance` 往回看，最近面是**迎风的头锥/前缘**；写成"上游近"会把引擎端当可见面、整船的激波和等离子
+     都落到船尾（2026-12-27 查实的根因，冒烟有断言锁 `vFlowDepth = 1.0 - depth01`）。效果 shader 在**原始顶点**处做 2×2 tap
+     比较 `AirstreamVisibility`（Firefly 的 `Shadow()` 是 5×5；bias 0.006 ≈ 0.14 m，tap 少是顶点着色器里的性能取舍）。
+     气流图只画真实船体网格（跳过 `PlasmaProxy`）。binding 17 的可见阶段含 **GeometryBit**（GS 的中点遮挡判别要采样它）。
+  3. **不再有解析体积，也没有手搓激波壳 pass**：删除旧的相机朝向 quad 光线步进（`PlasmaVertex/PlasmaFragment`、`PlasmaConstants` 208 字节、
+     `PlasmaInstance.Profile[8]`、`RenderExtract.BuildPlasmaProfile`），以及 2026-12-27 试过的两种弓形激波壳（着色器里平移/放大船体副本、
+     CPU 按轮廓现算的 `RebuildShockMesh` + `SceneObject.PlasmaShock`）——用户明确否决（"不像激波、不是一个模型"），代码整段移除，
+     冒烟锁 `SceneObject` 不得再有 `PlasmaShock`、mesh pass 只能是 Glow。`RecordPlasmaPass`（粒子 pass 内，
+     push 常量 `PlasmaMeshConstants` 192 字节，≤212）先绑 `_plasmaGlowPipeline`（Firefly **GlowPass**，预乘 alpha 混合
+     `One / OneMinusSrcAlpha`；`_plasmaMeshPipeline` 同着色器加性版保留）画真实船体的迎风辉光：
+     - 沿法线膨胀 3.5–8.5% 的薄壳；`entrySpeed = saturate(entry·2800/4000)`、`whiteRatio = saturate(entrySpeed/0.42)`、
+       `faintRatio = saturate(entrySpeed/0.5)/2`、`velDot = saturate(dot(n,wind)+0.2)`、`alpha = saturate(vis·whiteRatio·velDot·fxState)`、
+       `entryHeat = GetEntryColor(glow, hot, entrySpeed+0.1)·vis·velDot·lerp(0,4,faintRatio)`（`whiteRatio<2` 时向白混合），
+       输出 `vec4(entryHeat·alpha, alpha)` → 迎风面被发光等离子**盖住**（alpha 覆盖，不是叠色）。
+     再绑 `_plasmaStreakPipeline`（Vertex + **Geometry** + Fragment，`ShaderKind.GeometryShader`，
+     `layout(triangle_strip, max_vertices = 54)`，descriptor binding 0 与 push range 的 StageFlags 都带 `GeometryBit`）
+     只画 `PlasmaProxy` 对象（mode 4）——**GS 忠实移植 Firefly MainPass 的 `EmitStreak`**，每个顶点最多三条带。
+     **性能**：几何着色器按三角形计费，把 4 个 glTF 零件（合计 ~80k 三角）塞进 GS 在 1080p 实测掉到 39 fps（单这一趟 ≈9 ms）；
+     改成 `RenderExtract.BuildPlasmaProxyMesh` 生成的整船低模回转体（24 环 × 32 段、环向鼻端加密、半径取各站位最大半径，
+     ~1.4k 三角）后回到 58 fps（与没有等离子时同档）。丝带/包覆层的发射顶点、几何都在这个代理网格上，
+     **velDots/visibility 也按代理顶点算**（它贴合约外层）；真实船体只喂气流图 + glow：
+     - **layer 0 拖尾丝带**：rim/背风顶点（`dot(-n,wind) > −0.1`）以本顶点与较优邻点 `pI/pJ` 为基边，沿 `−wind`
+       拉两段（中段 20%、尾段全长 `effectLen = min((baseLength + n·baseLength·0.9)·lengthMultiplier, 9)`，
+       `baseLength = entry·2800·0.0013`、`lengthMultiplier = 1+(max(halfLen,radius)/4−1)·0.3`）并沿法线外扩，
+       宽度沿 `sizeVector = normalize(cross(wind, n))`；30% 顶点（哈希）成为更蓝更长（×1.8）的 streak；
+       颜色 `glow×2 → hot → blue`（`interpolation = saturate(speedTerm + fxState)` 向白混合）。
+     - **layer 1 包覆层**（`fxState ≥ 0.6`）：同一基边先沿法线外推 0.14 m，再沿 `−wind` 拉长到
+       `clamp(effectLen·3.4·clamp(entrySpeed,0,0.6)·fxState, 0, maxEffectLength·1.6)`；底橙、中段蓝紫（streak 为橙）、
+       尾端蓝 → 热橙，Fresnel 权重 `0.03+0.20·(1−dot(n,view))` → 画面上的紫色等离子鞘层。
+     - **layer 2 激波鳍**：迎风环（`0.05 < dot(n,wind) < 0.55`、`vis > 0.9`、轮廓 Fresnel > 0.12）沿法线外 + 向后
+       发散的 0.3–0.6 m 蓝白短鳍（α = 0.42·bowFres·entrySpeed·(1−0.55·bowFres)·edgeMul）。
+     - **发射门**：Firefly 原门 `dot(-n,wind) > −0.1 && vis > 0.9` —— 即**迎风可见的前缘环**（被气流看到的轮廓环，
+       压缩空气从那里溢到背后），不是整船也不是船尾；代理网格顶点已很稀（~1.4k 三角），哈希门只作保险
+       （`Hash11(local+seed) > 1.0` 实际全放行，需要再稀时可调小），丝带基边沿法线外抬 `radius·0.06`；
+       单条 α `saturate(entrySpeed/0.025)·(0.004+0.004·vertNoise)·saturate(aoa+speedTerm+0.5)·saturate(fres+0.5+0.3·vertNoise)·edgeMul`
+       （streak ×2）；wrap `0.035·wrapFresnel·min(entrySpeed,0.7)·fxState`；片元 `alpha0 = c.a + n·0.05`、
+       `alpha1 = c.a − n·c.a·7`；`lengthMultiplier = 1+(boundRadius/2−1)·0.3`（≈1.70）。
+       **噪声滚动方向**：uv.y = `flowS·k + scroll`（flowS 向船头增大）——图案在屏幕上向 **s −wind（向后）** 漂；
+       写成 `− scroll` 纹理会朝船头爬（用户报的"纹理运动方向反了"，已改）。
+     - **中点遮挡裁剪**（Firefly MainPass `discardSegment`）：层 0 条带算完后在 `mix(b0, m0, mix(0.5, 0.1, saturate(entrySpeed−0.5)))`
+       处再查一次 `AirstreamVisibility`，< 0.9 就给整条 6 个顶点传负数 layer（`0 − discardSegment`），片元 `layer < −0.5` 直接 `discard`
+       → 只有仍暴露在气流轮廓之外的火舌保留（贴在船身里侧的条带被裁掉）。
+     两条 pass 都走 `GreaterOrEqual` 逆 Z 深度测试（写深度关）、不读 `sceneDepth`：Glow 是预乘 alpha 混合（覆盖），
+     streak/wrap/fins 是加性混合（`col·alpha·1.5`）；`frame.plasmaData[20]`（4×5 vec4）随帧 UBO 传实例
+     （originExtent / windStrength / shapeState / params / axis），`ReentryPalette` 是唯一调色板
+     （`Glow=(0.73,0.12,0.05)`、`Hot=(1.30,0.25,0.13)`、`Blue=(0.15,0.18,1.14)`，来自 Default.cfg 的 glow/glow_hot/trail_tertiary）。
 - **烧蚀粒子在渲染层**：`TSP.Render.ReentryParticlePool`（纯数学、冒烟可测；High 2200 / Low 800 容量）在
   风对齐局部系里模拟：沿风速度松弛到 -滑流速度（默认 `0.045·|v|`，18..170 m/s）、横向阻尼、T⁴ 辐射冷却、
   缩小淡出（寿命 0.85–2.0 s、尺寸 0.06–0.19 m）；颜色用 `PlumeSpectrum.LinearColor(T)`。
   `TSP.Viewer.RenderExtract.StepReentryParticles` 按 Core 的最大烧蚀速率在热零件（头锥）外表面撒粒子
-  （**16000 粒/kg 烧蚀剂**），并设一条热表面下限：最热零件 >700→1200 K 渐入、最高 **480 粒/s**（2 km/s
-  尚未持续烧蚀时也有明显火花），单帧最多生成 96 粒；追加到 `Scene.Particles`（与喷口辉光共享 4096 上限）。
+  （**16000 粒/kg 烧蚀剂**），并设一条热表面下限：最热零件 >700→1200 K 渐入、最高 **480 粒/s**，
+  该下限再乘 `SmoothStep(0.08→0.50, EntryStrength)`（Firefly 式的粒子强度门控）；单帧最多生成 96 粒；
+  追加到 `Scene.Particles`（与喷口辉光共享 4096 上限）。
 - **调试入口**：`--reentry`（76 km / 5.0 km/s / -8° 航迹角下坠初态，1x 默认；`--warp 2`（10x）加速，大气内
   `LocalFlight` 限 10x）每 2 s 游戏时间打一条 `[reentry]` 遥测日志并在 HUD 显示每零件温度/烧蚀剂/热流；
   `scripts\play-reentry.cmd` 双击即可按展示机位（`--distance 24 --yaw 1.9 --pitch 0.2`，给流星拖尾留画面）以 1x 进入同一初态，额外参数会透传；
   场景不锁姿态，飞行中可用姿控键自由旋转（等离子场按 `ShipAxis` 贴旋转后的船体剖面，热区跟着实际迎风面；
   尾迹以旋转后的实际尾尖为中心；零件温度由 `AirData` 相对风与当前姿态求暴露）。
-  `--reentry-tilt <度>`（配合 `--no-attitude`）给初始姿态一个攻角，用于验证旋转响应。截图参数示例：
-  `--reentry --warp 2 --distance 15 --yaw 1.9 --pitch 0.2 --shot artifacts/screenshots/reentry.png --shot-frame 400`。
-- 调参固化点：表面热发射 3.8 与斜率/阈值 1000/380（PBR 片元）、低速加热下限 3600 m/s 与渐入 1400→1800
-  （`ReentryThermalModel`）、等离子速度门控 1500→2000 与增益 8（`ShaderSources.Reentry.cs` 末尾）、
+  `--reentry-tilt <度>`（配合 `--no-attitude`）给初始姿态一个攻角（0/35/90/180），再入模式即使关了姿态物理，
+  渲染也走真实姿态（`Program.cs` 的 `useAttitude = AttitudePhysicsEnabled || reentryMode`），否则船永远画成顺速度方向、
+  攻角在画面上看不见。`--reentry-fpa <度>`（负 = 下坠；-5 浅再入 / -8 默认 / -18 陡再入）改航迹角；浅再入的等离子峰值
+  来得晚、陡再入来得早，对比截图要各自选帧（例：-8° 第 380 帧、-5° 第 560 帧、-18° 第 210 帧）。截图参数示例：
+  `--reentry --no-attitude --warp 2 --distance 20 --yaw 1.9 --pitch 0.2 --size 1280x720 --shot artifacts/screenshots/firefly_aoa00.png --shot-frame 380`。
+- 调参固化点：低速加热下限 3600 m/s 与渐入 1400→1800（`ReentryThermalModel`）、Firefly 等离子增益
+  （GlowPass 输出 `entryHeat·alpha`，无额外倍率；streak 片元 `col·alpha·1.5`）与 `ReentryPalette` 线性颜色（`ShaderSources.Reentry.cs`）、低模代理网格分辨率
+  （`RenderExtract.cs` 的 `ProxyStations/ProxySegments`）、
   粒子撒布 16000 粒/kg + 480 粒/s 热表面下限（`RenderExtract.cs` 顶部常量）、
   `EmissionGain 26` / `CoolingConstant 3.0e-11`（`ReentryParticles.cs`）——亮度已按截图定稿，别随手调高。
 

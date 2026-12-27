@@ -63,6 +63,121 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
+    ///     Firefly-style airstream occlusion map: renders the vessel's meshes (PlasmaGroup == 1) from an
+    ///     orthographic view looking straight down the relative airflow, storing the normalised flow depth of
+    ///     the nearest hull surface in the R32F map (binding 17). Points behind that surface along the flow are
+    ///     occluded for the plasma passes, so only the windward shell glows and extrudes plasma streaks.
+    ///     Runs before the opaque scene pass; the plasma passes later in the frame read the map.
+    /// </summary>
+    private unsafe void RecordAirstreamPass(Scene scene)
+    {
+        if (scene.PlasmaCount <= 0 || scene.Plasmas[0].EntryStrength <= 0.004f)
+            return;
+
+        const int size = ShaderSources.AirstreamMapSize;
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.EarlyFragmentTestsBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _airstreamImage.VkImage,
+                    SubresourceRange = _airstreamImage.GetFullRange(VkImageAspectFlags.ColorBit),
+                },
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.DepthAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _airstreamDepthImage.VkImage,
+                    SubresourceRange = _airstreamDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _airstreamView.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ClearValue = new VkClearColorValue { Float32 = new float4(1f, 1f, 1f, 1f) },
+        };
+
+        var depthAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _airstreamDepthView.VkImageView,
+            ImageLayout = VkImageLayout.DepthAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.DontCare,
+            ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(new VkExtent2D(size, size)),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+                DepthAttachment = &depthAttachment,
+            }
+        );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = size, Height = size, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(new VkExtent2D(size, size))]);
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _airstreamPipeline);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+
+        for (var i = 0; i < scene.EffectiveObjectCount; i++)
+        {
+            SceneObject sceneObject = scene.Objects[i];
+            if (sceneObject.PlasmaGroup != 1 || sceneObject.PlasmaProxy)
+                continue;
+
+            var push = new AirstreamConstants { Model = sceneObject.Model };
+            _commandBuffer.PushConstants(_pipelineLayout, VkShaderStageFlags.VertexBit, new ByteSize(0), push);
+            BindMesh(sceneObject.MeshIndex);
+            _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
+        }
+
+        _commandBuffer.EndRendering();
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.VertexShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _airstreamImage.VkImage,
+                    SubresourceRange = _airstreamImage.GetFullRange(VkImageAspectFlags.ColorBit),
+                },
+            ]
+        );
+    }
+
+    /// <summary>
     ///     Renders one sun-shadow cascade layer. Layer 0 is the near box around the ship (front-face culling
     ///     keeps the ship's self-shadowing crisp); the outer layers cover terrain and use back-face culling
     ///     so the single-sided heightfield stays in the depth map. The vertex shader selects
@@ -142,7 +257,7 @@ public sealed partial class VulkanRenderer
         for (var i = 0; i < scene.EffectiveObjectCount; i++)
         {
             var sceneObject = scene.Objects[i];
-            if (sceneObject.Material.AlphaMode != AlphaMode.Opaque)
+            if (sceneObject.Material.AlphaMode != AlphaMode.Opaque || sceneObject.PlasmaProxy)
                 continue;
 
             var push = new ObjectConstants
@@ -175,7 +290,7 @@ public sealed partial class VulkanRenderer
         for (var i = 0; i < scene.EffectiveObjectCount; i++)
         {
             var sceneObject = scene.Objects[i];
-            if (sceneObject.Material.AlphaMode != AlphaMode.Mask)
+            if (sceneObject.Material.AlphaMode != AlphaMode.Mask || sceneObject.PlasmaProxy)
                 continue;
 
             if (!maskedPipelineBound)
@@ -300,7 +415,7 @@ public sealed partial class VulkanRenderer
 
             foreach (var sceneObject in scene.Objects)
             {
-                if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+                if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
                     continue;
 
                 var push = new ObjectConstants
@@ -492,7 +607,7 @@ public sealed partial class VulkanRenderer
         for (var i = 0; i < scene.EffectiveObjectCount; i++)
         {
             var sceneObject = scene.Objects[i];
-            if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+            if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
                 continue;
 
             if (sceneObject.Material.DoubleSided != boundDoubleSided)
@@ -938,9 +1053,10 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
-    ///     Draws the shock / plasma / condensation shells: one camera-facing quad per vessel, additive, with the
-    ///     whole envelope integrated in the fragment shader. Runs inside the particle pass (before the resolve)
-    ///     so the glow takes part in bloom and sits under the transparent pass.
+    ///     Draws the Firefly-style reentry plasma passes on the vessel's own meshes: windward glow, bow-shock
+    ///     bowl, flow-extruded streaks and the wrap layer. Additive, depth-tested against the reversed-Z main
+    ///     depth, inside the particle pass so the glow is bloomed and sits under the transparent pass. Visibility
+    ///     comes from the airstream depth map rendered earlier this frame.
     /// </summary>
     private unsafe void RecordPlasmaPass(Scene scene)
     {
@@ -948,59 +1064,75 @@ public sealed partial class VulkanRenderer
         if (count <= 0)
             return;
 
-        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plasmaPipeline);
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plasmaMeshPipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
-        // Low quality thins the ray march; High keeps 32 for a smooth bow shock and wake. At angle of attack
-        // the bounding cylinder grows with halfLen*sinAlpha, so spend extra samples to keep the same world-space
-        // step size near the windward nose instead of letting the tilted plume go banded.
-        for (var i = 0; i < count; i++)
+        // Pass order mirrors Firefly: GlowPass first, then the geometry-shader MainPass port (streaks + wrap +
+        // bow-shock fins). The old bow-shock "bowl" pass is gone (a translated/scaled hull copy never read as a
+        // detached shock); the shock look comes from the glow skin + the airstream-driven shear layer.
+        var pipe = _pipelineLayout;
+
+        for (var pi = 0; pi < count; pi++)
         {
-            PlasmaInstance plasma = scene.Plasmas[i];
-            float radius = MathF.Max(plasma.ShipRadius, 0.1f);
-            float halfLength = MathF.Max(plasma.ShipHalfLength, 0.1f);
-            float trailLength = (halfLength * 2.0f) + (radius * 2.4f);
-            float extent = halfLength + trailLength + (radius * 3.0f) + 1f;
-            float axisDot = (plasma.ShipAxis.X * plasma.Wind.X)
-                + (plasma.ShipAxis.Y * plasma.Wind.Y)
-                + (plasma.ShipAxis.Z * plasma.Wind.Z);
-            float sinAlpha = MathF.Sqrt(MathF.Max(0f, 1f - (axisDot * axisDot)));
-            float steps = _quality == RenderQuality.Low
-                ? 14f + (8f * sinAlpha)
-                : 40f + (16f * sinAlpha);
+            PlasmaInstance plasma = scene.Plasmas[pi];
+            float entry = plasma.EntryStrength;
+            if (entry <= 0.004f)
+                continue;
 
-            float4[]? profile = plasma.Profile;
-            int segmentCount = profile is null
-                ? 0
-                : Math.Min(plasma.ProfileSegmentCount, Math.Min(profile.Length, Scene.MaxPlasmaProfileSegments));
-            float4 Segment(int index) => profile is not null && index < segmentCount ? profile[index] : default;
+            float extent = PlasmaEnvelopeExtent(plasma);
 
-            var push = new PlasmaConstants
+            void DrawObjects(float mode, bool proxyOnly)
             {
-                OriginExtent = new float4(plasma.Position, extent),
-                WindMach = new float4(plasma.Wind, plasma.Mach),
-                Shape = new float4(plasma.ShipRadius, plasma.ShipHalfLength, plasma.PlasmaStrength, 0f),
-                Params = new float4(plasma.ShockTemperatureK, scene.PlumeTime, plasma.Seed, steps),
-                ShipAxis = new float4(plasma.ShipAxis, segmentCount),
-                Segment0 = Segment(0),
-                Segment1 = Segment(1),
-                Segment2 = Segment(2),
-                Segment3 = Segment(3),
-                Segment4 = Segment(4),
-                Segment5 = Segment(5),
-                Segment6 = Segment(6),
-                Segment7 = Segment(7),
-            };
+                for (var i = 0; i < scene.EffectiveObjectCount; i++)
+                {
+                    SceneObject sceneObject = scene.Objects[i];
+                    if (sceneObject.PlasmaGroup != pi + 1 || sceneObject.PlasmaProxy != proxyOnly)
+                        continue;
 
-            _commandBuffer.PushConstants(
-                _pipelineLayout,
-                VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
-                new ByteSize(0),
-                push
-            );
-            _commandBuffer.Draw(6, 1, 0, 0);
+                    var push = new PlasmaMeshConstants
+                    {
+                        Model = sceneObject.Model,
+                        OriginExtent = new float4(plasma.Position, extent),
+                        ModeParams = new float4(mode, entry, plasma.FxState, sceneObject.SurfaceTemperatureK),
+                        FlowParams = new float4(plasma.Wind, plasma.Speed),
+                        ShapeParams = new float4(
+                            plasma.ShipRadius,
+                            plasma.ShipHalfLength,
+                            plasma.Mach,
+                            plasma.AngleOfAttackDeg
+                        ),
+                        TimeSeed = new float4(scene.PlumeTime, plasma.Seed, 0f, 0f),
+                        ColorGlow = ReentryPalette.Glow,
+                        ColorHot = ReentryPalette.Hot,
+                        ColorBlue = ReentryPalette.Blue,
+                    };
+
+                    _commandBuffer.PushConstants(
+                        pipe,
+                        VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit | VkShaderStageFlags.GeometryBit,
+                        new ByteSize(0),
+                        push
+                    );
+
+                    BindMesh(sceneObject.MeshIndex);
+                    _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
+                }
+            }
+
+            // The windward/leeward skin heating is NOT an overlay mesh pass any more: it is an additive surface
+            // term in the PBR fragment shader (ShaderSources.cs, pc.heat.x × frame.reentryWind), drawn on the
+            // parts' own surfaces like the old red-hot glow, so the part texture stays intact underneath.
+            // Firefly MainPass port (geometry shader): streaks + wrap layer on the coarse low-poly stack proxy.
+            // The geometry shader costs per triangle and our glTF parts carry ~20k triangles each (KSP parts
+            // have a few hundred), so this pass runs on the proxy, not the visual meshes.
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plasmaStreakPipeline);
+            DrawObjects(4f, proxyOnly: true);
         }
     }
+
+    /// <summary>Airstream orthographic half-extent (m): encloses the whole hull from any wind direction.</summary>
+    private static float PlasmaEnvelopeExtent(in PlasmaInstance plasma) =>
+        (MathF.Max(plasma.ShipHalfLength, plasma.ShipRadius) * 1.25f) + 0.5f;
 
     /// <summary>
     ///     Draws the alpha-blended surfaces into their own premultiplied target, back to front. They run after the
@@ -1317,7 +1449,7 @@ public sealed partial class VulkanRenderer
         for (var i = 0; i < scene.EffectiveObjectCount; i++)
         {
             var sceneObject = scene.Objects[i];
-            if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+            if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
                 continue;
 
             DrawObject(sceneObject);
@@ -1453,7 +1585,7 @@ public sealed partial class VulkanRenderer
             for (var i = 0; i < scene.EffectiveObjectCount; i++)
             {
                 var sceneObject = scene.Objects[i];
-                if (sceneObject.Material.AlphaMode == AlphaMode.Blend)
+                if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
                     continue;
 
                 DrawObject(sceneObject, face);

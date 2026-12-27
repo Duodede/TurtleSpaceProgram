@@ -28,6 +28,21 @@ public struct SceneObject
     ///     windward/leeward gradient driven by <see cref="Scene.ReentryWind" />; below ~600 K nothing is drawn.
     /// </summary>
     public float SurfaceTemperatureK;
+
+    /// <summary>
+    ///     Which <see cref="Scene.Plasmas" /> entry wraps this object's mesh (0 = none, n = index n-1). The
+    ///     renderer draws the Firefly-style airstream depth map and the glow / trail / wrap passes
+    ///     directly on the tagged object meshes instead of a separate analytic volume.
+    /// </summary>
+    public int PlasmaGroup;
+
+    /// <summary>
+    ///     Marks the coarse procedural stand-in of a hull part, used only by the geometry-shader streak pass.
+    ///     The geometry shader costs per triangle and the glTF part meshes carry ~20k triangles each; Firefly's
+    ///     parts are a few hundred triangles, so the streak pass runs on these low-poly proxies instead (the
+    ///     airstream map, glow and bow-shock shell keep the real meshes).
+    /// </summary>
+    public bool PlasmaProxy;
 }
 
 /// <summary>
@@ -103,9 +118,11 @@ public struct ParticleInstance
 }
 
 /// <summary>
-///     One shock / plasma shell around a craft: an analytic envelope hugging the hull and its windward side
-///     (shock layer, sheath, wake) that the renderer integrates along the view ray. Filled by
-///     the extractor from the simulation's thermal state; the renderer only sees geometry and intensities.
+///     One craft wrapped in reentry plasma, rebuilt on the KSP Firefly mod's principles: the renderer renders an
+///     orthographic airstream depth map of the tagged meshes (looking down the flow direction), then draws
+///     windward surface glow, flow-extruded streaks, a forward-displaced bow-shock bowl and a wrap layer on those
+///     same meshes. Firefly signals: <see cref="EntryStrength" /> (master intensity, dynamic-pressure driven,
+///     smoothed), <see cref="FxState" /> (0 = low-speed white mist, 1 = reentry plasma), angle of attack, speed.
 /// </summary>
 public struct PlasmaInstance
 {
@@ -115,39 +132,38 @@ public struct PlasmaInstance
     /// <summary>Unit direction the craft moves relative to the air, render space.</summary>
     public float3 Wind;
 
-    /// <summary>Hull radius (m): scale of the sheath and bow shock standoff.</summary>
+    /// <summary>
+    ///     Unit ship-axis direction (tail -> nose) in render space. The plasma streaks are laid out around this
+    ///     axis and the bow-shock bowl is displaced along <see cref="Wind" />.
+    /// </summary>
+    public float3 ShipAxis;
+
+    /// <summary>Hull radius (m): trail length and bow-shock standoff scale.</summary>
     public float ShipRadius;
 
-    /// <summary>Hull half length (m): extent of the sheath and start of the wake.</summary>
+    /// <summary>Hull half length (m): trail length scale.</summary>
     public float ShipHalfLength;
 
-    /// <summary>Plasma emission strength 0..1 (bow shock + sheath + wake).</summary>
-    public float PlasmaStrength;
+    /// <summary>Firefly <c>_EntryStrength</c>: master 0..1 intensity, dynamic-pressure driven and smoothed.</summary>
+    public float EntryStrength;
+
+    /// <summary>Firefly <c>_FxState</c>: 0 = low-speed white mist, 1 = reentry plasma (enables the wrap layer).</summary>
+    public float FxState;
 
     /// <summary>Post-shock temperature (K), drives the blackbody/line-emission tint.</summary>
     public float ShockTemperatureK;
 
-    /// <summary>Free-stream Mach number, sets the bow shock standoff.</summary>
+    /// <summary>Free-stream Mach number, sets the bow-shock standoff.</summary>
     public float Mach;
+
+    /// <summary>Relative airflow speed (m/s); sets the white→hot colour tier like Firefly's entrySpeed.</summary>
+    public float Speed;
+
+    /// <summary>Firefly <c>_AngleOfAttack</c> in degrees (0 aligned, 90 broadside); boosts trail opacity.</summary>
+    public float AngleOfAttackDeg;
 
     /// <summary>Per-vessel noise seed so two craft on screen do not share the same turbulence.</summary>
     public float Seed;
-
-    /// <summary>
-    ///     Unit ship-axis direction (tail -> nose) in render space. The shock layer hugs the body profile along
-    ///     this axis while the bow shock / wake follow <see cref="Wind" />.
-    /// </summary>
-    public float3 ShipAxis;
-
-    /// <summary>
-    ///     Axisymmetric body profile in ship coordinates relative to the vessel midpoint: each entry is
-    ///     (y0, y1, radiusAtY0, radiusAtY1). Null or empty falls back to the capsule of radius/half-length.
-    ///     Built by the extractor from <c>VehicleGeometry.Parts</c> (ogives split into sub-segments).
-    /// </summary>
-    public float4[]? Profile;
-
-    /// <summary>Number of valid entries in <see cref="Profile" /> (at most <see cref="Scene.MaxPlasmaProfileSegments" />).</summary>
-    public int ProfileSegmentCount;
 }
 
 /// <summary>A single light. Field packing matches the shader's <c>LightData</c> block.</summary>
@@ -396,13 +412,13 @@ public sealed class Scene
     /// <summary>How many entries of <see cref="Plumes" /> are live.</summary>
     public int PlumeCount { get; set; }
 
-    /// <summary>Maximum number of shock/plasma shells drawn per frame.</summary>
+    /// <summary>Maximum number of reentry plasma shells drawn per frame.</summary>
     public const int MaxPlasmas = 4;
 
-    /// <summary>Maximum axisymmetric profile segments passed per plasma shell (push-constant budget).</summary>
-    public const int MaxPlasmaProfileSegments = 8;
-
-    /// <summary>Shock / plasma / condensation shells; additive volumes drawn in the particle pass.</summary>
+    /// <summary>
+    ///     Craft wrapped in reentry plasma; the renderer draws the Firefly-style airstream map and mesh passes
+    ///     for every <see cref="SceneObject" /> whose <see cref="SceneObject.PlasmaGroup" /> matches (1-based).
+    /// </summary>
     public PlasmaInstance[] Plasmas { get; set; } = new PlasmaInstance[MaxPlasmas];
 
     /// <summary>How many entries of <see cref="Plasmas" /> are live.</summary>

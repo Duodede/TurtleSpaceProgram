@@ -1,5 +1,10 @@
 # 再入加热与激波效果计划（Reentry Heating, Shock & Plasma）
 
+> 2026-12-27 更新：等离子/激波/拖尾的渲染已按 KSP **Firefly** 模组原理重构（参考源码 `reference/Firefly`，GPL-3.0，不入库）：
+> 正交 airstream 深度图可见性 + 在船体自身网格上做 glow / 挤出拖尾 / 弓形激波碗 / 包覆层四 pass，旧解析体积 raymarch 已删除；
+> Core 新增 `EntryStrength` / `FxState` / `AngleOfAttackDeg` 作为 Firefly 式主信号。详见 AGENTS.md §3.10 与 decision-log §47 追加 25。
+> 下文 4.2 节为旧实现在重构前的记录，保留作历史背景。
+
 状态：**已实施（2026-12-26）**。P1–P5 已落地并完成构建/冒烟/截图验证，调参常量与最终形态见 AGENTS.md §3.10。
 落地差异：低马赫凝结锥已移除（跨声速不再发光，只有等离子）；等离子壳最终用船体剖面距离场 + 迎风面驱动
 （`ShaderSources.Reentry.cs`），并重排渲染 pass 使大气散射先于加性等离子绘制（decision-log §47 追加 5/6）。

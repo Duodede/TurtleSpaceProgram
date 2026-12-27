@@ -87,6 +87,18 @@ internal static partial class ShaderSources
             // xyz: unit direction the craft moves relative to the air, in render space (zero = no wind).
             // The PBR surface-heat term uses it to make the windward faces hotter than the lee side.
             vec4 reentryWind;
+
+            // Firefly-style airstream occlusion map (orthographic view down the flow direction):
+            // xyz = vessel centre in render space, w = ortho half-extent (m).
+            vec4 airstreamOriginExtent;
+
+            // x: near flow coordinate s (m), y: far s (m), z: 1/airstream map size, w: 1 when the map is valid.
+            vec4 airstreamRange;
+
+            // Up to 4 plasma instances, five vec4 each (stride 20 floats):
+            // [0] originExtent, [1] windStrength (xyz wind, w entry strength), [2] shapeState (radius, halfLen,
+            // fx state, Mach), [3] params (shock temperature K, time, seed, speed m/s), [4] axis (xyz ship axis, w AoA°).
+            vec4 plasmaData[20];
         } frame;
         """;
 
@@ -1458,18 +1470,20 @@ internal static partial class ShaderSources
 
             color += pc.emissive;
 
-            // Reentry incandescence: blackbody chromaticity with an almost linear temperature ramp so a 600 K
-            // surface already shows dull red (2 km/s regime), 1000 K glows orange-red and 1400+ K runs
-            // yellow-white without clipping the high end. Windward faces (normal against the relative airflow)
-            // run hot; the lee side is cooled down to a fraction of the skin temperature so the glow has a
-            // directional falloff instead of a flat per-part tint.
-            if (pc.heat.x > 380.0)
+            // Reentry skin heating, rendered ON the part's own surface as additive emission over the PBR shade (the
+            // livery / texture stays visible underneath). Temperature-ramped: off below ~600 K → deep red → orange
+            // → bright yellow-white at the hottest end. Windward faces (normal toward the relative airflow) run
+            // hot; the lee side uses a reduced local temperature so it only keeps a faint dull-red glow instead of
+            // glowing the whole part uniformly.
+            if (pc.heat.x > 600.0)
             {
-                float windward = dot(normalize(vNormal), frame.reentryWind.xyz);
-                float facing = smoothstep(-0.25, 0.75, windward);
-                float localTemperature = pc.heat.x * mix(0.78, 1.0, facing);
-                float excitation = clamp((localTemperature - 380.0) / 1000.0, 0.0, 2.2);
-                color += BlackbodyChromaticity(localTemperature) * (excitation * 3.8);
+                float facing = dot(normalize(vNormal), frame.reentryWind.xyz);
+                float windward = smoothstep(-0.12, 0.35, facing);
+                float localTemperature = pc.heat.x * mix(0.50, 1.0, windward);
+                float heatT = clamp((localTemperature - 600.0) / 800.0, 0.0, 1.0);
+                vec3 heatRamp = mix(vec3(0.65, 0.07, 0.02), vec3(1.70, 0.50, 0.12), smoothstep(0.0, 0.55, heatT));
+                heatRamp = mix(heatRamp, vec3(2.80, 2.10, 0.80), smoothstep(0.55, 1.0, heatT));
+                color += heatRamp * pow(heatT, 1.6) * mix(0.05, 1.0, windward) * 1.35;
             }
 
             // Blended surfaces are drawn into their own target after the opaque pass, where the resolved
@@ -1582,7 +1596,7 @@ internal static partial class ShaderSources
         );
 
         return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, PushBlock,
-            PlumeSpectrum.GlslBlackbody(), PbrFragmentBody);
+            PbrFragmentBody);
     }
 
     // A full-screen triangle generated from the vertex index; used by the sky and the composite pass.

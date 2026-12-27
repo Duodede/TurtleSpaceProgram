@@ -327,4 +327,53 @@ public sealed class ReentryThermalTests
         Assert.Equal(0.0, state.AblatorKg[0]);
         Assert.Equal(Ambient, state.TemperatureK[3]);
     }
+
+    [Fact]
+    public void FireflySignals_EntryStrength_FxState_And_AoA_FollowFlow()
+    {
+        // Firefly 原理的主信号：EntryStrength（平滑后的动压/热流/速度门控）、FxState（再入状态 0..1）、
+        // AngleOfAttackDeg（相对气流与船轴夹角）。瞬时 PlasmaStrength 保留，EntryStrength 用它做目标平滑逼近。
+        AirData reentry = MakeAir(1.0e-3, 5000.0, 16.0, 40_000.0);
+        var (state, props) = NewState();
+        Run(state, props, reentry, 1.5);
+
+        Assert.True(state.PlasmaStrength > 0.95, $"instant gate should be full, got {state.PlasmaStrength:F2}");
+        Assert.True(state.EntryStrength > 0.90, $"smoothed entry strength should catch up, got {state.EntryStrength:F2}");
+        Assert.True(state.FxState > 0.90, $"reentry state should be ~1, got {state.FxState:F2}");
+        Assert.InRange(state.AngleOfAttackDeg, 0.0, 1.0);
+
+        // 横飞：攻角 → 90°，动压/热流与姿态无关所以强度不变。
+        var (side, sideProps) = NewState();
+        Run(side, sideProps, reentry, 1.5, Math.PI / 2.0);
+        Assert.True(side.AngleOfAttackDeg > 85.0, $"broadside AoA should be ~90°, got {side.AngleOfAttackDeg:F1}");
+        Assert.True(side.EntryStrength > 0.90);
+
+        // 真空：没有气流 → 平滑强度衰减到 0、FxState 归零、攻角清零。
+        Run(state, props, AirData.Vacuum(120_000.0, Double3.Zero, new Double3(0.0, 7000.0, 0.0)), 3.0);
+        Assert.True(state.EntryStrength < 0.05, $"entry strength should decay in vacuum, got {state.EntryStrength:F3}");
+        Assert.True(state.FxState < 0.05, $"fx state should decay in vacuum, got {state.FxState:F3}");
+        Assert.Equal(0.0, state.AngleOfAttackDeg, 6);
+    }
+
+    [Fact]
+    public void LowFriction_CoolsFast_PlasmaDominant_StaysHot()
+    {
+        var (state, props) = NewState();
+        for (int i = 0; i < state.PartCount; i++)
+            state.TemperatureK[i] = 1200.0;
+
+        // 低摩擦且没有等离子体（Ma 0.9）：2 秒内快速回到不发红的温度（<380 K）。
+        Run(state, props, MakeAir(1.225, 306.0, 0.9, 1_000.0), 2.0);
+        for (int i = 0; i < state.PartCount; i++)
+            Assert.True(state.TemperatureK[i] < 380.0,
+                $"low-friction part {i} should cool back below glow threshold, got {state.TemperatureK[i]:F0} K");
+
+        // 等离子体占主导的强摩擦段：降温速率被连续压低，不应被快速拉回常温。
+        var (hot, hotProps) = NewState();
+        for (int i = 0; i < hot.PartCount; i++)
+            hot.TemperatureK[i] = 1200.0;
+        Run(hot, hotProps, MakeAir(1.0, 4500.0, 13.0, 40_000.0), 0.2);
+        Assert.True(hot.TemperatureK[3] > 1000.0,
+            $"plasma-dominant nose should stay hot, got {hot.TemperatureK[3]:F0} K");
+    }
 }

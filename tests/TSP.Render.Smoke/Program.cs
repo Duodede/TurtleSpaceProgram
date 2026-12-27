@@ -622,9 +622,8 @@ Check("reentry blackbody LUT matches the Planck chromaticity and compiles into t
     var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
     var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
     var pbr = (string)st.GetMethod("PbrFragment", flags)!.Invoke(null, new object[] { false })!;
-    if (!pbr.Contains("pc.heat.x > 380.0") || !pbr.Contains("BlackbodyChromaticity")
-        || !pbr.Contains("excitation * 3.8"))
-        return "PBR fragment shader lost its low-threshold reentry heat emission";
+    if (pbr.Contains("pc.heat.x > 380.0") || pbr.Contains("excitation * 3.8"))
+        return "PBR fragment shader must not keep the old blackbody skin-heat emission; Firefly plasma passes own reentry glow";
 
     return null;
 });
@@ -2139,35 +2138,84 @@ Check("ablation embers sweep aft, radiate cool and expire", () =>
     return null;
 });
 
-Check("plasma push block fits push constants and shaders carry the shock envelope", () =>
+Check("firefly-style plasma passes: airstream occlusion, mesh extrusion, palette and push blocks fit", () =>
 {
-    var type = typeof(VulkanRenderer).GetNestedType("PlasmaConstants", System.Reflection.BindingFlags.NonPublic);
+    // Firefly principle lock: the old analytic ray-marched shell is replaced by an airstream depth map +
+    // additive passes drawn on the vessel's own meshes (glow / flow-extruded streaks / bow-shock bowl / wrap).
+    var type = typeof(VulkanRenderer).GetNestedType("PlasmaMeshConstants", System.Reflection.BindingFlags.NonPublic);
     if (type is null)
-        return "VulkanRenderer.PlasmaConstants not found";
+        return "VulkanRenderer.PlasmaMeshConstants not found";
     var size = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(type)!);
-    if (size != 208 || size > 212)
-        return $"plasma push block is {size} bytes, expected 208 (<= 212 layout range)";
+    if (size != 192 || size > 212)
+        return $"plasma mesh push block is {size} bytes, expected 192 (<= 212 layout range)";
+
+    var airstreamType = typeof(VulkanRenderer).GetNestedType("AirstreamConstants", System.Reflection.BindingFlags.NonPublic);
+    if (airstreamType is null || System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(airstreamType)!) != 64)
+        return "VulkanRenderer.AirstreamConstants must be a 64-byte model-only push block";
 
     var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
     var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
-    var vs = (string)st.GetField("PlasmaVertex", flags)!.GetValue(null)!;
-    var fs = (string)st.GetMethod("PlasmaFragment", flags)!.Invoke(null, new object[] { false })!;
-    if (!vs.Contains("pc.originExtent") || !vs.Contains("windMach") || !fs.Contains("BlackbodyChromaticity")
-        || !fs.Contains("BodyRadiusAt") || !fs.Contains("segments[8]")
-        || !fs.Contains("sceneDepth"))
-        return "plasma shader source is missing expected pieces";
-    if (!fs.Contains("halfLen * sinAlpha") || !fs.Contains("radius * 5.6"))
-        return "plasma bounding cylinder must expand with angle of attack so tilted noses are not clipped";
-    if (!fs.Contains("BowShockVisibility") || !fs.Contains("trailDensity")
-        || !fs.Contains("silhouette") || !fs.Contains("PlasmaColorAt")
-        || !fs.Contains("trailLocalTemperature") || fs.Contains("wakeRadius"))
-        return "plasma shader must keep the silhouette trail with temperature-matched PlasmaColorAt and the bow-shock switch";
-    if (!vs.Contains("pc.originExtent") || !fs.Contains("sheathPulse"))
-        return "plasma shader lost its breathing brightness modulation";
 
-    var multisampled = (string)st.GetMethod("PlasmaFragment", flags)!.Invoke(null, new object[] { true })!;
-    if (!multisampled.Contains("sampler2DMS"))
-        return "multisampled plasma fragment must read a multisampled depth sampler";
+    if (st.GetField("PlasmaVertex", flags) is not null || st.GetMethod("PlasmaFragment", flags) is not null)
+        return "the old camera-facing ray-marched plasma shader must be gone after the Firefly refactor";
+
+    var vs = (string)st.GetField("PlasmaMeshVertex", flags)!.GetValue(null)!;
+    var fs = (string)st.GetField("PlasmaMeshFragment", flags)!.GetValue(null)!;
+    var airstreamVs = (string)st.GetField("AirstreamVertex", flags)!.GetValue(null)!;
+    var streakVs = (string)st.GetField("PlasmaStreakVertex", flags)!.GetValue(null)!;
+    var streakGs = (string)st.GetField("PlasmaStreakGeometry", flags)!.GetValue(null)!;
+    var streakFs = (string)st.GetField("PlasmaStreakFragment", flags)!.GetValue(null)!;
+
+    if (!vs.Contains("binding = 17") || !vs.Contains("AirstreamVisibility") || !vs.Contains("airstreamRange")
+        || !airstreamVs.Contains("plasmaData[4]") || !airstreamVs.Contains("airstreamOriginExtent"))
+        return "plasma vertex shader must sample the airstream depth map at the base vertex";
+
+    // Skin heating is a per-fragment additive term in the PBR shader itself (on the part surface, windward
+    // weighted, temperature-ramped), not an overlay shell pass. The hand-made bow-shock shell stays gone.
+    var pbrFs = (string)st.GetMethod("PbrFragment", flags)!.Invoke(null, new object[] { false })!;
+    if (vs.Contains("standoff") || vs.Contains("expand") || vs.Contains("vShockUv")
+        || !pbrFs.Contains("float heatT") || !pbrFs.Contains("heatRamp") || !pbrFs.Contains("frame.reentryWind.xyz"))
+        return "skin heating must be the PBR surface term (heatRamp × windward via frame.reentryWind), no shock geometry";
+    if (typeof(SceneObject).GetField("PlasmaShock") is not null)
+        return "the bow-shock shell object was removed; SceneObject.PlasmaShock must be gone";
+    // The wake must fade by mid-point occlusion (soft weight), never hard-clip: a hard discard chopped the
+    // wake into ring-by-ring segments. The white bow-fins (layer 2) that spiked on the nose/engine rims are gone.
+    if (!streakGs.Contains("midVis") || streakGs.Contains("discardSegment"))
+        return "streak geometry shader must soft-fade by mid-point occlusion (midVis), not hard-clip segments";
+    if (streakGs.Contains("finOut") || streakGs.Contains("finAlpha") || streakGs.Contains("finCol")
+        || streakFs.Contains("layer > 1.5"))
+        return "the bow-shock trail fins (white spikes on the nose / engine rims) must be removed";
+
+    // Firefly's airstream camera sits on the downstream (+wind) side, so the map records the WINDWARD surface
+    // nearest: both the airstream pass and the lookup must invert the normalised flow coordinate.
+    if (!airstreamVs.Contains("vFlowDepth = 1.0 - depth01") || !vs.Contains("float depth01 = 1.0 -"))
+        return "airstream map must store the front-most (windward) surface nearest, as Firefly's camera does";
+
+    // Firefly MainPass port: a real geometry shader extrudes streak ribbons from rim vertices.
+    if (!streakVs.Contains("AirstreamVisibility") || !streakGs.Contains("layout(triangles) in")
+        || !streakGs.Contains("EmitStreak") || !streakGs.Contains("velDots[i] <= -0.1")
+        || !streakGs.Contains("vVisibility[i] <= 0.9")
+        || !streakGs.Contains("effectLen") || !streakGs.Contains("EndPrimitive()")
+        || !streakGs.Contains("plasmaMix") || !streakGs.Contains("streakBoost")
+        || streakGs.Contains("bool isStreak")
+        || !streakFs.Contains("trailPosScalar") || !streakFs.Contains("gMeta"))
+        return "Firefly streak port must extrude visible rim vertices into ribbons in a geometry shader";
+    // The Firefly wrap-sheath layer was dropped: on the 24-ring proxy its big quads stacked into rectangular
+    // tiled "bamboo" sheets (the segmented wake the user rejected).
+    if (streakGs.Contains("wrapLen") || streakGs.Contains("wrapAlpha"))
+        return "the tiled wrap-sheath layer must stay removed from the streak geometry shader";
+
+    if (fs.Contains("sceneDepth") || vs.Contains("sceneDepth") || streakGs.Contains("sceneDepth"))
+        return "the plasma passes must use hardware depth testing, not the old scene-depth ray-march";
+
+    var palette = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ReentryPalette", true);
+    if (palette is null)
+        return "TSP.Render.ReentryPalette missing";
+
+    var record = typeof(VulkanRenderer).GetMethod(
+        "RecordAirstreamPass", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+    if (record is null)
+        return "VulkanRenderer.RecordAirstreamPass is missing";
 
     return null;
 });

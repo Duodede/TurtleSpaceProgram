@@ -994,6 +994,15 @@ static unsafe void Run()
         double entryAltitude = 76_000.0;
         double entrySpeed = 5_000.0;
         double flightPath = -8.0 * Math.PI / 180.0;
+        // --reentry-fpa <度>：进入大气的航迹角（负数 = 下坠；-3 浅再入、-8 默认、-20 陡再入），用于按角度测特效。
+        if (Environment.GetCommandLineArgs().Contains("--reentry-fpa"))
+        {
+            string[] fpaArgs = Environment.GetCommandLineArgs();
+            int fpaIndex = Array.IndexOf(fpaArgs, "--reentry-fpa");
+            if (fpaIndex >= 0 && fpaIndex + 1 < fpaArgs.Length &&
+                double.TryParse(fpaArgs[fpaIndex + 1], CultureInfo.InvariantCulture, out double fpaDegrees))
+                flightPath = fpaDegrees * Math.PI / 180.0;
+        }
         Double3 position = radial * (homeBody.Radius + entryAltitude);
         Double3 velocity = ((tangent * Math.Cos(flightPath)) + (radial * Math.Sin(flightPath))) * entrySpeed;
         Double3 noseDir = velocity.Normalized;
@@ -1537,6 +1546,7 @@ static unsafe void Run()
                     $"v={air.RelativeAirVelocity.Length:F0}m/s M={air.Mach:F1} rho={air.Density:E2} " +
                     $"q={air.DynamicPressure / 1000.0:F2}kPa Tmax={thermal.MaxTemperatureK:F0}K " +
                     $"shock={thermal.ShockTemperatureK:F0}K plasma={thermal.PlasmaStrength:F2} " +
+                    $"entry={thermal.EntryStrength:F2} fx={thermal.FxState:F2} aoa={thermal.AngleOfAttackDeg:F0} " +
                     $"ablate={thermal.TotalAblationRateKgPerS:F2}kg/s " +
                     $"parts=[{string.Join(",", thermal.TemperatureK.Select(t => $"{t:F0}"))}] " +
                     $"abl=[{string.Join(",", thermal.AblatorKg.Select(a => $"{a:F1}"))}]");
@@ -2050,7 +2060,9 @@ static unsafe void Run()
             // 让"船头"始终朝着它在去的地方——这是太空里唯一说得通的朝向。
             // 船体朝向：姿态物理开启时用真实姿态（船头 = 体 +Y，滚转参考 = 体 +Z）；
             // 关闭时退回"朝推力方向/速度方向"的旧行为。
-            bool useAttitude = vessel.AttitudePhysicsEnabled;
+            // 再入模式即使关掉姿态物理（--no-attitude，为了不让气动力矩把初始攻角立刻掰回顺气流），
+            // 渲染也必须用真实姿态：否则船永远画成顺速度方向，--reentry-tilt 的攻角在画面上完全看不见。
+            bool useAttitude = vessel.AttitudePhysicsEnabled || reentryMode;
 
             // 渲染姿态与渲染位置用同一个展示时刻（外推到 simTime，见 Vessel.PresentationAttitudeAt），
             // 不能一个在 tick 边界、一个外推一个 tick，否则行星自转下船体与落点/地形相位差一帧。
@@ -2536,7 +2548,7 @@ static void DrawPanel(
             ImGui.Separator();
             ImGui.Text($"reentry  Tmax {thermal.MaxTemperatureK,5:F0} K  shock {thermal.ShockTemperatureK,5:F0} K");
             ImGui.Text($"  air     M {airNow.Mach,5:F2}  q {Num(airNow.DynamicPressure / 1000.0, "F2"),6} kPa");
-            ImGui.Text($"  plasma  {thermal.PlasmaStrength,4:F2}");
+            ImGui.Text($"  plasma  {thermal.PlasmaStrength,4:F2}  entry {thermal.EntryStrength,4:F2}  fx {thermal.FxState,4:F2}  aoa {thermal.AngleOfAttackDeg,3:F0}");
             if (vessel.Assembly is { } thermalAssembly)
             {
                 int count = Math.Min(thermal.PartCount, thermalAssembly.Parts.Count);

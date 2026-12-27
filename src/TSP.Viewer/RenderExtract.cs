@@ -146,6 +146,14 @@ internal sealed class RenderExtract
     /// <summary>glTF-backed sub-meshes per part, or null when the part falls back to the procedural cylinder.</summary>
     private readonly PartVisual?[] _partVisuals = new PartVisual?[MaxParts];
 
+    /// <summary>
+    ///     Coarse revolved proxy of the whole stack (stations × 28 segments, ~1k triangles) — the input of the
+    ///     geometry-shader streak pass. Built from the hull samples so its radius follows the real stack.
+    /// </summary>
+    private int _plasmaProxyHandle = -1;
+    private const int ProxyStations = 24;
+    private const int ProxySegments = 32;
+
     /// <summary>Stack offset (metres along +Y) per part, used to place glTF sub-meshes in the vessel frame.</summary>
     private readonly float[] _partBaseOffsets = new float[MaxParts];
 
@@ -156,6 +164,13 @@ internal sealed class RenderExtract
 
     /// <summary>Renderer handle of the emissive inner-nozzle cone drawn while the engine burns.</summary>
     private int _engineGlowHandle = -1;
+
+    // Hull surface samples (stack-local points, collected once at start-up from the procedural stack meshes).
+    // They are what the low-poly streak proxy's radius profile is measured from, so the proxy follows the hull.
+    private const int MaxHullSamples = 4096;
+
+    private float3[] _hullSamples = [];
+    private float _hullRadius = 1f;
 
     /// <summary>Per-frame additive particle buffer: two nozzle-exit glow sprites plus the ablation embers.</summary>
     private readonly ParticleInstance[] _particles;
@@ -174,11 +189,6 @@ internal sealed class RenderExtract
 
     private float _reentrySpawnCredit;
     private uint _reentryRandom = 0x51F15EEDu;
-
-    /// <summary>Reused axisymmetric body profile (ship frame, 4 floats per segment) for the shock shell.</summary>
-    private readonly float4[] _plasmaProfile = new float4[Scene.MaxPlasmaProfileSegments];
-    private int _plasmaProfileCount;
-    private VesselAssembly? _plasmaProfileAssembly;
 
     /// <summary>Wall-clock time (plumeTime seconds) the current burn started, or negative when idle.</summary>
     private float _burnStartTime = -1.0f;
@@ -420,6 +430,123 @@ internal sealed class RenderExtract
 
         _vesselLength = (float)assembly.Length;
         _partMeshCount = parts.Length;
+
+        // Sampled hull points → radius profile → low-poly stack proxy for the geometry-shader streak pass.
+        CollectHullSamples(parts);
+        _plasmaProxyHandle = _renderer.AddMesh(BuildPlasmaProxyMesh());
+    }
+
+    /// <summary>
+    ///     Builds the low-poly stack proxy used by the geometry-shader streak pass: a lathe of
+    ///     <see cref="ProxyStations" /> rings × <see cref="ProxySegments" /> segments whose radius at each
+    ///     station is the hull's max radius there (from the sampled hull points). It mirrors a KSP part's
+    ///     triangle budget instead of the ~80k triangles of the glTF stack.
+    /// </summary>
+    private RenderMesh BuildPlasmaProxyMesh()
+    {
+        var vertices = new RenderVertex[ProxyStations * ProxySegments];
+        var indices = new uint[(ProxyStations - 1) * ProxySegments * 6];
+        float yMin = float.PositiveInfinity;
+        float yMax = float.NegativeInfinity;
+        foreach (float3 p in _hullSamples)
+        {
+            if (p.Y < yMin) yMin = p.Y;
+            if (p.Y > yMax) yMax = p.Y;
+        }
+
+        if (!float.IsFinite(yMin) || yMax - yMin < 0.1f)
+        {
+            yMin = 0f;
+            yMax = _vesselLength;
+        }
+
+        // Max radius per station (window = one station spacing); smooth between neighbours.
+        var radius = new float[ProxyStations];
+        float spacing = (yMax - yMin) / (ProxyStations - 1);
+        for (int s = 0; s < ProxyStations; s++)
+        {
+            float y = yMin + (s * spacing);
+            float best = 0.02f;
+            foreach (float3 p in _hullSamples)
+            {
+                if (MathF.Abs(p.Y - y) > spacing * 0.75f)
+                    continue;
+                float r = MathF.Sqrt((p.X * p.X) + (p.Z * p.Z));
+                if (r > best) best = r;
+            }
+
+            radius[s] = best;
+        }
+
+        // Rings are packed toward the nose (t = s/(N-1), y = yMin + span·(1 − (1−t)^1.8)): the windward shoulder
+        // and nose are where the airstream sees the silhouette and the streaks are born, so that is where the
+        // proxy needs resolution.
+        for (int pass = 0; pass < 2; pass++)
+            for (int s = 1; s < ProxyStations - 1; s++)
+                radius[s] = (radius[s - 1] + (2f * radius[s]) + radius[s + 1]) * 0.25f;
+
+        for (int s = 0; s < ProxyStations; s++)
+        {
+            float t = (float)s / (ProxyStations - 1);
+            float y = yMin + ((yMax - yMin) * (1f - MathF.Pow(1f - t, 1.8f)));
+            float r = radius[s];
+            for (int k = 0; k < ProxySegments; k++)
+            {
+                float theta = (float)k / ProxySegments * MathF.Tau;
+                float ct = MathF.Cos(theta);
+                float st = MathF.Sin(theta);
+                vertices[(s * ProxySegments) + k] = new RenderVertex(
+                    new float3(r * ct, y, r * st),
+                    new float3(ct, 0f, st),
+                    new float2((float)k / ProxySegments, (float)s / (ProxyStations - 1)),
+                    RenderVertex.DefaultTangent
+                );
+            }
+        }
+
+        int w = 0;
+        for (int s = 0; s < ProxyStations - 1; s++)
+        {
+            for (int k = 0; k < ProxySegments; k++)
+            {
+                uint a = (uint)((s * ProxySegments) + k);
+                uint b = (uint)((s * ProxySegments) + ((k + 1) % ProxySegments));
+                uint c = a + ProxySegments;
+                uint d = b + ProxySegments;
+                indices[w++] = a;
+                indices[w++] = c;
+                indices[w++] = b;
+                indices[w++] = b;
+                indices[w++] = c;
+                indices[w++] = d;
+            }
+        }
+
+        return new RenderMesh("plasma:proxy", vertices, indices);
+    }
+
+    /// <summary>Decimates the procedural stack meshes into a few thousand hull surface samples (stack-local).</summary>
+    private void CollectHullSamples(CoreMesh[] parts)
+    {
+        var samples = new List<float3>(MaxHullSamples);
+        float maxRadiusSq = 0.01f;
+
+        for (int i = 0; i < parts.Length && samples.Count < MaxHullSamples; i++)
+        {
+            CoreVertex[] vertices = parts[i].Vertices;
+            int stride = Math.Max(1, vertices.Length / 600);
+            for (int k = 0; k < vertices.Length && samples.Count < MaxHullSamples; k += stride)
+            {
+                float3 p = new(vertices[k].Position.X, vertices[k].Position.Y, vertices[k].Position.Z);
+                samples.Add(p);
+                float r2 = (p.X * p.X) + (p.Z * p.Z);
+                if (r2 > maxRadiusSq)
+                    maxRadiusSq = r2;
+            }
+        }
+
+        _hullSamples = samples.ToArray();
+        _hullRadius = MathF.Max(MathF.Sqrt(maxRadiusSq), 0.1f);
     }
 
     /// <summary>
@@ -518,23 +645,27 @@ internal sealed class RenderExtract
                     if (_objectCount >= _objects.Length)
                         return;
 
-                    AddObject(submesh.Handle, submesh.Material, submesh.Transform * placement, surfaceTemperatureK: partHeat);
+                    AddObject(submesh.Handle, submesh.Material, submesh.Transform * placement, surfaceTemperatureK: partHeat,
+                        plasmaGroup: 1);
                 }
-
-                continue;
+            }
+            else if (_partMeshes[i] >= 0 && _objectCount < _objects.Length)
+            {
+                AddObject(_partMeshes[i], _partMaterial, model,
+                    surfaceTemperatureK: i < partTemperatures.Length ? (float)partTemperatures[i] : 0f,
+                    plasmaGroup: 1);
             }
 
-            if (_partMeshes[i] < 0 || _objectCount >= _objects.Length)
-                continue;
+            }
 
-            AddObject(_partMeshes[i], _partMaterial, model,
-                surfaceTemperatureK: i < partTemperatures.Length ? (float)partTemperatures[i] : 0f);
-        }
+        // Coarse stack proxy for the geometry-shader streak pass (see SceneObject.PlasmaProxy).
+        if (_plasmaProxyHandle >= 0 && _objectCount < _objects.Length)
+            AddObject(_plasmaProxyHandle, _partMaterial, model, plasmaGroup: 1, plasmaProxy: true);
     }
 
     /// <summary>
     ///     Publishes the direction the craft moves relative to the air (world space) as the shared render-space
-    ///     reentry wind. Drives the blackbody windward/lee gradient and the shock/plasma shell orientation.
+    ///     reentry wind. Drives the windward/lee gradient and the shell orientation.
     /// </summary>
     public void SetReentryWind(Double3 worldRelativeAirVelocity)
     {
@@ -543,15 +674,17 @@ internal sealed class RenderExtract
     }
 
     /// <summary>
-    ///     Publishes the vessel's shock / plasma / condensation shell for this frame. None is emitted while both
-    ///     strengths are below a half percent, so the pass costs nothing in vacuum or at rest.
+    ///     Publishes the vessel's Firefly-style reentry plasma for this frame. None is emitted while the smoothed
+    ///     entry strength is negligible, so the passes (airstream depth map + glow + streak/wrap/fins) cost
+    ///     nothing in vacuum or at rest. The effect is drawn on the vessel's own meshes (tagged PlasmaGroup = 1 in
+    ///     <see cref="AddVessel" />), not on an analytic volume.
     /// </summary>
     public void SetReentryPlasma(Vessel vessel, Double3 baseWorld, Double3 shipAxis, Double3 eye)
     {
         _scene.PlasmaCount = 0;
 
         ReentryThermalState thermal = vessel.Thermal;
-        if (thermal.PlasmaStrength < 0.005)
+        if (thermal.EntryStrength < 0.004)
             return;
 
         AirData air = vessel.AirData;
@@ -561,68 +694,25 @@ internal sealed class RenderExtract
 
         Double3 center = baseWorld + (shipAxis * (_vesselLength * 0.5));
         VehicleGeometry geometry = vessel.VehicleGeometry;
-        BuildPlasmaProfile(vessel);
+        float3 centerLocal = ToLocal(center, eye);
+        float3 windRender = ToLocalDir(air.RelativeAirVelocity / speed);
 
         _scene.Plasmas[0] = new PlasmaInstance
         {
-            Position = ToLocal(center, eye),
-            Wind = ToLocalDir(air.RelativeAirVelocity / speed),
+            Position = centerLocal,
+            Wind = windRender,
             ShipAxis = ToLocalDir(shipAxis.Normalized),
-            Profile = _plasmaProfile,
-            ProfileSegmentCount = _plasmaProfileCount,
             ShipRadius = MathF.Max((float)geometry.MaxRadius, 0.1f),
             ShipHalfLength = MathF.Max(_vesselLength * 0.5f, 0.1f),
-            PlasmaStrength = (float)thermal.PlasmaStrength,
+            EntryStrength = (float)thermal.EntryStrength,
+            FxState = (float)thermal.FxState,
             ShockTemperatureK = (float)thermal.ShockTemperatureK,
             Mach = (float)air.Mach,
+            Speed = (float)speed,
+            AngleOfAttackDeg = (float)thermal.AngleOfAttackDeg,
             Seed = 0.37f,
         };
         _scene.PlasmaCount = 1;
-    }
-
-    /// <summary>
-    ///     Rebuilds the axisymmetric body profile (ship axial y from the vessel midpoint, radius at each end)
-    ///     from the assembly's part geometry. Cylinders/cones are one linear segment; the ogive nose is split
-    ///     into four so its curved silhouette is followed closely. Cached per assembly instance.
-    /// </summary>
-    private void BuildPlasmaProfile(Vessel vessel)
-    {
-        if (ReferenceEquals(_plasmaProfileAssembly, vessel.Assembly) && _plasmaProfileCount > 0)
-            return;
-
-        _plasmaProfileAssembly = vessel.Assembly;
-        _plasmaProfileCount = 0;
-
-        VehicleGeometry geometry = vessel.VehicleGeometry;
-        double mid = geometry.Length * 0.5;
-
-        for (int i = 0; i < geometry.Parts.Count && _plasmaProfileCount < _plasmaProfile.Length; i++)
-        {
-            PartGeometry part = geometry.Parts[i];
-            double y0 = part.BottomHeight - mid;
-            double y1 = (part.BottomHeight + part.Length) - mid;
-            double rb = part.BottomDiameter * 0.5;
-            double rt = part.TopDiameter * 0.5;
-
-            if (part.Shape == PartShape.Ogive && _plasmaProfileCount + 4 <= _plasmaProfile.Length)
-            {
-                const int slices = 4;
-                for (int k = 0; k < slices; k++)
-                {
-                    double t0 = k / (double)slices;
-                    double t1 = (k + 1) / (double)slices;
-                    _plasmaProfile[_plasmaProfileCount++] = new float4(
-                        (float)(y0 + ((y1 - y0) * t0)),
-                        (float)(y0 + ((y1 - y0) * t1)),
-                        (float)ShapeAerodynamics.RadiusAt(part, t0),
-                        (float)ShapeAerodynamics.RadiusAt(part, t1));
-                }
-            }
-            else
-            {
-                _plasmaProfile[_plasmaProfileCount++] = new float4((float)y0, (float)y1, (float)rb, (float)rt);
-            }
-        }
     }
 
     /// <summary>One glTF-backed part: the sub-mesh handles, materials and node transforms uploaded once.</summary>
@@ -922,8 +1012,11 @@ internal sealed class RenderExtract
         Double3 centerWorld = baseWorld + (axis * midHeight);
 
         int spawnPart = hotPart >= 0 ? hotPart : hottestPart;
+        // Firefly particle threshold: the hot-surface ember floor fades in with the smoothed entry strength
+        // (the same master signal that drives the plasma passes) instead of turning on abruptly.
+        double entryGate = ReentryThermalModel.SmoothStep(0.08, 0.50, thermal.EntryStrength);
         double hotSheddingRate = MinHotSheddingRate
-            * ReentryThermalModel.SmoothStep(700.0, 1200.0, hottestTemperature);
+            * ReentryThermalModel.SmoothStep(700.0, 1200.0, hottestTemperature) * entryGate;
         double spawnRate = Math.Max(ablationRate * EmbersPerKgAblated, hotSheddingRate);
 
         if (spawnPart >= 0 && spawnRate > 1.0e-3 && spawnPart < geometry.Parts.Count && !shipAxis.Equals(default))
@@ -1198,7 +1291,9 @@ internal sealed class RenderExtract
         float4x4 model,
         float3 detailOriginHi = default,
         float3 detailOriginLo = default,
-        float surfaceTemperatureK = 0f)
+        float surfaceTemperatureK = 0f,
+        int plasmaGroup = 0,
+        bool plasmaProxy = false)
     {
         _objects[_objectCount++] = new SceneObject
         {
@@ -1208,6 +1303,8 @@ internal sealed class RenderExtract
             DetailOriginHi = detailOriginHi,
             DetailOriginLo = detailOriginLo,
             SurfaceTemperatureK = surfaceTemperatureK,
+            PlasmaGroup = plasmaGroup,
+            PlasmaProxy = plasmaProxy,
         };
     }
 

@@ -143,8 +143,24 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkPipeline _pointShadowPipeline;
     private readonly VkPipeline _skyPipeline;
     private readonly VkPipeline _particlePipeline;
-    private readonly VkPipeline _plasmaPipeline;
-    private readonly ShaderStages _plasmaStages;
+    private readonly VkPipeline _plasmaMeshPipeline;
+    private readonly ShaderStages _plasmaMeshStages;
+
+    /// <summary>Firefly GlowPass: same glow shaders, premultiplied alpha blend instead of additive.</summary>
+    private readonly VkPipeline _plasmaGlowPipeline;
+
+    private readonly VkPipeline _plasmaStreakPipeline;
+    private readonly ShaderStages _plasmaStreakStages;
+    private readonly VkPipeline _airstreamPipeline;
+    private readonly ShaderStages _airstreamStages;
+
+    // Firefly-style airstream occlusion map: fixed-size R32F flow depth (nearest hull surface along the wind)
+    // plus its own depth attachment for the orthographic flow-aligned pass. Created once, not resize-dependent.
+    private ImageEx _airstreamImage;
+    private ImageViewEx _airstreamView;
+    private ImageEx _airstreamDepthImage;
+    private ImageViewEx _airstreamDepthView;
+    private VkSampler _airstreamSampler;
     private readonly RenderQuality _quality;
     private readonly VkPipeline _atmospherePipeline;
     private readonly ShaderStages _atmosphereStages;
@@ -582,6 +598,7 @@ public sealed partial class VulkanRenderer : IDisposable
         );
 
         CreateProbeResources();
+        CreateAirstreamResources();
 
         // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
         _textureCount = Math.Min(Math.Max(textures.Length, 1), MaxTextures);
@@ -665,14 +682,15 @@ public sealed partial class VulkanRenderer : IDisposable
 
         // Descriptors: frame uniforms, shadow cascades, material textures, IBL, the resolved HDR colour, the
         // per-frame particle buffer, the scene depth (soft particles), the mirror output, the reflection probe
-        // and the screen-space reflection result.
-        var bindings = new VkDescriptorSetLayoutBinding[17];
+        // and the screen-space reflection result, plus the Firefly-style airstream occlusion map.
+        var bindings = new VkDescriptorSetLayoutBinding[18];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
             DescriptorType = VkDescriptorType.UniformBuffer,
             DescriptorCount = 1,
-            StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+            // GeometryBit: the Firefly streak geometry shader reads frame.viewProj / cameraPosition.
+            StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit | VkShaderStageFlags.GeometryBit,
         };
         bindings[1] = new VkDescriptorSetLayoutBinding
         {
@@ -765,6 +783,16 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
+        // Airstream occlusion map: sampled in the plasma vertex shader (visibility at the base vertex) and in
+        // the streak geometry shader (Firefly's mid-point discard), so vertex / geometry / fragment see it.
+        bindings[17] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 17,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.GeometryBit | VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -775,7 +803,7 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 3 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (14 + MaxTextures) },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (15 + MaxTextures) },
             new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 3 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
@@ -931,6 +959,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var airstreamInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _airstreamSampler,
+            ImageView = _airstreamView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         var particleBufferInfo = new VkDescriptorBufferInfo
         {
             Buffer = _particleBuffer,
@@ -971,6 +1006,7 @@ public sealed partial class VulkanRenderer : IDisposable
             default, // transparent layer
             default, // plume colour table
             default, // plume noise
+            default, // airstream occlusion map
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -1110,6 +1146,15 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&plumeNoiseInfo,
             };
 
+            writes[17] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 17,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&airstreamInfo,
+            };
+
             _device.UpdateDescriptorSets(writes, []);
         }
 
@@ -1117,7 +1162,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // a different camera without duplicating every binding by hand.
         _mirrorDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var descriptorCopies = new VkCopyDescriptorSet[17];
+        var descriptorCopies = new VkCopyDescriptorSet[18];
         for (var binding = 0; binding < descriptorCopies.Length; binding++)
         {
             descriptorCopies[binding] = new VkCopyDescriptorSet
@@ -1156,7 +1201,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Probe capture set: another copy of the frame set, backed by the probe's own uniform buffer.
         _probeDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var probeCopies = new VkCopyDescriptorSet[17];
+        var probeCopies = new VkCopyDescriptorSet[18];
         for (var binding = 0; binding < probeCopies.Length; binding++)
         {
             probeCopies[binding] = new VkCopyDescriptorSet
@@ -1270,7 +1315,8 @@ public sealed partial class VulkanRenderer : IDisposable
 
         var pushRange = new VkPushConstantRange
         {
-            StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+            // GeometryBit: the Firefly streak pass reads the plasma constants in its geometry stage.
+            StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit | VkShaderStageFlags.GeometryBit,
             Offset = new ByteSize32(0),
             Size = new ByteSize32((uint)objectPushBytes),
         };
@@ -1421,7 +1467,10 @@ public sealed partial class VulkanRenderer : IDisposable
         var pointShadowPipeline = VkPipeline.NullHandle;
         var skyPipeline = VkPipeline.NullHandle;
         var particlePipeline = VkPipeline.NullHandle;
-        var plasmaPipeline = VkPipeline.NullHandle;
+        var plasmaGlowPipeline = VkPipeline.NullHandle;
+        var plasmaMeshPipeline = VkPipeline.NullHandle;
+        var plasmaStreakPipeline = VkPipeline.NullHandle;
+        var airstreamPipeline = VkPipeline.NullHandle;
         var compositePipeline = VkPipeline.NullHandle;
         var atmospherePipeline = VkPipeline.NullHandle;
         var bloomPrefilterPipeline = VkPipeline.NullHandle;
@@ -1624,13 +1673,31 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
-        _plasmaStages = new ShaderStages(
+        _plasmaMeshStages = new ShaderStages(
             _device,
             [
-                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlasmaVertex, ShaderKind.VertexShader)),
-                Presets.ShaderStage.Fragment(
-                    Compile(ShaderSources.PlasmaFragment(multisampledDepth), ShaderKind.FragmentShader)
-                ),
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlasmaMeshVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.PlasmaMeshFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
+        _airstreamStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.AirstreamVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.AirstreamFragment, ShaderKind.FragmentShader)),
+            ],
+            null
+        );
+
+        // Firefly MainPass port: vertex -> geometry (ribbon extrusion) -> fragment.
+        _plasmaStreakStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlasmaStreakVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Geometry(Compile(ShaderSources.PlasmaStreakGeometry, ShaderKind.GeometryShader)),
+                Presets.ShaderStage.Fragment(Compile(ShaderSources.PlasmaStreakFragment, ShaderKind.FragmentShader)),
             ],
             null
         );
@@ -1824,23 +1891,121 @@ public sealed partial class VulkanRenderer : IDisposable
         };
         particlePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, particlePipelineInfo, null);
 
-        // Shock / plasma / condensation shell: additive, depth test off because the soft scene-depth clamp in
-        // the fragment shader already hides whatever is behind opaque geometry, while the shell itself can sit
-        // both in front of and around the hull. Same 6-vertex camera-facing quad, no vertex buffer.
+        // Firefly-style reentry plasma passes: the vessel's own meshes redrawn additively (depth-tested against the
+// reversed-Z main depth so holes and the far side stay occluded). Glow/trails/bow-shock/wrap are selected by
+// the push-constant mode; the airstream depth map (binding 17) drives visibility.
         var plasmaDepthState = new VkPipelineDepthStencilStateCreateInfo
         {
-            DepthTestEnable = false,
+            DepthTestEnable = true,
             DepthWriteEnable = false,
-            DepthCompareOp = VkCompareOp.Always,
+            DepthCompareOp = VkCompareOp.GreaterOrEqual,
             StencilTestEnable = false,
             MinDepthBounds = 0,
             MaxDepthBounds = 1,
         };
+        var plasmaRaster = new VkPipelineRasterizationStateCreateInfo
+        {
+            PolygonMode = VkPolygonMode.Fill,
+            CullMode = VkCullModeFlags.None,
+            FrontFace = VkFrontFace.CounterClockwise,
+            LineWidth = 1,
+        };
         var plasmaPipelineInfo = particlePipelineInfo;
-        plasmaPipelineInfo.StageCount = _plasmaStages.Count;
-        plasmaPipelineInfo.Stages = _plasmaStages;
+        plasmaPipelineInfo.StageCount = _plasmaMeshStages.Count;
+        plasmaPipelineInfo.Stages = _plasmaMeshStages;
+        plasmaPipelineInfo.VertexInputState = vertexInput;
+        plasmaPipelineInfo.RasterizationState = &plasmaRaster;
         plasmaPipelineInfo.DepthStencilState = &plasmaDepthState;
-        plasmaPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, plasmaPipelineInfo, null);
+        plasmaMeshPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, plasmaPipelineInfo, null);
+
+        // Firefly GlowPass blends with alpha (premultiplied: One / OneMinusSrcAlpha) so the windward skin is
+        // covered by glowing plasma rather than tinted on top of the hull colour.
+        var plasmaGlowBlendAttachment = new VkPipelineColorBlendAttachmentState
+        {
+            BlendEnable = true,
+            SrcColorBlendFactor = VkBlendFactor.One,
+            DstColorBlendFactor = VkBlendFactor.OneMinusSrcAlpha,
+            ColorBlendOp = VkBlendOp.Add,
+            SrcAlphaBlendFactor = VkBlendFactor.One,
+            DstAlphaBlendFactor = VkBlendFactor.OneMinusSrcAlpha,
+            AlphaBlendOp = VkBlendOp.Add,
+            ColorWriteMask =
+                VkColorComponentFlags.RBit | VkColorComponentFlags.GBit | VkColorComponentFlags.BBit,
+        };
+        var plasmaGlowBlend = new VkPipelineColorBlendStateCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &plasmaGlowBlendAttachment,
+        };
+        var plasmaGlowPipelineInfo = plasmaPipelineInfo;
+        plasmaGlowPipelineInfo.ColorBlendState = &plasmaGlowBlend;
+        plasmaGlowPipeline = _device.CreateGraphicsPipeline(
+            VkPipelineCache.NullHandle,
+            plasmaGlowPipelineInfo,
+            null
+        );
+
+        // Firefly MainPass port: same raster/depth/blend state, vertex + geometry + fragment stages.
+        var plasmaStreakInfo = plasmaPipelineInfo;
+        plasmaStreakInfo.StageCount = _plasmaStreakStages.Count;
+        plasmaStreakInfo.Stages = _plasmaStreakStages;
+        plasmaStreakPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, plasmaStreakInfo, null);
+
+        // Airstream occlusion map pass: orthographic view straight down the wind, R32F flow depth + own depth
+        // buffer (standard near=0 compare, clear 1), no blending, no culling so thin panels still occlude.
+        var airstreamFormat = VkFormat.R32SFloat;
+        var airstreamRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &airstreamFormat,
+            DepthAttachmentFormat = VkFormat.D32SFloat,
+        };
+        var airstreamViewport = new VkViewport
+        {
+            Width = ShaderSources.AirstreamMapSize,
+            Height = ShaderSources.AirstreamMapSize,
+            MaxDepth = 1,
+        };
+        var airstreamScissor = new VkRect2D(new VkExtent2D(ShaderSources.AirstreamMapSize, ShaderSources.AirstreamMapSize));
+        var airstreamViewportState = new VkPipelineViewportStateCreateInfo
+        {
+            ViewportCount = 1,
+            Viewports = &airstreamViewport,
+            ScissorCount = 1,
+            Scissors = &airstreamScissor,
+        };
+        var airstreamDepthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = true,
+            DepthWriteEnable = true,
+            DepthCompareOp = VkCompareOp.LessOrEqual,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+        var airstreamRaster = new VkPipelineRasterizationStateCreateInfo
+        {
+            PolygonMode = VkPolygonMode.Fill,
+            CullMode = VkCullModeFlags.None,
+            FrontFace = VkFrontFace.CounterClockwise,
+            LineWidth = 1,
+        };
+        var airstreamPipelineInfo = new VkGraphicsPipelineCreateInfo
+        {
+            DynamicState = &dynamicState,
+            Next = &airstreamRendering,
+            StageCount = _airstreamStages.Count,
+            Stages = _airstreamStages,
+            VertexInputState = vertexInput,
+            InputAssemblyState = Presets.InputAssembly.TriangleList,
+            ViewportState = &airstreamViewportState,
+            RasterizationState = &airstreamRaster,
+            MultisampleState = Presets.Multisample.None,
+            DepthStencilState = &airstreamDepthState,
+            ColorBlendState = Presets.BlendState.BlendNone,
+            Layout = _pipelineLayout,
+        };
+        airstreamPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, airstreamPipelineInfo, null);
 
 
         // Rocket plumes: the glow is additive emission drawn in the particle pass (before the resolve); the
@@ -2066,7 +2231,10 @@ public sealed partial class VulkanRenderer : IDisposable
         _pointShadowPipeline = pointShadowPipeline;
         _skyPipeline = skyPipeline;
         _particlePipeline = particlePipeline;
-        _plasmaPipeline = plasmaPipeline;
+        _plasmaMeshPipeline = plasmaMeshPipeline;
+        _plasmaGlowPipeline = plasmaGlowPipeline;
+        _plasmaStreakPipeline = plasmaStreakPipeline;
+        _airstreamPipeline = airstreamPipeline;
         _atmospherePipeline = atmospherePipeline;
         _compositePipeline = compositePipeline;
         _bloomPrefilterPipeline = bloomPrefilterPipeline;
@@ -2620,6 +2788,57 @@ public sealed partial class VulkanRenderer : IDisposable
             ReentryWind = new float4(scene.ReentryWind, 0),
         };
 
+        // Firefly-style plasma instances travel in the frame block (stride 5 vec4 each) so the mesh passes and
+        // the airstream depth pass read them without spending push-constant space per instance. The airstream
+        // map covers instance 0 (the player vessel); its ortho half-extent must enclose the whole hull.
+        {
+            int plasmaCount = Math.Min(scene.PlasmaCount, Math.Min(scene.Plasmas.Length, Scene.MaxPlasmas));
+            bool airstream = plasmaCount > 0 && scene.Plasmas[0].EntryStrength > 0.004f;
+            // `uniforms` is a fixed local struct, so its fixed buffer is already pinned.
+            float* plasmaData = uniforms.PlasmaData;
+            {
+                for (int pi = 0; pi < plasmaCount; pi++)
+                {
+                    PlasmaInstance plasma = scene.Plasmas[pi];
+                    float extent = PlasmaEnvelopeExtent(plasma);
+                    int b = pi * 20;
+                    plasmaData[b + 0] = plasma.Position.X;
+                    plasmaData[b + 1] = plasma.Position.Y;
+                    plasmaData[b + 2] = plasma.Position.Z;
+                    plasmaData[b + 3] = extent;
+                    plasmaData[b + 4] = plasma.Wind.X;
+                    plasmaData[b + 5] = plasma.Wind.Y;
+                    plasmaData[b + 6] = plasma.Wind.Z;
+                    plasmaData[b + 7] = plasma.EntryStrength;
+                    plasmaData[b + 8] = plasma.ShipRadius;
+                    plasmaData[b + 9] = plasma.ShipHalfLength;
+                    plasmaData[b + 10] = plasma.FxState;
+                    plasmaData[b + 11] = plasma.Mach;
+                    plasmaData[b + 12] = plasma.ShockTemperatureK;
+                    plasmaData[b + 13] = scene.PlumeTime;
+                    plasmaData[b + 14] = plasma.Seed;
+                    plasmaData[b + 15] = plasma.Speed;
+                    plasmaData[b + 16] = plasma.ShipAxis.X;
+                    plasmaData[b + 17] = plasma.ShipAxis.Y;
+                    plasmaData[b + 18] = plasma.ShipAxis.Z;
+                    plasmaData[b + 19] = plasma.AngleOfAttackDeg;
+                }
+            }
+
+            if (airstream)
+            {
+                PlasmaInstance first = scene.Plasmas[0];
+                float reach = first.ShipHalfLength + (first.ShipRadius * 2.5f) + 1.0f;
+                uniforms.AirstreamOriginExtent = new float4(first.Position, PlasmaEnvelopeExtent(first));
+                uniforms.AirstreamRange = new float4(-reach, reach, 1.0f / ShaderSources.AirstreamMapSize, 1f);
+            }
+            else
+            {
+                uniforms.AirstreamOriginExtent = new float4(0f, 0f, 0f, 1f);
+                uniforms.AirstreamRange = new float4(-1f, 1f, 1.0f / ShaderSources.AirstreamMapSize, 0f);
+            }
+        }
+
         // The uniforms live on the stack, so the fixed buffer is already pinned.
         var shadowMatrixDestination = uniforms.ShadowViewProjections;
         for (var cascade = 0; cascade < Scene.MaxShadowCascades; cascade++)
@@ -2786,6 +3005,8 @@ public sealed partial class VulkanRenderer : IDisposable
 
             for (var cascade = 0; cascade < cascadeCount; cascade++)
                 RecordShadowPass(scene, cascade);
+            // Firefly-style airstream occlusion map: the plasma passes later in the frame read it.
+            RecordAirstreamPass(scene);
             RecordPointShadowPass(scene, pointLightIndex);
             if (probeEnabled)
                 RecordProbeCapturePass(scene);
