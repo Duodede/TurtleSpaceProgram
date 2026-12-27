@@ -3,29 +3,37 @@ using Brutal.Numerics;
 namespace TSP.Render;
 
 /// <summary>
-///     The single mesh every Waterfall plume layer shares: an open cone (no caps) around local +Y, with y in
-///     [0, 1], radius 1 at every ring and the seam vertices shared rather than duplicated. The shader rebuilds the
-///     actual surface from this unit cone by scaling the radius with the expansion curve, so the mesh only has to
-///     provide the topology and the parameterisation:
+///     The mesh every Waterfall dynamic-cylinder effect shares. It is the procedural stand-in for Waterfall's
+///     <c>Waterfall/FX/fx-cylinder</c> model: an open cylinder with radius 1 and length 1, origin at the nozzle
+///     plane, spanning local -Y down to y = -1 (the mod rotates the mesh -90 degrees about X so that local -Y maps
+///     to the downstream +Z of the template's thrust transform; here the vertex shader applies the axis mapping
+///     directly). The radius is one because Waterfall's scaleOffsets are authored against a unit-radius cylinder:
+///     kerolox-lower-1's `plume` at scale x 0.21 with ROEngines' RD-107 scale 1.285 gives the 0.27 m RD-107 exit
+///     radius.
 ///     <list type="bullet">
 ///         <item>uv.x runs around the circumference (0 at the +X seam, increasing with the angle),</item>
-///         <item>uv.y runs along the axis (0 at the exit plane, 1 at the tail),</item>
+///         <item>uv.y runs along the axis and is 1 at the nozzle (y = 0) and 0 at the tail (y = -1), matching the
+///             V direction of the original model that the Additive (Dynamic) shader's falloff and tint use,</item>
 ///         <item>the normal is the outward radial direction,</item>
 ///         <item>the tangent runs along increasing uv.x with the bitangent facing +Y (w = -1).</item>
 ///     </list>
 ///     Triangles are counter-clockwise seen from outside, matching the project-wide <c>FrontFace = CounterClockwise</c>
-///     convention, and there are no end caps because the plume pipeline rasterises both faces: a view ray always
-///     crosses the near wall and the far wall, and the fragment stage halves the emission to account for it (see
-///     <c>WaterfallShellGain</c>). Closing the volume with caps would add a third shell on the axis instead.
+///     convention. There are no end caps: the plume pipeline rasterises both faces like Waterfall's <c>Cull OFF</c>.
 /// </summary>
 public static class WaterfallMesh
 {
     /// <summary>Name stored in the generated <see cref="MeshData" />.</summary>
     public const string MeshName = "waterfall-plume";
 
+    /// <summary>Radius of the unit cylinder in mesh-local units (Waterfall's fx-cylinder radius).</summary>
+    public const float Radius = 1.0f;
+
+    /// <summary>Length of the unit cylinder along local -Y in mesh-local units.</summary>
+    public const float Length = 1.0f;
+
     /// <summary>
-    ///     Builds the unit cone. With the defaults (32 segments, 12 rings) this is 416 vertices and 768 triangles:
-    ///     <c>segments * (rings + 1)</c> vertices because the circumference wraps onto itself, and
+    ///     Builds the unit cylinder. With the defaults (32 segments, 12 rings) this is 416 vertices and 768
+    ///     triangles: <c>segments * (rings + 1)</c> vertices because the circumference wraps onto itself, and
     ///     <c>segments * rings * 2</c> triangles.
     /// </summary>
     public static MeshData Create(int segments = 32, int rings = 12)
@@ -37,14 +45,15 @@ public static class WaterfallMesh
             throw new ArgumentOutOfRangeException(nameof(rings), rings, "At least one ring is needed to span the axis.");
 
         // The seam vertex is shared: segment `segments` is the same vertex as segment 0, so each ring stores
-        // `segments` unique vertices and the index buffer wraps with modulo. That keeps the topology at the plan's
-        // 416 vertices instead of duplicating a seam column.
+        // `segments` unique vertices and the index buffer wraps with modulo.
         var vertices = new MeshVertex[(rings + 1) * segments];
         var indices = new uint[rings * segments * 6];
 
         for (var ring = 0; ring <= rings; ring++)
         {
-            var y = ring / (float)rings;
+            var along = ring / (float)rings;             // 0 at the nozzle, 1 at the tail
+            var y = -along * Length;                     // local -Y is downstream
+            var v = 1.0f - along;                        // uv.y = 1 at the nozzle
 
             for (var segment = 0; segment < segments; segment++)
             {
@@ -55,11 +64,11 @@ public static class WaterfallMesh
                 var radial = new float3(cos, 0.0f, sin);
 
                 vertices[(ring * segments) + segment] = new MeshVertex(
-                    radial + new float3(0.0f, y, 0.0f),
+                    new float3(cos * Radius, y, sin * Radius),
                     radial,
-                    new float2(u, y),
-                    // d(position)/d(uv.x) is the circumferential tangent; +v runs along +Y, which is
-                    // -cross(normal, tangent), hence the negative handedness.
+                    new float2(u, v),
+                    // d(position)/d(uv.x) is the circumferential tangent; +v runs towards the nozzle (+Y), which
+                    // is -cross(normal, tangent), hence the negative handedness.
                     new float4(-sin, 0.0f, cos, -1.0f)
                 );
             }
@@ -68,24 +77,25 @@ public static class WaterfallMesh
         var index = 0;
         for (var ring = 0; ring < rings; ring++)
         {
-            var lower = ring * segments;
-            var upper = (ring + 1) * segments;
+            var near = ring * segments;
+            var far = (ring + 1) * segments;
 
             for (var segment = 0; segment < segments; segment++)
             {
                 var next = (segment + 1) % segments;
-                var a = (uint)(lower + segment);
-                var b = (uint)(lower + next);
-                var c = (uint)(upper + segment);
-                var d = (uint)(upper + next);
+                var a = (uint)(near + segment);
+                var b = (uint)(near + next);
+                var c = (uint)(far + segment);
+                var d = (uint)(far + next);
 
-                // Counter-clockwise seen from outside, so back-face culling keeps the far shell.
+                // Counter-clockwise seen from outside (the outward normal of each triangle agrees with the
+                // radial vertex normal).
                 indices[index++] = a;
-                indices[index++] = c;
-                indices[index++] = b;
                 indices[index++] = b;
                 indices[index++] = c;
+                indices[index++] = b;
                 indices[index++] = d;
+                indices[index++] = c;
             }
         }
 

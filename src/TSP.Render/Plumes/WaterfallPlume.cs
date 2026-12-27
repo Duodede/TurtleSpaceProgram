@@ -3,241 +3,327 @@ using Brutal.Numerics;
 
 namespace TSP.Render;
 
-/// <summary>
-///     A one-dimensional parameter curve keyed on the normalised atmospheric density that drives the Waterfall-style
-///     plume. The keys are sorted by density and values in between are linearly interpolated; before the first and
-///     after the last key the curve is clamped. Evaluation is a pure function and allocates nothing, which is what
-///     lets the per-frame push-constant builder call it dozens of times without touching the GC.
-/// </summary>
-public readonly struct WaterfallCurve
+/// <summary>Which point of an engine's flight envelope a template was authored for.</summary>
+public enum WaterfallStage
 {
-    /// <summary>One control point: the density at which a parameter takes <see cref="Value" />.</summary>
-    public readonly struct Key
-    {
-        /// <summary>Normalised atmospheric density, 0 = vacuum, 1 = sea level.</summary>
-        public readonly float Density;
+    /// <summary>Sea-level / first-stage plume (dense air, strong shock structure).</summary>
+    Lower = 0,
 
-        /// <summary>Parameter value at <see cref="Density" />.</summary>
-        public readonly float Value;
+    /// <summary>Vacuum / upper-stage plume (unconfined expansion).</summary>
+    Upper = 1,
+}
 
-        public Key(float density, float value)
-        {
-            Density = density;
-            Value = value;
-        }
-    }
+/// <summary>The controllers Waterfall templates drive their curves with.</summary>
+public enum WaterfallController
+{
+    /// <summary>Normalised atmospheric density <c>pow(clamp(pressureAtm, 0, 1), 0.5128)</c>.</summary>
+    AtmosphereDepth = 0,
 
-    // Null for a constant curve; the keys are shared with the template that owns them and never mutated.
-    private readonly Key[]? _keys;
-    private readonly float _constant;
+    /// <summary>Engine throttle, 0..1.</summary>
+    Throttle = 1,
 
     /// <summary>
-    ///     Builds a curve from keys sorted by density (ascending). The array is stored as given rather than copied:
-    ///     curves live in the static templates, which are built once and never mutated afterwards.
+    ///     Waterfall's per-instance Perlin noise controller. Evaluated at 0.5 (the middle of its range) so the
+    ///     renderer stays deterministic; the per-instance jitter of the mod is not reproduced.
     /// </summary>
-    public WaterfallCurve(params Key[] keys)
-    {
-        ArgumentNullException.ThrowIfNull(keys);
+    Random = 2,
+}
 
-        if (keys.Length == 0)
-        {
-            _keys = [];
-            _constant = 0.0f;
-            return;
-        }
+/// <summary>How a modifier combines its curve value into the property it targets.</summary>
+public enum WaterfallCombine
+{
+    Replace = 0,
+    Add = 1,
+    Multiply = 2,
+    Subtract = 3,
+}
 
-        for (var i = 1; i < keys.Length; i++)
-        {
-            if (keys[i].Density < keys[i - 1].Density)
-                throw new ArgumentException("WaterfallCurve keys must be sorted by density.", nameof(keys));
-        }
+/// <summary>Float material properties of Waterfall's "Additive (Dynamic)" shader.</summary>
+public enum WaterfallFloatProperty
+{
+    ExpandOffset = 0,
+    ExpandLinear = 1,
+    ExpandSquare = 2,
+    ExpandBounded = 3,
+    Falloff = 4,
+    FalloffStart = 5,
+    TintFalloff = 6,
+    Brightness = 7,
+    Fresnel = 8,
+    FresnelInvert = 9,
+    Noise = 10,
+    FadeIn = 11,
+    FadeOut = 12,
+    Symmetry = 13,
+    SymmetryStrength = 14,
+    SpeedX = 15,
+    SpeedY = 16,
+    TileX = 17,
+    TileY = 18,
+    Seed = 19,
+    ClipBrightness = 20,
+}
 
-        _keys = keys;
-        _constant = keys[0].Value;
-    }
+/// <summary>Colour material properties of the dynamic shader.</summary>
+public enum WaterfallColorProperty
+{
+    StartTint = 0,
+    EndTint = 1,
+}
 
-    private WaterfallCurve(float value)
-    {
-        _keys = null;
-        _constant = value;
-    }
-
-    /// <summary>A curve that returns the same value for every density.</summary>
-    public static WaterfallCurve Constant(float value) => new(value);
-
-    /// <summary>Number of keyframes; zero for a constant curve.</summary>
-    public int KeyCount => _keys?.Length ?? 0;
-
-    /// <summary>Value of the curve at <paramref name="density" />, linear between keys and clamped at the ends.</summary>
-    public float Evaluate(float density)
-    {
-        var keys = _keys;
-        if (keys is null || keys.Length == 0)
-            return _constant;
-
-        if (density <= keys[0].Density)
-            return keys[0].Value;
-
-        var last = keys.Length - 1;
-        if (density >= keys[last].Density)
-            return keys[last].Value;
-
-        for (var i = 1; i <= last; i++)
-        {
-            var upper = keys[i];
-            if (density > upper.Density)
-                continue;
-
-            var lower = keys[i - 1];
-            var width = upper.Density - lower.Density;
-            var t = width > 1.0e-6f ? (density - lower.Density) / width : 1.0f;
-            return lower.Value + ((upper.Value - lower.Value) * t);
-        }
-
-        return keys[last].Value;
-    }
+/// <summary>Which of Waterfall's four modifier families a <see cref="WaterfallModifier" /> is.</summary>
+public enum WaterfallModifierKind
+{
+    Float = 0,
+    Color = 1,
+    Scale = 2,
+    Position = 3,
 }
 
 /// <summary>
-///     A colour pair that itself depends on the atmospheric density: <see cref="Start" /> is the colour in vacuum
-///     (d = 0) and <see cref="End" /> the colour at sea level (d = 1). Each layer owns two of these - one for the
-///     tint at the exit plane and one for the tail - so both the axial gradient and the density response come from
-///     one struct.
+///     One Waterfall effect modifier: a curve (or three curves for vectors) evaluated from a controller and
+///     combined into a material float / colour or the model transform's scale / position. The order of modifiers
+///     inside an effect is the order of the cfg file, because <see cref="WaterfallCombine.Replace" /> overwrites
+///     whatever ran before it (the templates rely on this: e.g. a <c>falloff</c> Replace after a <c>falloffatmo</c>
+///     Replace supersedes it).
 /// </summary>
-public readonly struct WaterfallTint
+public readonly struct WaterfallModifier
 {
-    /// <summary>Linear RGB in vacuum (d = 0).</summary>
-    public readonly float3 Start;
+    public readonly WaterfallModifierKind Kind;
+    public readonly WaterfallController Controller;
+    public readonly WaterfallCombine Combine;
+    public readonly WaterfallFloatProperty FloatProperty;
+    public readonly WaterfallColorProperty ColorProperty;
 
-    /// <summary>Linear RGB at sea level (d = 1).</summary>
-    public readonly float3 End;
+    /// <summary>Float curve; for vector/colour modifiers the X / R curve.</summary>
+    public readonly WaterfallCurve X;
 
-    public WaterfallTint(float3 start, float3 end)
+    /// <summary>Y / G curve of vector/colour modifiers.</summary>
+    public readonly WaterfallCurve Y;
+
+    /// <summary>Z / B curve of vector/colour modifiers.</summary>
+    public readonly WaterfallCurve Z;
+
+    private WaterfallModifier(
+        WaterfallModifierKind kind,
+        WaterfallController controller,
+        WaterfallCombine combine,
+        WaterfallFloatProperty floatProperty,
+        WaterfallColorProperty colorProperty,
+        WaterfallCurve x,
+        WaterfallCurve y,
+        WaterfallCurve z
+    )
     {
-        Start = start;
-        End = end;
+        Kind = kind;
+        Controller = controller;
+        Combine = combine;
+        FloatProperty = floatProperty;
+        ColorProperty = colorProperty;
+        X = x;
+        Y = y;
+        Z = z;
     }
 
-    /// <summary>Linear RGB at <paramref name="density" />.</summary>
-    public float3 Evaluate(float density)
-    {
-        var t = Math.Clamp(density, 0.0f, 1.0f);
-        return Start + ((End - Start) * t);
-    }
+    /// <summary>A FLOATMODIFIER.</summary>
+    public static WaterfallModifier Float(
+        WaterfallController controller,
+        WaterfallCombine combine,
+        WaterfallFloatProperty property,
+        string curve
+    ) => new(WaterfallModifierKind.Float, controller, combine, property, default, WaterfallCurve.Parse(curve), default, default);
 
-    /// <summary>A tint that does not respond to the ambient pressure.</summary>
-    public static WaterfallTint Constant(float3 color) => new(color, color);
+    /// <summary>A COLORMODIFIER (r/g/b curves; the cfg alpha curve is unused by the additive shader).</summary>
+    public static WaterfallModifier Color(
+        WaterfallController controller,
+        WaterfallCombine combine,
+        WaterfallColorProperty property,
+        string rCurve,
+        string gCurve,
+        string bCurve
+    ) => new(
+        WaterfallModifierKind.Color,
+        controller,
+        combine,
+        default,
+        property,
+        WaterfallCurve.Parse(rCurve),
+        WaterfallCurve.Parse(gCurve),
+        WaterfallCurve.Parse(bCurve)
+    );
+
+    /// <summary>A SCALEMODIFIER on the mesh transform (x, y, z curves).</summary>
+    public static WaterfallModifier Scale(
+        WaterfallController controller,
+        WaterfallCombine combine,
+        string xCurve,
+        string yCurve,
+        string zCurve
+    ) => new(
+        WaterfallModifierKind.Scale,
+        controller,
+        combine,
+        default,
+        default,
+        WaterfallCurve.Parse(xCurve),
+        WaterfallCurve.Parse(yCurve),
+        WaterfallCurve.Parse(zCurve)
+    );
+
+    /// <summary>A POSITIONMODIFIER on the mesh transform (template x, y, z where +z is downstream).</summary>
+    public static WaterfallModifier Position(
+        WaterfallController controller,
+        WaterfallCombine combine,
+        string xCurve,
+        string yCurve,
+        string zCurve
+    ) => new(
+        WaterfallModifierKind.Position,
+        controller,
+        combine,
+        default,
+        default,
+        WaterfallCurve.Parse(xCurve),
+        WaterfallCurve.Parse(yCurve),
+        WaterfallCurve.Parse(zCurve)
+    );
 }
 
 /// <summary>
-///     One cone of the plume. A layer is a complete parameter set for the additive shader: the expansion profile,
-///     the opacity/tint/noise/fade terms, its size relative to the nozzle, its response to the shape-driven shock
-///     train, and the scrolling noise motion. Every scalar is a <see cref="WaterfallCurve" /> keyed on the normalised
-///     atmospheric density, so changing the ambient pressure moves the vertices on the next frame with no simulation
-///     state in between.
+///     One `fx-cylinder` + "Additive (Dynamic)" EFFECT of a Waterfall template: the model transform offsets, the
+///     base material values, and the modifier stack. Values are exactly what the template cfg authored (with the
+///     shader's own property defaults filled in for anything the cfg omitted).
 /// </summary>
-public sealed class WaterfallLayer
+public sealed class WaterfallEffectDef
 {
-    /// <summary>Debug name: "core", "sheath", "shock" or "glow".</summary>
     public string Name = string.Empty;
 
-    /// <summary>Constant radial bulge, in nozzle-exit radii.</summary>
-    public WaterfallCurve ExpandOffset;
+    /// <summary>MODEL scaleOffset (template metres per mesh unit): x/z radial, y axial length.</summary>
+    public float3 Scale = new(1.0f, 1.0f, 1.0f);
 
-    /// <summary>Linear radial expansion along the cone, in nozzle-exit radii.</summary>
-    public WaterfallCurve ExpandLinear;
+    /// <summary>MODEL positionOffset in template space: +x right, +y up, +z downstream (exhaust direction).</summary>
+    public float3 Position;
 
-    /// <summary>Quadratic radial expansion along the cone, in nozzle-exit radii.</summary>
-    public WaterfallCurve ExpandSquare;
+    /// <summary>_StartTint (linear RGB at the nozzle end of the tint gradient).</summary>
+    public float3 StartTint = new(1.0f);
 
-    /// <summary>Saturating expansion that acts near the exit plane, in nozzle-exit radii.</summary>
-    public WaterfallCurve ExpandBounded;
+    /// <summary>_EndTint (linear RGB at the tail end of the tint gradient).</summary>
+    public float3 EndTint = new(1.0f);
 
-    /// <summary>Opacity gradient exponent along the cone.</summary>
-    public WaterfallCurve Falloff;
+    public float ExpandOffset;
+    public float ExpandLinear;
+    public float ExpandSquare;
+    public float ExpandBounded;
+    public float Falloff;
+    public float FalloffStart;
+    public float TintFalloff;
+    public float Brightness = 1.0f;
+    public float Fresnel;
+    public float FresnelInvert;
+    public float Noise;
+    public float FadeIn;
+    public float FadeOut;
+    public float Symmetry;
+    public float SymmetryStrength = 1.0f;
+    public float SpeedX;
+    public float SpeedY = 1.0f;
+    public float TileX = 1.0f;
+    public float TileY = 1.0f;
+    public float ClipBrightness = 50.0f;
 
-    /// <summary>Where the opacity gradient starts, as a fraction of the cone.</summary>
-    public WaterfallCurve FalloffStart;
-
-    /// <summary>Exponent of the start-to-end tint blend.</summary>
-    public WaterfallCurve TintFalloff;
-
-    /// <summary>Emission gain of the layer.</summary>
-    public WaterfallCurve Brightness;
-
-    /// <summary>Fresnel exponent (rim glow).</summary>
-    public WaterfallCurve Fresnel;
-
-    /// <summary>Inverted Fresnel exponent (bright centre).</summary>
-    public WaterfallCurve FresnelInvert;
-
-    /// <summary>Noise contrast, 0 = flat grey, 1 = the texture as authored.</summary>
-    public WaterfallCurve Noise;
-
-    /// <summary>Reserved for a Fresnel term keyed on the noise; the current shader does not read it.</summary>
-    public WaterfallCurve NoiseFresnel;
-
-    /// <summary>Axial fade-in length, as a fraction of the cone.</summary>
-    public WaterfallCurve FadeIn;
-
-    /// <summary>Tail fade-out length, as a fraction of the cone.</summary>
-    public WaterfallCurve FadeOut;
-
-    /// <summary>Circumferential rib count.</summary>
-    public WaterfallCurve Symmetry;
-
-    /// <summary>Circumferential rib strength, 0 = smooth tube.</summary>
-    public WaterfallCurve SymmetryStrength;
-
-    /// <summary>Nozzle-exit radius multiplier (Waterfall's x/z scaleOffset).</summary>
-    public WaterfallCurve RadiusScale;
-
-    /// <summary>Visible length multiplier (Waterfall's y scaleOffset).</summary>
-    public WaterfallCurve LengthScale;
-
-    /// <summary>Circumferential noise scroll speed, tiles per second.</summary>
-    public WaterfallCurve SpeedU;
-
-    /// <summary>Axial noise scroll speed, tiles per second.</summary>
-    public WaterfallCurve SpeedV;
-
-    /// <summary>Noise tiling across the circumference.</summary>
-    public WaterfallCurve TileU;
-
-    /// <summary>Noise tiling along the cone.</summary>
-    public WaterfallCurve TileV;
-
-    /// <summary>Tint at the exit plane, already density dependent.</summary>
-    public WaterfallTint StartTint;
-
-    /// <summary>Tint at the tail, already density dependent.</summary>
-    public WaterfallTint EndTint;
-
-    /// <summary>Radiance clamp handed to the shader.</summary>
-    public WaterfallCurve ClipBrightness;
+    /// <summary>Per-effect noise scroll offset (Waterfall's randomizeSeed, made deterministic at extraction).</summary>
+    public float Seed = 1.0f;
 
     /// <summary>
-    ///     Scale applied to the physical boundary-wave amplitude (<see cref="PlumeOutline.Amplitude" />) for this
-    ///     layer. One for the core, less for the wider/softer layers and zero for the nozzle glow, so the silhouette
-    ///     ripples while the throat stays round.
+    ///     Which of Waterfall's four tile noise textures this effect referenced (fx-noise-1..4 -> 0..3). The
+    ///     shader remaps one octave of the shared PlumeNoise atlas onto that texture's measured mean / contrast.
     /// </summary>
-    public float ShockResponse;
+    public int NoiseVariant;
+
+    /// <summary>Modifier stack in cfg order (empty when the template adds none).</summary>
+    public WaterfallModifier[] Modifiers = [];
+}
+
+/// <summary>One extracted Waterfall template: its name, fuel/stage pairing, source URL and effects.</summary>
+public sealed class WaterfallTemplateDef
+{
+    public WaterfallTemplateDef(
+        string name,
+        FuelType fuel,
+        WaterfallStage stage,
+        float referenceScale,
+        string sourceUrl,
+        WaterfallEffectDef[] effects
+    )
+    {
+        Name = name;
+        Fuel = fuel;
+        Stage = stage;
+        ReferenceScale = referenceScale;
+        SourceUrl = sourceUrl;
+        Effects = effects;
+    }
+
+    /// <summary>Waterfall templateName, e.g. <c>waterfall-kerolox-lower-1</c>.</summary>
+    public string Name { get; }
+
+    /// <summary>Propellant family this template was selected for.</summary>
+    public FuelType Fuel { get; }
+
+    /// <summary>Lower / upper stage pairing.</summary>
+    public WaterfallStage Stage { get; }
 
     /// <summary>
-    ///     Shock layer marker. The physical outline now supplies the wave; this entry is retained so the template
-    ///     shape and layer count stay stable, and <see cref="WaterfallPlume.BuildDraws" /> never emits it.
+    ///     Radius of the template's main plume cylinder in template units (from its own scaleOffset, e.g. 0.21 for
+    ///     kerolox-lower-1's `plume`, 0.75 for hydrolox-lower-4's MainPlumeDyn). The runtime maps
+    ///     <c>exitRadius / ReferenceScale</c> template units to one metre, so the main cylinder starts at the
+    ///     engine's nozzle exit radius - the relation ROEngines' per-engine <c>scale</c> values encode.
     /// </summary>
-    public bool IsShock;
+    public float ReferenceScale { get; }
+
+    /// <summary>GitHub permalink to the cfg this data was extracted from.</summary>
+    public string SourceUrl { get; }
+
+    /// <summary>Effects in cfg order (all fx-cylinder + Additive (Dynamic)).</summary>
+    public WaterfallEffectDef[] Effects { get; }
+}
+
+/// <summary>The result of evaluating one effect's modifier stack at the current density and throttle.</summary>
+public struct WaterfallEffectState
+{
+    public float3 Scale;
+    public float3 Position;
+    public float3 StartTint;
+    public float3 EndTint;
+    public float ExpandOffset;
+    public float ExpandLinear;
+    public float ExpandSquare;
+    public float ExpandBounded;
+    public float Falloff;
+    public float FalloffStart;
+    public float TintFalloff;
+    public float Brightness;
+    public float Fresnel;
+    public float FresnelInvert;
+    public float Noise;
+    public float FadeIn;
+    public float FadeOut;
+    public float Symmetry;
+    public float SymmetryStrength;
+    public float SpeedX;
+    public float SpeedY;
+    public float TileX;
+    public float TileY;
+    public float ClipBrightness;
+    public float Seed;
+    public float NoiseVariant;
 }
 
 /// <summary>
-///     The parameter sets: five layers per propellant family (core, sheath, haze, shock, glow), and the density
-///     mapping every curve is keyed on. The shock entry is a placeholder kept for layer-count and
-///     <see cref="WaterfallLayer.IsShock" /> compatibility; the boundary wave now comes from
-///     <see cref="PlumeOutline" />. The other four are drawn. The initial values follow Waterfall's kerolox template
-///     where that template has a meaningful number (expansion at the top and bottom of the density range, falloff at
-///     sea level and in vacuum, noise gain) but the units are converted to this project: expansion is a multiple of
-///     the nozzle exit radius, so 0 at sea level and 1.2-2.5 in vacuum, rather than Waterfall's model-space offsets.
+///     The Waterfall template registry: the extracted templates, the density axis and the fuel/stage selection.
+///     This replaces the previous hand-authored per-fuel layer tables: every parameter now comes from the
+///     Waterfall / RO template cfg files (see <see cref="WaterfallTemplateData" /> and
+///     `tools/WaterfallTemplates/extract_templates.py`).
 /// </summary>
 public static class WaterfallTemplates
 {
@@ -248,42 +334,23 @@ public static class WaterfallTemplates
     /// </summary>
     public const float AtmosphereExponent = 0.5128f;
 
-    /// <summary>Layers in every template: core, sheath, haze, shock, glow.</summary>
-    public const int LayerCount = 5;
+    /// <summary>Waterfall's <c>Settings.MinimumEffectIntensity</c>: layers dimmer than this are not drawn.</summary>
+    public const float MinimumBrightness = 0.005f;
 
     /// <summary>
-    ///     Legacy count of shock cells per template. The shape-driven path no longer emits one cone per cell (the
-    ///     cell count now comes from <see cref="WaterfallPlume.ShockCells" />); the constant is kept so existing
-    ///     callers and tests still compile.
+    ///     Nozzle area ratio at or above which the vacuum (upper-stage) template is chosen. ROEngines assigns
+    ///     lower/upper templates per engine (RD-180 36.4 uses a lower template, RL10 84+ an upper one); TSP's
+    ///     engine is generic and only carries its nozzle numbers, so the expansion ratio is the stand-in for that
+    ///     role table. 25 sits between the sea-level engines' 9-16 and the vacuum engines' 25-100+.
     /// </summary>
-    public const int ShockCellCount = 4;
+    public const float UpperStageAreaRatio = 25.0f;
 
-    // Built once. The arrays are shared by every plume of that fuel: callers must not mutate them, but they are
-    // also exactly what keeps BuildDraws allocation free on the frame path.
-    private static readonly WaterfallLayer[] KeroseneLayers = Build(FuelType.Kerosene);
-    private static readonly WaterfallLayer[] MethaloxLayers = Build(FuelType.Methalox);
-    private static readonly WaterfallLayer[] HydroloxLayers = Build(FuelType.Hydrolox);
-    private static readonly WaterfallLayer[] HypergolicLayers = Build(FuelType.Hypergolic);
-    private static readonly WaterfallLayer[] SolidLayers = Build(FuelType.Solid);
-
-    /// <summary>
-    ///     The five layers for a propellant. The returned array is cached and shared, so treat it as read-only;
-    ///     this is what lets <see cref="WaterfallPlume.BuildDraws" /> stay allocation free.
-    /// </summary>
-    public static WaterfallLayer[] For(FuelType fuel) =>
-        fuel switch
-        {
-            FuelType.Kerosene => KeroseneLayers,
-            FuelType.Methalox => MethaloxLayers,
-            FuelType.Hydrolox => HydroloxLayers,
-            FuelType.Hypergolic => HypergolicLayers,
-            FuelType.Solid => SolidLayers,
-            _ => KeroseneLayers,
-        };
+    /// <summary>Every extracted template (10: five fuel families x lower/upper).</summary>
+    public static ReadOnlySpan<WaterfallTemplateDef> AllTemplates => WaterfallTemplateData.Templates;
 
     /// <summary>
     ///     Normalised atmospheric density used as the curve axis: 0 in vacuum, 1 at one atmosphere. Pressures above
-    ///     one atmosphere are clamped, because NozzleParameters only knows the 0..1 ambient range.
+    ///     one atmosphere are clamped, because the templates' keyframes only cover 0..1.
     /// </summary>
     public static float AtmosphereDensity(float pressureAtm)
     {
@@ -291,328 +358,29 @@ public static class WaterfallTemplates
         return MathF.Pow(pressure, AtmosphereExponent);
     }
 
-    /// <summary>Per-fuel multipliers on top of the shared layer shapes, so the families read differently.</summary>
-    private readonly struct FuelProfile
+    /// <summary>The lower or upper template of a propellant family. Throws when the table is incomplete.</summary>
+    public static WaterfallTemplateDef For(FuelType fuel, WaterfallStage stage)
     {
-        public readonly float Expansion;
-        public readonly float Length;
-        public readonly float Brightness;
-        public readonly float Noise;
-        public readonly float BandBoost;
-        public readonly float KelvinShift;
-
-        public FuelProfile(float expansion, float length, float brightness, float noise, float bandBoost, float kelvinShift)
+        var templates = WaterfallTemplateData.Templates;
+        for (var i = 0; i < templates.Length; i++)
         {
-            Expansion = expansion;
-            Length = length;
-            Brightness = brightness;
-            Noise = noise;
-            BandBoost = bandBoost;
-            KelvinShift = kelvinShift;
+            if (templates[i].Fuel == fuel && templates[i].Stage == stage)
+                return templates[i];
         }
+
+        throw new InvalidOperationException($"No Waterfall template is registered for {fuel}/{stage}");
     }
 
-    private static WaterfallLayer[] Build(FuelType fuel)
-    {
-        var profile = Profile(fuel);
-        return
-        [
-            Core(fuel, profile),
-            Sheath(fuel, profile),
-            Haze(fuel, profile),
-            Shock(),
-            Glow(fuel, profile),
-        ];
-    }
+    /// <summary>Which stage pairing an engine maps to: nozzle area ratio >= 25 is treated as a vacuum engine.</summary>
+    public static WaterfallStage StageFor(in PlumeInstance plume) =>
+        plume.Nozzle.AreaRatio >= UpperStageAreaRatio ? WaterfallStage.Upper : WaterfallStage.Lower;
 
-    private static FuelProfile Profile(FuelType fuel) =>
-        fuel switch
-        {
-            // Kerosene is the reference: sooty, orange, moderate expansion, heavy afterburning at sea level.
-            FuelType.Kerosene => new FuelProfile(1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 0.0f),
-            // Methane burns hotter and cleaner: slightly wider and longer, band colour a little stronger.
-            FuelType.Methalox => new FuelProfile(1.15f, 1.06f, 1.05f, 1.00f, 1.00f, 250.0f),
-            // Hydrogen has no soot: the fattest vacuum plume and the most band-dominated colour.
-            FuelType.Hydrolox => new FuelProfile(1.35f, 1.15f, 0.92f, 0.95f, 1.00f, 450.0f),
-            // Hypergolics run cooler: a tighter, pinker plume.
-            FuelType.Hypergolic => new FuelProfile(0.92f, 0.95f, 0.98f, 1.05f, 1.00f, -350.0f),
-            // Solids are smoky and bright: short, wide, noisy, and the continuum dominates the colour.
-            FuelType.Solid => new FuelProfile(0.80f, 0.88f, 1.25f, 1.20f, 0.80f, -150.0f),
-            _ => new FuelProfile(1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 0.0f),
-        };
-
-    /// <summary>
-    ///     The bright, short inner cone. In the layered look this is the only layer allowed to go near white-hot: it
-    ///     is deliberately short (about forty percent of the visible length at sea level), narrow, and clipped low, so
-    ///     the saturated area stays a small knot around the axis instead of a full-width white slab.
-    /// </summary>
-    private static WaterfallLayer Core(FuelType fuel, in FuelProfile p) =>
-        new()
-        {
-            Name = "core",
-            IsShock = false,
-            ShockResponse = 1.00f,
-            ExpandOffset = WaterfallCurve.Constant(0.0f),
-            ExpandLinear = Curve((0.0f, 0.30f * p.Expansion), (0.5f, 0.12f * p.Expansion), (1.0f, 0.02f)),
-            ExpandSquare = WaterfallCurve.Constant(0.02f),
-            ExpandBounded = WaterfallCurve.Constant(0.05f),
-            Falloff = Curve((0.0f, 0.80f), (0.5f, 1.05f), (1.0f, 1.30f)),
-            FalloffStart = WaterfallCurve.Constant(0.0f),
-            TintFalloff = WaterfallCurve.Constant(0.85f),
-            Brightness = Curve(
-                (0.0f, 0.68f * p.Brightness),
-                (0.5f, 0.82f * p.Brightness),
-                (1.0f, 0.90f * p.Brightness)
-            ),
-            Fresnel = Curve((0.0f, 0.55f), (0.5f, 0.85f), (1.0f, 1.15f)),
-            FresnelInvert = WaterfallCurve.Constant(0.0f),
-            Noise = Curve((0.0f, 0.45f * p.Noise), (1.0f, 0.65f * p.Noise)),
-            NoiseFresnel = WaterfallCurve.Constant(0.0f),
-            FadeIn = Curve((0.0f, 0.025f), (1.0f, 0.05f)),
-            // The tail fade is the last `fadeOut` of the cone and it cuts towards the silhouette, not across the
-            // whole tube. A long span (0.78 at sea level used to be the value) starts eating the flame at a fifth
-            // of its length, which is what made the plume look like a stub; these values keep the body solid to
-            // the last third and let the silhouette close over the tail.
-            FadeOut = Curve((0.0f, 0.62f), (1.0f, 0.50f)),
-            Symmetry = WaterfallCurve.Constant(0.0f),
-            SymmetryStrength = WaterfallCurve.Constant(0.0f),
-            RadiusScale = Curve((0.0f, 0.90f), (1.0f, 1.02f)),
-            // Layer lengths are a fixed fraction of the physical mixing length now (the base is shape.PlumeLength,
-            // floored at the authored length so the sea-level cone is not shortened below the old one, and scaled
-            // by the display gain in BuildDraws). Core 0.55, sheath 1.35, haze 1.60, glow 0.10.
-            LengthScale = WaterfallCurve.Constant(0.55f),
-            SpeedU = WaterfallCurve.Constant(0.0f),
-            SpeedV = Curve((0.0f, 30.0f), (1.0f, 46.0f)),
-            TileU = Curve((0.0f, 2.5f), (1.0f, 3.0f)),
-            TileV = Curve((0.0f, 1.6f), (1.0f, 2.2f)),
-            // The sea-level tint is pushed down to ~2200 K so the dense-air core reads orange instead of a generic
-            // pink-white; the vacuum tint keeps the radical bands, which is what makes hydrolox blue up there.
-            StartTint = Tint(fuel, p, 3600.0f, 4200.0f, 1.00f, 0.10f),
-            EndTint = Tint(fuel, p, 2200.0f, 1600.0f, 1.00f, 0.14f),
-            ClipBrightness = WaterfallCurve.Constant(1.9f),
-        };
-
-    /// <summary>
-    ///     The long, dim outer sheath. In vacuum its linear expansion is around two exit radii, so the tail opens
-    ///     into a cone; at sea level the same term shrinks and the ambient gas confines it to a tighter jet. It is
-    ///     the warm orange envelope around the white core at sea level, so its brightness no longer collapses to
-    ///     almost nothing at d = 1.
-    /// </summary>
-    private static WaterfallLayer Sheath(FuelType fuel, in FuelProfile p) =>
-        new()
-        {
-            Name = "sheath",
-            IsShock = false,
-            ShockResponse = 0.80f,
-            ExpandOffset = WaterfallCurve.Constant(0.0f),
-            ExpandLinear = Curve(
-                (0.0f, 2.10f * p.Expansion),
-                (0.3f, 1.35f * p.Expansion),
-                (0.6f, 0.55f * p.Expansion),
-                (0.8f, 0.08f * p.Expansion),
-                (1.0f, 0.0f)
-            ),
-            ExpandSquare = Curve((0.0f, 0.55f * p.Expansion), (0.5f, 0.20f * p.Expansion), (1.0f, 0.16f)),
-            ExpandBounded = Curve((0.0f, 0.50f * p.Expansion), (0.6f, 0.34f * p.Expansion), (1.0f, 0.40f)),
-            Falloff = Curve((0.0f, 0.90f), (0.5f, 1.00f), (1.0f, 1.10f)),
-            FalloffStart = Curve((0.0f, 0.04f), (1.0f, 0.02f)),
-            TintFalloff = Curve((0.0f, 1.45f), (1.0f, 0.95f)),
-            // Same density response as Waterfall's redVacEffect, but with a warm floor at sea level: the orange
-            // envelope is what the eye needs around the saturated core, so it stays visible instead of fading out
-            // completely at d = 1.
-            Brightness = Curve(
-                (0.0f, 0.38f * p.Brightness),
-                (0.5f, 0.32f * p.Brightness),
-                (0.8f, 0.27f * p.Brightness),
-                (1.0f, 0.26f * p.Brightness)
-            ),
-            Fresnel = Curve((0.0f, 1.50f), (0.5f, 1.05f), (1.0f, 0.85f)),
-            FresnelInvert = Curve((0.0f, 0.35f), (1.0f, 0.10f)),
-            Noise = Curve((0.0f, 0.75f * p.Noise), (1.0f, 0.95f * p.Noise)),
-            NoiseFresnel = WaterfallCurve.Constant(0.0f),
-            FadeIn = Curve((0.0f, 0.045f), (1.0f, 0.020f)),
-            // Keep the mid/tail bright enough for the explicit shock stations (the old 0.80 tail fade started at
-            // 20% of the cone and killed the third station); the silhouette still closes along the last third. The
-            // vacuum end keeps a slightly shorter fade so the huge unconfined cone does not turn into a floodlight.
-            FadeOut = Curve((0.0f, 0.80f), (0.30f, 0.38f), (0.54f, 0.34f), (1.0f, 0.32f)),
-            Symmetry = WaterfallCurve.Constant(0.0f),
-            SymmetryStrength = WaterfallCurve.Constant(0.0f),
-            RadiusScale = Curve((0.0f, 1.32f), (1.0f, 1.49f)),
-            LengthScale = WaterfallCurve.Constant(1.35f),
-            SpeedU = Curve((0.0f, 0.18f), (1.0f, 0.24f)),
-            SpeedV = Curve((0.0f, 26.0f), (1.0f, 22.0f)),
-            TileU = Curve((0.0f, 2.6f), (1.0f, 3.6f)),
-            TileV = Curve((0.0f, 1.2f), (1.0f, 1.9f)),
-            StartTint = Tint(fuel, p, 3000.0f, 1750.0f, 0.90f, 0.10f),
-            EndTint = Tint(fuel, p, 2000.0f, 1250.0f, 0.85f, 0.12f),
-            ClipBrightness = WaterfallCurve.Constant(1.5f),
-        };
-
-    /// <summary>
-    ///     The outer haze: the widest, dimmest, noisiest layer, with almost no readable edge. It exists so the cone
-    ///     dissolves into a soft halo instead of ending on a silhouette; its radial fade is intentionally gentle and
-    ///     its brightness is an order of magnitude below the core. In vacuum it is dimmer still, which is what keeps
-    ///     the blue cone from reading as a flat cut-out.
-    /// </summary>
-    private static WaterfallLayer Haze(FuelType fuel, in FuelProfile p) =>
-        new()
-        {
-            Name = "haze",
-            IsShock = false,
-            ShockResponse = 0.50f,
-            ExpandOffset = WaterfallCurve.Constant(0.0f),
-            ExpandLinear = Curve(
-                (0.0f, 2.80f * p.Expansion),
-                (0.3f, 1.90f * p.Expansion),
-                (0.6f, 0.90f * p.Expansion),
-                (0.8f, 0.20f * p.Expansion),
-                (1.0f, 0.04f)
-            ),
-            ExpandSquare = Curve((0.0f, 0.70f * p.Expansion), (0.5f, 0.30f * p.Expansion), (1.0f, 0.14f)),
-            ExpandBounded = Curve((0.0f, 0.55f * p.Expansion), (0.6f, 0.36f * p.Expansion), (1.0f, 0.40f)),
-            Falloff = Curve((0.0f, 0.80f), (0.5f, 0.95f), (1.0f, 1.15f)),
-            FalloffStart = WaterfallCurve.Constant(0.02f),
-            TintFalloff = Curve((0.0f, 1.70f), (1.0f, 1.25f)),
-            Brightness = Curve((0.0f, 0.09f * p.Brightness), (0.5f, 0.095f * p.Brightness), (1.0f, 0.09f * p.Brightness)),
-            Fresnel = Curve((0.0f, 0.55f), (0.5f, 0.50f), (1.0f, 0.45f)),
-            FresnelInvert = Curve((0.0f, 0.90f), (1.0f, 0.60f)),
-            Noise = Curve((0.0f, 1.00f * p.Noise), (1.0f, 1.00f * p.Noise)),
-            NoiseFresnel = WaterfallCurve.Constant(0.0f),
-            FadeIn = Curve((0.0f, 0.08f), (1.0f, 0.05f)),
-            FadeOut = Curve((0.0f, 0.92f), (0.30f, 0.42f), (0.54f, 0.38f), (1.0f, 0.36f)),
-            Symmetry = WaterfallCurve.Constant(0.0f),
-            SymmetryStrength = WaterfallCurve.Constant(0.0f),
-            RadiusScale = Curve((0.0f, 1.42f), (1.0f, 1.68f)),
-            LengthScale = WaterfallCurve.Constant(1.60f),
-            SpeedU = Curve((0.0f, 0.35f), (1.0f, 0.45f)),
-            SpeedV = Curve((0.0f, 18.0f), (1.0f, 14.0f)),
-            TileU = Curve((0.0f, 1.6f), (1.0f, 2.2f)),
-            TileV = Curve((0.0f, 0.9f), (1.0f, 1.3f)),
-            StartTint = Tint(fuel, p, 2600.0f, 1600.0f, 0.55f, 0.06f),
-            EndTint = Tint(fuel, p, 1700.0f, 1100.0f, 0.55f, 0.08f),
-            ClipBrightness = WaterfallCurve.Constant(1.0f),
-        };
-
-    /// <summary>
-    ///     Placeholder template layer. The shock train is now the physical boundary wave computed by
-    ///     <see cref="PlumeOutline" /> and applied to the four drawn layers, so this entry carries no parameters the
-    ///     renderer reads; it is kept only to preserve the five-layer template shape and <see cref="WaterfallLayer.IsShock" />.
-    /// </summary>
-    private static WaterfallLayer Shock() =>
-        new()
-        {
-            Name = "shock",
-            IsShock = true,
-            ShockResponse = 0.00f,
-            ExpandOffset = WaterfallCurve.Constant(0.0f),
-            ExpandLinear = WaterfallCurve.Constant(0.0f),
-            ExpandSquare = WaterfallCurve.Constant(0.0f),
-            ExpandBounded = WaterfallCurve.Constant(0.0f),
-            Falloff = WaterfallCurve.Constant(1.0f),
-            FalloffStart = WaterfallCurve.Constant(0.0f),
-            TintFalloff = WaterfallCurve.Constant(1.0f),
-            Brightness = WaterfallCurve.Constant(0.0f),
-            Fresnel = WaterfallCurve.Constant(1.0f),
-            FresnelInvert = WaterfallCurve.Constant(0.0f),
-            Noise = WaterfallCurve.Constant(0.0f),
-            NoiseFresnel = WaterfallCurve.Constant(0.0f),
-            FadeIn = WaterfallCurve.Constant(0.0f),
-            FadeOut = WaterfallCurve.Constant(1.0f),
-            Symmetry = WaterfallCurve.Constant(0.0f),
-            SymmetryStrength = WaterfallCurve.Constant(0.0f),
-            RadiusScale = WaterfallCurve.Constant(1.0f),
-            LengthScale = WaterfallCurve.Constant(1.0f),
-            SpeedU = WaterfallCurve.Constant(0.0f),
-            SpeedV = WaterfallCurve.Constant(0.0f),
-            TileU = WaterfallCurve.Constant(1.0f),
-            TileV = WaterfallCurve.Constant(1.0f),
-            StartTint = WaterfallTint.Constant(new float3(1.0f)),
-            EndTint = WaterfallTint.Constant(new float3(1.0f)),
-            ClipBrightness = WaterfallCurve.Constant(1.0f),
-        };
-
-    /// <summary>The very short bright collar at the nozzle, which fills the gap the core leaves at the exit plane.</summary>
-    private static WaterfallLayer Glow(FuelType fuel, in FuelProfile p) =>
-        new()
-        {
-            Name = "glow",
-            IsShock = false,
-            ShockResponse = 0.00f,
-            ExpandOffset = WaterfallCurve.Constant(0.0f),
-            ExpandLinear = Curve((0.0f, 0.22f), (1.0f, 0.06f)),
-            ExpandSquare = WaterfallCurve.Constant(0.0f),
-            ExpandBounded = Curve((0.0f, 0.06f), (1.0f, 0.02f)),
-            Falloff = Curve((0.0f, 0.7f), (1.0f, 1.0f)),
-            FalloffStart = WaterfallCurve.Constant(0.0f),
-            TintFalloff = WaterfallCurve.Constant(0.80f),
-            Brightness = Curve((0.0f, 0.42f * p.Brightness), (1.0f, 0.70f * p.Brightness)),
-            Fresnel = Curve((0.0f, 0.40f), (1.0f, 1.10f)),
-            FresnelInvert = Curve((0.0f, 0.35f), (1.0f, 0.0f)),
-            Noise = Curve((0.0f, 0.20f * p.Noise), (1.0f, 0.40f * p.Noise)),
-            NoiseFresnel = WaterfallCurve.Constant(0.0f),
-            FadeIn = WaterfallCurve.Constant(0.0f),
-            FadeOut = Curve((0.0f, 0.90f), (1.0f, 0.65f)),
-            Symmetry = WaterfallCurve.Constant(0.0f),
-            SymmetryStrength = WaterfallCurve.Constant(0.0f),
-            RadiusScale = Curve((0.0f, 0.78f), (1.0f, 0.64f)),
-            LengthScale = WaterfallCurve.Constant(0.10f),
-            SpeedU = WaterfallCurve.Constant(0.50f),
-            SpeedV = WaterfallCurve.Constant(60.0f),
-            TileU = WaterfallCurve.Constant(2.0f),
-            TileV = WaterfallCurve.Constant(1.2f),
-            StartTint = Tint(fuel, p, 4200.0f, 2500.0f, 1.00f, 0.10f),
-            EndTint = Tint(fuel, p, 2800.0f, 1600.0f, 0.90f, 0.12f),
-            ClipBrightness = WaterfallCurve.Constant(1.6f),
-        };
-
-    /// <summary>
-    ///     Linear RGB for one axial end of a layer, derived entirely from the existing colour model:
-    ///     <see cref="RocketPlume.Blackbody" /> is the soot continuum at the given temperature and
-    ///     <see cref="RocketPlume.BandColor" /> / <see cref="RocketPlume.Bands" /> carry the radical bands (which are
-    ///     what make hydrolox blue and hypergolics pink). The band share comes straight out of the fuel's band
-    ///     fraction, so no new hues are invented here.
-    /// </summary>
-    private static float3 PlumeColor(FuelType fuel, float kelvin, float bandBoost)
-    {
-        var continuum = RocketPlume.Blackbody(kelvin);
-        continuum *= 1.0f / MathF.Max(Luminance(continuum), 1.0e-4f);
-
-        var band = RocketPlume.BandColor(fuel);
-        band *= 1.0f / MathF.Max(Luminance(band), 1.0e-4f);
-
-        // Bands() is BandColor premultiplied by the band fraction, so its luminance is exactly that fraction.
-        var share = Math.Clamp(Luminance(RocketPlume.Bands(fuel)) * bandBoost, 0.0f, 1.0f);
-        return (continuum * (1.0f - share)) + (band * share);
-    }
-
-    private static WaterfallTint Tint(
-        FuelType fuel,
-        in FuelProfile p,
-        float vacuumKelvin,
-        float seaKelvin,
-        float vacuumBandBoost,
-        float seaBandBoost
-    ) =>
-        new(
-            PlumeColor(fuel, vacuumKelvin + p.KelvinShift, vacuumBandBoost * p.BandBoost),
-            PlumeColor(fuel, seaKelvin + p.KelvinShift, seaBandBoost * p.BandBoost)
-        );
-
-    private static float Luminance(float3 color) =>
-        (0.2126f * color.X) + (0.7152f * color.Y) + (0.0722f * color.Z);
-
-    private static WaterfallCurve Curve(params (float Density, float Value)[] keys)
-    {
-        var converted = new WaterfallCurve.Key[keys.Length];
-        for (var i = 0; i < keys.Length; i++)
-            converted[i] = new WaterfallCurve.Key(keys[i].Density, keys[i].Value);
-
-        return new WaterfallCurve(converted);
-    }
+    /// <summary>The template a plume draws with: the fuel's template for the engine's stage pairing.</summary>
+    public static WaterfallTemplateDef Select(in PlumeInstance plume) => For(plume.Fuel, StageFor(plume));
 }
 
 /// <summary>
-///     Per-layer push constants: thirteen <c>vec4</c>s (208 bytes) and byte-for-byte identical to the
+///     Per-effect push constants: twelve <c>vec4</c>s (192 bytes) and byte-for-byte identical to the
 ///     <c>WaterfallPush</c> block in <c>ShaderSources.WaterfallPlume.cs</c>. This is larger than the 128 bytes
 ///     Vulkan guarantees, so the renderer must check <c>maxPushConstantsSize</c> and refuse to start instead of
 ///     silently truncating the constants.
@@ -621,106 +389,151 @@ public static class WaterfallTemplates
 public struct WaterfallPlumeConstants
 {
     /// <summary>Bytes uploaded per draw; must match sizeof(WaterfallPlumeConstants) and the GLSL block.</summary>
-    public const int SizeOf = 208;
+    public const int SizeOf = 192;
 
-    /// <summary>Exit plane centre in render space, w = visible length in metres.</summary>
+    /// <summary>Nozzle-plane centre in render space, w = axial length in metres.</summary>
     public float4 Head;
 
-    /// <summary>Exhaust axis (unit), w = nozzle-exit radius in metres.</summary>
+    /// <summary>Exhaust axis (unit), w = radial scale x in metres (metres per mesh-local unit, x radius).</summary>
     public float4 Dir;
 
-    /// <summary>Camera position in render space, w = time in seconds.</summary>
+    /// <summary>x = radial scale z in metres (metres per mesh-local unit, z radius), y = noise seed, z = scroll time (seconds / 20, Unity's _Time.x), w = 0.</summary>
+    public float4 Scale;
+
+    /// <summary>Template-space model offset in metres: x right, y up, z downstream along the exhaust, w = 0.</summary>
+    public float4 Offset;
+
+    /// <summary>Camera position in render space, w = 0.</summary>
     public float4 Cam;
 
-    /// <summary>expandOffset, expandLinear, expandSquare, expandBounded.</summary>
-    public float4 Shape;
-
-    /// <summary>falloff, falloffStart, tintFalloff, brightness.</summary>
-    public float4 Optics;
-
-    /// <summary>fresnel, fresnelInvert, noise, max drawn radius (metres, for the end-on radial coordinate).</summary>
-    public float4 Fresnel;
-
-    /// <summary>fadeIn, fadeOut, symmetry, symmetryStrength.</summary>
-    public float4 Fade;
-
-    /// <summary>speedU, speedV, tileU, tileV.</summary>
-    public float4 Motion;
-
-    /// <summary>Linear RGB tint at the exit plane, w = radiance clamp.</summary>
+    /// <summary>_StartTint linear RGB, w = _ClipBrightness.</summary>
     public float4 Tint0;
 
-    /// <summary>Linear RGB tint at the tail, w = noise seed.</summary>
+    /// <summary>_EndTint linear RGB, w = 0.</summary>
     public float4 Tint1;
 
-    /// <summary>Signed wave amplitude (dimensionless), cell length (m), spreading rate, decay length (m).</summary>
-    public float4 Outline;
+    /// <summary>_ExpandOffset, _ExpandLinear, _ExpandSquare, _ExpandBounded.</summary>
+    public float4 Shape;
 
-    /// <summary>Downstream positions of the four explicit shock stations, metres from the exit plane.</summary>
-    public float4 ShockPositions;
+    /// <summary>_Falloff, _FalloffStart, _TintFalloff, _Brightness.</summary>
+    public float4 Optics;
 
-    /// <summary>Strength of each shock station (0..1); zero outside the supersonic core and in vacuum.</summary>
-    public float4 ShockStrengths;
+    /// <summary>_Fresnel, _FresnelInvert, _Noise, noise texture variant index (0..3, fx-noise-1..4).</summary>
+    public float4 Fresnel;
+
+    /// <summary>_FadeIn, _FadeOut, _Symmetry, _SymmetryStrength.</summary>
+    public float4 Fade;
+
+    /// <summary>_SpeedX, _SpeedY, _TileX, _TileY.</summary>
+    public float4 Motion;
 }
 
 /// <summary>
-///     Packs one frame's plume layers into push constants. The CPU side is deliberately dumb: it evaluates the
-///     template curves at the current ambient density and writes the thirteen vectors; all shaping, shading and
-///     fading happen in the shader. No allocation, no state, no scene graph.
+///     Turns a plume into Waterfall's per-effect draw list. Mirrors the mod's runtime loop: pick the template,
+///     evaluate every effect's modifier stack at (atmosphere density, throttle), skip anything dimmer than
+///     <see cref="WaterfallTemplates.MinimumBrightness" />, and pack the surviving effects into push constants.
+///     No allocation, no state, no scene graph.
 /// </summary>
 public static class WaterfallPlume
 {
-    /// <summary>
-    ///     Display gain on the physical mixing length. The analytic mixing length is the length at which the
-    ///     exhaust has mixed out, which is shorter than the visible flame a player reads as "the engine is
-    ///     burning"; the authored <see cref="PlumeInstance.Length" /> is the vacuum reference, so it is the floor
-    ///     and this gain stretches both ends together. 1.60 (was 1.20) is what makes the sea-level plume of the
-    ///     stock engine clearly longer than its bell instead of a stub, and the vacuum plume correspondingly
-    ///     longer. The physical mixing length still varies with pressure, so the vacuum plume stays the longest.
-    /// </summary>
-    public const float DisplayLengthGain = 1.60f;
+    /// <summary>Largest effect count of any extracted template (hydrolox-lower-4 / UDMH-NTO-lower-1: 15).</summary>
+    public const int MaxDrawsPerPlume = 15;
 
     /// <summary>
-    ///     Extra visible-length gain for an engine burning in air. Sea-level plumes read too stubby against the
-    ///     bell, so the in-atmosphere flame is doubled (1 atm → 2.0); the gain fades linearly to 1.0 in vacuum,
-    ///     where the mixing-length envelope already gives the longest plume.
+    ///     Evaluates one effect's modifier stack. Pure and allocation free: the same function the per-frame
+    ///     builder calls, exposed so the smoke tests can assert against the extracted curves directly.
     /// </summary>
-    public static float AtmosphereLengthGain(float pressureAtm) =>
-        1.0f + Math.Clamp(pressureAtm, 0.0f, 1.0f);
+    public static void Evaluate(in WaterfallEffectDef effect, float density, float throttle, out WaterfallEffectState state)
+    {
+        state = new WaterfallEffectState
+        {
+            Scale = effect.Scale,
+            Position = effect.Position,
+            StartTint = effect.StartTint,
+            EndTint = effect.EndTint,
+            ExpandOffset = effect.ExpandOffset,
+            ExpandLinear = effect.ExpandLinear,
+            ExpandSquare = effect.ExpandSquare,
+            ExpandBounded = effect.ExpandBounded,
+            Falloff = effect.Falloff,
+            FalloffStart = effect.FalloffStart,
+            TintFalloff = effect.TintFalloff,
+            Brightness = effect.Brightness,
+            Fresnel = effect.Fresnel,
+            FresnelInvert = effect.FresnelInvert,
+            Noise = effect.Noise,
+            FadeIn = effect.FadeIn,
+            FadeOut = effect.FadeOut,
+            Symmetry = effect.Symmetry,
+            SymmetryStrength = effect.SymmetryStrength,
+            SpeedX = effect.SpeedX,
+            SpeedY = effect.SpeedY,
+            TileX = effect.TileX,
+            TileY = effect.TileY,
+            ClipBrightness = effect.ClipBrightness,
+            Seed = effect.Seed,
+            NoiseVariant = effect.NoiseVariant,
+        };
+
+        var modifiers = effect.Modifiers;
+        for (var i = 0; i < modifiers.Length; i++)
+        {
+            ref readonly var modifier = ref modifiers[i];
+            var input = ControllerValue(modifier.Controller, density, throttle);
+            switch (modifier.Kind)
+            {
+                case WaterfallModifierKind.Float:
+                {
+                    var value = modifier.X.Evaluate(input);
+                    var current = ReadFloat(in state, modifier.FloatProperty);
+                    WriteFloat(ref state, modifier.FloatProperty, Combine(current, value, modifier.Combine));
+                    break;
+                }
+                case WaterfallModifierKind.Color:
+                {
+                    var value = new float3(
+                        modifier.X.Evaluate(input),
+                        modifier.Y.Evaluate(input),
+                        modifier.Z.Evaluate(input)
+                    );
+                    if (modifier.ColorProperty == WaterfallColorProperty.StartTint)
+                        state.StartTint = Combine(state.StartTint, value, modifier.Combine);
+                    else
+                        state.EndTint = Combine(state.EndTint, value, modifier.Combine);
+                    break;
+                }
+                case WaterfallModifierKind.Scale:
+                {
+                    var value = new float3(
+                        modifier.X.Evaluate(input),
+                        modifier.Y.Evaluate(input),
+                        modifier.Z.Evaluate(input)
+                    );
+                    state.Scale = Combine(state.Scale, value, modifier.Combine);
+                    break;
+                }
+                case WaterfallModifierKind.Position:
+                {
+                    var value = new float3(
+                        modifier.X.Evaluate(input),
+                        modifier.Y.Evaluate(input),
+                        modifier.Z.Evaluate(input)
+                    );
+                    state.Position = Combine(state.Position, value, modifier.Combine);
+                    break;
+                }
+            }
+        }
+    }
 
     /// <summary>
-    ///     Visible display length (metres) before per-layer LengthScale: max(analytic mixing length, authored
-    ///     vacuum reference) × <see cref="DisplayLengthGain" /> × <see cref="AtmosphereLengthGain" />.
-    /// </summary>
-    public static float DisplayLength(in PlumeInstance plume, in PlumeShape shape) =>
-        MathF.Max(shape.PlumeLength, MathF.Max(plume.Length, 0.05f))
-        * DisplayLengthGain
-        * AtmosphereLengthGain(plume.AtmosphericPressure);
-
-    /// <summary>
-    ///     Maximum draws one engine can emit: the four drawn layers (core, sheath, haze, glow). The shock train is a
-    ///     deformation of those cones now, so it costs no extra draw; the template's shock entry is not drawn.
-    /// </summary>
-    public const int MaxDrawsPerPlume = WaterfallTemplates.LayerCount - 1;
-
-    /// <summary>
-    ///     Fills <paramref name="destination" /> with one constant block per drawn layer and returns how many were
-    ///     written. The shape comes from the physical <see cref="PlumeOutline" /> (one per engine per frame) and the
-    ///     per-layer response; the camera position is written as given because the scene already works in render
-    ///     space. The template's shock entry is never emitted.
-    ///     <para>
-    ///         <paramref name="softDistance" /> is not packed: the 208-byte block has no spare slot, and the shader
-    ///         uses its own fixed soft-intersection width (see <c>ShaderSources.WaterfallPlume.cs</c>).
-    ///     </para>
-    ///     <para>
-    ///         Zero allocation: the templates are static and the only arrays touched are caller-owned.
-    ///     </para>
+    ///     Fills <paramref name="destination" /> with one constant block per drawn effect and returns how many
+    ///     were written. The camera position is written as given because the scene already works in render space.
+    ///     Zero allocation: the templates are static and the only array touched is the caller-owned destination.
     /// </summary>
     public static int BuildDraws(
         in PlumeInstance plume,
-        in PlumeShape shape,
         float time,
-        float softDistance,
         float3 cameraPosition,
         Span<WaterfallPlumeConstants> destination
     )
@@ -728,8 +541,16 @@ public static class WaterfallPlume
         if (destination.Length == 0)
             return 0;
 
-        var layers = WaterfallTemplates.For(plume.Fuel);
+        var template = WaterfallTemplates.Select(plume);
         var density = WaterfallTemplates.AtmosphereDensity(plume.AtmosphericPressure);
+
+        // Throttle controller input: the same effective throttle the solver path uses, with the combustion state
+        // folded in so the light-up transient and shutdown fade follow the ignition curve without extra state.
+        var throttle = Math.Clamp(
+            plume.EffectiveThrottle * MathF.Max(plume.Ignition.Combustion, 0.0f),
+            0.0f,
+            1.0f
+        );
 
         var axis = plume.Direction;
         if (axis.LengthSquared() < 1.0e-12f)
@@ -737,168 +558,139 @@ public static class WaterfallPlume
         else
             axis = float3.Normalize(axis);
 
-        // Throttle and the light-up transient scale the emission, exactly like the solver path's Emission term:
-        // an engine that is shutting down must fade out instead of drawing a full plume until it is cut off.
-        var emission = Math.Clamp(plume.EffectiveThrottle, 0.0f, 1.0f)
-            * MathF.Max(plume.Ignition.Combustion, 0.0f)
-            * MathF.Max(plume.EmissionScale, 0.0f);
+        var exitRadius = MathF.Max(plume.ExitRadius, 1.0e-4f);
 
-        var exitRadius = MathF.Max(plume.ExitRadius, 1.0e-3f);
-        var displayLength = DisplayLength(plume, shape);
+        // The fx-cylinder mesh has radius 1 and length 1 in template units. Scaling so the template's main plume
+        // cylinder (ReferenceScale units) starts at the nozzle exit radius reproduces the proportion ROEngines
+        // dials in with its per-engine `scale` (e.g. RD-107 1.285 x 0.21 = 0.27 m exit radius).
+        var unit = exitRadius / MathF.Max(template.ReferenceScale, 1.0e-4f);
 
-        // One physical boundary wave and one set of shock stations per engine per frame. Every drawn layer gets the
-        // same wavelength, spreading rate, decay and station positions - so the layers stay in phase in physical
-        // space - and scales only the amplitude by its ShockResponse, which keeps the wide, soft layers from
-        // deforming as hard as the core. The station cut-off is the drawn sheath length (1.35 of the display base):
-        // the analytic CoreLength is shorter than the visible gas at sea level and would drop every station past the
-        // first, while these stations are inside the gas the camera actually sees.
-        var stationReach = displayLength * 1.35f;
-        var outline = PlumeOutline.Compute(plume, shape, stationReach);
-
+        var effects = template.Effects;
+        // The template brightness values are Waterfall's (authored for KSP's HDR camera); EmissionScale is the
+        // existing per-plume master gain (the viewer passes 2.0), applied to the evaluated brightness before the
+        // 0.005 draw threshold so dim layers stay culled.
+        var emissionScale = Math.Clamp(plume.EmissionScale, 0.0f, 64.0f);
         var count = 0;
-        for (var layerIndex = 0; layerIndex < layers.Length && count < destination.Length; layerIndex++)
+        for (var i = 0; i < effects.Length && count < destination.Length; i++)
         {
-            var layer = layers[layerIndex];
-            if (layer.IsShock)
+            var effect = effects[i];
+            Evaluate(effect, density, throttle, out var state);
+            state.Brightness *= emissionScale;
+            if (state.Brightness < WaterfallTemplates.MinimumBrightness)
                 continue;
 
-            var layerBrightness = layer.Brightness.Evaluate(density) * emission;
-            if (layerBrightness <= 1.0e-5f)
-                continue;
-
-            var layerLength = displayLength * layer.LengthScale.Evaluate(density);
-            var layerOutline = outline.Scaled(layer.ShockResponse);
-
-            destination[count++] = Pack(
-                layer,
-                density,
-                plume.Position,
-                axis,
-                layerLength,
-                exitRadius,
-                time,
-                cameraPosition,
-                layerBrightness,
-                layerOutline
-            );
+            destination[count++] = Pack(in plume, in state, axis, exitRadius, unit, time, cameraPosition);
         }
 
-        _ = softDistance;
         return count;
     }
 
     private static WaterfallPlumeConstants Pack(
-        WaterfallLayer layer,
-        float density,
-        float3 apex,
+        in PlumeInstance plume,
+        in WaterfallEffectState state,
         float3 axis,
-        float layerLength,
         float exitRadius,
+        float unit,
         float time,
-        float3 cameraPosition,
-        float brightness,
-        in PlumeOutline outline
-    )
+        float3 cameraPosition
+    ) => new()
     {
-        var radiusScale = layer.RadiusScale.Evaluate(density);
+        Head = new float4(plume.Position, state.Scale.Y * unit),
+        Dir = new float4(axis, state.Scale.X * unit),
+        // Unity's _Time.x is seconds / 20 and the Waterfall shaders scroll with that component; keeping the same
+        // time base makes the authored SpeedX/SpeedY values (tens of tiles per unit) behave as in the mod.
+        Scale = new float4(state.Scale.Z * unit, state.Seed, time * 0.05f, 0.0f),
+        Offset = new float4(state.Position * unit, 0.0f),
+        Cam = new float4(cameraPosition, 0.0f),
+        Tint0 = new float4(state.StartTint, state.ClipBrightness),
+        Tint1 = new float4(state.EndTint, 0.0f),
+        Shape = new float4(state.ExpandOffset, state.ExpandLinear, state.ExpandSquare, state.ExpandBounded),
+        Optics = new float4(state.Falloff, state.FalloffStart, state.TintFalloff, state.Brightness),
+        Fresnel = new float4(state.Fresnel, state.FresnelInvert, state.Noise, state.NoiseVariant),
+        Fade = new float4(state.FadeIn, state.FadeOut, state.Symmetry, state.SymmetryStrength),
+        Motion = new float4(state.SpeedX, state.SpeedY, state.TileX, state.TileY),
+    };
 
-        return new WaterfallPlumeConstants
+    private static float ControllerValue(WaterfallController controller, float density, float throttle) =>
+        controller switch
         {
-            Head = new float4(apex, layerLength),
-            Dir = new float4(axis, exitRadius * radiusScale),
-            Cam = new float4(cameraPosition, time),
-            Shape = new float4(
-                layer.ExpandOffset.Evaluate(density),
-                layer.ExpandLinear.Evaluate(density),
-                layer.ExpandSquare.Evaluate(density),
-                layer.ExpandBounded.Evaluate(density)
-            ),
-            Optics = new float4(
-                layer.Falloff.Evaluate(density),
-                layer.FalloffStart.Evaluate(density),
-                layer.TintFalloff.Evaluate(density),
-                brightness
-            ),
-            Fresnel = new float4(
-                layer.Fresnel.Evaluate(density),
-                layer.FresnelInvert.Evaluate(density),
-                layer.Noise.Evaluate(density),
-                MaxDrawnRadius(density, radiusScale, layerLength, exitRadius, outline)
-            ),
-            Fade = new float4(
-                layer.FadeIn.Evaluate(density),
-                layer.FadeOut.Evaluate(density),
-                layer.Symmetry.Evaluate(density),
-                layer.SymmetryStrength.Evaluate(density)
-            ),
-            Motion = new float4(
-                layer.SpeedU.Evaluate(density),
-                layer.SpeedV.Evaluate(density),
-                layer.TileU.Evaluate(density),
-                layer.TileV.Evaluate(density)
-            ),
-            Tint0 = new float4(layer.StartTint.Evaluate(density), layer.ClipBrightness.Evaluate(density)),
-            Tint1 = new float4(layer.EndTint.Evaluate(density), 0.0f),
-            Outline = new float4(
-                outline.Amplitude,
-                outline.CellLength,
-                outline.Growth,
-                outline.DecayLength
-            ),
-            ShockPositions = outline.ShockPositions,
-            ShockStrengths = outline.ShockStrengths,
+            WaterfallController.AtmosphereDepth => density,
+            WaterfallController.Throttle => throttle,
+            _ => 0.5f,
         };
-    }
 
-    /// <summary>
-    ///     Largest radius the drawn cone actually reaches, in metres: the scaled exit radius times the maximum
-    ///     envelope over the rings of the mesh (mean downstream growth plus the decaying boundary wave) with the
-    ///     turbulent widening's upper bound folded in. The fragment stage normalises the projected radial
-    ///     coordinate by it when the eye sits on the axis, so the outer silhouette fades out there exactly as it
-    ///     does from the side; reading the cone's true extent instead of guessing it from the tail station keeps
-    ///     an interior wave crest from leaving a hard rim.
-    /// </summary>
-    private static float MaxDrawnRadius(
-        float density,
-        float radiusScale,
-        float layerLength,
-        float exitRadius,
-        in PlumeOutline outline
-    )
-    {
-        _ = density;
-
-        var amplitude = MathF.Abs(outline.Amplitude);
-        var cellLength = MathF.Max(outline.CellLength, 1.0e-4f);
-        var decayLength = MathF.Max(outline.DecayLength, 1.0e-4f);
-        var waveNumber = (2.0f * MathF.PI) / cellLength;
-        var rampWidth = MathF.Max(cellLength * 0.08f, 1.0e-4f);
-
-        // The mesh draws 48 rings; sampling every ring finds the same maximum the vertex stage produces.
-        const int Rings = 48;
-        var maximum = 1.0f;
-        for (var ring = 0; ring <= Rings; ring++)
+    private static float Combine(float current, float value, WaterfallCombine mode) =>
+        mode switch
         {
-            var x = (ring / (float)Rings) * layerLength;
-            var envelope = 1.0f + (outline.Growth * (x / exitRadius));
-            if (amplitude > 0.0f)
-            {
-                // Mirrors the shader's boundary wave: R/R_e = 1 + g*x/R_e + |A|*G(2*pi*x/lambda)*exp(-x/L_d)*ramp.
-                envelope += amplitude
-                    * PlumeOutline.NegativeGerstner(waveNumber * x, PlumeWaveSharpness)
-                    * MathF.Exp(-x / decayLength)
-                    * RocketPlume.SmoothStep(0.0f, rampWidth, x);
-            }
+            WaterfallCombine.Replace => value,
+            WaterfallCombine.Add => current + value,
+            WaterfallCombine.Multiply => current * value,
+            WaterfallCombine.Subtract => current - value,
+            _ => current,
+        };
 
-            if (envelope > maximum)
-                maximum = envelope;
+    private static float3 Combine(float3 current, float3 value, WaterfallCombine mode) =>
+        mode switch
+        {
+            WaterfallCombine.Replace => value,
+            WaterfallCombine.Add => current + value,
+            WaterfallCombine.Multiply => current * value,
+            WaterfallCombine.Subtract => current - value,
+            _ => current,
+        };
+
+    private static float ReadFloat(in WaterfallEffectState s, WaterfallFloatProperty property) =>
+        property switch
+        {
+            WaterfallFloatProperty.ExpandOffset => s.ExpandOffset,
+            WaterfallFloatProperty.ExpandLinear => s.ExpandLinear,
+            WaterfallFloatProperty.ExpandSquare => s.ExpandSquare,
+            WaterfallFloatProperty.ExpandBounded => s.ExpandBounded,
+            WaterfallFloatProperty.Falloff => s.Falloff,
+            WaterfallFloatProperty.FalloffStart => s.FalloffStart,
+            WaterfallFloatProperty.TintFalloff => s.TintFalloff,
+            WaterfallFloatProperty.Brightness => s.Brightness,
+            WaterfallFloatProperty.Fresnel => s.Fresnel,
+            WaterfallFloatProperty.FresnelInvert => s.FresnelInvert,
+            WaterfallFloatProperty.Noise => s.Noise,
+            WaterfallFloatProperty.FadeIn => s.FadeIn,
+            WaterfallFloatProperty.FadeOut => s.FadeOut,
+            WaterfallFloatProperty.Symmetry => s.Symmetry,
+            WaterfallFloatProperty.SymmetryStrength => s.SymmetryStrength,
+            WaterfallFloatProperty.SpeedX => s.SpeedX,
+            WaterfallFloatProperty.SpeedY => s.SpeedY,
+            WaterfallFloatProperty.TileX => s.TileX,
+            WaterfallFloatProperty.TileY => s.TileY,
+            WaterfallFloatProperty.Seed => s.Seed,
+            WaterfallFloatProperty.ClipBrightness => s.ClipBrightness,
+            _ => 0.0f,
+        };
+
+    private static void WriteFloat(ref WaterfallEffectState s, WaterfallFloatProperty property, float value)
+    {
+        switch (property)
+        {
+            case WaterfallFloatProperty.ExpandOffset: s.ExpandOffset = value; break;
+            case WaterfallFloatProperty.ExpandLinear: s.ExpandLinear = value; break;
+            case WaterfallFloatProperty.ExpandSquare: s.ExpandSquare = value; break;
+            case WaterfallFloatProperty.ExpandBounded: s.ExpandBounded = value; break;
+            case WaterfallFloatProperty.Falloff: s.Falloff = value; break;
+            case WaterfallFloatProperty.FalloffStart: s.FalloffStart = value; break;
+            case WaterfallFloatProperty.TintFalloff: s.TintFalloff = value; break;
+            case WaterfallFloatProperty.Brightness: s.Brightness = value; break;
+            case WaterfallFloatProperty.Fresnel: s.Fresnel = value; break;
+            case WaterfallFloatProperty.FresnelInvert: s.FresnelInvert = value; break;
+            case WaterfallFloatProperty.Noise: s.Noise = value; break;
+            case WaterfallFloatProperty.FadeIn: s.FadeIn = value; break;
+            case WaterfallFloatProperty.FadeOut: s.FadeOut = value; break;
+            case WaterfallFloatProperty.Symmetry: s.Symmetry = value; break;
+            case WaterfallFloatProperty.SymmetryStrength: s.SymmetryStrength = value; break;
+            case WaterfallFloatProperty.SpeedX: s.SpeedX = value; break;
+            case WaterfallFloatProperty.SpeedY: s.SpeedY = value; break;
+            case WaterfallFloatProperty.TileX: s.TileX = value; break;
+            case WaterfallFloatProperty.TileY: s.TileY = value; break;
+            case WaterfallFloatProperty.Seed: s.Seed = value; break;
+            case WaterfallFloatProperty.ClipBrightness: s.ClipBrightness = value; break;
         }
-
-        // The vertex stage multiplies by a turbulent lump of at most ±(0.5 * (0.02 + 0.06 * noise)) = ±4%.
-        maximum *= 1.04f;
-        return exitRadius * radiusScale * MathF.Max(maximum, 0.05f);
     }
-
-    /// <summary>Gerstner sharpness shared by the shader's boundary wave and <see cref="PlumeOutline" />.</summary>
-    private const float PlumeWaveSharpness = 0.35f;
 }

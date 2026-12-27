@@ -18,7 +18,7 @@ namespace TSP.Render;
 /// </summary>
 public sealed partial class VulkanRenderer
 {
-    /// <summary>Pipeline layout for the cone draws: the shared scene set 0 and the 160-byte plume block.</summary>
+    /// <summary>Pipeline layout for the cone draws: the shared scene set 0 and the 192-byte plume block.</summary>
     private VkPipelineLayout _waterfallPipelineLayout;
 
     private VkPipeline _waterfallPlumePipeline;
@@ -49,21 +49,20 @@ public sealed partial class VulkanRenderer
     /// </summary>
     private unsafe void CreateWaterfallPlume()
     {
-        // 208 bytes exceeds the 128 the spec guarantees, exactly like the solver plume's block. The device has
-        // already been checked for that block, but this layout is built from a different constant struct, so the
-        // check is repeated rather than assumed: silently truncating would drop the tint, outline and shock stations.
+        // 192 bytes exceeds the 128 the spec guarantees (twelve vec4s). The device has already been checked for
+        // the solver block, but this layout is built from a different constant struct, so the check is repeated
+        // rather than assumed: silently truncating would drop the fade and motion parameters.
         var pushLimit = _physicalDevice.GetProperties().Limits.MaxPushConstantsSize;
         if (pushLimit < WaterfallPlumeConstants.SizeOf)
         {
             throw new InvalidOperationException(
                 $"This device allows {pushLimit} bytes of push constants but the Waterfall plume pass needs "
-                + $"{WaterfallPlumeConstants.SizeOf} (thirteen vec4s); packing them into a uniform buffer is the fallback"
+                + $"{WaterfallPlumeConstants.SizeOf} (twelve vec4s); packing them into a uniform buffer is the fallback"
             );
         }
 
-        // 48 rings: the Gerstner trough is deliberately sharp, and 24 rings diced it into a visible polyline; 64x48
-        // keeps the crest round and the trough clean. 3 136 vertices / 6 144 triangles per layer, four layers per
-        // engine.
+        // 48 rings keeps the 1 - exp(-3 arg) bore near the nozzle and the pinched shock cones clean; 64x48 is
+        // 3 136 vertices / 6 144 triangles per effect.
         _waterfallPlumeMesh = CreateMesh(WaterfallMesh.Create(64, 48));
 
         Span<VkPushConstantRange> waterfallPush =
@@ -145,14 +144,11 @@ public sealed partial class VulkanRenderer
             MaxDepthBounds = 1,
         };
 
-        // No culling. The cone is an open shell, so a single cull mode always throws away half of what the eye
-        // should see through, and which half it throws away depends on where the camera is: with front faces
-        // culled, a plume whose axis points away from the eye lost the near wall, and a plume whose axis points
-        // *at* the eye (the machine coming at the camera, or a nose-on chase view) had every triangle classified
-        // as front-facing, so the flame vanished outright. Both shells shade identically - the planarised Fresnel,
-        // the radial attenuation and the axial profile are all symmetric in the sign of the surface normal - so
-        // drawing both and halving the emission (WaterfallShellGain in the fragment stage) is the version that
-        // looks the same from every angle.
+        // No culling, matching Waterfall's `Cull OFF` on the Additive (Dynamic) shader. The cone is an open shell,
+        // so a single cull mode always throws away half of what the eye should see through, and which half it
+        // throws away depends on where the camera is: with front faces culled, a plume whose axis points away from
+        // the eye lost the near wall, and a plume whose axis points *at* the eye (the machine coming at the camera,
+        // or a nose-on chase view) had every triangle classified as front-facing, so the flame vanished outright.
         var raster = new VkPipelineRasterizationStateCreateInfo
         {
             DepthClampEnable = false,
@@ -223,11 +219,10 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
-    ///     Records the layered cone draws for every live engine into the particle pass. One pipeline bind, one
-    ///     vertex/index bind for the shared mesh, then a push + indexed draw per layer; all state is recomputed from
-    ///     the scene each frame, so there is nothing to update while the plume is not being solved. The builder
-    ///     returns 3 to <see cref="WaterfallPlume.MaxDrawsPerPlume" /> draws per engine depending on how many layers
-    ///     are actually emitting at the current ambient pressure.
+    ///     Records the Waterfall template draws for every live engine into the particle pass. One pipeline bind, one
+    ///     vertex/index bind for the shared fx-cylinder mesh, then a push + indexed draw per effect whose evaluated
+    ///     brightness clears Waterfall's 0.005 threshold. All state is recomputed from the plume's density and
+    ///     throttle each frame: no shape solver, no compute, nothing to keep in sync.
     /// </summary>
     private void RecordWaterfallPlumePass(Scene scene)
     {
@@ -259,22 +254,13 @@ public sealed partial class VulkanRenderer
             if (plume.EffectiveThrottle <= 0.001f)
                 continue;
 
-            PlumeShape shape;
             int draws;
 
-            // The plume maths is the only CPU-side code on the frame path that can hand the GPU a bad value if
+            // The template maths is the only CPU-side code on the frame path that can hand the GPU a bad value if
             // an edge case slips through; a malformed engine must cost that engine's flame, not the frame.
             try
             {
-                shape = RocketPlume.ComputeShape(plume);
-                draws = WaterfallPlume.BuildDraws(
-                    plume,
-                    shape,
-                    scene.PlumeTime,
-                    scene.ParticleSoftDistance,
-                    cameraPosition,
-                    scratch
-                );
+                draws = WaterfallPlume.BuildDraws(plume, scene.PlumeTime, cameraPosition, scratch);
             }
             catch (Exception error)
             {

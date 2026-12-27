@@ -913,17 +913,20 @@ internal sealed class RenderExtract
         // pick up the sea-level contraction/expansion curve just because the altitude happens to be low.
         float atmosphereDensity = Math.Clamp(atmosphereDensityScale, 0.0f, 1.0f);
         plume.AtmosphericPressure = SkyModel.PressureAtAltitude(radialAltitude) * atmosphereDensity;
-        plume.EmissionScale = 2.0f;
+        // Master gain on the Waterfall template brightness. The templates' _Brightness values are authored for
+        // KSP's HDR camera; at 1.0 our exposure (0.7) + ACES turns the sea-level plume into a barely visible haze
+        // over bright terrain, so the viewer scales every template's evaluated brightness. Clamped to 0..64 by
+        // WaterfallPlume.BuildDraws; 24 reads well at sea level and in vacuum.
+        plume.EmissionScale = 24.0f;
 
         // Engine light-up: while burning, the inside of the bell glows (emissive cone inside the real nozzle
-        // geometry) and additive billboards at the exit fill the plume's hollow core when the camera is on the
-        // exhaust axis from either end. Without this the end-on view sees straight through the tube shell into
-        // a dark nozzle and reads as "no flame at all".
+        // geometry). The two additive exit sprites that used to sit here were tuned for the old hand-authored
+        // four-layer plume; the Waterfall templates bring their own bright nozzle layers (core / shock /
+        // nozzleExit effects), so the sprites only washed the nozzle out into a white ball and are gone.
         float lit = Math.Clamp(throttle, 0.0f, 1.0f) * MathF.Max(plume.Ignition.Combustion, 0.0f);
         if (lit > 1.0e-4f)
         {
             float3 axis = ToLocalDir(shipAxis);
-            float3 downstream = ToLocalDir(direction.Normalized);
             float3 exitCenter = ToLocal(nozzleWorld, eye);
 
             if (_engineGlowHandle >= 0 && _objectCount < _objects.Length)
@@ -933,26 +936,6 @@ internal sealed class RenderExtract
                 float3 forward = MathF.Abs(axis.Y) > 0.9f ? float3.UnitX : float3.UnitY;
                 AddObject(_engineGlowHandle, glow, ModelMatrix(exitCenter, 1.0f, axis, forward));
             }
-
-            // Two camera-facing additive sprites: a hot core covering the exit disc and a wider soft halo. The
-            // Waterfall cone shells are hollow, so on the exhaust axis the bright core projects as a thin ring
-            // hidden behind the bell; these fill that axis with light from both ends (the first calibrated
-            // brightness that read best in-game).
-            _particles[0] = new ParticleInstance
-            {
-                Position = exitCenter + downstream * 0.18f,
-                Size = VesselPlumeExitRadius * 2.7f,
-                Color = new float3(1.15f, 1.55f, 2.30f) * (2.4f * lit),
-                Alpha = Math.Clamp(lit, 0.0f, 1.0f) * 0.85f,
-            };
-            _particles[1] = new ParticleInstance
-            {
-                Position = exitCenter + downstream * 0.55f,
-                Size = VesselPlumeExitRadius * 5.6f,
-                Color = new float3(0.42f, 0.68f, 1.35f) * (1.5f * lit),
-                Alpha = Math.Clamp(lit, 0.0f, 1.0f) * 0.42f,
-            };
-            _scene.ParticleCount = 2;
         }
 
         _scene.Plumes[0] = plume;

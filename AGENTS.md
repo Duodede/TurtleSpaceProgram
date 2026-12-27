@@ -257,10 +257,35 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 ### 3.7 尾焰输入契约（`Scene.Plumes`）
 
-- 默认路径 **Waterfall 分层参数化**（`Scene.Plume = PlumeStyle.Waterfall`）：每台发动机
-  **4 次加性 draw**（`core` / `sheath` / `haze` / `glow`，`MaxDrawsPerPlume = LayerCount - 1`），
-  模板里第 5 层 `shock` 只占位、不产生 draw。**没有 compute、没有 3D 纹理、没有重采样**；
-  气压变化在下一帧直接变成顶点位置（`Plumes/PlumeOutline.cs` + `WaterfallMesh.cs`）。
+- 默认路径 **Waterfall 模板尾焰**（`Scene.Plume = PlumeStyle.Waterfall`）：**逐行移植** Waterfall 的
+  `Waterfall/Additive (Dynamic)` 着色器 + 它的真实模板数据（见 `docs/adr/0013-waterfall-template-plume.md`）。
+  **没有 compute、没有 3D 纹理、没有重采样**，也没有手写层表或物理边界波（旧 `PlumeOutline` 已删除）：每台发动机
+  每帧把选中的模板求值成最多 `WaterfallPlume.MaxDrawsPerPlume` = 15 次加性 draw（`Plumes/WaterfallPlume.cs`、
+  `WaterfallCurve.cs`、`WaterfallTemplateData.cs`、`WaterfallMesh.cs`、`ShaderSources.WaterfallPlume.cs`）。
+- **模板数据是生成的，不要手改**：`src/TSP.Render/Plumes/WaterfallTemplateData.cs` 由
+  `tools/WaterfallTemplates/extract_templates.py` 从 GitHub 上的 Waterfall（`KSPModStewards/Waterfall`，commit 写在脚本里）
+  与 RealismOverhaul 的 `rowaterfall-srm-vac-1.cfg`（固体模板）原样提取：10 个模板（Kero/Hydro/Metha/Hyper/Solid × lower/upper），
+  只留 `fx-cylinder` + `Waterfall/Additive (Dynamic)` 效果；每个模板的原始 URL 存在 `SourceUrl`。改数据要重跑脚本并重跑冒烟。
+  额外按名字丢掉 `throttleFX`（节流瞬态闪光：大号暖色空心锥，throttle<0.45 时在喷口旁画出一圈光环，点火瞬态必然扫过该区间）
+  与 `plume1`（贴在喷口平面的短空心反 Fresnel 筒，渲染成绕喷口硬边浮动光环/盘）——见脚本 `DROPPED_EFFECT_NAMES`。
+- 原理速查（与 Waterfall 源码一致）：控制器只有 atmosphereDepth / throttle / random（random 运行时取 0.5）；
+  大气密度轴 `d = pow(clamp(p_atm, 0, 1), 0.5128)`（`WaterfallTemplates.AtmosphereExponent`）；修改器按 cfg 顺序把 base 值
+  `REPLACE/ADD/MULTIPLY/SUBTRACT`；求值后亮度低于 `MinimumBrightness = 0.005` 的效果不画；喷管面积比
+  `Nozzle.AreaRatio ≥ UpperStageAreaRatio(25)` 选 upper 模板，否则 lower。`BuildDraws` 在帧路径上**零分配**（scratch 复用）。
+- **模板单位**：`fx-cylinder` 等效网格半径 1、长 1（局部 y∈[-1,0]、uv.y=1 在喷口、uv.x 绕周）；世界尺度 =
+  `ExitRadius / template.ReferenceScale`（模板自己的主柱半径：kero lower 0.21、hydro lower 0.75、solid 1.0 等），
+  即 ROEngines 给每台机配的 `scale` 关系（RD-107 1.285×0.21 ≈ 0.27 m 出口半径）。顶点展开
+  `ExpandOffset + ExpandLinear·arg + ExpandSquare·arg² + ExpandBounded·(1−exp(−3·arg))`、法线解析重建、滚动噪声、
+  平面化 Fresnel（rim/rim2）、淡入/淡出/对称肋条、StartTint→EndTint 与 `ClipBrightness` 全部照抄 Waterfall。
+  模板颜色按 Unity 线性色彩空间从 sRGB 线性化（生成器里转好）。**不要改回 0.5 半径网格，也不要凭感觉改展开系数**。
+- push 常量块 `WaterfallPlumeConstants` = **12 个 vec4 = 192 字节**（Head/Dir/Scale/Offset/Cam/Tint0/Tint1/Shape/Optics/
+  Fresnel/Fade/Motion；启动时检查 `maxPushConstantsSize`，冒烟测试锁偏移），C# 与 GLSL 必须逐字节一致。时间基准
+  `_Time.x = seconds / 20` 写进 `Scale.z`；噪声用共享 `plumeNoise` 的单通道按 `NoiseVariant`（fx-noise-1..4 的实测均值/标准差）
+  仿射归一化；随机种子写 `Scale.y`，噪声 variant 写 `Fresnel.w`。
+- 模板亮度是给 KSP 的 HDR 相机调的，`PlumeInstance.EmissionScale` 是全局亮度增益（Viewer 传 24，`BuildDraws` 夹到 0..64），
+  在 0.005 阈值剔除前乘进 `Brightness`，海平面与真空都靠该增益校准。液氢下层用 `waterfall-hydrolox-lower-4`
+  （自带 shock 锥 + 下游 MainPlumeDyn 阶梯=**马赫盘**、48 m 长 MainPlume=**长尾焰**），上层用 `waterfall-hydrolox-upper-1`；
+  lower-4 里作者给海平面调的暖色/红色层在生成器里按亮度重映射到蓝白冷色（`tint_for_fuel`），保持液氢近乎无色偏蓝的观感。
 - 求解器路径（`PlumeStyle.Solver`）仍在：compute 管线 + 乒乓缓冲 + 每台机的 3D 体积纹理 + 体积积分。
   它在**帧最前面**跑（`RecordPlumeLadder`），因为后面的尾焰 pass 要采样它刚写出的场。
 - 输入字段（`PlumeInstance`，`RocketPlume.cs`）：
@@ -268,28 +293,19 @@ solver plume ladder（仅 PlumeStyle.Solver）
   （阀门开启时刻；负值 = 已经稳定运行）、`Ignition`（`EngineIgnitionState`，**程序每帧写回**）、
   `Length`、`ExitRadius`、`Fuel`（Kerosene/Methalox/Hydrolox/Hypergolic/Solid）、`Nozzle`、
   `AtmosphericPressure`（0 = 真空，1 = 海平面 101.325 kPa）、`Distortion`、`EmissionScale`。
+  模板路径的 throttle 取 `EffectiveThrottle × Ignition.Combustion`。
 - 实际油门用 `PlumeInstance.EffectiveThrottle`（= `Throttle × Ignition.Throttle`），
   不要读裸 `Throttle` 判断"这台机现在亮不亮"。
 - 点火瞬态是纯函数：`EngineIgnition.Evaluate(secondsSinceLightUp)` → `EngineIgnitionState`
   （`Throttle/ChamberScale/Combustion/ShockPhase`）。填充 60 ms、额定 250 ms、18 Hz 振铃、
   起动激波 120 ms 扫过全场；程序每帧按 `IgnitionTime` 求值写回，渲染器只读。
-- 上限 `Scene.MaxPlumes` = 8。`WaterfallPlume.BuildDraws` 在帧路径上**零分配**，不要在里面加 `new` / LINQ。
-- 可见长度统一走 `WaterfallPlume.DisplayLength(plume, shape)`：`max(混合长度, Length) × DisplayLengthGain(1.6) ×
-  AtmosphereLengthGain(pressure)`。`AtmosphereLengthGain = 1 + clamp(pressureAtm, 0, 1)`：海平面 1 atm 是 2.0，
-  即大气内尾焰比原来的 1.6 倍基准再长一倍；真空 0 时回到 1.0（真空尾焰长度不变）。改长度只改这里，
-  所有层（core/sheath/haze/glow）按各自的 `LengthScale` 同比例延长。
-- 端视（相机沿尾焰轴看，正前/正后）：锥壳投影成环，侧视的径向坐标会恒为 1、平面化 Fresnel 的 rim 恒为 0，
-  两者都会把整条尾焰擦掉。片元用 `abs(dot(V, axis))`（`smoothstep(0.55, 0.92)`）把径向坐标混合到
-  "环半径 / 最宽环半径"、并把 rim 换成 `1 - 该坐标`；最宽环半径由 CPU 在 `Pack` 里按网格实际 48 环求
-  包络最大值（含 4% 湍流上界）写入 `WaterfallPlumeConstants.Fresnel.W`（原备用槽）。改锥形/模板时要保持它有效。
-- **发动机亮起（Viewer 侧）**：Waterfall 锥壳是空心的，端视时亮芯投影成细环并被实体喷管挡住，所以 `SetVesselPlume`
-  额外做两件事：① 喷管内部放一个自发光内钟罩（`BuildEngineGlowMesh`，半径按 `tools/blender/build_parts.py` 的
-  喷管内壁内缩 40–60 mm，只在燃烧/点火时绘制，`Material.Emissive` 每帧按 `throttle × Ignition.Combustion` 写）；
-  ② 喷口放两枚相机朝向的加色粒子（`_exitGlowParticles`：核心盘 2.7×出口半径 + 柔光环 5.6×），从上下游两端
-  都能看到亮光。**这组亮度是调好的第一版（`EngineGlowColor=(1.35,1.75,2.35)` × 2.4；粒子核心
-  `(1.15,1.55,2.30)×2.4`/α0.85，光环 `(0.42,0.68,1.35)×1.5`/α0.42）；别再随意调低**——降过一轮后用户反馈第一版最好。
+- 上限 `Scene.MaxPlumes` = 8。
+- **发动机亮起（Viewer 侧）**：喷管内部放一个自发光内钟罩（`BuildEngineGlowMesh`，半径按 `tools/blender/build_parts.py`
+  的喷管内壁内缩 40–60 mm，只在燃烧/点火时绘制，`Material.Emissive` 每帧按 `throttle × Ignition.Combustion` 写）。
+  **这组亮度（`EngineGlowColor=(1.35,1.75,2.35)` × `EngineGlowIntensity=2.4`）是调好的第一版，别再随意调低**。
+  旧的喷口两枚加色 billboard 粒子已删除：Waterfall 模板自带喷口亮层，它们只把喷口洗成白球。
 - 点火启动过渡：`SetVesselPlume` 按墙钟 `plumeTime` 记录本次点火起点，写 `plume.Ignition = EngineIgnition.Evaluate(t)`，
-  尾焰发光/长度、内壁自发光与喷口粒子全部跟随同一 `Combustion/Throttle/ShockPhase` 起亮（约 0.25 s 到额定 + 闪光）。
+  尾焰亮度（`Combustion` 进模板油门）与内壁自发光跟随同一 `Combustion/Throttle/ShockPhase` 起亮（约 0.25 s 到额定 + 闪光）。
 
 ### 3.8 天空、IBL 与反射
 

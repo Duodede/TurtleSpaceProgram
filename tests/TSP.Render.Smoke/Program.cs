@@ -1081,29 +1081,6 @@ Check("the plume reaches its established length inside one second", () =>
     return null;
 });
 
-Check("the in-atmosphere plume doubles its display length at sea level", () =>
-{
-    var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1));
-    var gainVacuum = WaterfallPlume.AtmosphereLengthGain(0.0f);
-    var gainSea = WaterfallPlume.AtmosphereLengthGain(1.0f);
-    if (MathF.Abs(gainVacuum - 1.0f) > 1e-6f || MathF.Abs(gainSea - 2.0f) > 1e-6f)
-        return $"atmosphere length gain is {gainSea} at sea level and {gainVacuum} in vacuum, expected 2 / 1";
-
-    plume.AtmosphericPressure = 1.0f;
-    var seaShape = RocketPlume.ComputeShape(plume);
-    var baseSea = MathF.Max(seaShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
-    if (MathF.Abs(WaterfallPlume.DisplayLength(plume, seaShape) - (2.0f * baseSea)) > 1e-4f)
-        return $"sea-level display length is {WaterfallPlume.DisplayLength(plume, seaShape):F3}, expected twice {baseSea:F3}";
-
-    plume.AtmosphericPressure = 0.0f;
-    var vacuumShape = RocketPlume.ComputeShape(plume);
-    var baseVacuum = MathF.Max(vacuumShape.PlumeLength, plume.Length) * WaterfallPlume.DisplayLengthGain;
-    if (MathF.Abs(WaterfallPlume.DisplayLength(plume, vacuumShape) - baseVacuum) > 1e-4f)
-        return $"vacuum display length changed to {WaterfallPlume.DisplayLength(plume, vacuumShape):F3}, expected {baseVacuum:F3}";
-
-    return null;
-});
-
 Check("the sea-level plume has room for its tail and a shock-cell phase", () =>
 {
     // Sea level is where the old box drew the line: 16 diameters with the axial sponge at 0.86 of it cut the flame at
@@ -1226,758 +1203,593 @@ Check("the plume's visible motion is shear-layer turbulence, not a whole-body me
     );
 });
 
-// ---- Waterfall-style layered plume (the default renderer) ------------------------------------------------
-// The whole path is CPU-authorable and headless: density curve, templates, push constants and the shared cone.
-// These checks stay parameter-only; the drawn result is covered by the screenshot acceptance in docs/0013.
+// ---- Waterfall template plume (the default renderer) ------------------------------------------------------
+// The plume data is extracted from the Waterfall / RealismOverhaul templates (WaterfallTemplateData.cs); these
+// checks pin the pieces that the runtime relies on: the Hermite curve evaluator, the modifier stack semantics, the
+// template table's integrity, and the push-constant packing the shader consumes.
 
-Check("Waterfall curves clamp at the ends and interpolate between keys", () =>
+Check("Waterfall curves are Hermite splines clamped at the ends", () =>
 {
-    var empty = new WaterfallCurve();
-    if (empty.KeyCount != 0 || empty.Evaluate(0.7f) != 0.0f)
-        return "an empty curve is not the safe zero constant";
+    var zero = default(WaterfallCurve);
+    if (zero.Evaluate(0.0f) != 0.0f || zero.Evaluate(1.0f) != 0.0f)
+        return "the default curve must evaluate to zero";
 
     var constant = WaterfallCurve.Constant(2.5f);
-    if (constant.KeyCount != 0 || constant.Evaluate(0.0f) != 2.5f || constant.Evaluate(1.0f) != 2.5f)
-        return "a constant curve does not return its value at both ends";
+    if (MathF.Abs(constant.Evaluate(-1.0f) - 2.5f) > 1e-6f || MathF.Abs(constant.Evaluate(7.0f) - 2.5f) > 1e-6f)
+        return "a constant curve must return its value everywhere";
 
-    var single = new WaterfallCurve(new WaterfallCurve.Key(0.5f, 3.0f));
-    if (single.Evaluate(-1.0f) != 3.0f || single.Evaluate(2.0f) != 3.0f)
-        return "a single-key curve is not clamped at both ends";
+    // Two keys with zero tangents: the Hermite segment eases like smoothstep, so the midpoint is the average
+    // (a linear interpolator would also give 2.5 there, hence 0.25 is checked too).
+    var ease = WaterfallCurve.Parse("0,1,0,0;1,4,0,0");
+    if (MathF.Abs(ease.Evaluate(0.0f) - 1.0f) > 1e-5f || MathF.Abs(ease.Evaluate(1.0f) - 4.0f) > 1e-5f)
+        return "the ease curve does not hit its keys";
+    if (MathF.Abs(ease.Evaluate(-3.0f) - 1.0f) > 1e-6f || MathF.Abs(ease.Evaluate(9.0f) - 4.0f) > 1e-6f)
+        return "the curve does not clamp outside its key range";
+    if (MathF.Abs(ease.Evaluate(0.5f) - 2.5f) > 1e-5f)
+        return $"the ease midpoint is {ease.Evaluate(0.5f):F4}, expected 2.5";
+    if (MathF.Abs(ease.Evaluate(0.25f) - 1.46875f) > 1e-5f)
+        return $"the ease quarter point is {ease.Evaluate(0.25f):F5}, expected 1.46875 (Hermite, not linear)";
 
-    var curve = new WaterfallCurve(
-        new WaterfallCurve.Key(0.0f, 1.0f),
-        new WaterfallCurve.Key(0.5f, 2.0f),
-        new WaterfallCurve.Key(1.0f, 4.0f)
-    );
+    // Out-tangent is a per-time slope: with dt = 2 a slope of 1 lifts the midpoint by 0.25 (h10(0.5) * dt * 1).
+    var sloped = WaterfallCurve.Parse("0,0,0,1;2,1,0,0");
+    if (MathF.Abs(sloped.Evaluate(1.0f) - 0.75f) > 1e-5f)
+        return $"the sloped curve midpoint is {sloped.Evaluate(1.0f):F4}, expected 0.75";
 
-    if (curve.Evaluate(-0.5f) != 1.0f || curve.Evaluate(1.5f) != 4.0f)
-        return "the curve is not clamped outside its key range";
-
-    var first = curve.Evaluate(0.25f);
-    if (MathF.Abs(first - 1.5f) > 1e-5f)
-        return $"the first segment interpolates to {first:F4}, expected 1.5";
-
-    var second = curve.Evaluate(0.75f);
-    if (MathF.Abs(second - 3.0f) > 1e-5f)
-        return $"the second segment interpolates to {second:F4}, expected 3.0";
-
-    // Landing on a key must return that key, not the next segment's start.
-    if (curve.Evaluate(0.5f) != 2.0f)
-        return "evaluating at a keyframe does not return the key value";
+    try
+    {
+        _ = WaterfallCurve.Parse("0.6,1,0,0;0.2,2,0,0");
+        return "an unsorted curve must be rejected";
+    }
+    catch (ArgumentException)
+    {
+        // expected
+    }
 
     return null;
 });
 
-Check("a Waterfall curve rejects keys that are not sorted by density", () =>
+Check("Waterfall curve Range() finds interior Hermite extrema", () =>
 {
-    try
-    {
-        _ = new WaterfallCurve(
-            new WaterfallCurve.Key(0.6f, 1.0f),
-            new WaterfallCurve.Key(0.2f, 2.0f)
-        );
-    }
-    catch (ArgumentException)
-    {
-        return null;
-    }
+    // Endpoints are 0 but the out-tangent +3 / in-tangent +3 bow the curve to about +/-0.289 at u ~ 0.21 / 0.79:
+    // value(u) = 6u^3 - 9u^2 + 3u, extrema at (3 +/- sqrt(3)) / 6.
+    var curve = WaterfallCurve.Parse("0,0,0,3;1,0,3,0");
+    var (min, max) = curve.Range();
+    var expected = (3.0f * MathF.Sqrt(3.0f)) / 18.0f;
+    if (MathF.Abs(max - expected) > 1e-3f)
+        return $"the curve maximum is {max:F5}, expected {expected:F5}";
 
-    return "out-of-order keys were accepted; the template would then interpolate backwards";
+    if (MathF.Abs(min + expected) > 1e-3f)
+        return $"the curve minimum is {min:F5}, expected {-expected:F5}";
+
+    return null;
 });
 
 Check("the Waterfall density axis is clamp(p, 0, 1) ^ 0.5128", () =>
 {
     if (WaterfallTemplates.AtmosphereDensity(0.0f) != 0.0f)
-        return "p = 0 does not map to d = 0";
+        return "vacuum must map to density 0";
 
     if (MathF.Abs(WaterfallTemplates.AtmosphereDensity(1.0f) - 1.0f) > 1e-6f)
-        return "p = 1 does not map to d = 1";
+        return "one atmosphere must map to density 1";
 
     var expectedQuarter = MathF.Pow(0.25f, WaterfallTemplates.AtmosphereExponent);
     var quarter = WaterfallTemplates.AtmosphereDensity(0.25f);
-    if (MathF.Abs(quarter - expectedQuarter) > 1e-6f)
-        return $"p = 0.25 maps to {quarter:F6}, expected {expectedQuarter:F6}";
+    if (MathF.Abs(quarter - expectedQuarter) > 1e-5f)
+        return $"0.25 atm maps to {quarter:F4}, expected {expectedQuarter:F4}";
 
     if (WaterfallTemplates.AtmosphereDensity(3.0f) > 1.0f)
-        return "pressures above one atmosphere are not clamped";
+        return "pressures above one atmosphere must clamp to density 1";
 
     if (WaterfallTemplates.AtmosphereDensity(-1.0f) < 0.0f)
-        return "negative pressures are not clamped to zero";
+        return "negative pressure must clamp to density 0";
 
     var previous = -1.0f;
     for (var step = 0; step <= 20; step++)
     {
         var density = WaterfallTemplates.AtmosphereDensity(step / 20.0f);
-        if (!float.IsFinite(density) || density < previous)
-            return $"the density axis is not monotonic at p = {step / 20.0f:F2}";
+        if (density < previous)
+            return $"density decreases at p = {step / 20.0f:F2}";
 
         previous = density;
     }
 
-    // Sub-linear by design: a tenth of an atmosphere already moves the plume visibly off its vacuum look.
     if (WaterfallTemplates.AtmosphereDensity(0.1f) <= 0.2f)
-        return "the density axis is not sub-linear: 0.1 atm should already be well above d = 0.2";
+        return "the 0.5128 exponent should lift low pressures well above the linear value";
 
     return null;
 });
 
-Check("every Waterfall template has five named layers with finite curves", () =>
+Check("every Waterfall template carries its extracted effects with finite parameters", () =>
 {
-    string[] order = ["core", "sheath", "haze", "shock", "glow"];
-    FuelType[] fuels =
-    [
-        FuelType.Kerosene,
-        FuelType.Methalox,
-        FuelType.Hydrolox,
-        FuelType.Hypergolic,
-        FuelType.Solid,
-    ];
+    var seen = new HashSet<(FuelType, WaterfallStage)>();
+    var templates = WaterfallTemplates.AllTemplates;
+    if (templates.Length != 10)
+        return $"expected 10 templates (5 fuels x lower/upper), found {templates.Length}";
+
+    foreach (var template in templates)
+    {
+        if (!seen.Add((template.Fuel, template.Stage)))
+            return $"duplicate template for {template.Fuel}/{template.Stage}";
+
+        if (WaterfallTemplates.For(template.Fuel, template.Stage) != template)
+            return $"For({template.Fuel}, {template.Stage}) does not return {template.Name}";
+
+        if (string.IsNullOrWhiteSpace(template.Name) || !template.SourceUrl.StartsWith("https://github.com/", StringComparison.Ordinal))
+            return $"{template.Name} is missing its name or source URL";
+
+        if (!float.IsFinite(template.ReferenceScale) || template.ReferenceScale <= 0.0f || template.ReferenceScale > 2.0f)
+            return $"{template.Name} has reference scale {template.ReferenceScale}, expected a positive radius in template units";
+
+        if (template.Effects.Length == 0)
+            return $"{template.Name} has no effects";
+
+        if (template.Effects.Length > WaterfallPlume.MaxDrawsPerPlume)
+            return $"{template.Name} has {template.Effects.Length} effects, above MaxDrawsPerPlume {WaterfallPlume.MaxDrawsPerPlume}";
+
+        foreach (var effect in template.Effects)
+        {
+            if (string.IsNullOrWhiteSpace(effect.Name))
+                return $"{template.Name} has an unnamed effect";
+
+            if (TintProblem(effect.StartTint, $"{template.Name}/{effect.Name} base start tint") is { } startProblem)
+                return startProblem;
+
+            if (TintProblem(effect.EndTint, $"{template.Name}/{effect.Name} base end tint") is { } endProblem)
+                return endProblem;
+
+            if (effect.NoiseVariant is < 0 or > 3)
+                return $"{template.Name}/{effect.Name} has noise variant {effect.NoiseVariant}, expected 0..3";
+
+            foreach (var modifier in effect.Modifiers)
+            {
+                if (!modifier.X.IsFinite || !modifier.Y.IsFinite || !modifier.Z.IsFinite)
+                    return $"{template.Name}/{effect.Name} has a non-finite modifier curve";
+            }
+
+            ReadOnlySpan<float> densities = [0.0f, 0.25f, 0.5f, 0.75f, 1.0f];
+            ReadOnlySpan<float> throttles = [0.0f, 0.5f, 1.0f];
+            foreach (var density in densities)
+            {
+                foreach (var throttle in throttles)
+                {
+                    WaterfallPlume.Evaluate(effect, density, throttle, out var state);
+                    if (!StateFinite(in state))
+                        return $"{template.Name}/{effect.Name} evaluates to a non-finite state at d={density:F2}, throttle={throttle:F2}";
+
+                    if (TintProblem(state.StartTint, $"{template.Name}/{effect.Name} start tint at d={density:F2}") is { } s1)
+                        return s1;
+
+                    if (TintProblem(state.EndTint, $"{template.Name}/{effect.Name} end tint at d={density:F2}") is { } s2)
+                        return s2;
+
+                    if (state.ClipBrightness <= 0.0f || state.ClipBrightness > 1000.0f)
+                        return $"{template.Name}/{effect.Name} has a suspicious clip brightness {state.ClipBrightness:F2}";
+                }
+            }
+        }
+    }
+
+    foreach (var fuel in new[] { FuelType.Kerosene, FuelType.Methalox, FuelType.Hydrolox, FuelType.Hypergolic, FuelType.Solid })
+    {
+        if (!seen.Contains((fuel, WaterfallStage.Lower)) || !seen.Contains((fuel, WaterfallStage.Upper)))
+            return $"{fuel} is missing a lower or upper template";
+    }
+
+    return null;
+});
+
+Check("the templates named in the design are the ones extracted from Waterfall / RO", () =>
+{
+    var expected = new (FuelType Fuel, WaterfallStage Stage, string Name)[]
+    {
+        (FuelType.Kerosene, WaterfallStage.Lower, "waterfall-kerolox-lower-1"),
+        (FuelType.Kerosene, WaterfallStage.Upper, "waterfall-kerolox-upper-1"),
+        // Hydrolox lower stage uses Waterfall's lower-4 (shock cones + downstream MainPlumeDyn ladder = Mach disks and a
+// long tail); its tints are remapped to the blue-white palette in the generator so the flame stays near colourless.
+        (FuelType.Hydrolox, WaterfallStage.Lower, "waterfall-hydrolox-lower-4"),
+        (FuelType.Hydrolox, WaterfallStage.Upper, "waterfall-hydrolox-upper-1"),
+        (FuelType.Methalox, WaterfallStage.Lower, "waterfall-methalox-lower-raptor-1"),
+        (FuelType.Methalox, WaterfallStage.Upper, "waterfall-methalox-upper-1"),
+        (FuelType.Hypergolic, WaterfallStage.Lower, "waterfall-hypergolic-UDMH-NTO-lower-1"),
+        (FuelType.Hypergolic, WaterfallStage.Upper, "waterfall-hypergolic-UDMH-NTO-upper-1"),
+        (FuelType.Solid, WaterfallStage.Lower, "rowaterfall-srm-vac-1"),
+        (FuelType.Solid, WaterfallStage.Upper, "rowaterfall-srm-vac-1"),
+    };
+
+    foreach (var (fuel, stage, name) in expected)
+    {
+        if (WaterfallTemplates.For(fuel, stage).Name != name)
+            return $"{fuel}/{stage} is {WaterfallTemplates.For(fuel, stage).Name}, expected {name}";
+    }
+
+    return null;
+});
+
+Check("the kerolox lower template reproduces Waterfall's redVacEffect curves", () =>
+{
+    var template = WaterfallTemplates.For(FuelType.Kerosene, WaterfallStage.Lower);
+    WaterfallEffectDef? redVac = null;
+    foreach (var effect in template.Effects)
+    {
+        if (effect.Name == "redVacEffect")
+            redVac = effect;
+    }
+
+    if (redVac is null)
+        return "redVacEffect is missing from waterfall-kerolox-lower-1";
+
+    // Sea level (d = 1): brightnessAtmo is 0 from d = 0.8, so the effect is dark; the scaleAtmo SCALEMODIFIER
+    // REPLACEs the (0.25, 4, 0.25) model scale with (1, 2, 1); the later `falloff` Replace wins over falloffatmo.
+    WaterfallPlume.Evaluate(redVac, 1.0f, 1.0f, out var sea);
+    if (MathF.Abs(sea.Brightness) > 1e-5f)
+        return $"sea-level brightness is {sea.Brightness:F3}, expected 0 (brightnessAtmo is 0 at d >= 0.8)";
+
+    if (MathF.Abs(sea.ExpandLinear) > 1e-4f || MathF.Abs(sea.ExpandBounded - 0.2f) > 1e-3f)
+        return $"sea-level expansion is ({sea.ExpandLinear:F2}, {sea.ExpandBounded:F2}), expected (0, 0.2)";
+
+    if (MathF.Abs(sea.Falloff - 5.0f) > 1e-3f)
+        return $"sea-level falloff is {sea.Falloff:F2}, expected 5";
+
+    if (MathF.Abs(sea.Scale.X - 1.0f) > 1e-4f || MathF.Abs(sea.Scale.Y - 2.0f) > 1e-4f || MathF.Abs(sea.Scale.Z - 1.0f) > 1e-4f)
+        return $"sea-level scale is ({sea.Scale.X:F2}, {sea.Scale.Y:F2}, {sea.Scale.Z:F2}), expected (1, 2, 1)";
+
+    // Vacuum (d = 0), full throttle: brightnessThrottle REPLACEs the base 1.455 with the curve value 2 (0 -> 0,
+    // 1 -> 2) and brightnessAtmo multiplies by 1; ExpandLinear = 28; ExpandBounded = 2; Falloff = 50 (the
+    // `falloff` Replace) * 1 (tFalloff at throttle 1); TintFalloff = 2.
+    WaterfallPlume.Evaluate(redVac, 0.0f, 1.0f, out var vac);
+    if (MathF.Abs(vac.Brightness - 2.0f) > 1e-3f)
+        return $"vacuum brightness is {vac.Brightness:F4}, expected 2.0 (throttle curve replaces the base value)";
+
+    if (MathF.Abs(vac.ExpandLinear - 28.0f) > 1e-3f || MathF.Abs(vac.ExpandBounded - 2.0f) > 1e-3f)
+        return $"vacuum expansion is ({vac.ExpandLinear:F2}, {vac.ExpandBounded:F2}), expected (28, 2)";
+
+    if (MathF.Abs(vac.Falloff - 50.0f) > 1e-3f || MathF.Abs(vac.TintFalloff - 2.0f) > 1e-3f)
+        return $"vacuum falloff/tintFalloff is ({vac.Falloff:F2}, {vac.TintFalloff:F2}), expected (50, 2)";
+
+    // Half throttle at vacuum: brightnessThrottle(0.5) = 1 (Hermite midpoint of 0 -> 0, 2), tFalloff(0.5) = 5.5
+    // (midpoint of 10 -> 1), so brightness = 1.0 and falloff = 275.
+    WaterfallPlume.Evaluate(redVac, 0.0f, 0.5f, out var half);
+    if (MathF.Abs(half.Brightness - 1.0f) > 1e-3f)
+        return $"half-throttle brightness is {half.Brightness:F4}, expected 1.0";
+
+    if (MathF.Abs(half.Falloff - 275.0f) > 0.5f)
+        return $"half-throttle falloff is {half.Falloff:F2}, expected 275";
+
+    return null;
+});
+
+Check("modifier stacks apply REPLACE, MULTIPLY, ADD and SUBTRACT in cfg order", () =>
+{
+    var effect = new WaterfallEffectDef
+    {
+        Name = "synthetic",
+        Scale = new float3(0.25f, 4.0f, 0.25f),
+        StartTint = new float3(0.2f, 0.3f, 0.4f),
+        Brightness = 1.0f,
+        Modifiers =
+        [
+            WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Multiply, WaterfallFloatProperty.Brightness, "0,2,0,0;1,2,0,0"),
+            WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallFloatProperty.Brightness, "0,0,0,0;1,10,0,0"),
+            WaterfallModifier.Float(WaterfallController.Throttle, WaterfallCombine.Add, WaterfallFloatProperty.Brightness, "0,1,0,0;1,1,0,0"),
+            WaterfallModifier.Float(WaterfallController.Throttle, WaterfallCombine.Subtract, WaterfallFloatProperty.Brightness, "0,1,0,0;1,1,0,0"),
+            WaterfallModifier.Scale(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, "0,1,0,0;1,1,0,0", "0,2,0,0;1,2,0,0", "0,1,0,0;1,1,0,0"),
+            WaterfallModifier.Scale(WaterfallController.Throttle, WaterfallCombine.Multiply, "0,0.5,0,0;1,0.5,0,0", "0,0.5,0,0;1,0.5,0,0", "0,0.5,0,0;1,0.5,0,0"),
+            WaterfallModifier.Position(WaterfallController.Throttle, WaterfallCombine.Replace, "", "", "0,0.2,0,0;1,0.5,0,0"),
+            WaterfallModifier.Float(WaterfallController.Random, WaterfallCombine.Multiply, WaterfallFloatProperty.Brightness, "0,0.9,0,0;1,1.1,0,0"),
+            WaterfallModifier.Color(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallColorProperty.StartTint, "0,1,0,0;1,0.5,0,0", "0,0,0,0;1,0.25,0,0", "0,0.5,0,0;1,0,0,0"),
+        ],
+    };
+
+    // d = 1, throttle = 1: base 1 -> *2 = 2 -> Replace 10 -> +1 = 11 -> -1 = 10 -> random(*1.0 at 0.5) = 10.
+    WaterfallPlume.Evaluate(effect, 1.0f, 1.0f, out var state);
+    if (MathF.Abs(state.Brightness - 10.0f) > 1e-3f)
+        return $"brightness is {state.Brightness:F2}, expected 10";
+
+    if (MathF.Abs(state.Scale.X - 0.5f) > 1e-4f || MathF.Abs(state.Scale.Y - 1.0f) > 1e-4f || MathF.Abs(state.Scale.Z - 0.5f) > 1e-4f)
+        return $"scale is ({state.Scale.X:F2}, {state.Scale.Y:F2}, {state.Scale.Z:F2}), expected (0.5, 1, 0.5)";
+
+    // Position Replace with empty x/y curves: those curves evaluate to 0; z = 0.5 at throttle 1.
+    if (MathF.Abs(state.Position.X) > 1e-6f || MathF.Abs(state.Position.Y) > 1e-6f || MathF.Abs(state.Position.Z - 0.5f) > 1e-4f)
+        return $"position is ({state.Position.X:F2}, {state.Position.Y:F2}, {state.Position.Z:F2}), expected (0, 0, 0.5)";
+
+    var expectedTint = new float3(0.5f, 0.25f, 0.0f);
+    if (MathF.Abs(state.StartTint.X - expectedTint.X) > 1e-4f
+        || MathF.Abs(state.StartTint.Y - expectedTint.Y) > 1e-4f
+        || MathF.Abs(state.StartTint.Z - expectedTint.Z) > 1e-4f)
+    {
+        return $"start tint is ({state.StartTint.X:F2}, {state.StartTint.Y:F2}, {state.StartTint.Z:F2}), expected (0.5, 0.25, 0)";
+    }
+
+    // d = 0, throttle = 0: base 1 -> *2 = 2 -> Replace 0 -> +1 = 1 -> -1 = 0.
+    WaterfallPlume.Evaluate(effect, 0.0f, 0.0f, out var dark);
+    if (MathF.Abs(dark.Brightness) > 1e-4f)
+        return $"zero-throttle vacuum brightness is {dark.Brightness:F3}, expected 0";
+
+    return null;
+});
+
+Check("Waterfall template selection maps nozzles to lower/upper templates", () =>
+{
+    var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1));
+    // Default nozzle area ratio is 15 -> lower (sea-level) template.
+    if (WaterfallTemplates.StageFor(plume) != WaterfallStage.Lower)
+        return $"area ratio 15 selected {WaterfallTemplates.StageFor(plume)}, expected Lower";
+
+    plume.Nozzle.AreaRatio = WaterfallTemplates.UpperStageAreaRatio;
+    if (WaterfallTemplates.StageFor(plume) != WaterfallStage.Upper)
+        return "an area ratio at the threshold must select the upper template";
+
+    plume.Nozzle.AreaRatio = 80.0f;
+    if (WaterfallTemplates.Select(plume).Name != "waterfall-kerolox-upper-1")
+        return $"an 80:1 kerolox nozzle selected {WaterfallTemplates.Select(plume).Name}";
+
+    var hydrolox = PlumeInstance.Create(FuelType.Hydrolox, new float3(0, 0, 0), new float3(0, 0, -1));
+    hydrolox.Nozzle.AreaRatio = 9.0f;
+    if (WaterfallTemplates.Select(hydrolox).Name != "waterfall-hydrolox-lower-4")
+        return $"a 9:1 hydrolox nozzle selected {WaterfallTemplates.Select(hydrolox).Name}";
+
+    // ROEngines pairing anchor: RD-107 at scale 1.285 with kerolox-lower-1's 0.21 reference radius gives the
+    // 0.27 m RD-107 exit radius; the runtime reproduces the same proportion from the plume's ExitRadius.
+    var rd107 = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1), 8.0f, 0.275f, 1.0f);
+    var lower = WaterfallTemplates.Select(rd107);
+    var rdScale = rd107.ExitRadius / lower.ReferenceScale;
+    if (MathF.Abs((0.21f * rdScale) - 0.275f) > 1e-3f)
+        return $"kerolox-lower-1 reference scale maps 0.21 units to {0.21f * rdScale:F3} m, expected the 0.275 m RD-107 exit radius";
+
+    return null;
+});
+
+Check("BuildDraws packs the template effects along the exhaust axis", () =>
+{
+    var destination = new WaterfallPlumeConstants[WaterfallPlume.MaxDrawsPerPlume];
+    var camera = new float3(10, 20, 30);
+
+    var fuels = new[] { FuelType.Kerosene, FuelType.Methalox, FuelType.Hydrolox, FuelType.Hypergolic, FuelType.Solid };
+    var pressures = new[] { 1.0f, 0.3f, 0.1f, 0.0f };
 
     foreach (var fuel in fuels)
     {
-        var layers = WaterfallTemplates.For(fuel);
-        if (layers.Length != WaterfallTemplates.LayerCount || layers.Length != order.Length)
-            return $"{fuel} has {layers.Length} layers, expected {WaterfallTemplates.LayerCount}";
-
-        for (var i = 0; i < layers.Length; i++)
+        foreach (var pressure in pressures)
         {
-            if (layers[i].Name != order[i])
-                return $"{fuel} layer {i} is '{layers[i].Name}', expected '{order[i]}'";
+            var plume = PlumeInstance.Create(fuel, new float3(1, 2, 3), new float3(0, 0, -1), 8.0f, 1.2f, 1.0f);
+            plume.AtmosphericPressure = pressure;
+            plume.Ignition = EngineIgnitionState.Running;
 
-            if (LayerCurveProblem(layers[i]) is { } problem)
-                return $"{fuel}: {problem}";
+            var count = WaterfallPlume.BuildDraws(plume, 1.25f, camera, destination);
+            if (count < 1 || count > WaterfallPlume.MaxDrawsPerPlume)
+                return $"{fuel} at {pressure:F1} atm produced {count} draws, expected 1..{WaterfallPlume.MaxDrawsPerPlume}";
+
+            var template = WaterfallTemplates.Select(plume);
+            var density = WaterfallTemplates.AtmosphereDensity(pressure);
+            var expectedIndex = 0;
+            for (var draw = 0; draw < count; draw++)
+            {
+                // Find the next effect that clears the brightness threshold and compare the packed block with it.
+                while (expectedIndex < template.Effects.Length)
+                {
+                    WaterfallPlume.Evaluate(template.Effects[expectedIndex], density, 1.0f, out var candidate);
+                    if (candidate.Brightness >= WaterfallTemplates.MinimumBrightness)
+                        break;
+
+                    expectedIndex++;
+                }
+
+                if (expectedIndex >= template.Effects.Length)
+                    return $"{fuel} at {pressure:F1} atm packed more draws than the template has lit effects";
+
+                var state = new WaterfallEffectState();
+                WaterfallPlume.Evaluate(template.Effects[expectedIndex], density, 1.0f, out state);
+                expectedIndex++;
+                var packed = destination[draw];
+                var exitRadius = 1.2f;
+                var unit = exitRadius / template.ReferenceScale;
+
+                if (!Approximately(packed.Head.X, 1.0f) || !Approximately(packed.Head.Y, 2.0f) || !Approximately(packed.Head.Z, 3.0f))
+                    return $"{fuel} draw {draw}: head {packed.Head} is not the nozzle centre";
+
+                if (MathF.Abs(packed.Head.W - (state.Scale.Y * unit)) > 1e-3f)
+                    return $"{fuel} draw {draw}: length {packed.Head.W:F3} != {state.Scale.Y * unit:F3}";
+
+                if (MathF.Abs(packed.Dir.X) > 1e-5f || MathF.Abs(packed.Dir.Y) > 1e-5f || MathF.Abs(packed.Dir.Z + 1.0f) > 1e-5f)
+                    return $"{fuel} draw {draw}: axis {packed.Dir} is not the exhaust direction";
+
+                if (MathF.Abs(packed.Dir.W - (state.Scale.X * unit)) > 1e-3f)
+                    return $"{fuel} draw {draw}: radial scale x {packed.Dir.W:F3} != {state.Scale.X * unit:F3}";
+
+                if (MathF.Abs(packed.Scale.X - (state.Scale.Z * unit)) > 1e-3f)
+                    return $"{fuel} draw {draw}: radial scale z {packed.Scale.X:F3} != {state.Scale.Z * unit:F3}";
+
+                if (MathF.Abs(packed.Scale.Y - state.Seed) > 1e-4f)
+                    return $"{fuel} draw {draw}: seed {packed.Scale.Y:F3} != {state.Seed:F3}";
+
+                if (MathF.Abs(packed.Scale.Z - (1.25f * 0.05f)) > 1e-5f)
+                    return $"{fuel} draw {draw}: scroll time {packed.Scale.Z:F4} != {1.25f * 0.05f:F4}";
+
+                if (MathF.Abs(packed.Offset.X - (state.Position.X * unit)) > 1e-3f
+                    || MathF.Abs(packed.Offset.Y - (state.Position.Y * unit)) > 1e-3f
+                    || MathF.Abs(packed.Offset.Z - (state.Position.Z * unit)) > 1e-3f)
+                {
+                    return $"{fuel} draw {draw}: offset {packed.Offset} != {state.Position * unit}";
+                }
+
+                if (MathF.Abs(packed.Cam.X - 10.0f) > 1e-5f || MathF.Abs(packed.Cam.Y - 20.0f) > 1e-5f || MathF.Abs(packed.Cam.Z - 30.0f) > 1e-5f)
+                    return $"{fuel} draw {draw}: camera {packed.Cam} does not match";
+
+                if (TintProblem(new float3(packed.Tint0.X, packed.Tint0.Y, packed.Tint0.Z), $"{fuel} draw {draw} start tint") is { } t0)
+                    return t0;
+
+                if (TintProblem(new float3(packed.Tint1.X, packed.Tint1.Y, packed.Tint1.Z), $"{fuel} draw {draw} end tint") is { } t1)
+                    return t1;
+
+                if (MathF.Abs(packed.Tint0.W - state.ClipBrightness) > 1e-3f)
+                    return $"{fuel} draw {draw}: clip brightness {packed.Tint0.W:F2} != {state.ClipBrightness:F2}";
+
+                if (MathF.Abs(packed.Shape.X - state.ExpandOffset) > 1e-3f
+                    || MathF.Abs(packed.Shape.Y - state.ExpandLinear) > 1e-3f
+                    || MathF.Abs(packed.Shape.Z - state.ExpandSquare) > 1e-3f
+                    || MathF.Abs(packed.Shape.W - state.ExpandBounded) > 1e-3f)
+                {
+                    return $"{fuel} draw {draw}: expansion {packed.Shape} does not match the evaluated state";
+                }
+
+                if (MathF.Abs(packed.Optics.X - state.Falloff) > 1e-2f
+                    || MathF.Abs(packed.Optics.Y - state.FalloffStart) > 1e-4f
+                    || MathF.Abs(packed.Optics.Z - state.TintFalloff) > 1e-3f
+                    || MathF.Abs(packed.Optics.W - state.Brightness) > 1e-3f)
+                {
+                    return $"{fuel} draw {draw}: optics {packed.Optics} do not match the evaluated state";
+                }
+
+                if (packed.Optics.W < WaterfallTemplates.MinimumBrightness)
+                    return $"{fuel} draw {draw}: brightness {packed.Optics.W:F4} is below the Waterfall draw threshold";
+
+                if (MathF.Abs(packed.Fresnel.X - state.Fresnel) > 1e-4f
+                    || MathF.Abs(packed.Fresnel.Y - state.FresnelInvert) > 1e-4f
+                    || MathF.Abs(packed.Fresnel.Z - state.Noise) > 1e-3f
+                    || MathF.Abs(packed.Fresnel.W - state.NoiseVariant) > 1e-4f)
+                {
+                    return $"{fuel} draw {draw}: fresnel {packed.Fresnel} does not match the evaluated state";
+                }
+
+                if (MathF.Abs(packed.Fade.X - state.FadeIn) > 1e-4f
+                    || MathF.Abs(packed.Fade.Y - state.FadeOut) > 1e-4f
+                    || MathF.Abs(packed.Fade.Z - state.Symmetry) > 1e-4f
+                    || MathF.Abs(packed.Fade.W - state.SymmetryStrength) > 1e-4f)
+                {
+                    return $"{fuel} draw {draw}: fade {packed.Fade} does not match the evaluated state";
+                }
+
+                if (MathF.Abs(packed.Motion.X - state.SpeedX) > 1e-3f
+                    || MathF.Abs(packed.Motion.Y - state.SpeedY) > 1e-3f
+                    || MathF.Abs(packed.Motion.Z - state.TileX) > 1e-3f
+                    || MathF.Abs(packed.Motion.W - state.TileY) > 1e-3f)
+                {
+                    return $"{fuel} draw {draw}: motion {packed.Motion} does not match the evaluated state";
+                }
+            }
         }
     }
 
     return null;
 });
 
-Check("the shock layer is a placeholder and only four layers are drawn", () =>
+Check("Waterfall draws respond to pressure and throttle", () =>
 {
-    FuelType[] fuels =
-    [
-        FuelType.Kerosene,
-        FuelType.Methalox,
-        FuelType.Hydrolox,
-        FuelType.Hypergolic,
-        FuelType.Solid,
-    ];
+    var destination = new WaterfallPlumeConstants[WaterfallPlume.MaxDrawsPerPlume];
+    var camera = new float3(0, 0, 10);
 
-    foreach (var fuel in fuels)
-    {
-        var layers = WaterfallTemplates.For(fuel);
-        var core = layers[0].Brightness.Evaluate(1.0f);
-        var sheath = layers[1].Brightness.Evaluate(1.0f);
-        if (!(core > sheath))
-            return $"{fuel}: core brightness {core:F3} is not above sheath brightness {sheath:F3} at d = 1";
+    var plume = PlumeInstance.Create(FuelType.Kerosene, new float3(0, 0, 0), new float3(0, 0, -1), 8.0f, 1.2f, 1.0f);
+    plume.Ignition = EngineIgnitionState.Running;
 
-        var shocks = 0;
-        for (var i = 0; i < layers.Length; i++)
-        {
-            if (!layers[i].IsShock)
-                continue;
+    plume.AtmosphericPressure = 1.0f;
+    var seaDraws = WaterfallPlume.BuildDraws(plume, 0.0f, camera, destination);
+    var seaFirst = destination[0];
 
-            shocks++;
-            if (i != 3)
-                return $"{fuel}: '{layers[i].Name}' is marked as a shock layer but is at index {i}, expected 3";
-        }
+    plume.AtmosphericPressure = 0.0f;
+    var vacuumDraws = WaterfallPlume.BuildDraws(plume, 0.0f, camera, destination);
+    var vacuumFirst = destination[0];
 
-        if (shocks != 1)
-            return $"{fuel} has {shocks} shock layers, expected exactly one";
+    if (seaDraws < 1 || vacuumDraws < 1)
+        return $"expected lit effects at both ends of the density range (sea {seaDraws}, vacuum {vacuumDraws})";
 
-        // The shock entry is a placeholder now: it is never drawn, and its zero response is why the glow collar
-        // stays round while the core ripples.
-        if (layers[3].ShockResponse != 0.0f)
-            return $"{fuel}: the shock placeholder has ShockResponse {layers[3].ShockResponse:F2}, expected 0";
+    // The first lit sea-level effect is blueVacEffect (ExpandBounded 1, ExpandLinear 1 at d = 1) while vacuum
+    // starts with redVacEffect (ExpandBounded 2, ExpandLinear 28): the two ends of the density range must pack
+    // visibly different effect parameters, not a cosmetic change.
+    var sameShape = MathF.Abs(seaFirst.Shape.X - vacuumFirst.Shape.X) < 1e-4f
+        && MathF.Abs(seaFirst.Shape.Y - vacuumFirst.Shape.Y) < 1e-4f
+        && MathF.Abs(seaFirst.Shape.Z - vacuumFirst.Shape.Z) < 1e-4f
+        && MathF.Abs(seaFirst.Shape.W - vacuumFirst.Shape.W) < 1e-4f;
+    if (sameShape)
+        return "sea-level and vacuum packed the same expansion parameters";
 
-        if (layers[0].ShockResponse != 1.0f
-            || layers[1].ShockResponse != 0.8f
-            || layers[2].ShockResponse != 0.5f
-            || layers[4].ShockResponse != 0.0f)
-            return $"{fuel}: ShockResponse is not core 1.0 / sheath 0.8 / haze 0.5 / glow 0";
-    }
+    if (MathF.Abs(seaFirst.Optics.W - vacuumFirst.Optics.W) < 1e-3f && MathF.Abs(seaFirst.Fresnel.Z - vacuumFirst.Fresnel.Z) < 1e-3f)
+        return "sea-level and vacuum packed the same brightness/noise parameters";
 
-    // All four drawn layers share one boundary wave, so the peak draw count is the layer count minus the placeholder.
-    // Differs() keeps the const comparison out of an `if (false)` the compiler would flag as unreachable.
-    if (Differs(WaterfallPlume.MaxDrawsPerPlume, 4))
-        return $"MaxDrawsPerPlume is {WaterfallPlume.MaxDrawsPerPlume}, expected the four drawn layers";
+    // Throttle 0 must light nothing: every brightness curve in the kerolox template is gated by throttle.
+    plume.AtmosphericPressure = 0.5f;
+    plume.Throttle = 0.0f;
+    plume.Ignition = new EngineIgnitionState(0.0f, 0.0f, 0.0f, 0.0f);
+    var dark = WaterfallPlume.BuildDraws(plume, 0.0f, camera, destination);
+    if (dark != 0)
+        return $"a zero-throttle engine still produced {dark} draws";
 
     return null;
 });
 
-Check("the Waterfall push block is thirteen tightly packed vec4s", () =>
+Check("the Waterfall push block is twelve tightly packed vec4s", () =>
 {
     var size = System.Runtime.CompilerServices.Unsafe.SizeOf<WaterfallPlumeConstants>();
-    if (size != 208)
-        return $"WaterfallPlumeConstants is {size} bytes, expected 208";
+    if (Differs(size, 192))
+        return $"WaterfallPlumeConstants is {size} bytes, expected 192";
 
-    if (Differs(WaterfallPlumeConstants.SizeOf, 208))
-        return $"WaterfallPlumeConstants.SizeOf is {WaterfallPlumeConstants.SizeOf}, expected 208";
+    if (Differs(WaterfallPlumeConstants.SizeOf, 192))
+        return $"WaterfallPlumeConstants.SizeOf is {WaterfallPlumeConstants.SizeOf}, expected 192";
 
-    var cam = (int)System.Runtime.InteropServices.Marshal.OffsetOf<WaterfallPlumeConstants>(
-        nameof(WaterfallPlumeConstants.Cam)
-    );
-    if (cam != 32)
-        return $"Cam starts at byte {cam}, expected 32 (two vec4s of head/dir)";
+    if (size % 16 != 0)
+        return $"the push block is {size} bytes, not a multiple of 16";
 
-    var tint1 = (int)System.Runtime.InteropServices.Marshal.OffsetOf<WaterfallPlumeConstants>(
-        nameof(WaterfallPlumeConstants.Tint1)
-    );
-    if (tint1 != 144)
-        return $"Tint1 starts at byte {tint1}, expected 144 (the tenth vec4)";
+    (string Name, int Offset)[] offsets =
+    [
+        (nameof(WaterfallPlumeConstants.Head), 0),
+        (nameof(WaterfallPlumeConstants.Dir), 16),
+        (nameof(WaterfallPlumeConstants.Scale), 32),
+        (nameof(WaterfallPlumeConstants.Offset), 48),
+        (nameof(WaterfallPlumeConstants.Cam), 64),
+        (nameof(WaterfallPlumeConstants.Tint0), 80),
+        (nameof(WaterfallPlumeConstants.Tint1), 96),
+        (nameof(WaterfallPlumeConstants.Shape), 112),
+        (nameof(WaterfallPlumeConstants.Optics), 128),
+        (nameof(WaterfallPlumeConstants.Fresnel), 144),
+        (nameof(WaterfallPlumeConstants.Fade), 160),
+        (nameof(WaterfallPlumeConstants.Motion), 176),
+    ];
 
-    var outline = (int)System.Runtime.InteropServices.Marshal.OffsetOf<WaterfallPlumeConstants>(
-        nameof(WaterfallPlumeConstants.Outline)
-    );
-    if (outline != 160)
-        return $"Outline starts at byte {outline}, expected 160 (the eleventh vec4)";
-
-    var positions = (int)System.Runtime.InteropServices.Marshal.OffsetOf<WaterfallPlumeConstants>(
-        nameof(WaterfallPlumeConstants.ShockPositions)
-    );
-    if (positions != 176)
-        return $"ShockPositions starts at byte {positions}, expected 176 (the twelfth vec4)";
-
-    var strengths = (int)System.Runtime.InteropServices.Marshal.OffsetOf<WaterfallPlumeConstants>(
-        nameof(WaterfallPlumeConstants.ShockStrengths)
-    );
-    if (strengths != 192)
-        return $"ShockStrengths starts at byte {strengths}, expected 192 (the thirteenth vec4)";
+    foreach (var (name, expected) in offsets)
+    {
+        var actual = (int)System.Runtime.InteropServices.Marshal.OffsetOf<WaterfallPlumeConstants>(name);
+        if (actual != expected)
+            return $"{name} is at offset {actual}, expected {expected}";
+    }
 
     return null;
 });
 
-Check("BuildDraws packs the physical outline and shock stations into the four layers", () =>
+Check("the Waterfall shader keeps the reference formula and both MSAA depth variants", () =>
 {
-    var plume = PlumeInstance.Create(
-        FuelType.Kerosene,
-        new float3(2, 3, 4),
-        new float3(0, 0, -1),
-        length: 5.0f
-    );
-    var destination = new WaterfallPlumeConstants[WaterfallPlume.MaxDrawsPerPlume];
-    var layers = WaterfallTemplates.For(plume.Fuel);
-
-    // Draw order is the template order with the shock placeholder skipped: core, sheath, haze, glow.
-    int[] drawnLayer = [0, 1, 2, 4];
-
-    foreach (var pressure in new[] { 1.0f, 0.5f, 0.3f, 0.0f })
+    foreach (var msaa in new[] { false, true })
     {
-        plume.AtmosphericPressure = pressure;
-        var shape = RocketPlume.ComputeShape(plume);
-        var density = WaterfallTemplates.AtmosphereDensity(pressure);
-        var displayLength = WaterfallPlume.DisplayLength(plume, shape);
-        var reach = displayLength * 1.35f;
-        var outline = PlumeOutline.Compute(plume, shape, reach);
-        var draws = WaterfallPlume.BuildDraws(plume, shape, 0.0f, 0.05f, new float3(10, 20, 30), destination);
+        var vertex = ShaderSourcesWaterfallPlume.Vertex(msaa);
+        var fragment = ShaderSourcesWaterfallPlume.Fragment(msaa);
 
-        if (draws != 4)
-            return $"p = {pressure} atm emits {draws} draws, expected the four drawn layers";
-
-        for (var i = 0; i < draws; i++)
+        foreach (var field in new[] { "vec4 head;", "vec4 dir;", "vec4 scale;", "vec4 offset;", "vec4 cam;", "vec4 tint0;", "vec4 tint1;", "vec4 shape;", "vec4 optics;", "vec4 fresnel;", "vec4 fade;", "vec4 motion;" })
         {
-            var constants = destination[i];
-            var layer = layers[drawnLayer[i]];
-
-            // No apex offset: every draw is the full cone at the nozzle, deformed by the boundary wave in the shader.
-            var offsetX = constants.Head.X - plume.Position.X;
-            var offsetY = constants.Head.Y - plume.Position.Y;
-            var offsetZ = constants.Head.Z - plume.Position.Z;
-            if (MathF.Abs(offsetX) > 1e-6f || MathF.Abs(offsetY) > 1e-6f || MathF.Abs(offsetZ) > 1e-6f)
-                return $"p = {pressure} atm draw {i} ({layer.Name}) is offset from the nozzle";
-
-            // The display length is max(analytic, authored) * 1.20, then the layer's own LengthScale. It has to be
-            // clearly longer than the authored 5 m at sea level; the old bullet asserted the raw 5 m length.
-            var expectedLength = displayLength * layer.LengthScale.Evaluate(density);
-            if (MathF.Abs(constants.Head.W - expectedLength) > 1e-4f)
-                return $"p = {pressure} atm draw {i} ({layer.Name}) has length {constants.Head.W:F3}, "
-                    + $"expected {expectedLength:F3}";
-
-            if (pressure >= 1.0f && layer.Name == "sheath" && !(constants.Head.W > 7.0f))
-                return $"the sea-level sheath is only {constants.Head.W:F3} m long, expected > 7 m";
-
-            // The end-on radial coordinate normalises by the widest ring the mesh draws: the spare Fresnel slot
-            // must carry that extent, and it can never be smaller than the exit ring the cone starts from.
-            if (!(constants.Fresnel.W >= constants.Dir.W) || !float.IsFinite(constants.Fresnel.W))
-                return $"p = {pressure} atm draw {i} ({layer.Name}) has end-on extent {constants.Fresnel.W:F3}, "
-                    + $"expected at least the exit radius {constants.Dir.W:F3}";
-
-            // Outline.x is the signed physical amplitude scaled by the layer's share (core 1, sheath 0.8, haze 0.5,
-            // glow 0), so the silhouette ripples without every layer moving by the same amount.
-            var expectedAmp = outline.Amplitude * layer.ShockResponse;
-            if (MathF.Abs(constants.Outline.X - expectedAmp) > 1e-6f)
-                return $"p = {pressure} atm draw {i} ({layer.Name}) packs A = {constants.Outline.X:F5}, "
-                    + $"expected {expectedAmp:F5} (physical A {outline.Amplitude:F5} × {layer.ShockResponse:F2})";
-
-            // λ, g and L_d are one physical wave per engine: every layer has to carry the same values, not its own.
-            if (MathF.Abs(constants.Outline.Y - outline.CellLength) > 1e-5f
-                || MathF.Abs(constants.Outline.Z - outline.Growth) > 1e-6f
-                || MathF.Abs(constants.Outline.W - outline.DecayLength) > 1e-4f)
-                return $"p = {pressure} atm draw {i} ({layer.Name}) does not carry the engine's λ/g/L_d";
-
-            if (!(constants.Outline.Y > 0.0f) || !(constants.Outline.Z > 0.0f) || !(constants.Outline.W > 0.0f))
-                return $"p = {pressure} atm draw {i} ({layer.Name}) has a non-positive outline parameter";
-
-            // The four stations are solved once per engine; all layers share the same positions and amplitudes.
-            var p0 = constants.ShockPositions;
-            var s0 = constants.ShockStrengths;
-            if (MathF.Abs(p0.X - outline.ShockPositions.X) > 1e-6f
-                || MathF.Abs(p0.Y - outline.ShockPositions.Y) > 1e-6f
-                || MathF.Abs(p0.Z - outline.ShockPositions.Z) > 1e-6f
-                || MathF.Abs(p0.W - outline.ShockPositions.W) > 1e-6f)
-                return $"p = {pressure} atm draw {i} ({layer.Name}) does not carry the solved station positions";
-
-            if (MathF.Abs(s0.X - outline.ShockStrengths.X) > 1e-6f
-                || MathF.Abs(s0.Y - outline.ShockStrengths.Y) > 1e-6f
-                || MathF.Abs(s0.Z - outline.ShockStrengths.Z) > 1e-6f
-                || MathF.Abs(s0.W - outline.ShockStrengths.W) > 1e-6f)
-                return $"p = {pressure} atm draw {i} ({layer.Name}) does not carry the solved station strengths";
+            if (!vertex.Contains(field, StringComparison.Ordinal) || !fragment.Contains(field, StringComparison.Ordinal))
+                return $"push field '{field}' is missing (msaa={msaa})";
         }
 
-        // The exit width must be a local maximum at sea level: the core is slightly wider than the exit radius
-        // (RadiusScale 1.02), so the base does not read thinner than the first shock station downstream. Vacuum is the
-        // opposite: the whole cone is thinner than the exit plane (RadiusScale 0.90).
-        if (pressure >= 1.0f && !(destination[0].Dir.W >= plume.ExitRadius - 1.0e-6f))
-            return $"sea-level core radius is {destination[0].Dir.W:F4}, expected ≥ exit radius {plume.ExitRadius:F4}";
+        if (!vertex.Contains("1.0 - exp(-3.0 * arg)", StringComparison.Ordinal))
+            return "the vertex stage lost Waterfall's bounded expansion";
 
-        if (pressure <= 0.0f && !(destination[0].Dir.W < plume.ExitRadius))
-            return $"vacuum core radius is {destination[0].Dir.W:F4}, expected < exit radius {plume.ExitRadius:F4}";
+        if (!fragment.Contains("pow(g, push.optics.x)", StringComparison.Ordinal))
+            return "the fragment stage lost Waterfall's opacity gradient";
 
-        for (var i = 1; i < draws; i++)
-        {
-            var first = destination[0];
-            var other = destination[i];
-            if (other.Outline.Y != first.Outline.Y
-                || other.Outline.Z != first.Outline.Z
-                || other.Outline.W != first.Outline.W)
-                return $"p = {pressure} atm layer {i} changed λ/g/L_d; the wave must be shared in physical space";
+        if (!fragment.Contains("clamp(1.0 - rim, 0.001, 10.0)", StringComparison.Ordinal))
+            return "the fragment stage lost Waterfall's inverted Fresnel clamp";
 
-            if (other.ShockPositions.X != first.ShockPositions.X
-                || other.ShockPositions.Y != first.ShockPositions.Y
-                || other.ShockPositions.Z != first.ShockPositions.Z
-                || other.ShockPositions.W != first.ShockPositions.W
-                || other.ShockStrengths.X != first.ShockStrengths.X
-                || other.ShockStrengths.Y != first.ShockStrengths.Y
-                || other.ShockStrengths.Z != first.ShockStrengths.Z
-                || other.ShockStrengths.W != first.ShockStrengths.W)
-                return $"p = {pressure} atm layer {i} changed the shock stations; they must be shared";
-        }
+        if (!fragment.Contains("cos(push.fade.z * PI * vUv.x)", StringComparison.Ordinal))
+            return "the fragment stage lost the circumferential symmetry term";
+
+        if (msaa && !fragment.Contains("sampler2DMS sceneDepth", StringComparison.Ordinal))
+            return "the MSAA fragment variant does not declare sampler2DMS sceneDepth";
+
+        if (!msaa && !fragment.Contains("uniform sampler2D sceneDepth;", StringComparison.Ordinal))
+            return "the single-sampled fragment variant does not declare sampler2D sceneDepth";
     }
 
     return null;
 });
 
-Check("PlumeOutline solves shock stations and a monotonic vacuum plume", () =>
-{
-    var plume = PlumeInstance.Create(
-        FuelType.Kerosene,
-        new float3(0, 0, 0),
-        new float3(0, 0, -1),
-        length: 5.0f
-    );
-
-    // Sea level (over-expanded), near matched, the 0.3 atm reference point, high altitude (under-expanded), vacuum.
-    float[] pressures = [1.0f, 0.5f, 0.3f, 0.1f, 0.0f];
-    var amplitudes = new float[pressures.Length];
-    var cellLengths = new float[pressures.Length];
-    var growths = new float[pressures.Length];
-    var confinements = new float[pressures.Length];
-
-    for (var i = 0; i < pressures.Length; i++)
-    {
-        plume.AtmosphericPressure = pressures[i];
-        var shape = RocketPlume.ComputeShape(plume);
-        var displayLength = WaterfallPlume.DisplayLength(plume, shape);
-        var reach = displayLength * 1.35f;
-        var outline = PlumeOutline.Compute(plume, shape, reach);
-
-        if (!(outline.CellLength > 0.0f))
-            return $"p = {pressures[i]} atm gives λ = {outline.CellLength}";
-
-        if (!float.IsFinite(outline.Amplitude) || MathF.Abs(outline.Amplitude) > 0.45f)
-            return $"p = {pressures[i]} atm gives |A| = {MathF.Abs(outline.Amplitude):F4}, expected ≤ 0.45";
-
-        // The mean envelope growth has three phases: over-expanded/matched jets barely spread (0.02), under-expansion
-        // adds up to 0.18 per unit of (pr - 1), and the unconfined vacuum cone goes to 1.0.
-        if (!(outline.Growth > 0.0f) || outline.Growth > 1.0f)
-            return $"p = {pressures[i]} atm gives g = {outline.Growth:F4}, expected (0, 1]";
-
-        if (MathF.Abs(outline.DecayLength - (2.5f * outline.CellLength)) > 1e-4f)
-            return $"p = {pressures[i]} atm gives L_d = {outline.DecayLength:F4}, expected 2.5λ";
-
-        if (MathF.Abs(outline.ExpansionAngle - shape.ExpansionAngle) > 1e-6f)
-            return $"p = {pressures[i]} atm does not carry the lip angle into the outline";
-
-        if (!float.IsFinite(outline.MachDiskPosition) || outline.MachDiskPosition < 0.0f)
-            return $"p = {pressures[i]} atm gives a bad Mach-disk stand-off";
-
-        // The first station is the solved Mach disk when there is one, otherwise the 0.55-cell expansion minimum.
-        var first = shape.MachDiskStrength > 0.005f ? shape.MachDiskPosition : 0.55f * outline.CellLength;
-        var positions = new[] { outline.ShockPositions.X, outline.ShockPositions.Y, outline.ShockPositions.Z, outline.ShockPositions.W };
-        if (MathF.Abs(positions[0] - first) > 1e-3f)
-            return $"p = {pressures[i]} atm puts station 1 at {positions[0]:F4} m, expected {first:F4} m";
-
-        for (var station = 1; station < positions.Length; station++)
-        {
-            if (MathF.Abs((positions[station] - positions[station - 1]) - outline.CellLength) > 1e-3f)
-                return $"p = {pressures[i]} atm station {station + 1} is not one cell behind station {station}";
-        }
-
-        // The station gate also fades with under-expansion: strongly ballooning plumes have no standing train.
-        var shockFade = 1.0f - RocketPlume.SmoothStep(1.0f, 2.0f, shape.PressureRatio);
-        var strength = Math.Clamp(shape.ShockStrength, 0.0f, 1.0f) * outline.Confinement * shockFade;
-        var strengths = new[] { outline.ShockStrengths.X, outline.ShockStrengths.Y, outline.ShockStrengths.Z, outline.ShockStrengths.W };
-        for (var station = 0; station < strengths.Length; station++)
-        {
-            var expected = positions[station] > reach ? 0.0f : strength;
-            if (MathF.Abs(strengths[station] - expected) > 1e-5f)
-                return $"p = {pressures[i]} atm station {station + 1} strength is {strengths[station]:F4}, "
-                    + $"expected {expected:F4} (reach {reach:F3} m)";
-        }
-
-        amplitudes[i] = outline.Amplitude;
-        cellLengths[i] = outline.CellLength;
-        growths[i] = outline.Growth;
-        confinements[i] = outline.Confinement;
-    }
-
-    // Over-expanded: the first cell pinches in. Under-expanded: the first cell balloons out.
-    if (!(amplitudes[0] < 0.0f))
-        return $"sea level is over-expanded but A = {amplitudes[0]:F4}, expected negative";
-
-    if (!(amplitudes[3] > 0.0f))
-        return $"0.1 atm is under-expanded but A = {amplitudes[3]:F4}, expected positive";
-
-    // Near pressure match the boundary wave is almost gone; 0.3 atm is the reference look.
-    if (MathF.Abs(amplitudes[2]) > 0.05f)
-        return $"0.3 atm should be close to matched but |A| = {MathF.Abs(amplitudes[2]):F4}";
-
-    // Vacuum: no confinement, no boundary wave, no standing stations, and the widest monotonic opening.
-    if (confinements[4] > 1.0e-6f)
-        return $"vacuum confinement is {confinements[4]:F4}, expected 0";
-
-    if (MathF.Abs(amplitudes[4]) > 1.0e-6f)
-        return $"vacuum A = {amplitudes[4]:F4}, expected 0";
-
-    // Growth phases: sea level is a tight over-expanded jet (g≈0.02), 0.1 atm has real under-expansion (g>0.2),
-    // vacuum is the free-expansion limit (g=1).
-    if (!(growths[0] < 0.05f))
-        return $"sea-level g = {growths[0]:F3}, expected the tight over-expanded ~0.02";
-
-    if (!(growths[3] > 0.6f))
-        return $"0.1 atm g = {growths[3]:F3}, expected under-expansion above 0.6";
-
-    if (MathF.Abs(growths[4] - 1.0f) > 1e-6f)
-        return $"vacuum g = {growths[4]:F4}, expected exactly 1.0";
-
-    // g is a monotone cubic in ambient pressure (no pressure-ratio branch): walking the bench toward vacuum never
-    // steps, so the sweep must be non-decreasing as p falls.
-    float[] growthPressures = [1.0f, 0.9f, 0.7f, 0.5f, 0.3f, 0.2f, 0.1f, 0.05f, 0.0f];
-    var previousGrowth = -1.0f;
-    foreach (var pressure in growthPressures)
-    {
-        plume.AtmosphericPressure = pressure;
-        var shape = RocketPlume.ComputeShape(plume);
-        var display = WaterfallPlume.DisplayLength(plume, shape);
-        var outline = PlumeOutline.Compute(plume, shape, display * 1.35f);
-        if (outline.Growth < previousGrowth - 1.0e-6f)
-            return $"g fell from {previousGrowth:F4} to {outline.Growth:F4} at p = {pressure}";
-
-        previousGrowth = outline.Growth;
-    }
-
-    if (MathF.Abs(confinements[0] - 1.0f) > 1e-6f)
-        return $"sea level confinement is {confinements[0]:F4}, expected 1";
-
-    // Confinement must grow monotonically with ambient pressure: first thin air, then a few hundred pascals.
-    float[] confinementPressures = [0.0f, 1.0e-6f, 1.0e-5f, 1.0e-4f, 1.0e-3f, 0.01f, 0.1f, 1.0f];
-    var previousConfinement = -1.0f;
-    foreach (var pressure in confinementPressures)
-    {
-        plume.AtmosphericPressure = pressure;
-        var outline = PlumeOutline.Compute(plume, RocketPlume.ComputeShape(plume));
-        if (outline.Confinement < previousConfinement)
-            return $"confinement fell from {previousConfinement:F4} to {outline.Confinement:F4} at p = {pressure}";
-
-        previousConfinement = outline.Confinement;
-    }
-
-    // Explicit stations fade continuously through pr = 1..2: 1 atm and 0.3 atm still show knots, 0.2 atm (pr≈2.5)
-    // is already essentially gone, and 0.1 / 0.05 / vacuum have none.
-    float[] stationPressures = [1.0f, 0.3f, 0.2f, 0.1f, 0.05f, 0.0f];
-    var stationStrength = new float[stationPressures.Length];
-    for (var i = 0; i < stationPressures.Length; i++)
-    {
-        plume.AtmosphericPressure = stationPressures[i];
-        var shape = RocketPlume.ComputeShape(plume);
-        var display = WaterfallPlume.DisplayLength(plume, shape);
-        var outline = PlumeOutline.Compute(plume, shape, display * 1.35f);
-        stationStrength[i] = outline.ShockStrengths.X;
-    }
-
-    if (!(stationStrength[0] > 0.2f))
-        return $"sea level should still show knots (S1 = {stationStrength[0]:F4})";
-
-    if (!(stationStrength[1] > 0.0f))
-        return $"0.3 atm should still keep weak knots (S1 = {stationStrength[1]:F4})";
-
-    if (!(stationStrength[2] < 0.1f * stationStrength[0]))
-        return $"0.2 atm should have faded well below sea level ({stationStrength[2]:F4} vs {stationStrength[0]:F4})";
-
-    for (var i = 3; i < stationStrength.Length; i++)
-    {
-        if (stationStrength[i] > 1.0e-4f)
-            return $"p = {stationPressures[i]} atm still has station strength {stationStrength[i]:F4}";
-    }
-
-    // Stations past the drawn gas are cut to zero: with a cut-off just behind the first station only it survives.
-    plume.AtmosphericPressure = 1.0f;
-    var gateShape = RocketPlume.ComputeShape(plume);
-    var fullStations = PlumeOutline.Compute(plume, gateShape, 100.0f);
-    var gatedStations = PlumeOutline.Compute(plume, gateShape, fullStations.ShockPositions.X + 1.0e-3f);
-    if (!(gatedStations.ShockStrengths.X > 0.0f))
-        return "the first station is dropped by a cut-off just behind it";
-
-    if (gatedStations.ShockStrengths.Y != 0.0f
-        || gatedStations.ShockStrengths.Z != 0.0f
-        || gatedStations.ShockStrengths.W != 0.0f)
-        return "stations past visibleLength were not cut to zero";
-
-    // Vacuum radius must not pinch anywhere: sample the drawn boundary wave over the visible length.
-    plume.AtmosphericPressure = 0.0f;
-    var vacuumShape = RocketPlume.ComputeShape(plume);
-    var vacuumDisplay = WaterfallPlume.DisplayLength(plume, vacuumShape);
-    var vacuumReach = vacuumDisplay * 1.35f;
-    var vacuum = PlumeOutline.Compute(plume, vacuumShape, vacuumReach);
-    var allStrengths = new[]
-    {
-        vacuum.ShockStrengths.X, vacuum.ShockStrengths.Y, vacuum.ShockStrengths.Z, vacuum.ShockStrengths.W,
-    };
-    for (var station = 0; station < allStrengths.Length; station++)
-    {
-        if (allStrengths[station] != 0.0f)
-            return $"vacuum station {station + 1} has strength {allStrengths[station]:F4}, expected 0";
-    }
-
-    var previousRadius = -1.0f;
-    for (var sample = 0; sample <= 32; sample++)
-    {
-        var x = vacuumReach * (sample / 32.0f);
-        var radius = 1.0f
-            + (vacuum.Growth * (x / plume.ExitRadius))
-            + (vacuum.Amplitude
-                * MathF.Sin(2.0f * MathF.PI * x / vacuum.CellLength)
-                * MathF.Exp(-x / vacuum.DecayLength));
-
-        if (radius < previousRadius - 1.0e-4f)
-            return $"the vacuum profile pinches at x = {x:F3} m ({previousRadius:F4} -> {radius:F4})";
-
-        previousRadius = radius;
-    }
-
-    if (!(cellLengths[4] > cellLengths[0]))
-        return $"vacuum λ = {cellLengths[4]:F3} m is not longer than sea level λ = {cellLengths[0]:F3} m";
-
-    return null;
-});
-
-Check("the negative Gerstner profile has a round crest and a sharp trough", () =>
-{
-    const float q = 0.35f;
-    const float Pi = MathF.PI;
-
-    // The outlet must sit on the crest; half a cell downstream must be the trough; the profile is 2*pi periodic.
-    if (MathF.Abs(PlumeOutline.NegativeGerstner(0.0f, q) - 1.0f) > 1e-4f)
-        return $"phase 0 gives {PlumeOutline.NegativeGerstner(0.0f, q):F5}, expected the +1 crest";
-
-    if (MathF.Abs(PlumeOutline.NegativeGerstner(Pi, q) - (-1.0f)) > 1e-4f)
-        return $"phase pi gives {PlumeOutline.NegativeGerstner(Pi, q):F5}, expected the -1 trough";
-
-    if (MathF.Abs(PlumeOutline.NegativeGerstner(2.0f * Pi, q) - 1.0f) > 1e-4f)
-        return $"phase 2*pi does not wrap back to the crest";
-
-    // Independent solve of p = theta + q*sin(theta): the helper's four Newton steps must land on the same root.
-    float[] phases = [0.3f, 1.1f, 2.4f, 4.2f, 5.5f];
-    foreach (var phase in phases)
-    {
-        var theta = phase;
-        for (var iteration = 0; iteration < 12; iteration++)
-        {
-            var f = theta + (q * MathF.Sin(theta)) - phase;
-            theta -= f / (1.0f + (q * MathF.Cos(theta)));
-        }
-
-        var residual = MathF.Abs(theta + (q * MathF.Sin(theta)) - phase);
-        if (residual >= 1.0e-4f)
-            return $"reference solve leaves a residual of {residual:E2} at phase {phase}";
-
-        var expected = MathF.Cos(theta);
-        var actual = PlumeOutline.NegativeGerstner(phase, q);
-        if (MathF.Abs(actual - expected) > 1e-4f)
-            return $"phase {phase}: profile {actual:F5} does not match cos(theta) {expected:F5}";
-
-        if (MathF.Abs(PlumeOutline.NegativeGerstner(phase + (2.0f * Pi), q) - actual) > 1e-4f)
-            return $"phase {phase}: the profile is not 2*pi periodic";
-    }
-
-    // Sharpness is clamped to [0, 0.95]: negative q behaves like 0, huge q like 0.95.
-    if (MathF.Abs(PlumeOutline.NegativeGerstner(1.0f, -3.0f) - PlumeOutline.NegativeGerstner(1.0f, 0.0f)) > 1e-5f)
-        return "a negative Gerstner sharpness is not clamped to 0";
-
-    if (MathF.Abs(PlumeOutline.NegativeGerstner(1.0f, 10.0f) - PlumeOutline.NegativeGerstner(1.0f, 0.95f)) > 1e-5f)
-        return "a Gerstner sharpness above 0.95 is not clamped";
-
-    // Curvature: second derivative by central difference at the crest and trough. In phase space
-    // |G''(pi)/G''(0)| = ((1+q)/(1-q))^2 ~= 4.31, i.e. the trough is much sharper than the crest.
-    const float Step = 1.0e-3f;
-    var crest = (PlumeOutline.NegativeGerstner(Step, q) - 2.0f + PlumeOutline.NegativeGerstner(-Step, q))
-        / (Step * Step);
-    var trough = (PlumeOutline.NegativeGerstner(Pi + Step, q)
-        - (2.0f * PlumeOutline.NegativeGerstner(Pi, q))
-        + PlumeOutline.NegativeGerstner(Pi - Step, q)) / (Step * Step);
-
-    var ratio = MathF.Abs(trough / crest);
-    if (crest >= 0.0f || trough <= 0.0f)
-        return $"curvature signs are wrong (crest {crest:F3}, trough {trough:F3})";
-
-    if (ratio < 3.5f || ratio > 5.0f)
-        return $"|trough/crest| curvature is {ratio:F3}, expected 3.5..5.0 (analytic 4.31)";
-
-    return null;
-});
-
-Check("the sea-level boundary wave is damped without touching lower pressures", () =>
-{
-    // Hydrolox at 1 atm is the fuel where the undamped wave used to sit at |A|≈0.42; the sea-level damping has to
-    // bring it to ~0.23 without changing 0.3 atm / 0.1 atm / vacuum.
-    var plume = PlumeInstance.Create(
-        FuelType.Hydrolox,
-        new float3(0, 0, 0),
-        new float3(0, 0, -1),
-        length: 5.0f,
-        exitRadius: 0.26f
-    );
-
-    float UndampedAmplitude(in PlumeShape shape, float confinement)
-    {
-        var tangent = MathF.Tan(shape.ExpansionAngle);
-        var lipMixing = 0.08f + (0.10f * MathF.Min(MathF.Abs(tangent), 1.0f));
-        var amplitude = (tangent - lipMixing) * shape.CellLength / (2.0f * MathF.PI * plume.ExitRadius);
-        return Math.Clamp(amplitude, -0.45f, 0.45f) * confinement;
-    }
-
-    plume.AtmosphericPressure = 1.0f;
-    var seaShape = RocketPlume.ComputeShape(plume);
-    var seaDisplay = WaterfallPlume.DisplayLength(plume, seaShape);
-    var sea = PlumeOutline.Compute(plume, seaShape, seaDisplay * 1.35f);
-    var seaUndamped = UndampedAmplitude(seaShape, sea.Confinement);
-
-    if (!(sea.Amplitude < 0.0f))
-        return $"sea level is over-expanded but A = {sea.Amplitude:F4}, expected negative";
-
-    if (MathF.Abs(sea.Amplitude) < 0.20f || MathF.Abs(sea.Amplitude) > 0.26f)
-        return $"sea-level |A| = {MathF.Abs(sea.Amplitude):F4}, expected the damped 0.20..0.26";
-
-    // Damping is 55% at 1 atm (1 - 0.45 * smoothstep(0.55,1,p)).
-    if (MathF.Abs(sea.Amplitude - (seaUndamped * 0.55f)) > 1.0e-4f)
-        return $"sea-level A = {sea.Amplitude:F4}, expected 55% of undamped {seaUndamped:F4}";
-
-    // 0.3 atm is below the damping window and must match the undamped formula.
-    plume.AtmosphericPressure = 0.3f;
-    var midShape = RocketPlume.ComputeShape(plume);
-    var midDisplay = WaterfallPlume.DisplayLength(plume, midShape);
-    var mid = PlumeOutline.Compute(plume, midShape, midDisplay * 1.35f);
-    var midUndamped = UndampedAmplitude(midShape, mid.Confinement);
-    if (MathF.Abs(mid.Amplitude - midUndamped) > 0.06f)
-        return $"0.3 atm A = {mid.Amplitude:F4}, expected the undamped {midUndamped:F4} within 0.06";
-
-    // The low-pressure end is untouched: under-expanded A stays positive, vacuum has no wave.
-    plume.AtmosphericPressure = 0.1f;
-    var highShape = RocketPlume.ComputeShape(plume);
-    var highDisplay = WaterfallPlume.DisplayLength(plume, highShape);
-    var high = PlumeOutline.Compute(plume, highShape, highDisplay * 1.35f);
-    if (!(high.Amplitude > 0.0f))
-        return $"0.1 atm is under-expanded but A = {high.Amplitude:F4}, expected positive";
-
-    plume.AtmosphericPressure = 0.0f;
-    var vacuumShape = RocketPlume.ComputeShape(plume);
-    var vacuum = PlumeOutline.Compute(plume, vacuumShape, 100.0f);
-    if (MathF.Abs(vacuum.Amplitude) > 1.0e-6f)
-        return $"vacuum A = {vacuum.Amplitude:F5}, expected 0";
-
-    return null;
-});
-
-Check("packed Waterfall draws stay on the exhaust axis with valid tints", () =>
-{
-    var plume = PlumeInstance.Create(
-        FuelType.Hydrolox,
-        new float3(-1, 2, 3),
-        float3.Normalize(new float3(0.3f, 0.8f, -0.5f))
-    );
-    plume.AtmosphericPressure = 0.3f;
-    var shape = new PlumeShape { CellLength = 1.0f };
-    var destination = new WaterfallPlumeConstants[WaterfallPlume.MaxDrawsPerPlume];
-    var camera = new float3(7, -8, 9);
-
-    var count = WaterfallPlume.BuildDraws(plume, shape, 1.25f, 0.05f, camera, destination);
-    if (count is < 1 or > WaterfallPlume.MaxDrawsPerPlume)
-        return $"the builder returned {count} draws, expected 1..{WaterfallPlume.MaxDrawsPerPlume}";
-
-    var axis = float3.Normalize(plume.Direction);
-
-    for (var i = 0; i < count; i++)
-    {
-        var constants = destination[i];
-
-        if (!(constants.Head.W > 0.0f))
-            return $"draw {i} has a non-positive cone length";
-
-        if (!(constants.Dir.W > 0.0f))
-            return $"draw {i} has a non-positive exit radius";
-
-        if (MathF.Abs(constants.Cam.W - 1.25f) > 1e-6f)
-            return $"draw {i} carries time {constants.Cam.W}, expected 1.25";
-
-        if (MathF.Abs(constants.Cam.X - camera.X) > 1e-6f
-            || MathF.Abs(constants.Cam.Y - camera.Y) > 1e-6f
-            || MathF.Abs(constants.Cam.Z - camera.Z) > 1e-6f)
-            return $"draw {i} does not carry the camera position";
-
-        var directionLength = MathF.Sqrt(
-            (constants.Dir.X * constants.Dir.X)
-            + (constants.Dir.Y * constants.Dir.Y)
-            + (constants.Dir.Z * constants.Dir.Z)
-        );
-        if (MathF.Abs(directionLength - 1.0f) > 1e-4f)
-            return $"draw {i} has a non-unit exhaust axis ({directionLength:F5})";
-
-        var relative = new float3(
-            constants.Head.X - plume.Position.X,
-            constants.Head.Y - plume.Position.Y,
-            constants.Head.Z - plume.Position.Z
-        );
-        var along = (relative.X * axis.X) + (relative.Y * axis.Y) + (relative.Z * axis.Z);
-        var perpendicular = relative - (axis * along);
-        var offAxis = MathF.Sqrt(
-            (perpendicular.X * perpendicular.X)
-            + (perpendicular.Y * perpendicular.Y)
-            + (perpendicular.Z * perpendicular.Z)
-        );
-        if (offAxis > 1e-4f)
-            return $"draw {i} puts its apex {offAxis:F5} m off the exhaust axis";
-
-        if (ConstantTintProblem(constants.Tint0, $"draw {i} start") is { } startProblem)
-            return startProblem;
-
-        if (ConstantTintProblem(constants.Tint1, $"draw {i} end") is { } endProblem)
-            return endProblem;
-    }
-
-    return null;
-});
-
-Check("the Waterfall unit cone matches its seam-shared topology formulas", () =>
+Check("the Waterfall fx-cylinder mesh matches the reference dimensions", () =>
 {
     const int segments = 32;
     const int rings = 12;
@@ -1986,60 +1798,37 @@ Check("the Waterfall unit cone matches its seam-shared topology formulas", () =>
     if (mesh.Name != WaterfallMesh.MeshName)
         return $"the mesh is named '{mesh.Name}', expected '{WaterfallMesh.MeshName}'";
 
-    // The seam is shared rather than duplicated, so a ring stores `segments` vertices, not `segments + 1`.
     var expectedVertices = (rings + 1) * segments;
-    if (mesh.Vertices.Length != expectedVertices)
-        return $"the mesh has {mesh.Vertices.Length} vertices, expected {expectedVertices}";
-
     var expectedIndices = rings * segments * 6;
+    if (mesh.Vertices.Length != expectedVertices)
+        return $"{mesh.Vertices.Length} vertices, expected {expectedVertices}";
+
     if (mesh.Indices.Length != expectedIndices)
-        return $"the mesh has {mesh.Indices.Length} indices, expected {expectedIndices}";
+        return $"{mesh.Indices.Length} indices, expected {expectedIndices}";
+
+    for (var i = 0; i < mesh.Vertices.Length; i++)
+    {
+        var v = mesh.Vertices[i];
+        var radial = MathF.Sqrt((v.Position.X * v.Position.X) + (v.Position.Z * v.Position.Z));
+        if (MathF.Abs(radial - WaterfallMesh.Radius) > 1e-5f)
+            return $"vertex {i} radius is {radial:F4}, expected {WaterfallMesh.Radius}";
+
+        if (v.Position.Y > 1e-6f || v.Position.Y < -WaterfallMesh.Length - 1e-6f)
+            return $"vertex {i} y = {v.Position.Y:F3} is outside [-1, 0]";
+
+        var expectedV = 1.0f + v.Position.Y;
+        if (MathF.Abs(v.Uv.Y - expectedV) > 1e-5f)
+            return $"vertex {i} uv.y = {v.Uv.Y:F3}, expected {expectedV:F3} (1 at the nozzle)";
+
+        var outward = ((v.Normal.X * v.Position.X) + (v.Normal.Z * v.Position.Z)) / MathF.Max(radial, 1e-5f);
+        if (outward < 0.999f)
+            return $"vertex {i} normal points inwards (dot with the radial = {outward:F4})";
+    }
 
     if (InvalidIndices(mesh, mesh.Vertices.Length) is { } indexProblem)
         return indexProblem;
 
-    if (mesh.Vertices[0].Position.Y != 0.0f || mesh.Vertices[^1].Position.Y != 1.0f)
-        return "the cone does not span y = 0 at the exit plane to y = 1 at the tail";
-
-    for (var i = 0; i < mesh.Vertices.Length; i++)
-    {
-        var vertex = mesh.Vertices[i];
-
-        if (vertex.Uv.X < 0.0f || vertex.Uv.X > 1.0f || vertex.Uv.Y < 0.0f || vertex.Uv.Y > 1.0f)
-            return $"vertex {i} has uv ({vertex.Uv.X:F4}, {vertex.Uv.Y:F4}) outside [0, 1]";
-
-        if (MathF.Abs(vertex.Uv.Y - vertex.Position.Y) > 1e-5f)
-            return $"vertex {i} uv.y {vertex.Uv.Y:F4} does not match its axial position {vertex.Position.Y:F4}";
-
-        var normalLength = MathF.Sqrt(
-            (vertex.Normal.X * vertex.Normal.X)
-            + (vertex.Normal.Y * vertex.Normal.Y)
-            + (vertex.Normal.Z * vertex.Normal.Z)
-        );
-        if (MathF.Abs(normalLength - 1.0f) > 1e-4f)
-            return $"vertex {i} has a non-unit normal ({normalLength:F5})";
-
-        if (MathF.Abs(vertex.Normal.Y) > 1e-5f)
-            return $"vertex {i} has a Y component in its normal; the cone is a body of revolution";
-
-        var radial = new float3(vertex.Position.X, 0.0f, vertex.Position.Z);
-        var radius = MathF.Sqrt((radial.X * radial.X) + (radial.Z * radial.Z));
-        if (MathF.Abs(radius - 1.0f) > 1e-4f)
-            return $"vertex {i} sits at radius {radius:F5}, expected the unit cone";
-
-        var outward = (vertex.Normal.X * radial.X) + (vertex.Normal.Z * radial.Z);
-        if (outward < 0.99f)
-            return $"vertex {i} normal points inwards (dot with the radial = {outward:F4})";
-    }
-
-    return null;
-});
-
-Check("the Waterfall unit cone winds with its outward normals", () =>
-{
-    // Reuses the project-wide winding check: the triangle's edge cross must agree with the vertex normals. For the
-    // open cone the cross-section makes the face normals point radially outward, so a flipped generator shows here.
-    return WindingProblem(WaterfallMesh.Create(32, 12));
+    return WindingProblem(mesh);
 });
 
 // Regression for the 32.6 km freeze: the shock cell grows longer than the visible plume as the air thins, and an
@@ -2250,62 +2039,6 @@ GltfImporterChecks.Run(Check);
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;
 
-/// <summary>
-///     Evaluates every scalar curve of one Waterfall layer at the five densities the smoke suite samples, then the two
-///     density-dependent tints. The shader reads all of them without a guard, so a NaN or a negative tint anywhere is
-///     a black frame rather than a local glitch.
-/// </summary>
-static string? LayerCurveProblem(WaterfallLayer layer)
-{
-    ReadOnlySpan<float> densities = [0.0f, 0.25f, 0.5f, 0.75f, 1.0f];
-    (string Name, WaterfallCurve Curve)[] curves =
-    [
-        ("expandOffset", layer.ExpandOffset),
-        ("expandLinear", layer.ExpandLinear),
-        ("expandSquare", layer.ExpandSquare),
-        ("expandBounded", layer.ExpandBounded),
-        ("falloff", layer.Falloff),
-        ("falloffStart", layer.FalloffStart),
-        ("tintFalloff", layer.TintFalloff),
-        ("brightness", layer.Brightness),
-        ("fresnel", layer.Fresnel),
-        ("fresnelInvert", layer.FresnelInvert),
-        ("noise", layer.Noise),
-        ("noiseFresnel", layer.NoiseFresnel),
-        ("fadeIn", layer.FadeIn),
-        ("fadeOut", layer.FadeOut),
-        ("symmetry", layer.Symmetry),
-        ("symmetryStrength", layer.SymmetryStrength),
-        ("radiusScale", layer.RadiusScale),
-        ("lengthScale", layer.LengthScale),
-        ("speedU", layer.SpeedU),
-        ("speedV", layer.SpeedV),
-        ("tileU", layer.TileU),
-        ("tileV", layer.TileV),
-        ("clipBrightness", layer.ClipBrightness),
-    ];
-
-    foreach (var (name, curve) in curves)
-    {
-        foreach (var density in densities)
-        {
-            if (!float.IsFinite(curve.Evaluate(density)))
-                return $"{layer.Name}.{name} is not finite at d = {density:F2}";
-        }
-    }
-
-    foreach (var density in densities)
-    {
-        if (TintProblem(layer.StartTint.Evaluate(density), $"{layer.Name}.startTint at d = {density:F2}") is { } startProblem)
-            return startProblem;
-
-        if (TintProblem(layer.EndTint.Evaluate(density), $"{layer.Name}.endTint at d = {density:F2}") is { } endProblem)
-            return endProblem;
-    }
-
-    return null;
-}
-
 /// <summary>Rejects the tints the additive shader cannot use: a negative channel subtracts light from the frame.</summary>
 static string? TintProblem(float3 tint, string label) =>
     tint.X < 0.0f
@@ -2317,16 +2050,23 @@ static string? TintProblem(float3 tint, string label) =>
         ? $"{label} tint ({tint.X:F3}, {tint.Y:F3}, {tint.Z:F3}) is negative or not finite"
         : null;
 
-/// <summary>
-///     Same check for a packed tint vec4. The w channel is the radiance clamp on Tint0 and a non-negative cell count
-///     or noise seed on Tint1, so it only has to be finite and non-negative.
-/// </summary>
-static string? ConstantTintProblem(float4 tint, string label) =>
-    TintProblem(new float3(tint.X, tint.Y, tint.Z), label) is { } problem
-        ? problem
-        : tint.W < 0.0f || !float.IsFinite(tint.W)
-            ? $"{label} w channel ({tint.W:F3}) is negative or not finite"
-            : null;
+/// <summary>True when every field of an evaluated Waterfall effect state is finite.</summary>
+static bool StateFinite(in WaterfallEffectState s) =>
+    float.IsFinite(s.Scale.X) && float.IsFinite(s.Scale.Y) && float.IsFinite(s.Scale.Z)
+    && float.IsFinite(s.Position.X) && float.IsFinite(s.Position.Y) && float.IsFinite(s.Position.Z)
+    && float.IsFinite(s.StartTint.X) && float.IsFinite(s.StartTint.Y) && float.IsFinite(s.StartTint.Z)
+    && float.IsFinite(s.EndTint.X) && float.IsFinite(s.EndTint.Y) && float.IsFinite(s.EndTint.Z)
+    && float.IsFinite(s.ExpandOffset) && float.IsFinite(s.ExpandLinear) && float.IsFinite(s.ExpandSquare)
+    && float.IsFinite(s.ExpandBounded)
+    && float.IsFinite(s.Falloff) && float.IsFinite(s.FalloffStart) && float.IsFinite(s.TintFalloff)
+    && float.IsFinite(s.Brightness)
+    && float.IsFinite(s.Fresnel) && float.IsFinite(s.FresnelInvert) && float.IsFinite(s.Noise)
+    && float.IsFinite(s.FadeIn) && float.IsFinite(s.FadeOut) && float.IsFinite(s.Symmetry)
+    && float.IsFinite(s.SymmetryStrength)
+    && float.IsFinite(s.SpeedX) && float.IsFinite(s.SpeedY) && float.IsFinite(s.TileX) && float.IsFinite(s.TileY)
+    && float.IsFinite(s.ClipBrightness) && float.IsFinite(s.Seed) && float.IsFinite(s.NoiseVariant);
+
+static bool Approximately(float a, float b) => MathF.Abs(a - b) < 1.0e-4f;
 
 /// <summary>Compares a <c>const</c> against an expected value without the compiler folding the branch away.</summary>
 static bool Differs(int actual, int expected) => actual != expected;
