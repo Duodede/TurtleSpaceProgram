@@ -25,6 +25,7 @@ public sealed partial class VulkanRenderer
             BaseColor = material.BaseColor,
             DetailOriginHi = new float4(sceneObject.DetailOriginHi, 0f),
             DetailOriginLo = new float4(sceneObject.DetailOriginLo, 0f),
+            Heat = new float4(sceneObject.SurfaceTemperatureK, 0f, 0f, 0f),
             Emissive = material.Emissive,
             Metallic = material.Metallic,
             Roughness = material.Roughness,
@@ -355,8 +356,9 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
-    ///     Draws the sky and the opaque PBR geometry into the linear HDR target. The multisampled image is
-    ///     resolved later, by the particle pass, which is the last pass to touch the scene colour.
+    ///     Draws the sky and the opaque PBR geometry into the linear HDR target. With MSAA the scene is resolved
+    ///     at the end of this pass into <c>_hdrResolve</c> so the atmosphere pass can sample it; the particle pass
+    ///     then loads the atmosphere-composited working target and resolves it over <c>_hdrResolve</c>.
     /// </summary>
     private unsafe void RecordScenePass(Scene scene, int imageIndex)
     {
@@ -439,6 +441,9 @@ public sealed partial class VulkanRenderer
             LoadOp = VkAttachmentLoadOp.Clear,
             StoreOp = VkAttachmentStoreOp.Store,
             ClearValue = new VkClearColorValue { Float32 = clearColor },
+            ResolveMode = multisampled ? VkResolveModeFlags.AverageBit : VkResolveModeFlags.None,
+            ResolveImageView = multisampled ? _hdrResolveView.VkImageView : default,
+            ResolveImageLayout = VkImageLayout.ColorAttachmentOptimal,
         };
 
         var depthAttachment = new VkRenderingAttachmentInfo
@@ -503,7 +508,110 @@ public sealed partial class VulkanRenderer
         }
 
         // Particles are not drawn here: they need the depth buffer readable, which the attachment layout does
-        // not allow inside the pass that writes it. RecordParticlePass runs next.
+        // not allow inside the pass that writes it. The atmosphere pass runs next, then the particle pass.
+        _commandBuffer.EndRendering();
+
+        // The opaque scene (with sky) is now in _hdrResolve (directly at 1x, via resolve at MSAA); make it and
+        // the depth buffer readable for the fullscreen atmosphere pass.
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _hdrResolveImage.VkImage,
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.EarlyFragmentTestsBit | VkPipelineStageFlags.LateFragmentTestsBit,
+            VkPipelineStageFlags.EarlyFragmentTestsBit | VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentReadBit | VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.DepthAttachmentOptimal,
+                    NewLayout = VkImageLayout.DepthReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _depthImage.VkImage,
+                    SubresourceRange = _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
+                },
+            ]
+        );
+    }
+
+    /// <summary>
+    ///     Applies atmospheric scattering (aerial perspective + planet limb halo) to the opaque scene + sky
+    ///     right after the scene pass, writing the result into the working HDR target. Because this runs BEFORE
+    ///     the additive particle / plume / plasma passes, emissive effects sit on top of the atmosphere rather
+    ///     than being attenuated or washed out by it. For SkyMode.Space/None the shader copies the scene through.
+    /// </summary>
+    private unsafe void RecordAtmospherePass(Scene scene)
+    {
+        // Working target is fully overwritten by the fullscreen pass; discard whatever the scene pass left.
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.TopOfPipeBit | VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _hdrColorImage.VkImage,
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _hdrColorView.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.Store,
+            ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 0) },
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(_extent),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+            }
+        );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _atmospherePipeline);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+        _commandBuffer.Draw(3, 1, 0, 0);
+
         _commandBuffer.EndRendering();
     }
 
@@ -645,7 +753,8 @@ public sealed partial class VulkanRenderer
     {
         var multisampled = _sampleCount != VkSampleCountFlags._1Bit;
 
-        // The particle pass loads the colour the scene pass wrote, so the write must be ordered before the load.
+        // The particle pass loads the atmosphere-composited working target the atmosphere pass just wrote.
+        // (The depth buffer was already transitioned to DepthReadOnly by RecordScenePass.)
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.ColorAttachmentOutputBit,
             VkPipelineStageFlags.ColorAttachmentOutputBit,
@@ -661,39 +770,15 @@ public sealed partial class VulkanRenderer
                     NewLayout = VkImageLayout.ColorAttachmentOptimal,
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = multisampled ? _hdrColorImage.VkImage : _hdrResolveImage.VkImage,
+                    Image = _hdrColorImage.VkImage,
                     SubresourceRange = _colorRange,
-                },
-            ]
-        );
-
-        var depthWriteStages =
-            VkPipelineStageFlags.EarlyFragmentTestsBit | VkPipelineStageFlags.LateFragmentTestsBit;
-
-        _commandBuffer.PipelineBarrier(
-            depthWriteStages,
-            VkPipelineStageFlags.EarlyFragmentTestsBit | VkPipelineStageFlags.FragmentShaderBit,
-            VkDependencyFlags.None,
-            [],
-            [],
-            [
-                new VkImageMemoryBarrier
-                {
-                    SrcAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
-                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentReadBit | VkAccessFlags.ShaderReadBit,
-                    OldLayout = VkImageLayout.DepthAttachmentOptimal,
-                    NewLayout = VkImageLayout.DepthReadOnlyOptimal,
-                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = _depthImage.VkImage,
-                    SubresourceRange = _depthImage.GetFullRange(VkImageAspectFlags.DepthBit),
                 },
             ]
         );
 
         var colorAttachment = new VkRenderingAttachmentInfo
         {
-            ImageView = multisampled ? _hdrColorView.VkImageView : _hdrResolveView.VkImageView,
+            ImageView = _hdrColorView.VkImageView,
             ImageLayout = VkImageLayout.ColorAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Load,
             StoreOp = VkAttachmentStoreOp.Store,
@@ -731,6 +816,8 @@ public sealed partial class VulkanRenderer
             _commandBuffer.Draw(6, particleCount, 0, 0);
         }
 
+        RecordPlasmaPass(scene);
+
         // Plume emission shares the pass: additive, depth tested, written before the resolve so bloom sees it.
         // The two plume renderers are mutually exclusive, so the style picks exactly one of them.
         if (scene.Plume == PlumeStyle.Solver)
@@ -740,10 +827,36 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.EndRendering();
 
-        // Resolve image is written as the resolve destination (or directly at 1x); bloom and composite sample it.
+        if (multisampled)
+        {
+            // Resolve image is written as the resolve destination; lines, transparent, SSR, bloom and composite sample it.
+            _commandBuffer.PipelineBarrier(
+                VkPipelineStageFlags.ColorAttachmentOutputBit,
+                VkPipelineStageFlags.FragmentShaderBit,
+                VkDependencyFlags.None,
+                [],
+                [],
+                [
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                        DstAccessMask = VkAccessFlags.ShaderReadBit,
+                        OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                        NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = _hdrResolveImage.VkImage,
+                        SubresourceRange = _colorRange,
+                    },
+                ]
+            );
+            return;
+        }
+
+        // Single-sample: copy the working target back into _hdrResolve (the image every downstream pass reads).
         _commandBuffer.PipelineBarrier(
-            VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkPipelineStageFlags.FragmentShaderBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.FragmentShaderBit,
+            VkPipelineStageFlags.TransferBit,
             VkDependencyFlags.None,
             [],
             [],
@@ -751,8 +864,69 @@ public sealed partial class VulkanRenderer
                 new VkImageMemoryBarrier
                 {
                     SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
-                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    DstAccessMask = VkAccessFlags.TransferReadBit,
                     OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                    NewLayout = VkImageLayout.TransferSrcOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _hdrColorImage.VkImage,
+                    SubresourceRange = _colorRange,
+                },
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.ShaderReadBit,
+                    DstAccessMask = VkAccessFlags.TransferWriteBit,
+                    OldLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    NewLayout = VkImageLayout.TransferDstOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _hdrResolveImage.VkImage,
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+
+        var copyRegion = new VkImageCopy
+        {
+            SrcSubresource = new VkImageSubresourceLayers
+            {
+                AspectMask = VkImageAspectFlags.ColorBit,
+                MipLevel = 0,
+                BaseArrayLayer = 0,
+                LayerCount = 1,
+            },
+            DstSubresource = new VkImageSubresourceLayers
+            {
+                AspectMask = VkImageAspectFlags.ColorBit,
+                MipLevel = 0,
+                BaseArrayLayer = 0,
+                LayerCount = 1,
+            },
+            SrcOffset = new VkOffset3D(0, 0, 0),
+            DstOffset = new VkOffset3D(0, 0, 0),
+            Extent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+        };
+
+        _commandBuffer.CopyImage(
+            _hdrColorImage.VkImage,
+            VkImageLayout.TransferSrcOptimal,
+            _hdrResolveImage.VkImage,
+            VkImageLayout.TransferDstOptimal,
+            [copyRegion]
+        );
+
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.TransferBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.TransferWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.TransferDstOptimal,
                     NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
@@ -761,6 +935,71 @@ public sealed partial class VulkanRenderer
                 },
             ]
         );
+    }
+
+    /// <summary>
+    ///     Draws the shock / plasma / condensation shells: one camera-facing quad per vessel, additive, with the
+    ///     whole envelope integrated in the fragment shader. Runs inside the particle pass (before the resolve)
+    ///     so the glow takes part in bloom and sits under the transparent pass.
+    /// </summary>
+    private unsafe void RecordPlasmaPass(Scene scene)
+    {
+        int count = Math.Min(scene.PlasmaCount, Math.Min(scene.Plasmas.Length, Scene.MaxPlasmas));
+        if (count <= 0)
+            return;
+
+        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plasmaPipeline);
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+
+        // Low quality thins the ray march; High keeps 32 for a smooth bow shock and wake. At angle of attack
+        // the bounding cylinder grows with halfLen*sinAlpha, so spend extra samples to keep the same world-space
+        // step size near the windward nose instead of letting the tilted plume go banded.
+        for (var i = 0; i < count; i++)
+        {
+            PlasmaInstance plasma = scene.Plasmas[i];
+            float radius = MathF.Max(plasma.ShipRadius, 0.1f);
+            float halfLength = MathF.Max(plasma.ShipHalfLength, 0.1f);
+            float trailLength = (halfLength * 2.0f) + (radius * 2.4f);
+            float extent = halfLength + trailLength + (radius * 3.0f) + 1f;
+            float axisDot = (plasma.ShipAxis.X * plasma.Wind.X)
+                + (plasma.ShipAxis.Y * plasma.Wind.Y)
+                + (plasma.ShipAxis.Z * plasma.Wind.Z);
+            float sinAlpha = MathF.Sqrt(MathF.Max(0f, 1f - (axisDot * axisDot)));
+            float steps = _quality == RenderQuality.Low
+                ? 14f + (8f * sinAlpha)
+                : 40f + (16f * sinAlpha);
+
+            float4[]? profile = plasma.Profile;
+            int segmentCount = profile is null
+                ? 0
+                : Math.Min(plasma.ProfileSegmentCount, Math.Min(profile.Length, Scene.MaxPlasmaProfileSegments));
+            float4 Segment(int index) => profile is not null && index < segmentCount ? profile[index] : default;
+
+            var push = new PlasmaConstants
+            {
+                OriginExtent = new float4(plasma.Position, extent),
+                WindMach = new float4(plasma.Wind, plasma.Mach),
+                Shape = new float4(plasma.ShipRadius, plasma.ShipHalfLength, plasma.PlasmaStrength, 0f),
+                Params = new float4(plasma.ShockTemperatureK, scene.PlumeTime, plasma.Seed, steps),
+                ShipAxis = new float4(plasma.ShipAxis, segmentCount),
+                Segment0 = Segment(0),
+                Segment1 = Segment(1),
+                Segment2 = Segment(2),
+                Segment3 = Segment(3),
+                Segment4 = Segment(4),
+                Segment5 = Segment(5),
+                Segment6 = Segment(6),
+                Segment7 = Segment(7),
+            };
+
+            _commandBuffer.PushConstants(
+                _pipelineLayout,
+                VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+                new ByteSize(0),
+                push
+            );
+            _commandBuffer.Draw(6, 1, 0, 0);
+        }
     }
 
     /// <summary>

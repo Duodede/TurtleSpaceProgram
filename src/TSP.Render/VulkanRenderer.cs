@@ -143,6 +143,11 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkPipeline _pointShadowPipeline;
     private readonly VkPipeline _skyPipeline;
     private readonly VkPipeline _particlePipeline;
+    private readonly VkPipeline _plasmaPipeline;
+    private readonly ShaderStages _plasmaStages;
+    private readonly RenderQuality _quality;
+    private readonly VkPipeline _atmospherePipeline;
+    private readonly ShaderStages _atmosphereStages;
     private readonly VkPipeline _compositePipeline;
     private readonly VkPipeline _bloomPrefilterPipeline;
     private readonly VkPipeline _bloomDownPipeline;
@@ -375,6 +380,8 @@ public sealed partial class VulkanRenderer : IDisposable
             ref hdrFormatInfo
         );
         supportedSamples &= hdrFormatInfo.SampleCounts;
+
+        _quality = quality;
 
         // 低画质强制单采样（省掉 4x 场景目标/深度解析的带宽与显存）；高画质保持 4x。
         _sampleCount = quality == RenderQuality.Low
@@ -1414,7 +1421,9 @@ public sealed partial class VulkanRenderer : IDisposable
         var pointShadowPipeline = VkPipeline.NullHandle;
         var skyPipeline = VkPipeline.NullHandle;
         var particlePipeline = VkPipeline.NullHandle;
+        var plasmaPipeline = VkPipeline.NullHandle;
         var compositePipeline = VkPipeline.NullHandle;
+        var atmospherePipeline = VkPipeline.NullHandle;
         var bloomPrefilterPipeline = VkPipeline.NullHandle;
         var bloomDownPipeline = VkPipeline.NullHandle;
         var bloomUpPipeline = VkPipeline.NullHandle;
@@ -1615,6 +1624,28 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        _plasmaStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.PlasmaVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(ShaderSources.PlasmaFragment(multisampledDepth), ShaderKind.FragmentShader)
+                ),
+            ],
+            null
+        );
+
+        _atmosphereStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(ShaderSources.AtmosphereFragment(multisampledDepth), ShaderKind.FragmentShader)
+                ),
+            ],
+            null
+        );
+
         _compositeStages = new ShaderStages(
             _device,
             [
@@ -1793,6 +1824,24 @@ public sealed partial class VulkanRenderer : IDisposable
         };
         particlePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, particlePipelineInfo, null);
 
+        // Shock / plasma / condensation shell: additive, depth test off because the soft scene-depth clamp in
+        // the fragment shader already hides whatever is behind opaque geometry, while the shell itself can sit
+        // both in front of and around the hull. Same 6-vertex camera-facing quad, no vertex buffer.
+        var plasmaDepthState = new VkPipelineDepthStencilStateCreateInfo
+        {
+            DepthTestEnable = false,
+            DepthWriteEnable = false,
+            DepthCompareOp = VkCompareOp.Always,
+            StencilTestEnable = false,
+            MinDepthBounds = 0,
+            MaxDepthBounds = 1,
+        };
+        var plasmaPipelineInfo = particlePipelineInfo;
+        plasmaPipelineInfo.StageCount = _plasmaStages.Count;
+        plasmaPipelineInfo.Stages = _plasmaStages;
+        plasmaPipelineInfo.DepthStencilState = &plasmaDepthState;
+        plasmaPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, plasmaPipelineInfo, null);
+
 
         // Rocket plumes: the glow is additive emission drawn in the particle pass (before the resolve); the
         // distortion is drawn with the transparent surfaces, because it refracts the resolved scene.
@@ -1918,6 +1967,21 @@ public sealed partial class VulkanRenderer : IDisposable
         };
         compositePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, compositePipelineInfo, null);
 
+        // Atmosphere pass: fullscreen scattering applied to the opaque scene BEFORE additive FX draws, into the
+        // working HDR target (sample count follows the quality preset like the scene target).
+        var atmosphereRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &colorFormat,
+            DepthAttachmentFormat = VkFormat.Undefined,
+        };
+        var atmospherePipelineInfo = compositePipelineInfo;
+        atmospherePipelineInfo.Next = &atmosphereRendering;
+        atmospherePipelineInfo.StageCount = _atmosphereStages.Count;
+        atmospherePipelineInfo.Stages = _atmosphereStages;
+        atmospherePipelineInfo.MultisampleState = &multisampleState;
+        atmospherePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, atmospherePipelineInfo, null);
+
         // Bloom chain: prefilter and downsample overwrite their target, upsample adds into the level below.
         var bloomRendering = new VkPipelineRenderingCreateInfo
         {
@@ -2002,6 +2066,8 @@ public sealed partial class VulkanRenderer : IDisposable
         _pointShadowPipeline = pointShadowPipeline;
         _skyPipeline = skyPipeline;
         _particlePipeline = particlePipeline;
+        _plasmaPipeline = plasmaPipeline;
+        _atmospherePipeline = atmospherePipeline;
         _compositePipeline = compositePipeline;
         _bloomPrefilterPipeline = bloomPrefilterPipeline;
         _bloomDownPipeline = bloomDownPipeline;
@@ -2551,6 +2617,7 @@ public sealed partial class VulkanRenderer : IDisposable
             ),
             EclipseSphere = scene.EclipseSphere,
             ShadowCascadeRadii = new float4(cascadeRadii[0], cascadeRadii[1], cascadeRadii[2], cascadeRadii[3]),
+            ReentryWind = new float4(scene.ReentryWind, 0),
         };
 
         // The uniforms live on the stack, so the fixed buffer is already pinned.
@@ -2725,6 +2792,7 @@ public sealed partial class VulkanRenderer : IDisposable
             if (planarReflection)
                 RecordReflectionPass(scene);
             RecordScenePass(scene, imageIndex);
+            RecordAtmospherePass(scene);
             RecordParticlePass(scene, particleCount);
             RecordLinePass();
             RecordTransparentPass(scene);

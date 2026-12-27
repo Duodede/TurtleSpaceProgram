@@ -214,6 +214,11 @@ public sealed class Vessel
     private MassProps _massPropertiesCache;
     private double _massPropertiesPropellant = double.NaN;
     private AirData _airData;
+    private PartThermal[]? _thermalProps;
+    private VesselAssembly? _thermalPropsAssembly;
+    private ReentryThermalState? _thermalState;
+    private double _thermalClock;
+    private bool _hasThermalClock;
     private double _lastSolverMass = -1.0;
     private double _lastSolverPropellant = -1.0;
     private bool _localFlightMode;
@@ -221,6 +226,90 @@ public sealed class Vessel
 
     /// <summary>最近一次采样的空气状态（Heads-up / 气动模型用）。</summary>
     public AirData AirData => _airData;
+
+    /// <summary>再入热状态：每零件皮肤温度、剩余烧蚀剂、激波温度与激波/凝结强度。</summary>
+    public ReentryThermalState Thermal
+    {
+        get
+        {
+            EnsureThermalState();
+            return _thermalState!;
+        }
+    }
+
+    /// <summary>整船最高皮肤温度（K）。</summary>
+    public double MaxSkinTemperatureK => Thermal.MaxTemperatureK;
+
+    /// <summary>重置再入热状态（放置到地面或测试重摆状态时调用）。</summary>
+    public void ResetThermal()
+    {
+        _thermalProps = null;
+        _thermalPropsAssembly = null;
+        _thermalState = null;
+        _hasThermalClock = false;
+    }
+
+    private PartThermal[] EnsureThermalState()
+    {
+        IReadOnlyList<PartInstance> parts = Assembly?.Parts ?? Array.Empty<PartInstance>();
+        if (_thermalProps is null || !ReferenceEquals(_thermalPropsAssembly, Assembly))
+        {
+            var props = new PartThermal[parts.Count];
+            for (int i = 0; i < parts.Count; i++)
+                props[i] = parts[i].Definition.Thermal;
+
+            _thermalProps = props;
+            _thermalPropsAssembly = Assembly;
+
+            double ambient = AmbientTemperatureK();
+            var state = new ReentryThermalState(props.Length, ambient);
+            ReentryThermalModel.Reset(state, props, ambient);
+            _thermalState = state;
+        }
+
+        return _thermalProps!;
+    }
+
+    private double AmbientTemperatureK()
+    {
+        double altitude = _airData.Altitude;
+        if (!Body.Atmosphere.HasAtmosphere) return 250.0;
+        double top = Math.Max(Body.Atmosphere.TopAltitude - 1.0, 0.0);
+        return Math.Max(3.0, Body.Atmosphere.TemperatureAtAltitude(Math.Clamp(altitude, -500.0, top)));
+    }
+
+    /// <summary>用本 tick 的 <see cref="_airData" /> 推进再入热模型（固定 tick，步长上限 0.25 s）。</summary>
+    private void AdvanceThermal(double dt)
+    {
+        if (dt <= 0.0 || Assembly is null) return;
+        PartThermal[] props = EnsureThermalState();
+        if (props.Length == 0) return;
+
+        double ambient = AmbientTemperatureK();
+        while (dt > 1.0e-9)
+        {
+            double step = Math.Min(dt, ReentryThermalModel.MaxStepDt);
+            ReentryThermalModel.Step(_thermalState!, _airData, Attitude.Orientation, VehicleGeometry, props, ambient, step);
+            dt -= step;
+        }
+    }
+
+    /// <summary>解析轨道上没有物理 tick：离域期间只按模拟时间做被动辐射冷却。</summary>
+    private void CoolThermalCoast(double dt)
+    {
+        if (dt <= 0.0 || Assembly is null || _thermalState is null) return;
+        PartThermal[] props = EnsureThermalState();
+        if (props.Length == 0) return;
+
+        double ambient = AmbientTemperatureK();
+        AirData vacuum = AirData.Vacuum(_airData.Altitude, Double3.Zero, Double3.Zero);
+        while (dt > 1.0e-9)
+        {
+            double step = Math.Min(dt, ReentryThermalModel.MaxStepDt);
+            ReentryThermalModel.Step(_thermalState!, vacuum, Attitude.Orientation, VehicleGeometry, props, ambient, step);
+            dt -= step;
+        }
+    }
 
     /// <summary>气动力模型。默认真空零力；后续空气动力学只需注入实现。</summary>
     public IAerodynamicModel Aerodynamics { get; set; } = NoAerodynamics.Instance;
@@ -594,6 +683,7 @@ public sealed class Vessel
         _surfaceAltitude = 0.05;
         _surfaceContactCount = 0;
         _localFlightMode = false;
+        ResetThermal();
         ResetInterpolation(_position, _velocity);
 
         // 地面模式不接受机动节点：节点是轨道上的东西，落地后继续执行只会
@@ -1088,6 +1178,7 @@ public sealed class Vessel
         _onSurface = false;
         _localFlightMode = false;
         _stateAuthoritative = true;
+        ResetThermal();
     }
 
     /// <summary>测试用：把船重新标成"在地面上"，不改变位置与姿态。</summary>
@@ -1286,6 +1377,26 @@ public sealed class Vessel
         // 方向类 SAS（Prograde/Normal/Radial…）与导航球都用"此刻"的轨道状态。
         _syncTime = time;
 
+        // 解析轨道（OnRails）不跑物理 tick：离域期间的热量按模拟时间差做被动辐射冷却，
+        // 免得上次再入的余热在轨道上一直冻着；进入局部模拟域后由 tick 接管，时钟重新起算。
+        if (_localFlightMode || _onSurface || ContactSolver is not null)
+        {
+            _hasThermalClock = false;
+        }
+        else if (_thermalState is not null)
+        {
+            if (!_hasThermalClock)
+            {
+                _thermalClock = time;
+                _hasThermalClock = true;
+            }
+
+            double coastDt = Math.Clamp(time - _thermalClock, 0.0, 600.0);
+            _thermalClock = time;
+            if (coastDt > 1.0e-6)
+                CoolThermalCoast(coastDt);
+        }
+
         // 物理模式：不走解析轨道、不切 SOI，接触求解器是唯一的时间推进者。
         //
         // 判据是"有没有求解器"而不是"是否贴着地面"，但两者都要覆盖：
@@ -1439,6 +1550,7 @@ public sealed class Vessel
 
         _localFlightMode = false;
         _stateAuthoritative = true;
+        _hasThermalClock = false;
         RefitOrbit();
     }
 
@@ -1667,6 +1779,7 @@ public sealed class Vessel
 
         // 气动力/力矩：每个 tick 采样一次，力矩与本 tick 的姿控一起积分，力进 RK4。
         EvaluateAerodynamics(dt, out Double3 aeroForceWorld, out Double3 aeroTorqueBody);
+        AdvanceThermal(dt);
 
         // 点火期间姿态与轨迹共用一个时钟（见 StepAttitude 的说明）。
         // 目标方向必须按**当前**状态重算：跟顺行意味着目标自己在转。
@@ -1870,8 +1983,9 @@ public sealed class Vessel
         Double3 v = _velocity;
         double half = dt * 0.5;
 
-        // 每个 tick 采样大气并求气动力（默认模型为真空零力）。
+        // 每个 tick 采样大气并求气动力（默认模型为真空零力）；再入热模型共用这次大气采样。
         EvaluateAerodynamics(dt, out Double3 aeroForceWorld, out _);
+        AdvanceThermal(dt);
         double mass = Math.Max(TotalMass, 1e-9);
         Double3 aeroAcceleration = aeroForceWorld / mass;
 
@@ -1961,6 +2075,7 @@ public sealed class Vessel
             // 接触域里的气动力/力矩：直接叠加到求解器的推力与角冲量通道。
             // 空气随天体自转，所以必须以惯性速度采样（EvaluateAerodynamics 内部处理）。
             EvaluateAerodynamics(dt, out Double3 solverAeroForce, out Double3 solverAeroTorque);
+            AdvanceThermal(dt);
             Double3 totalForceWorld = solverThrust + solverAeroForce;
             Double3 totalTorqueWorld = Attitude.ToWorld(_solverControlTorque + solverAeroTorque);
 
@@ -2036,6 +2151,7 @@ public sealed class Vessel
 
         // 气动力/力矩（旧弹簧-接触路径；Bepu 路径在上面的分支单独处理）。
         EvaluateAerodynamics(dt, out Double3 aeroForceWorld, out Double3 aeroTorqueBody);
+        AdvanceThermal(dt);
         force += aeroForceWorld;
         torqueWorld += Attitude.ToWorld(aeroTorqueBody);
 

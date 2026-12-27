@@ -587,12 +587,44 @@ Check("scene push block carries hi/lo detail origin at exact std430 offsets", ()
     var size = System.Runtime.InteropServices.Marshal.SizeOf(instance);
     int Offset(string name) => System.Runtime.InteropServices.Marshal.OffsetOf(type, name).ToInt32();
 
-    // DetailOriginHi/Lo sit right after BaseColor (80, 96, both 16-aligned), pushing Emissive to 112 (also 16-aligned).
-    if (Offset("DetailOriginHi") != 80 || Offset("DetailOriginLo") != 96 || Offset("Emissive") != 112)
-        return $"std430 mismatch: hi={Offset("DetailOriginHi")}, lo={Offset("DetailOriginLo")}, emissive={Offset("Emissive")}";
+    // DetailOriginHi/Lo sit right after BaseColor (80, 96, both 16-aligned); the vec4 heat goes next at 112
+    // (also 16-aligned), pushing Emissive to 128.
+    if (Offset("DetailOriginHi") != 80 || Offset("DetailOriginLo") != 96
+        || Offset("Heat") != 112 || Offset("Emissive") != 128)
+        return $"std430 mismatch: hi={Offset("DetailOriginHi")}, lo={Offset("DetailOriginLo")}, " +
+               $"heat={Offset("Heat")}, emissive={Offset("Emissive")}";
 
-    if (size != 196 || size > 256)
-        return $"scene push block is {size} bytes, expected 196 (<= 256 desktop budget)";
+    if (size != 212 || size > 256)
+        return $"scene push block is {size} bytes, expected 212 (<= 256 desktop budget)";
+
+    return null;
+});
+
+Check("reentry blackbody LUT matches the Planck chromaticity and compiles into the PBR shader", () =>
+{
+    // Drawn (1800 K) is red-orange dominant; shock-hot (9000 K) is blue-white. Luminance is normalised to 1.
+    var warm = PlumeSpectrum.LinearColor(1800.0f);
+    if (warm.Red <= warm.Blue || warm.Red <= warm.Green)
+        return $"1800 K should be red-orange, got ({warm.Red:F2}, {warm.Green:F2}, {warm.Blue:F2})";
+
+    var hot = PlumeSpectrum.LinearColor(9000.0f);
+    if (hot.Blue <= hot.Red)
+        return $"9000 K should be blue dominant, got ({hot.Red:F2}, {hot.Green:F2}, {hot.Blue:F2})";
+
+    float lumWarm = (0.2126f * warm.Red) + (0.7152f * warm.Green) + (0.0722f * warm.Blue);
+    if (MathF.Abs(lumWarm - 1f) > 0.02f)
+        return $"chromaticity should be unit luminance, got {lumWarm:F3}";
+
+    string glsl = PlumeSpectrum.GlslBlackbody();
+    if (!glsl.Contains("BlackbodyChromaticity") || !glsl.Contains("TSP_BLACKBODY[64]"))
+        return "GLSL blackbody lookup missing";
+
+    var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+    var pbr = (string)st.GetMethod("PbrFragment", flags)!.Invoke(null, new object[] { false })!;
+    if (!pbr.Contains("pc.heat.x > 380.0") || !pbr.Contains("BlackbodyChromaticity")
+        || !pbr.Contains("excitation * 3.8"))
+        return "PBR fragment shader lost its low-threshold reentry heat emission";
 
     return null;
 });
@@ -2048,6 +2080,119 @@ Check("plume shape stays finite and ordered from sea level to vacuum", () =>
         if (shape.PlumeLength <= 0.0f)
             return $"plume length collapsed at {altitude:F0} m";
     }
+
+    return null;
+});
+
+Check("ablation embers sweep aft, radiate cool and expire", () =>
+{
+    var pool = new ReentryParticlePool(4);
+    if (pool.Capacity != 4 || pool.Count != 0)
+        return "fresh pool should be empty with the requested capacity";
+
+    if (!pool.Emit(new ReentryParticleSpawn
+        {
+            Along = 2.0f, LateralX = 0.1f, AlongVelocity = 10.0f, TemperatureK = 1900.0f, Size = 0.06f, Lifetime = 0.6f,
+        }))
+        return "first ember was rejected";
+
+    float startTemperature = pool[0].TemperatureK;
+    float startSize = pool[0].Size;
+    for (int i = 0; i < 30; i++)
+        pool.Update(1.0f / 60.0f, 120.0f, 250.0f);
+
+    if (pool.Count != 1)
+        return $"ember should still be alive after 0.5 s, count={pool.Count}";
+    if (!(pool[0].TemperatureK < startTemperature))
+        return $"ember should cool, {startTemperature:F0} -> {pool[0].TemperatureK:F0}";
+    if (pool[0].TemperatureK < 250.0f)
+        return "ember cooled below ambient";
+    if (!(pool[0].AlongVelocity < 0.0f))
+        return $"slipstream should sweep the ember aft, v={pool[0].AlongVelocity:F1}";
+    if (!(pool[0].Size < startSize))
+        return "ember should shrink with age";
+
+    // WriteTo produces HDR colour and a position ahead/aft of the anchor along the wind.
+    Span<ParticleInstance> sprite = stackalloc ParticleInstance[4];
+    var written = pool.WriteTo(sprite, new float3(0, 0, 0), new float3(0, 1, 0), new float3(1, 0, 0), new float3(0, 0, 1));
+    if (written != 1)
+        return $"expected one sprite, got {written}";
+    if (!(sprite[0].Color.X > 0.01f) || sprite[0].Alpha <= 0.0f)
+        return "sprite is black or transparent";
+    if (sprite[0].Position.Y > 2.0f)
+        return $"ember should not have moved forward: y={sprite[0].Position.Y:F2}";
+
+    // Keep stepping past the lifetime: the ember must expire and the pool must be empty.
+    for (int i = 0; i < 30; i++)
+        pool.Update(1.0f / 60.0f, 120.0f, 250.0f);
+    if (pool.Count != 0)
+        return $"ember should expire after its lifetime, count={pool.Count}";
+
+    // Capacity cap: the fifth emit is rejected, and after cooling below 650 K nothing is written.
+    for (int i = 0; i < 5; i++)
+        pool.Emit(new ReentryParticleSpawn { TemperatureK = 500.0f, Size = 0.05f, Lifetime = 1.0f });
+    if (pool.Count != 4)
+        return $"capacity cap failed, count={pool.Count}";
+    if (pool.WriteTo(sprite, new float3(0, 0, 0), new float3(0, 1, 0), new float3(1, 0, 0), new float3(0, 0, 1)) != 0)
+        return "embers below 650 K should not emit sprites";
+
+    return null;
+});
+
+Check("plasma push block fits push constants and shaders carry the shock envelope", () =>
+{
+    var type = typeof(VulkanRenderer).GetNestedType("PlasmaConstants", System.Reflection.BindingFlags.NonPublic);
+    if (type is null)
+        return "VulkanRenderer.PlasmaConstants not found";
+    var size = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(type)!);
+    if (size != 208 || size > 212)
+        return $"plasma push block is {size} bytes, expected 208 (<= 212 layout range)";
+
+    var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+    var vs = (string)st.GetField("PlasmaVertex", flags)!.GetValue(null)!;
+    var fs = (string)st.GetMethod("PlasmaFragment", flags)!.Invoke(null, new object[] { false })!;
+    if (!vs.Contains("pc.originExtent") || !vs.Contains("windMach") || !fs.Contains("BlackbodyChromaticity")
+        || !fs.Contains("BodyRadiusAt") || !fs.Contains("segments[8]")
+        || !fs.Contains("sceneDepth"))
+        return "plasma shader source is missing expected pieces";
+    if (!fs.Contains("halfLen * sinAlpha") || !fs.Contains("radius * 5.6"))
+        return "plasma bounding cylinder must expand with angle of attack so tilted noses are not clipped";
+    if (!fs.Contains("BowShockVisibility") || !fs.Contains("trailDensity")
+        || !fs.Contains("silhouette") || !fs.Contains("PlasmaColorAt")
+        || !fs.Contains("trailLocalTemperature") || fs.Contains("wakeRadius"))
+        return "plasma shader must keep the silhouette trail with temperature-matched PlasmaColorAt and the bow-shock switch";
+    if (!vs.Contains("pc.originExtent") || !fs.Contains("sheathPulse"))
+        return "plasma shader lost its breathing brightness modulation";
+
+    var multisampled = (string)st.GetMethod("PlasmaFragment", flags)!.Invoke(null, new object[] { true })!;
+    if (!multisampled.Contains("sampler2DMS"))
+        return "multisampled plasma fragment must read a multisampled depth sampler";
+
+    return null;
+});
+
+Check("atmosphere scattering runs before additive FX and composite only tone-maps", () =>
+{
+    var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+
+    var atmosphere = (string)st.GetMethod("AtmosphereFragment", flags)!.Invoke(null, new object[] { false })!;
+    if (!atmosphere.Contains("sceneColor") || !atmosphere.Contains("sceneDepth")
+        || !atmosphere.Contains("SkyAtmosphereScattering") || !atmosphere.Contains("AtmosphereSceneDepth"))
+        return "atmosphere pass must integrate scattering from the opaque scene colour + depth";
+    var atmosphereMs = (string)st.GetMethod("AtmosphereFragment", flags)!.Invoke(null, new object[] { true })!;
+    if (!atmosphereMs.Contains("sampler2DMS"))
+        return "multisampled atmosphere pass must read a multisampled depth sampler";
+
+    var compositeBody = (string)st.GetField("CompositeFragmentBody", flags)!.GetValue(null)!;
+    if (compositeBody.Contains("SkyAtmosphereScattering") || compositeBody.Contains("atmosphereDensity"))
+        return "composite pass must not re-apply atmosphere scattering over additive plasma/plume";
+
+    var record = typeof(VulkanRenderer).GetMethod(
+        "RecordAtmospherePass", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+    if (record is null)
+        return "VulkanRenderer.RecordAtmospherePass is missing";
 
     return null;
 });

@@ -22,6 +22,12 @@ public struct SceneObject
 
     /// <summary>Low residual of <see cref="DetailOriginHi" /> (exact anchor minus hi part).</summary>
     public float3 DetailOriginLo;
+
+    /// <summary>
+    ///     Reentry skin temperature in kelvin (0 = cold). The PBR shader turns it into blackbody emission with a
+    ///     windward/leeward gradient driven by <see cref="Scene.ReentryWind" />; below ~600 K nothing is drawn.
+    /// </summary>
+    public float SurfaceTemperatureK;
 }
 
 /// <summary>
@@ -94,6 +100,54 @@ public struct ParticleInstance
     public float3 Color;
 
     public float Alpha;
+}
+
+/// <summary>
+///     One shock / plasma shell around a craft: an analytic envelope hugging the hull and its windward side
+///     (shock layer, sheath, wake) that the renderer integrates along the view ray. Filled by
+///     the extractor from the simulation's thermal state; the renderer only sees geometry and intensities.
+/// </summary>
+public struct PlasmaInstance
+{
+    /// <summary>Vessel midpoint in render space.</summary>
+    public float3 Position;
+
+    /// <summary>Unit direction the craft moves relative to the air, render space.</summary>
+    public float3 Wind;
+
+    /// <summary>Hull radius (m): scale of the sheath and bow shock standoff.</summary>
+    public float ShipRadius;
+
+    /// <summary>Hull half length (m): extent of the sheath and start of the wake.</summary>
+    public float ShipHalfLength;
+
+    /// <summary>Plasma emission strength 0..1 (bow shock + sheath + wake).</summary>
+    public float PlasmaStrength;
+
+    /// <summary>Post-shock temperature (K), drives the blackbody/line-emission tint.</summary>
+    public float ShockTemperatureK;
+
+    /// <summary>Free-stream Mach number, sets the bow shock standoff.</summary>
+    public float Mach;
+
+    /// <summary>Per-vessel noise seed so two craft on screen do not share the same turbulence.</summary>
+    public float Seed;
+
+    /// <summary>
+    ///     Unit ship-axis direction (tail -> nose) in render space. The shock layer hugs the body profile along
+    ///     this axis while the bow shock / wake follow <see cref="Wind" />.
+    /// </summary>
+    public float3 ShipAxis;
+
+    /// <summary>
+    ///     Axisymmetric body profile in ship coordinates relative to the vessel midpoint: each entry is
+    ///     (y0, y1, radiusAtY0, radiusAtY1). Null or empty falls back to the capsule of radius/half-length.
+    ///     Built by the extractor from <c>VehicleGeometry.Parts</c> (ogives split into sub-segments).
+    /// </summary>
+    public float4[]? Profile;
+
+    /// <summary>Number of valid entries in <see cref="Profile" /> (at most <see cref="Scene.MaxPlasmaProfileSegments" />).</summary>
+    public int ProfileSegmentCount;
 }
 
 /// <summary>A single light. Field packing matches the shader's <c>LightData</c> block.</summary>
@@ -342,6 +396,18 @@ public sealed class Scene
     /// <summary>How many entries of <see cref="Plumes" /> are live.</summary>
     public int PlumeCount { get; set; }
 
+    /// <summary>Maximum number of shock/plasma shells drawn per frame.</summary>
+    public const int MaxPlasmas = 4;
+
+    /// <summary>Maximum axisymmetric profile segments passed per plasma shell (push-constant budget).</summary>
+    public const int MaxPlasmaProfileSegments = 8;
+
+    /// <summary>Shock / plasma / condensation shells; additive volumes drawn in the particle pass.</summary>
+    public PlasmaInstance[] Plasmas { get; set; } = new PlasmaInstance[MaxPlasmas];
+
+    /// <summary>How many entries of <see cref="Plasmas" /> are live.</summary>
+    public int PlasmaCount { get; set; }
+
     /// <summary>
     ///     Which renderer draws <see cref="Plumes" />. Defaults to the Waterfall-style layered cones: the solver is
     ///     kept as the comparison path (<c>--plume-solver</c>) and still owns the whole compute chain when selected.
@@ -350,6 +416,13 @@ public sealed class Scene
 
     /// <summary>Seconds since the plume started; the frame loop feeds it so the turbulence scrolls.</summary>
     public float PlumeTime { get; set; }
+
+    /// <summary>
+    ///     Unit direction the craft moves relative to the air, in render space (zero = no wind). Shared by the
+    ///     blackbody surface-heat gradient and the shock/plasma shell; the extractor fills it from the vessel's
+    ///     relative air velocity.
+    /// </summary>
+    public float3 ReentryWind { get; set; }
 
     /// <summary>
     ///     Screen-space refraction strength for blended surfaces: how far the scene lookup is pushed by the

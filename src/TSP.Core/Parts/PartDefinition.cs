@@ -37,7 +37,8 @@ public sealed class PartDefinition
         double dryMass,
         double diameter,
         double length,
-        double topDiameter = 0.0)
+        double topDiameter = 0.0,
+        PartThermal? thermal = null)
     {
         if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("零件必须有 Id。", nameof(id));
         if (dryMass < 0.0) throw new ArgumentOutOfRangeException(nameof(dryMass));
@@ -51,6 +52,7 @@ public sealed class PartDefinition
         Diameter = diameter;
         Length = length;
         TopDiameter = topDiameter > 0.0 ? topDiameter : diameter;
+        Thermal = thermal ?? PartThermal.Default;
     }
 
     public string Id { get; }
@@ -70,6 +72,9 @@ public sealed class PartDefinition
 
     /// <summary>沿轴向长度（m）。</summary>
     public double Length { get; }
+
+    /// <summary>再入热模型使用的气动热/热防护参数（默认普通金属件）。</summary>
+    public PartThermal Thermal { get; }
 
     public IReadOnlyList<PartModule> Modules => _modules;
 

@@ -118,20 +118,18 @@ public sealed partial class VulkanRenderer
             null
         );
 
-        // The scene is drawn into a floating point target so values above 1 survive to the tone mapper:
-        // direct sun highlights, emissive material and additive particles all rely on it.
-        if (_sampleCount != VkSampleCountFlags._1Bit)
-        {
-            _hdrColorImage = CreateHdrImage("hdr-msaa", _sampleCount);
-            _hdrColorView = _hdrColorImage.CreateImageView(
-                VkImageViewType._2D,
-                _hdrColorImage.GetFullRange(VkImageAspectFlags.ColorBit),
-                null
-            );
-        }
+        // The working HDR target (always present, sample count follows the quality preset): the opaque scene
+        // is rendered here, then overwritten by the atmosphere-composited image, then additive particles,
+        // plume and plasma are drawn on top before resolving into _hdrResolveImage.
+        _hdrColorImage = CreateHdrImage("hdr-working", _sampleCount);
+        _hdrColorView = _hdrColorImage.CreateImageView(
+            VkImageViewType._2D,
+            _hdrColorImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
 
-        // One sample, and always present: with MSAA it is the resolve destination, without MSAA it is the
-        // render target itself. The composite pass samples this.
+        // Single sample, always present: holds the opaque scene for the atmosphere pass, then the final
+        // post-atmosphere, post-additive HDR image that bloom, lines, transparent, SSR and composite sample.
         _hdrResolveImage = CreateHdrImage("hdr-resolve", VkSampleCountFlags._1Bit);
         _hdrResolveView = _hdrResolveImage.CreateImageView(
             VkImageViewType._2D,
@@ -394,7 +392,8 @@ public sealed partial class VulkanRenderer
                 ImageArrayLayers = 1,
                 ImageSamples = samples,
                 ImageTiling = VkImageTiling.Optimal,
-                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit
+                    | VkImageUsageFlags.TransferSrcBit | VkImageUsageFlags.TransferDstBit,
                 ImageSharingMode = VkSharingMode.Exclusive,
                 ImageInitialLayout = VkImageLayout.Undefined,
             }
@@ -988,11 +987,8 @@ public sealed partial class VulkanRenderer
         _pointShadowArrayView.Dispose();
         _pointShadowImage.Dispose();
 
-        if (_sampleCount != VkSampleCountFlags._1Bit)
-        {
-            _hdrColorView.Dispose();
-            _hdrColorImage.Dispose();
-        }
+        _hdrColorView.Dispose();
+        _hdrColorImage.Dispose();
 
         _hdrResolveView.Dispose();
         _hdrResolveImage.Dispose();
@@ -1055,6 +1051,10 @@ public sealed partial class VulkanRenderer
         _plumeGlowStages.Dispose();
         _plumeDistortionStages.Dispose();
         _device.DestroyPipeline(_particlePipeline, null);
+        _device.DestroyPipeline(_plasmaPipeline, null);
+        _plasmaStages.Dispose();
+        _device.DestroyPipeline(_atmospherePipeline, null);
+        _atmosphereStages.Dispose();
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
         _device.DestroyPipeline(_bloomDownPipeline, null);
@@ -1151,9 +1151,34 @@ public sealed partial class VulkanRenderer
 
         // x..w: orthographic half-extent (m) of each sun-shadow cascade, near -> far (unused slots stay 0).
         public float4 ShadowCascadeRadii;
+
+        // xyz: unit relative-airflow direction in render space (w reserved).
+        public float4 ReentryWind;
     }
 
     /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
+    /// <summary>
+    ///     Push block of the shock/plasma shell shader: 208 bytes (13 vec4s) — origin/extent, wind/Mach,
+    ///     shape strengths, time/steps, ship axis + segment count, then up to 8 body-profile segments
+    ///     (y0, y1, r0, r1) so the shock layer hugs the actual ogive/tank/engine silhouette.
+    /// </summary>
+    private struct PlasmaConstants
+    {
+        public float4 OriginExtent;
+        public float4 WindMach;
+        public float4 Shape;
+        public float4 Params;
+        public float4 ShipAxis;
+        public float4 Segment0;
+        public float4 Segment1;
+        public float4 Segment2;
+        public float4 Segment3;
+        public float4 Segment4;
+        public float4 Segment5;
+        public float4 Segment6;
+        public float4 Segment7;
+    }
+
     private struct ObjectConstants
     {
         public float4x4 Model;
@@ -1163,6 +1188,10 @@ public sealed partial class VulkanRenderer
         // sequential C#, so the following vec3 Emissive starts at 112 (also 16-aligned) and the struct ends at 196.
         public float4 DetailOriginHi;
         public float4 DetailOriginLo;
+
+        // Reentry surface heat inserted at a 16-byte boundary: x = skin temperature (K), yzw reserved.
+        // Emissive moves from 112 to 128; the block grows 196 -> 212 bytes.
+        public float4 Heat;
 
         public float3 Emissive;
         public float Metallic;

@@ -151,17 +151,17 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
     /// <summary>横流阻力系数（圆柱类截面，按侧投影面积计）。</summary>
     public double CrossflowDragCoefficient { get; init; } = 1.1;
 
-    /// <summary>底部/背风面的压差阻力系数（按底部面积计）。</summary>
-    public double BaseDragCoefficient { get; init; } = 0.15;
+    /// <summary>底部/背风面的压差阻力系数（按底部投影面积计）。</summary>
+    public double BaseDragCoefficient { get; init; } = 0.13;
 
     /// <summary>迎风平面（平头、台阶环面）的压差阻力系数。</summary>
     public double FlatFaceDragCoefficient { get; init; } = 0.90;
 
-    /// <summary>超声速波阻整体缩放系数（1 = Newtonian 上限）。</summary>
-    public double WaveDragScale { get; init; } = 1.0;
+    /// <summary>超声速波阻整体缩放系数（1 = Newtonian 上限；轴对称尖头按有限马赫数折算，避免低空过阻）。</summary>
+    public double WaveDragScale { get; init; } = 0.25;
 
-    /// <summary>发动机工作时底部阻力最多被喷流遮蔽掉的比例（0..1）。</summary>
-    public double FiringBaseDragReduction { get; init; } = 0.6;
+    /// <summary>发动机工作时底部阻力最多被喷流遮蔽掉的比例（0..1）；尾焰填充底流区，开通比冲时可到 0.8。</summary>
+    public double FiringBaseDragReduction { get; init; } = 0.8;
 
     /// <summary>海平面参考动力黏度（kg/(m·s)，288 K 空气）。</summary>
     private const double ReferenceViscosity = 1.7894e-5;
@@ -226,8 +226,8 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
         // 无头锥的平头/迎风台阶：高空/低马赫下也按平板压差阻力计。
         double cdFace = FlatFaceDragCoefficient * (flatFaceArea / area) * (axialSpeed >= 0.0 ? 1.0 : 1.2);
 
-        // 超声速波阻：前体斜率积分 × Newtonian Cp=2 × 跨声速 ramp。
-        double cdWave = WaveDragScale * 2.0 * (waveIntegral / area) * SmoothStep(0.75, 1.3, mach);
+        // 超声速波阻：前体斜率积分 × 有限马赫折算（Newtonian 系数 2 在低超声速过于保守）× 跨声速 ramp。
+        double cdWave = WaveDragScale * 2.0 * (waveIntegral / area) * SmoothStep(0.85, 1.25, mach);
 
         double cdAxial = cdFriction + cdBase + cdFace + cdWave;
         if (cdAxial < 0.0) cdAxial = 0.0;
@@ -342,19 +342,24 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
         return Math.PI * (rb + rt) * slant;
     }
 
-    /// <summary>底部/背风面的总面积（发动机底面 + 上大下小的台阶环面）。</summary>
+    /// <summary>
+    /// 从尾部看去的底部投影面积：同轴堆叠里靠后的发动机喷管/台阶会被更靠后的最大截面遮挡，
+    /// 不能把每一级“上大下小”的环形底面直接相加（否则 tank→engine 的台阶会把发动机喷管
+    /// 已经遮住的环面重复计入，底部阻力翻倍）。底部投影取全船最大半径对应的圆面积。
+    /// </summary>
     private static double BaseArea(IReadOnlyList<PartGeometry> parts)
     {
-        double area = Math.PI * Math.Pow(RadiusAt(parts[0], 0.0), 2);
-        for (int i = 0; i < parts.Count - 1; i++)
+        double maxRadius = 0.0;
+        for (int i = 0; i < parts.Count; i++)
         {
-            double lowerTop = RadiusAt(parts[i], 1.0);
-            double upperBottom = RadiusAt(parts[i + 1], 0.0);
-            if (upperBottom > lowerTop + 1e-4)
-                area += Math.PI * ((upperBottom * upperBottom) - (lowerTop * lowerTop));
+            PartGeometry part = parts[i];
+            maxRadius = Math.Max(maxRadius, RadiusAt(part, 0.0));
+            maxRadius = Math.Max(maxRadius, RadiusAt(part, 1.0));
+            if (part.Shape == PartShape.Ogive)
+                maxRadius = Math.Max(maxRadius, part.BottomDiameter * 0.5);
         }
 
-        return area;
+        return Math.PI * maxRadius * maxRadius;
     }
 
     /// <summary>迎风平面（顶部平头 + 上小下大的迎风台阶环面）的总面积。</summary>

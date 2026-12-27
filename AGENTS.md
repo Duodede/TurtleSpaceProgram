@@ -82,9 +82,10 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 - `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）
   + `DetailOriginHi` / `DetailOriginLo`（球面细节纹理原点 `anchor / scale` 的 hi/lo 双 float 拆分；地形 patch 填锚点比，
   天体球等模型原点已在球心的网格填 0，见 §3.9 的高精度细节坐标）。
-- **场景 push 常量块（C# `ObjectConstants` ↔ GLSL `Push`）为 196 字节**（`DetailOriginHi/Lo` 两个 `vec4` 紧跟
-  `baseColor` 放在偏移 80/96，`emissive` 顺移到 112）：C# 与 GLSL std430 必须逐字节一致，启动时检查设备
-  `MaxPushConstantsSize`（桌面 GPU 均为 256）。改字段只准在 16 字节对齐边界插 `vec4`，冒烟测试锁偏移。
+- **场景 push 常量块（C# `ObjectConstants` ↔ GLSL `Push`）为 212 字节**（`DetailOriginHi/Lo` 两个 `vec4` 紧跟
+  `baseColor` 放在偏移 80/96；再入加热的 `heat` vec4 放在 112，`emissive` 顺移到 128）：C# 与 GLSL std430 必须
+  逐字节一致，启动时检查设备 `MaxPushConstantsSize`（桌面 GPU 均为 256）。改字段只准在 16 字节对齐边界插
+  `vec4`，冒烟测试锁偏移。
 - `Material`：金属度-粗糙度（glTF 2.0 参数化）。`BaseColorTexture` / `MetallicRoughnessTexture` / `NormalTexture`
   是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 48（构造时传入 `TextureSource[]`）。
   `AlphaMode`（Opaque / Mask / Blend）、`DoubleSided`、三个反射开关（`PlanarReflection` / `ReflectionProbe` /
@@ -108,8 +109,9 @@ solver plume ladder（仅 PlumeStyle.Solver）
 → 点光阴影        RecordPointShadowPass     第一盏点光的 6×512² 2D-array 深度图，写线性距离/range
 → 探针捕获        RecordProbeCapturePass    6 面 256² HDR array，捕获后 blit 出 mip
 → 平面反射        RecordReflectionPass      镜像相机，半分辨率，不透明几何 + 天空
-→ 场景 pass       RecordScenePass           Opaque/Mask + 天空，HDR + 4× MSAA，只写不 resolve
-→ 粒子 pass       RecordParticlePass        粒子 + 尾焰，结束时 resolve；随后 RecordLinePass 画线
+→ 场景 pass       RecordScenePass           Opaque/Mask + 天空，HDR + MSAA；结束即 resolve 到 `_hdrResolve`
+→ 大气散射        RecordAtmospherePass      全屏单次散射写回工作 HDR；**在加性特效之前**，粒子/尾焰/等离子不被大气冲淡
+→ 粒子 pass       RecordParticlePass        粒子 + 尾焰 + 等离子（Reentry）；结束时把工作 HDR resolve/拷回 `_hdrResolve`；随后 RecordLinePass 画线
 → 透明 pass       RecordTransparentPass     独立颜色目标（Load 只读深度），片元做屏幕空间折射，再 resolve
 → SSR             RecordSsReflectionPass    屏幕空间光线步进，按 alpha 掩码命中
 → Bloom           RecordBloomPass           半分辨率 5 级链
@@ -119,7 +121,9 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 为什么顺序是硬的（全是**不报错**的故障，只能靠这条表排查）：
 
-- 软粒子要采样场景深度、SSR 要采样"最终且可采样"的颜色、透明要采样场景色——它们都必须排在 resolve 之后。
+- 大气散射必须先于粒子/尾焰/等离子：否则合成 pass 的大气透射率会把加性自发光压暗、把等离子洗成背景色；透明与 SSR 在其后，所以透明物体采样到的是已加特效的颜色。
+- 大气 pass 采样不透明的 `_hdrResolve`（MSAA 时由场景 pass 在结束处 resolve），写回工作 HDR；粒子 pass 再 load 工作 HDR，MSAA 直接 resolve 到 `_hdrResolve`，单采样走 `CopyImage` 拷回。
+- 软粒子要采样场景深度、SSR 要采样"最终且可采样"的颜色、透明要采样场景色——它们都必须排在场景 resolve 之后。
 - 透明物体在**线 overlay 之后**画，所以透过玻璃看到的线是已画好的像素。
 - 线 overlay 深度测试开、写入关；星空在天空 pass 里（`SkyMode.Space` 就是"没有大气"的天空），
   不参与深度，也不该由线层再画一遍。
@@ -292,9 +296,12 @@ solver plume ladder（仅 PlumeStyle.Solver）
   `None`（清成 `Scene.Background`，地图视图）。**当前实现：飞行视图用 `Atmosphere`，地图视图用 `None`；**
   `SkyMode.Space` 也走同一趟天空 pass（有星星的天空），不需要调用方再画线。
 - **天空 pass 只画天体背景**（`ShaderSources.SkyFragment`：程序化星空 + 太阳盘，星星按当地空气密度压暗）；大气散射在
-  **合成 pass** 里现算（`ShaderSources.CompositeFragment`）：从 `frame.invViewProj` 与深度重建每条像素的视线/表面距离，
+  **独立的全屏大气 pass** 里现算（`RecordAtmospherePass` / `ShaderSources.AtmosphereFragment`）：从 `frame.invViewProj` 与深度重建每条像素的视线/表面距离，
   对空气柱做 Rayleigh + Mie 单次散射积分（24 步、解析太阳透射），得到白天的蓝天、晨昏线、地形气透视和轨道上看行星边缘的
   蓝色光晕。**散射结果直接乘到场景色上**，所以地形/天体/飞船与背景同一天空函数，且没有"多少公里以下算大气"的开关。
+  **它排在场景 pass 之后、粒子 pass 之前**（工作 HDR 总是存在；MSAA 时场景先 resolve 到 `_hdrResolve` 供其采样，粒子 pass 再把合成后的工作 HDR resolve 回去，单采样走 `CopyImage`），
+  这样粒子/尾焰/再入等离子等加性发光叠在大气之后、不被大气透射率压暗或洗白；透明层仍在合成 pass 里按 premultiplied alpha 叠加（不参与大气衰减，属已知取舍）。
+  `CompositeFragment` 只做 SSR 混合 → 透明合成 → 曝光/Bloom → ACES/sRGB/抖动，**不要再把散射搬回合成 pass**。
 - 积分的 24 步不是均匀铺在弦上：分层大气（对流层密度标高约 10 km）在 1000 km 级弦长上均匀采样会锯齿/闪烁。积分器在**最近地心点**
   （或表面/场景深度截断的端点，`tPeak = clamp(-b, tStart, tEnd)`）把路径分成两段，按两段长度比例分配步数，
   每段用 `u³` 曲率把采样堆到 `tPeak` 附近（`SkyAtmosphereScattering`）。行星命中像素全部步数给近侧，
@@ -377,7 +384,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
   `60×` 亮度让它在 bloom 里发亮。**不要再回到 `pow(alignment, 300)` 那类固定角宽公式**——它半亮半径好几度，
   看起来是一块比行星还大的白斑。IBL 烘焙没有 per-frame uniform，用 `SkySunDefaultAngularRadius` 常量（同值）。
 - 天空函数只在 `ShaderSources.SkyPrelude` 里写一份（`SkyAtmosphereScattering` / `SkySunDisc` / `SkyStars` /
-  `SkyAtmosphere`），IBL 烘焙、天空 pass、探针、合成 pass 都 include 它：**改天空色/散射只改这一处**。
+  `SkyAtmosphere`），IBL 烘焙、天空 pass、探针、大气 pass 都 include 它：**改天空色/散射只改这一处**。
   `SkyPrelude` 带 `#version` 行，用它就得排在最前。
 - 星空是程序化的：两层抖动网格（亮星 + 尘埃），星点半径按 `frame.postParams.z`（1/高度）换算成像素，
   所以换分辨率不会变大变小；哈希里的 `sin(theta)` 用来抵消等距柱状投影在两极的密度堆积。星星能见度按当地空气密度
@@ -387,8 +394,8 @@ solver plume ladder（仅 PlumeStyle.Solver）
   `Material.ReflectionProbe`，粗糙度走 blit 出来的 mip）、SSR（`ScreenSpaceReflectionEnabled/Strength` +
   `Material.ScreenSpaceReflection`，掩码写在 PBR 输出的 alpha 里）。探针天空走物理散射；平面反射的镜像天空 pass
   仍只画星空/太阳盘（没有单独的合成大气，属已知限制）。
-- **主深度图必须带 `SampledBit`**：软粒子、SSR 与合成 pass 的大气距离重建都要采样它。漏掉时带样是 0（不报错），
-  表现为"软粒子不淡出、SSR 一条命中都没有"。排查先看这里。
+- **主深度图必须带 `SampledBit`**：软粒子、SSR 与大气 pass 的距离重建都要采样它。漏掉时带样是 0（不报错），
+  表现为"软粒子不淡出、SSR 一条命中都没有、没有大气气透视"。排查先看这里。
 
 ### 3.9 星球贴图与地表细节
 
@@ -479,6 +486,101 @@ solver plume ladder（仅 PlumeStyle.Solver）
   - 低画质下三颗天体高度图并行加载、细节贴图读取/生成与皮肤解码重叠（高画质保持顺序加载）。
   - 着色模型、pass 顺序、细节/地形采样都不变，只是分辨率/采样数降档。改开关只动 `Program.cs` 的 `lowQuality` 分支。
     本机 RTX 5060 热缓存 `[boot] 首帧提交于启动后`：轨道 2.8 s / 地面 3.8 s。首次切 low 需生成 4K 缓存并首次编译无 MSAA 管线，会更慢。
+
+### 3.10 再入加热、激波与等离子体（`docs/reentry/0001-reentry-effects-plan.md`）
+
+- **气动（`TSP.Core.Physics.ShapeAerodynamics`）**：底部投影面积 `BaseArea` 取全船最大半径圆面积，
+  **不能把每级“上大下小”的台阶环面直接相加**（tank→engine 的环面被直径相同的发动机喷管挡住，重复计入会让
+  底部阻力翻倍、低空上不了超音速）。默认 `BaseDragCoefficient = 0.13`、`WaveDragScale = 0.25`
+  （Newtonian 系数在有限超声速过于保守）、`FiringBaseDragReduction = 0.8`（尾焰填充底流区），
+  波阻 ramp `SmoothStep(0.85→1.25, mach)`；验证口径：5 km、Ma1.2、满推力阻力 < 60 kN 推力（单测已锁）。
+- **物理在 Core**：`TSP.Core.Physics.ReentryThermalModel`（Sutton-Graves 驻点冷壁热流
+  `1.83e-4·√(ρ/R_n)·V³`、`εσT⁴` 辐射冷却、烧蚀剂质量损失 + 吹气减阻、`11000·tanh` 解离截断的激波温度、
+  等离子连续门控）。`Vessel.Thermal` 每零件温度/烧蚀剂/热流 + 整船 `ShockTemperatureK` / `PlasmaStrength`；
+  在 `LocalFlight` 固定 tick（自由飞行、点火、地面）推进，OnRails 只做被动辐射冷却；`ResetThermal`
+  （放置到地面 / `SetStateForTest`）会重新装满烧蚀剂并回到环境温度。零件热参数在 `PartDefinition.Thermal`
+  （`PartThermal.*` 预设）：头锥 `tsp-nose-3m` 是默认烧蚀防热层（18 kg、1500 K 起始、12 MJ/kg）；
+  其余零件按**薄壁表皮热容**（≈表面积×1–2 kJ/m²K，不是整件质量）加热，峰值时贮箱/控制舱/发动机都会到
+  ~950–1200 K 的红热温区（全船红热是需求，不是过头）。
+  暴露系数按攻角分解：`exposure = |cos α|·(迎风端 1 / 其余 ShieldedExposure) + |sin α|·LateralExposure`
+  （横飞时贮箱/控制舱/发动机侧面迎风更热、头锥降温；表面片元再按法线·风矢量出迎风/背风光）。
+  **低速加热补偿（2 km/s 特效下限）**：原始 `V³` 热流在 2 km/s 只有峰值 ~1/15，金属件几十秒都不红；
+  速度经 `SmoothStep(1400→1800)` 后，**吸收热流**改用 `heatSpeed = max(V, 3600·门控)` 的等效风速
+  （≥2 km/s 时等效 3.6 km/s，金属平衡 ~950–1050 K，不至于顶到 1400 K 上限），`FluxWPerM2` 仍报原始
+  Sutton-Graves 冷壁热流。**等离子门控**：速度 `SmoothStep(1400→2100)`（2 km/s 时 ~0.94，减速时平滑渐隐、
+1.4 km/s 归零）、马赫 2.5→5.5、驻点热流 8e3→5e4 W/m²、**大气密度 `SmoothStep(1e-5→2.5e-4 kg/m³)`
+与气压 `SmoothStep(0.6→60 Pa)` 五重连续相乘**——密度/气压随高度平滑淡入（约 70 km 开始微亮、60 km 约 0.2、
+55 km 约 0.6，不再在 60 多 km 突然出现），并对真空/极稀薄大气保证为零；跨声速没有凝结锥发光。
+- **渲染器只认数据**：`SceneObject.SurfaceTemperatureK` + `Scene.ReentryWind` 驱动 PBR 黑体自发光
+  （`ShaderSources.cs` 的 `pc.heat` 分支：迎风面热、背风面 0.78×；阈值 380 K，亮度
+  `clamp((T−380)/1000, 0, 2.2) × 3.8` 近似线性——600 K 已有暗红、1000 K 橙红、1400 K 亮橙不洗白；
+  色度表由 `PlumeSpectrum.GlslBlackbody()` 从 Planck×CIE 生成，64 项 sqrt 均匀 300–11000 K，
+  不占已达 48/48 的纹理槽）；
+  `Scene.Plasmas`（`PlasmaInstance`：位置、风矢量、船体半径/半长、`PlasmaStrength`、`ShockTemperatureK`、
+  `Mach`、`Seed`、`ShipAxis`、`Profile[8]`，上限 4）由 `ShaderSources.Reentry.cs` 在**粒子 pass 内**
+  （大气 pass 之后、resolve 之前）按相机朝向 quad 做解析体积积分：贴体鞘层 + 脱体激波壳 + 尾迹。
+  **激波形状按船体外形剖面与迎风面算**：`RenderExtract.BuildPlasmaProfile` 把 `VehicleGeometry.Parts` 转成以
+  船中点为原点的轴对称剖面（每段 `(y0,y1,r0,r1)`；卵形头锥切 4 段，共 ≤8 段），经 push 常量 `PlasmaConstants`
+  （13 个 vec4 = 208 字节，小于 212 的场景块，复用 `_pipelineLayout`）连同 `ShipAxis` 传入；片元逐采样在船体
+  子午面求到剖面折线的最近点距离 `distanceToHull` 与法线朝向 `facing = clamp(dot(n, wind),0,1)`。
+  `heat = hot × (0.70 + 0.30·facing)`，其中 `hot = smoothstep(hullSMin → hullSMax, s)` 与 `s` 由剖面端点
+  沿风方向的支撑范围 `hullSMin/hullSMax` 决定——因此**任意俯仰/偏航/滚转/横飞/倒飞下，最厚最热的等离子都在
+  实际迎风面，背风面渐薄降温**。鞘层按压缩物理区分两侧：**迎风侧被压缩得更薄、更亮、边缘更锐**——
+`σ = localRadius·mix(0.36,0.15,heat)`，径向衰减指数 `mix(2.0,3.2,heat)`（迎风超高斯硬边），
+`sheathHalo` 宽 `σ·mix(2.1,1.45,heat)`、权重 `mix(0.46,0.18,heat)`（迎风减少发散），核心亮度
+`mix(1.15,1.90,heat)` × `mix(0.58,1.08,heat)` × `mix(0.65,1,sheathHot)`；**背风侧保留较厚高斯+宽 halo
+以便自然解散成尾流**。脱体激波壳向外偏移 `bowStandoff·heat^1.25`
+  （迎风最大、背风塌回鞘层）由常量 `BowShockVisibility` 控制——**当前暂设为 0（暂时隐藏弓形激波，
+  只留贴体鞘层 + 流星拖尾）**，改回 1.0 即可恢复。
+  **流星拖尾（当前已停用）**：用户反馈火箭头朝前/发动机朝前（与气流对齐）时仍然拖出一条尾流，认为像 bug，
+明确要求**删掉拖尾、只保留包覆船体的等离子体扩散**。`PlasmaFragmentBody` 的 `sumPlasma` 现在只累加
+`sheathColor*sheathPart` 与激波项，`trailColor*trailDensity` 已从输出移除（下方拖尾公式与参数保留作历史参考，
+重新启用需把该项加回并恢复对应冒烟断言）。以下为停用前的设计：
+拖尾横截面 = 船体剖面在**风垂直平面**上的投影轮廓
+  （沿 `axis2 = (dot(shipAxis,e1), dot(shipAxis,e2))` 排列的一串圆盘，半径取 `seg.z/seg.w` 的局部船体半径；
+  零攻角时就是整个 2R 底圆，倾斜时横跨整条船体投影长度——不是只从尾喷口中心喷出的一根细柱）。
+  从**局部背风出逸面**（不是垂直于风的 `hullSMin` 平面）之后沿 `-wind` 延伸 `trailLength = 3.6·halfLen + 2.5R`：
+对每个采样点在其横截面 `rr` 上沿风线反解船体剖面（在船轴坐标 `y = c·s + q` 下，对每段线性半径解二次不等式
+`S·s² − 2c·q·s + r² − q² ≤ R(c·s+q)²` 的最小有效 `s`，取各段最小即局部背风出逸；`|c|<0.04` 用横飞极限
+`c·y − R·sinα`），**完全由当前 `shipAxis` 瞬时决定、无时间平滑、无向风垂直平面渐混**——所以火箭旋转时
+尾流起始面与姿态同步转动。否则有攻角时尾流头是垂直迎风面的平面、与斜置箭体之间空出一段或旋转时明显滞后。
+轮廓随距离外扩/软化，指数衰减。轮廓直接用投影轮廓 `silhouette`（**各剖面圆用 smooth-min 并集，`smoothK = 0.34R` 把零件之间的凹角磨圆**）：
+内部锚定，外部用**随距离鼓起的软高斯云**（`wakeSoft = R·(0.32+0.95t+0.65t²)`、`wakeCore = R·(0.08+0.30t)`），
+`trailFade = exp(-2.1t)·trailStart·trailEnd / (1+1.8t+1.6t²)`（半径变大同时单位体积变稀薄），
+`trailLength = 2.0·halfLen + 2.4R`（缩短，避免细长光束）、包围半径 `maxRadius = halfLen·sinα+5.6R+bowStandoff`；
+叠滚动噪声/纵向条纹。颜色温度：**迎风高温偏紫**（`PlasmaColorAt` 高温行线 tint 权重升到 0.85、色偏紫
+`(0.38,0.15,1.0)`），**背风尾流从 `leeTemperature = max(0.17·shock,1400 K)` 红橙开始，沿 `exp(-1.8t)` 冷却到
+`max(0.5·lee,800 K)` 深红，同时密度指数衰减到无色**（增益 1.0）。起点只允许在 `localExit` 之后
+（`trailBehind ≥ 0`）用 `smoothstep(0, 0.65R, b)` 缓入、`trailEnd` 在 `0.55L→L` 收到 0，禁止负 `b`，
+也不要根部倍率增亮；
+尾流与鞘层共用 `PlasmaColorAt(localTemperature)`，不允许再用独立的白/橙色 `trailHotColor` 常量；
+**不要退回固定半径 `wakeRadius` 圆柱，也不要退回只锚在尾尖的窄高斯柱或细长光束**——前者在大攻角下脱离船体
+成硬横线，后者只像喷口小尾焰而不是整船背风面扩散开的尾流。
+色温由 `PlasmaTint(shockTemperature, hotness)` 给出（驻点高温偏紫 → 背风/尾流低温红橙 → 无色淡出），
+  `sheathHot` 让鞘层由内向外降温，`insideMask` 把壳挡在船体表面之外；**鞘层亮度带呼吸**：`sheathNoise`
+  沿 `s` 以 `time*3.2` 滚动，再乘 `sheathPulse = 0.88 + 0.12·sin(time*9 + s*1.9 + rr.x*2.3)`，保持小幅
+  明暗起伏而不改色调。加性混合、深度测试关闭、采样 `sceneDepth` 做软遮挡。积分域是风轴对齐的包围圆柱，
+  半径 `maxRadius = halfLen·sinα + 3.8R + bowStandoff`（`sinα` 是船轴与风轴的夹角正弦）——**必须随攻角扩大**，
+  否则倾斜时鼻尖/肩部伸出固定半径圆柱，等离子会被边界切出一条硬直线缺口；步数同样随攻角增加：
+  High `40 + 16·sinα`（上限 48）、Low `14 + 8·sinα`，以抵消包围圆柱与拖尾变长后的步长变粗；
+  相机朝向 quad 的 extent 必须同时覆盖船体和 `trailLength`（`halfLen + trailLength + 2R + 1`）。
+- **烧蚀粒子在渲染层**：`TSP.Render.ReentryParticlePool`（纯数学、冒烟可测；High 2200 / Low 800 容量）在
+  风对齐局部系里模拟：沿风速度松弛到 -滑流速度（默认 `0.045·|v|`，18..170 m/s）、横向阻尼、T⁴ 辐射冷却、
+  缩小淡出（寿命 0.85–2.0 s、尺寸 0.06–0.19 m）；颜色用 `PlumeSpectrum.LinearColor(T)`。
+  `TSP.Viewer.RenderExtract.StepReentryParticles` 按 Core 的最大烧蚀速率在热零件（头锥）外表面撒粒子
+  （**16000 粒/kg 烧蚀剂**），并设一条热表面下限：最热零件 >700→1200 K 渐入、最高 **480 粒/s**（2 km/s
+  尚未持续烧蚀时也有明显火花），单帧最多生成 96 粒；追加到 `Scene.Particles`（与喷口辉光共享 4096 上限）。
+- **调试入口**：`--reentry`（76 km / 5.0 km/s / -8° 航迹角下坠初态，1x 默认；`--warp 2`（10x）加速，大气内
+  `LocalFlight` 限 10x）每 2 s 游戏时间打一条 `[reentry]` 遥测日志并在 HUD 显示每零件温度/烧蚀剂/热流；
+  `scripts\play-reentry.cmd` 双击即可按展示机位（`--distance 24 --yaw 1.9 --pitch 0.2`，给流星拖尾留画面）以 1x 进入同一初态，额外参数会透传；
+  场景不锁姿态，飞行中可用姿控键自由旋转（等离子场按 `ShipAxis` 贴旋转后的船体剖面，热区跟着实际迎风面；
+  尾迹以旋转后的实际尾尖为中心；零件温度由 `AirData` 相对风与当前姿态求暴露）。
+  `--reentry-tilt <度>`（配合 `--no-attitude`）给初始姿态一个攻角，用于验证旋转响应。截图参数示例：
+  `--reentry --warp 2 --distance 15 --yaw 1.9 --pitch 0.2 --shot artifacts/screenshots/reentry.png --shot-frame 400`。
+- 调参固化点：表面热发射 3.8 与斜率/阈值 1000/380（PBR 片元）、低速加热下限 3600 m/s 与渐入 1400→1800
+  （`ReentryThermalModel`）、等离子速度门控 1500→2000 与增益 8（`ShaderSources.Reentry.cs` 末尾）、
+  粒子撒布 16000 粒/kg + 480 粒/s 热表面下限（`RenderExtract.cs` 顶部常量）、
+  `EmissionGain 26` / `CoolingConstant 3.0e-11`（`ReentryParticles.cs`）——亮度已按截图定稿，别随手调高。
 
 ## 4. ImGui 与窗口
 

@@ -201,4 +201,31 @@ public sealed class AerodynamicsTests
         Assert.Equal(pitchUp.Force.Y, yaw.Force.Y, 3);
         Assert.Equal(Math.Abs(pitchUp.Torque.Z), Math.Abs(yaw.Torque.X), 3);
     }
+
+    [Fact]
+    public void ShapeAerodynamics_PoweredPointedRocket_CanPassTransonicAtLowAltitude()
+    {
+        // 低空 ~5 km、Ma 1.2、发动机工作中：尖头细长箭体的阻力必须低于 60 kN 推力，
+        // 否则再入/上升段永远卡在跨声速；底部阻力不能把被发动机喷管遮住的贮箱底环重复计入。
+        VesselAssembly assembly = VesselAssembly.Default();
+        VehicleGeometry geometry = VehicleGeometry.FromAssembly(assembly, assembly.PropellantCapacity);
+        MassProperties mass = MassProperties.FromAssembly(assembly, assembly.PropellantCapacity);
+        const double alt = 5_000.0;
+        const double sound = 340.0;
+        const double mach = 1.2;
+        double speed = mach * sound;
+        double rho = 1.225 * Math.Exp(-alt / 8500.0);
+        double p = 101_325.0 * Math.Exp(-alt / 8500.0);
+        double q = 0.5 * rho * speed * speed;
+        var air = new AirData(true, alt, rho, p, sound, q, mach, Double3.Zero, new Double3(0.0, speed, 0.0));
+        var forces = new ForceAccumulator();
+        ShapeAerodynamics.Instance.Accumulate(
+            new AeroContext(air, mass, geometry, Quat.Identity, 0.0, PhysicsConstants.FixedDt, Double3.Zero, 1.0),
+            ref forces);
+
+        double drag = Math.Abs(forces.Force.Y);
+        double cd = drag / (q * geometry.ReferenceArea);
+        Assert.True(drag < 60_000.0, $"5 km Ma1.2 powered drag {drag / 1000.0:F1} kN should stay below 60 kN thrust");
+        Assert.InRange(cd, 0.08, 0.15);
+    }
 }

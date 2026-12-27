@@ -2613,3 +2613,303 @@ SAS 仍按轨道系转。
   - `dotnet test tests/TSP.Core.Tests` 在启动 testhost 时即失败退出（未跑任何用例）：`testhost.exe` 抛
     `Win32Exception (5): 拒绝访问`（`SetParentProcessExitCallback` → `OpenProcess`），与 physics plan §8 追加 6 记录的
     本机环境限制一致；本次未修改任何 `TSP.Core` 代码。
+
+
+---
+
+## 47. 再入加热、黑体辐射、烧蚀粒子与激波/等离子体层（2026-12-26）
+
+**背景**：按 `docs/reentry/0001-reentry-effects-plan.md` 落地航天器高速飞行/再入效果。参考 KSP 的
+Reentry Particle Effect (Renewed)（粒子触发/预算、尾迹滞后坑）与 Deadly Reentry（皮肤上限/烧蚀参数），
+热流与温度自己算（不读取外部引擎）。
+
+**Core（headless，`ReentryThermalModel`）**：
+- Sutton-Graves 对流 `q = 1.83e-4·√(ρ/R_n)·V³`、辐射冷却 `εσ(T⁴−T_env⁴)`、烧蚀（1500 K 起始，净热流全部转
+  质量损失直到烧尽，吹气减阻 30%）；激波后总温 `11000·tanh(T∞(1+0.2M²)/11000)`；等离子/凝结为连续门控
+  （阈值按 Tulth 轨道速度 ~3.5 km/s 标定，见 AGENTS §3.10）。
+- `PartDefinition.Thermal`（`PartThermal`）：头锥 `tsp-nose-3m` 为默认烧蚀防热层（18 kg 烧蚀剂），其余为金属。
+- `Vessel.Thermal` 在 LocalFlight 固定 tick 推进，OnRails 被动冷却；`SetStateForTest`/`PlaceOnSurface` 重置。
+- 实测（`--reentry` 76 km / 5.0 km/s / -8°）：t≈50 s 头锥 1735 K、烧蚀 0.05 kg/s、剩余 17.6 kg，
+  `plasma=1.0`、`shock≈8000 K`；LEO 量级 3.57 km/s 再入头锥 ~1486 K、等离子仍能到 1.0，但烧蚀轻。
+
+**Render / Viewer**：
+- `ObjectConstants` push 块 196→212 字节：偏移 112 插入 `vec4 heat`（`SceneObject.SurfaceTemperatureK`），
+  PBR 片元用 `PlumeSpectrum.GlslBlackbody()`（64 项 Planck×CIE 表，不占已满的 48 纹理槽）+ `Scene.ReentryWind`
+  出射黑体自发光（迎风热、背风 0.62×，增益 14）。
+- `Scene.Plasmas` + `ShaderSources.Reentry.cs`：新管线复用 `_pipelineLayout`、`particleBlend` 与粒子 pass 内的
+  `RecordPlasmaPass`（深度测试关、按 `sceneDepth` 软遮挡、32/12 步 High/Low），解析场 = 弓激波盘 + 鞘层 + 尾迹
+  + 凝结锥（马赫角 `tan μ = 1/√(M²−1)`）。
+- `ReentryParticlePool`（TSP.Render 纯数学，High 1500 / Low 600）：烧蚀碎屑在风对齐局部系被滑流扫向后方、
+  T⁴ 冷却、用同一黑体表着色；`RenderExtract.StepReentryParticles` 按烧蚀速率在头锥表面撒粒子。
+- Viewer：`--reentry` 场景、大气内限 10x、HUD/每 2 s `[reentry]` 日志、`--reentry` 下船头对齐速度。
+
+**验证**：
+- `dotnet build TSP.slnx -c Release` 0 错误；`ReentryThermalTests` 10/10 通过（经 `_scratch/TestRunner`，testhost
+  仍被本机沙箱拦截）；Core 全量（TestRunner）324 通过 / 2 个与本改动无关的既有失败（`SurfaceContactTests` 下沉、
+  `TerrainDetailLodAssetsTests` texel 方差）。
+- `TSP.Render.Smoke`：新增 3 项断言（push 偏移/212 字节、黑体 LUT/PBR 着色器、烧蚀粒子池、等离子体 push 64 字节）
+  全部通过；全套仅剩历史既有失败（USSA76 12000 m 密度跳变，HEAD 自带）。
+- 截图（RTX 2060 SUPER，high 档 1080p）：`artifacts/screenshots/reentry_p3_side.png`（t≈49 s：橙色头锥 + 紫色鞘层
+  + 拖尾 + 橙色火花）、`reentry_vapor.png`（M≈2 白色凝结锥）、`reentry_p2.png`；`--quality low` 运行正常。
+
+**2026-12-26 追加（用户复核反馈）**：要求"所有被加热部件都红热"且"等离子贴边、迎速度方向厚而高温、背向渐薄降温"。
+- 原因：原先金属件用整件质量热容（1200 kg 贮箱 ≈ 1.08 MJ/K），几十秒再入只升温几十 K；等离子壳用单一激波温度、
+  近似均匀贴体。
+- 修改：`PartThermal.Engine/Tank/Control` 改为薄壁表皮热容（45 k / 90 k / 35 k J/K）+ 暴露系数 0.12/0.14/0.17；
+  实测 `--reentry` 峰值（t≈59 s，42.5 km，4.17 km/s）零件温度 `[发动机 943, 贮箱 1103, 控制舱 1151, 头锥 1795] K`，
+  四件全部红热；PBR 表面发射改为 `((T−600)/1800)²×16`、背风系数 0.62→0.78。
+- 等离子着色改为逐采样 `hot = smoothstep(-0.85·halfLen, 0.8·halfLen, s)`：鞘层厚度 `radius·mix(0.09,0.34,hot)`、
+  亮度与局部色温随 `hot` 变化（迎风端激波温度满值 → 尾部约 30% 色温、橙红），尾迹改为更短的稀薄橙锥。
+- 新增测试 `NominalReentry_HeatsEveryPartToRedHeat`（35 s 峰值加热后所有非头锥零件 >800 K、头锥 >1500 K 且最热）：
+  ReentryThermalTests 11/11。截图 `artifacts/screenshots/reentry_hot_all.png`。
+
+**2026-12-26 追加 2（激波按外形剖面计算）**：用户指出应按物体外形计算激波形状。原实现用单一 `maxRadius + halfLen`
+胶囊近似，卵形头锥/发动机钟形肩部/台阶都不体现。
+- `PlasmaInstance` 增加 `ShipAxis`（尾→头单位向量，用于把鞘层绑在船体坐标）与 `Profile[8]`（船体轴对称剖面段
+  `(y0, y1, r0, r1)`，以船中点为原点）；`RenderExtract.BuildPlasmaProfile` 由 `VehicleGeometry.Parts` 生成：
+  发动机锥/贮箱/控制舱各 1 段，卵形头锥切 4 段（用 `ShapeAerodynamics.RadiusAt`），共 7 段。
+- `PlasmaConstants` push 块 64→208 字节（在 212 的 layout 范围内；冒烟断言更新为 208）；GLSL 增加
+  `BodyRadiusAt(y)`，鞘层厚度按局部船体半径 `localRadius = max(bodyRadius, 0.1R)` 归一；
+  弓激波盘改为驻点前移 `bowStandoff`、在 `r=R` 收拢到肩部的抛物面（驻心最亮 ×1.9）；尾迹起点改用尾部实际半径
+  （喷管出口 1.5 m 而非最大半径的固定比例），且迎风端/背向端的厚度、亮度、色温梯度保持。
+- 验证：`dotnet build TSP.slnx -c Release` 0 错误；冒烟新增断言通过（全套仅剩历史 USSA76 失败）；
+  `artifacts/screenshots/reentry_shape.png`（t≈58 s，42.8 km：剖面贴合的紫白鞘层 + 更亮的驻点弓激波 + 渐薄尾迹）。
+
+**2026-12-26 追加 3（激波盘边缘渐变）**：用户反馈激波盘边缘太明显、应同样有降温渐变。原因是弓激波盘只按半径
+`smoothstep` 截断、整片同温，且薄鞘层的剪影切线积分形成亮弧。修改 `ShaderSources.Reentry.cs`：
+- 抽出 `PlasmaTint(shockTemperature, hotness)`；弓激波盘改为 `capRadial = 1 − smoothstep(0.04R, 1.08R, r)`、
+  `capFalloff = capRadial^2.4`，宽度随半径扩散 `capWidth *= 1 + 2.6(1 − capRadial)`，局部热度和亮度都按
+  `capHot = hot · mix(0.16, 1, capRadial)` 走——驻点蓝紫白 → 洋红 → 橙红 → 透明，无硬边。
+- 鞘层加 `sheathHot = hot · mix(0.45, 1, exp(−outside/(1.6σ)))` 做由内向外降温；`sigma` 放宽到
+  `localRadius·mix(0.15, 0.40, hot)`、内坡 `smoothstep(−0.10R_local, 0.20R_local, hullDistance)`、幅度略降，
+  剪影不再是细亮线。
+- 验证：构建 0 错误；近景截图 `artifacts/screenshots/reentry_shock_grad_close.png`、中景
+  `artifacts/screenshots/reentry_shock_grad.png`。
+
+**2026-12-26 追加 4（效果随火箭旋转）**：用户反馈"这套效果没法随着火箭的旋转而变化"。两个原因：
+1. 之前为了让截图稳定，`--reentry` 每帧调用 `vessel.AlignThrustAxis(速度)` 把姿态强行锁成顺速度，玩家旋转无效。
+   **删除**该逐帧锁定（生成初态时仍顺速度对齐；飞行中由姿态物理/输入控制）。
+2. 激波盘与尾迹原以过船中的风轴为中心，大攻角时激波不跟鼻尖/尾尖。改为在风系里算实际鼻尖/尾尖横向位移
+   `tipLateral = (dot(shipAxis·halfLen, e1), dot(shipAxis·halfLen, e2))`、`tailLateral = −tipLateral`；
+   弓激波盘以 `rTip = |rr − tipLateral|` 为径向坐标、尾迹以 `rTail = |rr − tailLateral|` 为径向坐标。
+   鞘层本就按 `ShipAxis` 在船体系求 `BodyRadiusAt(y)`，随俯仰/偏航/滚转贴形；表面红热按片元世界法线·风矢量，
+   随模型矩阵旋转；零件温度由当前姿态算暴露；烧蚀粒子用旋转后的船轴/滚轴撒点。
+- 新增 `--reentry-tilt <度>` + `--no-attitude` 验证入口；截图 `artifacts/screenshots/reentry_tilt35.png`
+  （35° 攻角：鞘层贴倾斜船体、鼻部激波随之偏移，头锥 1669 K、贮箱 1000 K——暴露系数随攻角下降）。
+- 构建 0 错误。
+**2026-12-26 追加 5（迎风面驱动的等离子与部件红热）**：用户要求"等离子形状/薄厚/温度、部件红热都要按迎风面变化"。
+- **等离子场重写为剖面距离场**：不再用"以风轴为中心的前后梯度 + 鼻尖抛物盘"。片元在船体子午面求采样点到
+  轴对称剖面折线（≤8 段，含头锥 4 段卵形）的最近距离、最近点半径与法线朝向 `facing = clamp(dot(n, wind),0,1)`；
+  沿风支撑范围 `[hullSMin, hullSMax]` 给出 `progress` → `hot`，`heat = hot × (0.70 + 0.30·facing)`；
+  鞘层 `exp(−d²/σ²)`（σ ∝ 局部半径×mix(0.13,0.34,heat)）+ 脱体激波壳 `exp(−(d−δ)²/w²)·heat²`
+  （δ = bowStandoff·heat^1.25，迎风最大、背风塌回鞘层）；色温/亮度由 `heat`/`sheathHot` 经 `PlasmaTint` 给出；
+  尾迹用实际尾尖 `tailLateral` 与尾半径。任意旋转下厚热区跟着实际迎风面走（含横飞、倒飞、大攻角）。
+- **零件热暴露按攻角分解**：`exposure_i = |cos α|·(i==frontIndex ? 1 : ShieldedExposure_i) + |sin α|·LateralExposure_i`；
+  `PartThermal` 新增 `LateralExposure`（Engine 0.20 / Tank 0.24 / Control 0.26 / Nose 0.16）。
+  实测（`--reentry --no-attitude --reentry-tilt`，t≈58–60 s）：顺飞 35° 时 `[发动机 1114, 贮箱 1214, 控制舱 1227,
+  头锥 1693] K`；横飞 90° 时 `[864, 974, 967, 536] K`（侧面迎风件更热、头锥降温）；不锁姿态的默认再入
+  （气动令船体自然倾斜）头部 1476 K、发动机 1232 K——整船红热且热区随迎风面转移。
+- 新增 xunit `Attitude_ShiftsHeatingTowardWindwardSurfaces`：ReentryThermalTests 12/12 通过；
+  截图 `artifacts/screenshots/reentry_tilt35.png`、`reentry_tilt90.png`、`reentry_shape.png`。
+
+**2026-12-26 追加 6（大气散射提前到加性特效之前 + 重置烧蚀剂）**：用户复核再入画面时，等离子在 ~48 km
+大气内被合成 pass 的大气透射率压暗、发灰。根因是大气散射原先在 `CompositeFragment` 里与透明/曝光/Bloom 一起做，
+排在粒子/尾焰/等离子这些加性自发光之后，等于给自发光套了一层大气吸收。
+- **渲染顺序重排**：把大气散射从合成 pass 拆成独立全屏 pass `RecordAtmospherePass`
+  （`ShaderSources.AtmosphereFragment`，复用 `SkyPrelude` 的 `SkyAtmosphereScattering`），**排在场景 pass 之后、
+  粒子 pass 之前**。工作 HDR（`_hdrColorImage`，采样式数随画质）总是存在：场景 pass 结束即 resolve 到
+  `_hdrResolve`（单采样直接写 `_hdrResolve`）供大气 pass 采样；大气 pass 把结果写回工作 HDR；粒子 pass 再 load
+  工作 HDR 画粒子/尾焰/等离子，MSAA 直接 resolve 回 `_hdrResolve`，单采样走一次 `CopyImage`（两张 HDR 加
+  `TransferSrc/Dst` 用途）。合成 pass 只保留 SSR 混合、透明合成、曝光/Bloom/ACES/sRGB/抖动，不再采样场景深度
+  也不需要 `transparentMap` 之外的大气逻辑。透明层仍在大气之后叠加（不参与大气衰减，已知取舍）。
+- **重置烧蚀剂**：`Vessel.ResetThermal` 在 `PlaceOnSurfaceCore` / `SetStateForTest` 时重建热状态，
+  `ReentryThermalModel.Reset` 按 `PartThermal.AblatorMassKg` 重新装满（此前重摆再入初态后头锥烧蚀剂可能为 0）；
+  新增 `NoseAblator_StartsFull_AfterReset`。
+- **验证**：`dotnet build TSP.slnx -c Release` 0 错误；ReentryThermalTests 12/12；Core 全量 326 通过 / 2 个既有失败
+  （`SurfaceContactTests` 下沉、`TerrainDetailLodAssetsTests` texel 方差）；冒烟新增
+  `atmosphere scattering runs before additive FX and composite only tone-maps` 并通过（全套仅剩 HEAD 既有
+  USSA76 12000 m 密度跳变失败）；实机 high/low 两档：`--orbit`（200 km 大气边缘）与 `--reentry`（48 km 再入，
+  `reentry_final.png` / `reentry_low_check.png`）均正常，等离子不再被大气洗白；`--reentry-tilt 90` 复核横飞仍贴迎风面。
+
+**2026-12-26 追加 7（大攻角下等离子被包围圆柱切掉）**：用户指出截图里火箭右下角（鼻锥）的等离子显示不全，
+白色鞘层被一条硬直线截断。根因是片元积分域——风轴对齐包围圆柱的半径写死为 `maxRadius = radius * 2.3`，
+而船体在攻角 α 下鼻尖/尾尖会横向偏离风轴 `halfLen·sinα`；俯仰/偏航后鼻尖伸到圆柱外，积分在边界处直接
+截断，投影成一条直线缺口。修改 `ShaderSources.Reentry.cs`：
+- `maxRadius = halfLen·sinα + 3.2R + bowStandoff`，把倾斜船体的横向偏移和鞘层/脱体激波余量全部包住。
+- `VulkanRenderer.Passes.cs::RecordPlasmaPass` 的步数随 `sinα` 自适应：High `32 + 16·sinα`（≤48）、
+  Low `12 + 8·sinα`，保持包围圆柱扩大后的世界空间步长；移除不再使用的 `tanMu` 残留。
+- 冒烟断言加上 `halfLen * sinAlpha` / `radius * 3.2` 检查，防止退回固定半径。
+- 验证：构建 0 错误；同机位复拍 `reentry_clipfix300.png`（45.1 km，鼻尖右下）与 `reentry_tilt35_fix.png`
+  （35° 攻角）鼻尖等离子完整包裹；`reentry_clipfix.png`（36.2 km，等离子 0.22）也正常淡出。
+
+**2026-12-26 追加 8（特效门槛降到 2000 m/s）**：用户反馈"让这些效果在 2000 m/s 以上的速度就能出现，现在红热的
+门槛有点高"。实测 `--reentry` 仿真：2 km/s、47 km 时原始 Sutton-Graves 热流按 V³ 只剩峰值 ~1/15，
+30 s 后油箱/发动机仅 430–460 K、鼻锥 709 K；而等离子旧门控（马赫 4→8、热流 3e4→1.3e5 W/m²）在 50–60 km
+只有 0.02–0.05，几乎不可见。修改三处：
+- **等离子四重门控**：新增速度门控 `SmoothStep(1500→2000)`（2 km/s 满强度），马赫降到 2.5→5.5、
+  驻点热流 8e3→5e4 W/m²、密度 4e-5→1.5e-4 kg/m³；1.5 km/s 以下淡出为零，稀薄真空仍不误亮。
+- **低速加热补偿**：`heatSpeed = max(V, LowSpeedHeatFloorMps · SmoothStep(1400→1800, V))`，2000 m/s 起
+  等效 3.6 km/s 加热（`LowSpeedHeatFloorMps = 3600`）；只作用于吸收热流，`FluxWPerM2` 仍报真实
+  Sutton-Graves 冷壁热流。先试过 4200 m/s：5 km/s 末段所有金属件直接顶到 1400 K 上限，画面过曝成黄白，
+  故降到 3600——2 km/s 时贮箱/控制舱约 700–800 K、鼻锥 1350–1450 K，5 km/s 峰值段完全不受影响。
+- **PBR 红热曲线**：旧 `((T−600)/1800)² × 16` 在 600–800 K 几乎全黑；改为 `if T>380`、
+  `clamp((T−380)/1000, 0, 2.2) × 3.8` 近似线性（600 K 暗红、1000 K 橙红、1400 K 亮橙但不过曝）。
+- 新增 xunit `TwoKilometerPerSecond_TriggersPlasmaAndRedHeat`：固定 2 km/s / 1.5e-3 kg/m³ 30 s 后
+  `plasma > 0.85`、鼻锥 >1350 K、贮箱/控制舱 >700 K、发动机 >580 K；1.3 km/s 时无等离子且贮箱 <400 K。
+  ReentryThermalTests 13/13。实机 `reentry_2km.png`：t≈80 s、37 km、v≈2055 m/s、M 6.6，等离子 1.00，
+  四件 1306–1438 K，整船红橙热区与等离子同时可见，不再过曝。
+
+**2026-12-26 追加 9（加大飞出的烧蚀粒子数量）**：用户反馈"让飞出的粒子多一些"。原实现按 3200 粒/kg ×
+烧蚀速率生成，5 km/s 峰值烧蚀 0.05 kg/s 也只有 160 粒/s（同屏约二三十颗），2 km/s 未持续烧蚀时几乎为零。
+修改：
+- `RenderExtract.StepReentryParticles`：撒布率 **16000 粒/kg**，并加热表面下限——最热零件从 700→1200 K 渐入、
+  最低 **480 粒/s**（即使烧蚀率 0 也持续从最热零件表面抛出红热碎屑）；单帧上限 16→96；
+  寿命 0.65–1.6→0.85–2.0 s，尺寸 0.05–0.16→0.06–0.19 m。
+- `ReentryParticlePool`：High 容量 1500→2200、Low 600→800（同屏寿命内最多约 700–1500 颗；4096 总预算仍够）。
+- 验证：构建 0 错误；`reentry_embers_peak.png`（44.2 km、3272 m/s）可见约 70 颗红橙碎屑沿尾流散开；
+  `reentry_embers_2km.png`（36.3 km、1760 m/s）尾流中约 150 颗，2 km/s 档不再空场；冒烟/ReentryThermal 13/13 不受影响。
+
+**2026-12-26 追加 10（暂时隐藏弓形激波）**：用户要求把离体弓形激波先藏起来。`ShaderSources.Reentry.cs` 顶部加
+`const float BowShockVisibility = 0.0;`，只乘在 `shockPart`（脱体激波壳）上，贴体鞘层与尾迹保持原样；
+改回 1.0 即恢复。截图 `artifacts/screenshots/reentry_nobow.png`（46.1 km，plasma 1.00）确认鼻部离体亮壳消失、
+只剩贴体鞘层与尾流；其余逻辑未动。
+（用户同时询问"再入流体模拟版本"：核对仓库/分支/历史后确认不存在另一套再入流体求解实现，只有当前解析光线步进版；
+仓库里唯一未默认启用的流体求解器是火箭尾焰的 `PlumeStyle.Solver`，与再入无关。）
+
+**2026-12-26 追加 11（修横向残留光束 + 鞘层呼吸 + 流星拖尾）**：用户指出截图里尾焰旁有一道像弓形激波残留的
+横向暗橙光束（BUG），要求修掉；并让等离子有类似尾焰的细微明暗变化，再加一条像流星一样的拖尾。
+- **横向光束根因**：不是脱体激波（已隐藏），而是旧 `wake`——固定半径 `wakeRadius` 圆柱 + 硬边径向 smoothstep。
+  大攻角时 `tailLateral = -halfLen·sinα` 把尾迹中心甩到船侧，圆柱沿 `-wind` 投影成一条脱离尾尖的横向光束。
+  整段替换为**流星拖尾**：从实际尾尖出发沿 `-wind` 长 `3.6·halfLen + 2.5R`（本船约 27.5 m），窄亮核
+  （半径 0.28→0.78×尾半径）+ 软扩散晕（0.55→2.0×）两层高斯，沿程指数衰减到暗红橙，近尾口暖白/橙，
+  叠加沿流向滚动的 FBM 噪声与纵向条纹；相机 quad extent 同步覆盖拖尾（`halfLen + trailLength + 2R + 1`），
+  步数 High `40+16sinα`（≤48）、Low `14+8sinα`。不存在固定半径圆柱，也不再在船侧留下横条。
+- **鞘层呼吸**：`sheathNoise` 时间速度从 1.6 提到 3.2、空间尺度加密到 `s*0.72/rr*1.05`，
+  乘 `sheathPulse = 0.88 + 0.12·sin(time*9 + s*1.9 + rr.x*2.3)`，只改亮度不改色度；拖尾噪声同步滚动。
+- 弓形激波保持隐藏（`BowShockVisibility = 0.0`）。
+- 验证：构建 0 错误；冒烟新增断言（`trailDensity`/`sheathPulse`/`BowShockVisibility` 存在且无 `wakeRadius`）；
+  截图 `reentry_trail_close.png`（41 km：清晰橙白→暗橙流星拖尾从尾尖拖出，旧横向光束消失）、
+  `reentry_trail_wide.png`（46.9 km、45 m 机位：完整拖尾长度）、`reentry_trail_mid.png`（拖尾在镜头轴向上时被船体遮挡，属正常视角）。
+  ReentryThermalTests 13/13。
+
+**2026-12-26 追加 12（拖尾横截面改为整船投影轮廓）**：用户指出拖尾只集中在火箭尾部不对，应按火箭外形、和整个
+背风面等宽。旧版拖尾是以尾尖为中心的窄高斯柱（起点半径仅 0.28–0.55×尾半径），看起来像喷口尾焰而不是船体尾流。
+- 拖尾横截面改为**船体剖面在风垂直平面的投影轮廓**：沿 `axis2 = (dot(shipAxis,e1), dot(shipAxis,e2))` 排列
+  各剖面圆的圆心 `axis2·y`、半径 `mix(seg.z,seg.w,u)`，点 `rr` 到该轮廓的签名距离 `silhouette` 决定横向分布；
+  零攻角时就是 2R 底圆（约 3 m，与箭体等宽），有攻角时自然横跨整条船体投影长度，随拖尾距离外扩软化。
+  从 `hullSMin`（风下切平面）之后延伸，`trailStart` 渐入避免硬截边；`trailProfile = trailBody + 0.22·halo`
+  （边缘宽 `0.22–0.50R`），`trailSpread = 0.05–0.75R`，按 `1/(1+0.55·halfLen·sinα/R)` 归一亮度防止横飞时
+  扫过 13 m 轮廓过曝；增益 3.2；`maxRadius` 放宽到 `…+3.8R`，`sMin` 预留 `-halfLen-R-trailLength`。
+- 验证：构建 0 错误；冒烟断言更新为 `silhouette` + `radius * 3.8`，通过；截图：
+  `reentry_trail_zero.png`（`--no-attitude`，零攻角：拖尾与尾口/箭体同宽、白热→橙红渐隐）、
+  `reentry_trail_wide2.png`（45 m：宽拖尾贴合倾斜船体投影并柔和扩散）；`reentry_trail_tilt90_b.png` 横飞时
+  拖尾按整条船体投影展开。全量 ReentryThermal 13/13。
+
+**2026-12-26 追加 13（拖尾与等离子温度/颜色/尺寸接续）**：用户指出拖尾和等离子没融在一起，要求大小、颜色、
+温度都对得上并连续渐变。原拖尾在尾端是独立的白/橙色常量（`trailHotColor` 混 20% PlasmaTint），起面又只有
+约 0.4R 渐入、边缘/光晕把起点撑宽，导致尾口突然出现一根比鞘层更白更亮的柱。
+- 抽出 `PlasmaColorAt(localTemperature)` 供鞘层与拖尾共用；拖尾温度 = `leeTemperature`（鞘层背风端色温，
+  `max(0.30·shock, 1900 K)`）的 `1.08×` 沿 `exp(-b/(0.16·trailLength))` 渐降到 `0.90×`，颜色不再跳变。
+- 起点尺寸收紧到贴合尾端鞘层：`trailSpread = R·(0.02+0.35t+0.45t²)`、`trailEdge = R·(0.10+0.28t)`、
+  `halo = R·(0.12+0.50t)`、`trailStart = smoothstep(-0.4R, 2.2R, b)`；增益 3.2→1.15，避免叠加在亮大气上
+  ACES 洗成奶白。
+- 验证：构建 0 错误；冒烟新增 `PlasmaColorAt` / `trailLocalTemperature` 断言通过；截图
+  `reentry_trail_zero.png`（53 km 零攻角：拖尾从箭体尾口自然接出、与箭体同宽、暖橙渐变）、
+  `reentry_trail_wide2.png`（48.4 km 倾斜姿态：拖尾从背风侧整面接出并渐隐）；ReentryThermal 13/13。
+
+**2026-12-26 追加 14（尾流起点贴局部背风面 + 加亮鞘层）**：用户指出尾流头是垂直于迎风面的平面，而火箭是斜的，
+两者之间有空隙接不上；且隐藏弓形激波后等离子体不够明显。根因：拖尾用全局 `trailBehind = hullSMin - s`，
+只在最背风点所在的风垂直平面上起始，斜置船体其余部分的背风面在更上游，尾流体积与被包裹的箭体之间必然空一段。
+- 尾流起点改为**局部背风出逸面**：`along = dot(rr, axis2/sinα)`，`localExitTilt = axisDot·along/sinα − nearR·sinα`，
+  再以 `smoothstep(0.08,0.55,sinα)` 渐混回 `hullSMin`（零攻角/小攻角退化为尾平面）；`trailBehind = localExit - s`。
+- 起点在 `-2.5R→-0.5R` 即满强度（与船体区域重叠，内部由不透明深度遮挡）、初始扩散 `0.38R`、边缘 `0.28R`、
+  光晕权重 0.30，新增根部增亮 `trailRoot = exp(-max(b,0)/(0.9R))` ×1.35，让尾流沿整面背风区接出。
+- 鞘层加宽加亮：`σ` 0.13–0.34 → 0.18–0.42，新增 2.1σ 软包络 `sheathHalo`（权重 0.46），
+  背风亮度下限 `mix(0.42,1.05,heat)→mix(0.58,1.08,heat)`、`mix(0.50,1,sheathHot)→mix(0.65,1,sheathHot)`。
+- 验证：构建 0 错误；截图 `reentry_tilt60_view.png`（60° 攻角：尾流从斜置箭体背风面直接接出、无对角空段，
+  鞘层白/粉光晕明显）、`reentry_seq_260.png`（51 km 飞行中：等离子包裹清晰、尾流连续）、
+  `reentry_trail_zero.png` / `reentry_trail_wide2.png`；冒烟 plasma 断言通过（仅既有 USSA76 失败）。
+
+**2026-12-27 追加 15（尾流起始面改为船体局部反解，彻底随姿态瞬时转动）**：用户反馈火箭旋转时尾流起始面
+跟随明显滞后。根因是上一版用 `along = dot(rr, axis2/sinα)` 近似局部站位，并按 `smoothstep(0.08,0.55,sinα)`
+渐混回风垂直 `hullSMin`：小到中等攻角区间仍被钉在风垂直平面，火箭快速滚转时嘴巴先"慢半拍"地保持沿风方向；
+而且小 `sinα` 时 `along/sinα` 会外推出船体范围，起面被甩歪。改为直接用当前 `shipAxis` 在当前横截面
+反解真实船体剖面的背风出逸点：
+- 风线上点的船轴坐标 `y = c·s + q`（`c = shipAxis·wind`，`q = rr·axis2`），径向约束化为
+  `(S−c²k²)y² + (−2q−2c²kd)y + (q²+c²r²−c²d²) ≤ 0`（每段 `R(y)=ky+d`）；解出各段内部区间的最小/最大 `y`，
+  取 `c>0` 最小、`c<0` 最大，`localExit=(y−q)/c`；`|c|<0.04` 退化为横飞极限 `c·y − sqrt(R²−perp²)·sinα`。
+- 不再有任何时间平滑或向 `hullSMin` 的混合：`localExit` 只依赖当前 `axisDot/axis2/nearY/nearR` 与剖面，
+  所以火箭旋转时尾流起始面逐帧与火箭姿态重合；未命中船体的外缘光晕回退到 `c·nearY − nearR·sinα`。
+- 验证：构建 0 错误；重拍 `reentry_tilt60_view.png`（60° 攻角：尾流从整个背风侧接出）与
+  `reentry_seq_260.png`（飞行中：尾流沿箭体背风侧延伸、与鞘层连续）；ReentryThermal 13/13、冒烟通过（仅既有 USSA76 失败）。
+
+**2026-12-27 追加 16（取消独立尾流，改为鞘层等离子体原位解散飘出）**：用户指出尾流前端已经超出原等离子体范围，
+明确要求不再做“另一根尾流再融合”的方案，改为在原等离子体基础上通过解散让原等离子体直接飘出去成为尾流。
+根因：旧尾流在 `localExit` 之前（`trailBehind` 可到 `-2.5R`）就已有强度，等于把尾流体积塞进/伸出等离子上游；
+且尾流用自己的一套轮廓与亮度，和鞘层是叠加的两个物体。
+- 起点硬限制：`trailStart = smoothstep(0, 0.30R, trailBehind)`，**`trailBehind < 0` 处严格为 0**，尾流只可能
+  出现在局部背风出逸面之后，物理上不可能再伸到等离子体前面。
+- 尾流不再另起形状：直接以投影轮廓 `silhouette` 为截面（内部全满，`wakeSpread = R·(0.06+0.42t+0.55t²)` 随
+  距离向外扩散，`wakeEdge = R·(0.18+0.40t)` 软化，halo `R·(0.18+0.55t)` 权重 0.28），沿程指数衰减
+  （`exp(-b/(trailLength·0.32))`）并叠滚动噪声/纵向条纹——语义上是鞘层等离子体从背风面持续解散、膨胀、冷却；
+  尾部温度从 `leeTemperature` 1.0× 渐降到 0.90×，与鞘层背风端同色同温，增益保持 1.15。
+- 根部增亮从 ×1.35 收到 ×0.25，避免尾口出现独立亮柱。
+- 验证：构建 0 错误；截图 `reentry_trail_zero.png`（48.9 km 零攻角：尾流严格从尾口后方接出，前端不超出鞘层）、
+  `reentry_tilt60_view.png`（57.5 km、60° 攻角：从背风面直接飘出）、`reentry_seq_260.png`（46.8 km 旋转中：
+  尾部连续）；ReentryThermal 13/13、冒烟通过（仅既有 USSA76 失败）。
+
+**2026-12-27 追加 17（磨圆尾流—外形衔接口 + 迎风层压缩锐边）**：用户指出两处观感问题：① 尾流与箭体衔接处
+出现突兀的直角/锐角；② 迎风面等离子体又厚又亮但发散，压缩后应更薄、边缘略锐。
+- 衔接口：投影截面 `silhouette` 由硬 `min` 并集改为 **smooth-min**（`smoothK = 0.34R`），把发动机钟形、
+  贮箱/控制舱/头锥等半径突变处的凹角磨圆；尾流起点渐入 `smoothstep(0, 0.90R, b)` 拉长，根部 `trailRoot`
+  倍率增亮整段删除（会在尾口结出亮环/直角），`wakeSpread` 起点 0.06R→0.10R、`wakeEdge` 0.18R→0.30R
+  让根部和鞘层自然融开。
+- 迎风压缩：鞘层按 `heat` 区分形态——`σ = localRadius·mix(0.36,0.15,heat)`（迎风更薄）、径向指数
+  `mix(2.0,3.2,heat)`（迎风超高斯硬边）、halo 宽 `σ·mix(2.1,1.45,heat)`、权重 `mix(0.46,0.18,heat)`
+  （迎风少发散）、核心亮 `mix(1.15,1.90,heat)` 补偿薄层并突出亮缘；背风侧仍保持高斯 + 宽 halo 以便解散成尾流。
+- 验证：构建 0 错误；截图 `reentry_tilt60_view.png`（47.8 km：鼻锥迎风层出现清晰亮缘，尾流从发动机后柔和
+  展开无直角）、`reentry_seq_260.png`、`reentry_trail_zero.png`；ReentryThermal 13/13、冒烟通过（仅既有 USSA76 失败）。
+
+**2026-12-27 追加 18（尾流改为背风面鼓起变稀变冷的扩散云 + 迎风偏紫）**：用户认为尾流太细长，给出明确物理图景：
+迎风面压缩高温偏紫；背风面扩散成尾流——半径增大、变厚但更稀薄、温度降低偏红并逐渐无色。
+- 尾流几何：长度 `3.6·halfLen+2.5R → 2.0·halfLen+2.4R`，包围半径 `3.8R → 5.6R`（`VulkanRenderer.Passes`
+  的 `trailLength`/`extent` 同步改）。截面不再是有硬边和固定 spread 的轮廓：内部锚定 `wakeCore=R·(0.08+0.30t)`，
+  外部用随距离鼓起的软高斯 `wakeSoft=R·(0.32+0.95t+0.65t²)`，`trailProfile = exp(-wakeSigned²/wakeSoft²)`；
+  亮度 `exp(-2.1t)·trailStart·trailEnd/(1+1.8t+1.6t²)`（同时做体积稀释），`trailEnd` 在 `0.55L→L` 收到 0。
+- 颜色温度：`PlasmaColorAt` 高温 tint 权重 0.52→0.85、紫色线色改 `(0.38,0.15,1.0)`，低温 tint 权重 0.52→0.62
+  让红橙更实；尾流从 `leeTemperature=max(0.17·shock,1400K)` 起沿 `exp(-1.8t)` 冷到 `max(0.5·lee,800K)`，
+  密度衰减到无色，增益 1.15→1.0。
+- 验证：构建 0 错误；截图 `reentry_trail_zero.png`（48.5 km：尾口后方为宽软扩散云、快速淡到无色，迎风鼻锥
+  亮白+紫晕）、`reentry_tilt60_view.png`（44.6 km、3 km/s：背风尾流呈鼓起淡红云、不再细长）、
+  `reentry_seq_260.png`；ReentryThermal 13/13、冒烟通过（仅既有 USSA76 失败）。
+
+**2026-12-27 追加 19（停用下游拖尾，只保留包覆船体的等离子体扩散）**：用户认可扩散观感，但发现火箭头朝前
+或发动机朝前（沿气流对齐）时仍拖出一条尾流，怀疑是 bug，要求直接删掉拖尾。`PlasmaFragmentBody` 的 `sumPlasma`
+不再累加 `trailColor * trailDensity`，只保留 `sheathColor * sheathPart` 与（隐藏中的）激波项；鞘层的迎风
+压缩锐边/偏紫与背风厚高斯扩散 halo 保持原样，因此任意姿态下只有包覆船体并略微向外弥散的等离子体，没有
+车尾状拖尾。尾流相关公式与参数保留在 shader 中未参与输出（后续如要恢复，把该项加回即可）。
+- 验证：构建 0 错误；截图 `reentry_trail_zero.png`（54.8 km 对齐：船体包覆发光、尾口无拖尾）、
+  `reentry_tilt60_view.png`（50.3 km、60° 攻角：包覆扩散、无尾流）；ReentryThermal 13/13、冒烟通过
+  （仅既有 USSA76 失败）。
+
+**2026-12-27 追加 20（等离子强度接入气压/密度平滑渐入与减速渐隐）**：用户反馈约 60 多 km 时等离子突然出现，
+要求与大气密度、气压建立连续联系，随气压逐渐显现，速度降低后再逐渐消失。
+- `ReentryThermalModel.Step` 取 `pressure = max(air.Pressure,0)`；门控改为五重连续相乘：
+  速度 `SmoothStep(1400→2100 m/s)`（2 km/s ≈0.94；减速时 2.1→1.4 km/s 平滑淡到 0）、马赫 2.5→5.5、
+  驻点热流 8e3→5e4 W/m²、密度 `SmoothStep(1e-5→2.5e-4 kg/m³)`、气压 `SmoothStep(0.6→60 Pa)`。
+- 实测 `--reentry` 日志强度随高度连续上升：66.4 km=0.03、60.8 km=0.24、56.2 km=0.64、55.1 km=0.77；
+  64.7 km 截图只有很淡的微光，没有硬开关。
+- 单测 `MakeAir` 的 pressure 改为与密度自洽（`ρ·71750`），并新增 65 km 中间层强度范围断言；
+  ReentryThermal 13/13（2 km/s 仍 >0.85、1.3 km/s 归零）。
+
+**2026-12-27 追加 21（气动阻力修正：底部投影不重复计环面 + 波阻/喷流遮蔽调校）**：低空尖头火箭仍很难超音速，
+排查 `ShapeAerodynamics` 发现三个过阻点：
+- `BaseArea` 把每级“上大下小”的环面直接相加：tank 底(1.5m) 比 engine 顶(0.6m) 宽就把 5.94 m² 的环面加进底部
+  面积，但发动机喷管出口(1.5m)在下方已把它完全遮住，底部投影应是 π·1.5²=7.07 而非 13.01 m²，底部阻力
+  被高估近一倍。改为取全船最大半径圆面积作为底部投影（`stepBaseArea = base - engineBase` 才保留真正外露环面）。
+- `WaveDragScale` 1.0 直接套 Newtonian Cp=2，对有限超声速尖头过阻（实测 Cd≈0.36 的波阻项）；调为 0.25，
+  ramp 改 `SmoothStep(0.85→1.25, mach)`，`BaseDragCoefficient` 0.15→0.13，`FiringBaseDragReduction` 0.6→0.8。
+- 结果（满推力）：海平面 M0.8 阻力 16.1 kN（旧模型无推力同档 98.8 kN），M1.0 38.7 kN；5 km M1.2 55.3 kN
+  < 60 kN 推力（旧模型无推力同档 Cd 0.658、阻力 475 kN），可正常跨声速；10 km M1.5 51.6 kN、15 km M2 51.7 kN。
+- 单测：Aerodynamics 8→9 项全过（新增 5 km Ma1.2 满推力阻力 <60 kN、Cd∈0.08–0.15）；
+  Core 全量 328 passed / 2 既有失败（SurfaceContact、TerrainDetailLod）；冒烟仅既有 USSA76 失败。

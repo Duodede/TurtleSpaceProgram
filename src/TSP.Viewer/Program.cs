@@ -492,7 +492,10 @@ static unsafe void Run()
     //   --orbit     回到"轨道起步"（合并前的主分支行为）
     //   --ground    显式指定（保留，脚本里写惯了）
     // 运行中按 G 仍然可以随时重新放置。
-    bool startOnGround = !Environment.GetCommandLineArgs().Contains("--orbit");
+    // --reentry：直接从 76 km 高空、5.0 km/s、-8° 航迹角俯冲再入的调试场景。
+    // 用来目检再入热模型、红热表面、烧蚀粒子与激波/等离子体层；不落地放置。
+    bool reentryMode = Environment.GetCommandLineArgs().Contains("--reentry");
+    bool startOnGround = !Environment.GetCommandLineArgs().Contains("--orbit") && !reentryMode;
 
     // 地面模式的接触求解器。
     // 不只在 --ground 时创建：飞船从空中撞地时也必须挂上，否则走的是旧弹簧模型
@@ -907,6 +910,7 @@ static unsafe void Run()
     // 面板按钮我点不了，但规划、点火、跨 SOI、捕获这一串必须有办法自动跑一遍。
     bool demo = Environment.GetCommandLineArgs().Contains("--demo");
     double nextDemoLog = 0.0;
+    double nextReentryLog = 0.0;
     int demoStage = 0;
 
     if (demo)
@@ -979,6 +983,37 @@ static unsafe void Run()
     TerrainSurface terrainSurface = terrainSurfaces[terrainBody.Id];
 
     vessel.AttachSurface(terrainSurface);
+
+    if (reentryMode)
+    {
+        // 从默认阳面轨道位置取一个径向，构造 76 km 高度、5.0 km/s、-8° 航迹角的下坠初态。
+        Double3 radial = vessel.Orbit.StateAt(simTime).Position.Normalized;
+        Double3 tangent = Double3.Cross(new Double3(0.0, 1.0, 0.0), radial).Normalized;
+        // Tulth 半径仅 2914 km、环绕速度约 3.5 km/s、逃逸速度约 5.1 km/s：
+        // 76 km / 5.0 km/s（月球返回量级）/ -8° 航迹角能完整走一遍再入又不会一步跳过加热段。
+        double entryAltitude = 76_000.0;
+        double entrySpeed = 5_000.0;
+        double flightPath = -8.0 * Math.PI / 180.0;
+        Double3 position = radial * (homeBody.Radius + entryAltitude);
+        Double3 velocity = ((tangent * Math.Cos(flightPath)) + (radial * Math.Sin(flightPath))) * entrySpeed;
+        Double3 noseDir = velocity.Normalized;
+        Double3 rightDir = Double3.Cross(radial, noseDir).Normalized;
+        // --reentry-tilt <度>：初始姿态相对速度方向仰/偏转一个攻角（配合 --no-attitude 验证激波场随姿态旋转）。
+        if (Environment.GetCommandLineArgs().Contains("--reentry-tilt"))
+        {
+            string[] reentryArgs = Environment.GetCommandLineArgs();
+            int tiltIndex = Array.IndexOf(reentryArgs, "--reentry-tilt");
+            if (tiltIndex >= 0 && tiltIndex + 1 < reentryArgs.Length &&
+                double.TryParse(reentryArgs[tiltIndex + 1], CultureInfo.InvariantCulture, out double tiltDegrees))
+            {
+                double tilt = tiltDegrees * Math.PI / 180.0;
+                noseDir = (noseDir * Math.Cos(tilt)) + (rightDir * Math.Sin(tilt));
+                rightDir = (rightDir - (noseDir * Double3.Dot(rightDir, noseDir))).Normalized;
+            }
+        }
+        vessel.SetStateForTest(position, velocity, AttitudeState.PointingAlong(noseDir, rightDir).Orientation);
+        Log.Info($"[reentry] init alt={entryAltitude / 1000.0:F1}km speed={entrySpeed:F0}m/s fpa={flightPath * 180.0 / Math.PI:F1}deg");
+    }
 
     // Bepu 求解器内部跑在**随天体自转的体固连系**里（地形网格固定不动）。
     // 把飞船的惯性位置/速度/姿态换算到体固连系再 Rebuild：初始放置与以后落地共用。
@@ -1146,7 +1181,7 @@ static unsafe void Run()
     // ── 渲染资源（一次性注册）──────────────────────────────
     // 以前这里是"把顶点按索引展开写进映射缓冲 + push constant 里带缩放"，现在每份几何都是一个
     // 渲染器网格句柄：天体球与飞船零件各注册一次，之后每帧只往 Scene 里塞变换。
-    var extract = new RenderExtract(host.Renderer, terrainLodSettings.PatchResolution, bodyTextureIndices);
+    var extract = new RenderExtract(host.Renderer, terrainLodSettings.PatchResolution, bodyTextureIndices, lowQuality);
     var orbitMarkers = new OrbitMarkerSet();
 
     extract.RegisterBodies(system, terrainSurfaces);
@@ -1293,6 +1328,10 @@ static unsafe void Run()
             if (vessel.IsOnGround)
                 effectiveScale = Math.Min(effectiveScale, 1.0);
 
+            // 大气内再入（LocalFlight 且空气有效）限 10x：热平衡与粒子/壳层都以可观察的速度推进。
+            if (vessel.Regime == PhysicsRegime.LocalFlight && vessel.AirData.Valid)
+                effectiveScale = Math.Min(effectiveScale, 10.0);
+
             effectiveScaleNow = effectiveScale;
 
             // ── 不越过节点 ──
@@ -1402,6 +1441,7 @@ static unsafe void Run()
 
             vessel.SyncTo(system, simTime);
 
+
             // 点火可能就在 SyncTo 里开始：马上把挡位和"实际倍率"都收紧，后面的状态日志/面板同一帧就一致。
             ClampEngineWarp();
             if (vessel.IsBurning)
@@ -1484,6 +1524,22 @@ static unsafe void Run()
             {
                 lastStateSignature = signature;
                 Log.Info($"state  {signature}");
+            }
+
+            // --reentry：每 2 秒游戏时间一条热状态日志（无人值守核对物理量用）。
+            if (reentryMode && simTime >= nextReentryLog)
+            {
+                nextReentryLog = simTime + 2.0;
+                ReentryThermalState thermal = vessel.Thermal;
+                AirData air = vessel.AirData;
+                Log.Info(
+                    $"[reentry] t={simTime:F1}s alt={vessel.SurfaceAltitudeAt(simTime) / 1000.0:F1}km " +
+                    $"v={air.RelativeAirVelocity.Length:F0}m/s M={air.Mach:F1} rho={air.Density:E2} " +
+                    $"q={air.DynamicPressure / 1000.0:F2}kPa Tmax={thermal.MaxTemperatureK:F0}K " +
+                    $"shock={thermal.ShockTemperatureK:F0}K plasma={thermal.PlasmaStrength:F2} " +
+                    $"ablate={thermal.TotalAblationRateKgPerS:F2}kg/s " +
+                    $"parts=[{string.Join(",", thermal.TemperatureK.Select(t => $"{t:F0}"))}] " +
+                    $"abl=[{string.Join(",", thermal.AblatorKg.Select(a => $"{a:F1}"))}]");
             }
 
             // 每 5 秒一条快照：崩溃时能看到"最后正常的数值是什么"。
@@ -2194,7 +2250,8 @@ static unsafe void Run()
                 // 飞船零件：装配体原点是船体最底部，把质心对齐到轨道位置——
                 // 否则飞船会绕着屁股转，点火时看起来像在翻跟头。
                 Double3 baseWorld = vesselWorld - shipAxis * vessel.CenterOfMassHeight;
-                extract.AddVessel(baseWorld, camera.Eye, shipAxis, shipRollAxis);
+                extract.AddVessel(baseWorld, camera.Eye, shipAxis, shipRollAxis, vessel.Thermal.TemperatureK);
+                extract.SetReentryWind(vessel.AirData.RelativeAirVelocity);
 
                 // 尾焰：只在这个视图里出现（地图视图里它只有亚像素大）。
                 // 时间喂墙钟，求解器/滚动噪声用它推动涡流，与游戏时间加速无关。
@@ -2203,6 +2260,8 @@ static unsafe void Run()
                 double radialAltitude = (vesselWorld - planetCenterNow).Length - skyRadius;
                 extract.SetVesselPlume(
                     vessel, assembly, vesselWorld, shipAxis, camera.Eye, (float)now, radialAltitude, atmosphereDensity);
+                extract.SetReentryPlasma(vessel, baseWorld, shipAxis, camera.Eye);
+                extract.StepReentryParticles(vessel, baseWorld, shipAxis, shipRollAxis, camera.Eye, (float)Math.Min(frameSeconds, 0.1));
             }
 
             extract.EndFrame();
@@ -2467,6 +2526,27 @@ static void DrawPanel(
                 ImGui.Text($"  apoapsis  {FormatDistance(apoapsisRadius - vessel.Body.Radius),12} alt");
             else
                 ImGui.Text("  apoapsis  -");
+        }
+
+        // ── 再入热状态（--reentry 或已经热起来时显示） ──
+        if (Environment.GetCommandLineArgs().Contains("--reentry") || vessel.Thermal.MaxTemperatureK > 330.0)
+        {
+            ReentryThermalState thermal = vessel.Thermal;
+            AirData airNow = vessel.AirData;
+            ImGui.Separator();
+            ImGui.Text($"reentry  Tmax {thermal.MaxTemperatureK,5:F0} K  shock {thermal.ShockTemperatureK,5:F0} K");
+            ImGui.Text($"  air     M {airNow.Mach,5:F2}  q {Num(airNow.DynamicPressure / 1000.0, "F2"),6} kPa");
+            ImGui.Text($"  plasma  {thermal.PlasmaStrength,4:F2}");
+            if (vessel.Assembly is { } thermalAssembly)
+            {
+                int count = Math.Min(thermal.PartCount, thermalAssembly.Parts.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    string id = thermalAssembly.Parts[i].Definition.Id;
+                    ImGui.Text(
+                        $"  {id,-15} {thermal.TemperatureK[i],5:F0} K  abl {thermal.AblatorKg[i],4:F1} kg  {thermal.AblationRateKgPerS[i],4:F2} kg/s");
+                }
+            }
         }
 
         if (ImGui.Button("Place on ground"u8))

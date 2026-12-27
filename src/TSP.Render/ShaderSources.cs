@@ -83,6 +83,10 @@ internal static partial class ShaderSources
 
             // x..w: orthographic half-extent (m) of each sun-shadow cascade, near -> far; unused slots are 0.
             vec4 shadowCascadeRadii;
+
+            // xyz: unit direction the craft moves relative to the air, in render space (zero = no wind).
+            // The PBR surface-heat term uses it to make the windward faces hotter than the lee side.
+            vec4 reentryWind;
         } frame;
         """;
 
@@ -95,6 +99,8 @@ internal static partial class ShaderSources
             // split into hi/lo floats; zero for meshes whose position is already model-origin-relative.
             vec4 detailOriginHi;
             vec4 detailOriginLo;
+            // Reentry surface heat: x = skin temperature (K), yzw reserved (aberration/char in later passes).
+            vec4 heat;
             vec3 emissive;
             float metallic;
             float roughness;
@@ -1452,6 +1458,20 @@ internal static partial class ShaderSources
 
             color += pc.emissive;
 
+            // Reentry incandescence: blackbody chromaticity with an almost linear temperature ramp so a 600 K
+            // surface already shows dull red (2 km/s regime), 1000 K glows orange-red and 1400+ K runs
+            // yellow-white without clipping the high end. Windward faces (normal against the relative airflow)
+            // run hot; the lee side is cooled down to a fraction of the skin temperature so the glow has a
+            // directional falloff instead of a flat per-part tint.
+            if (pc.heat.x > 380.0)
+            {
+                float windward = dot(normalize(vNormal), frame.reentryWind.xyz);
+                float facing = smoothstep(-0.25, 0.75, windward);
+                float localTemperature = pc.heat.x * mix(0.78, 1.0, facing);
+                float excitation = clamp((localTemperature - 380.0) / 1000.0, 0.0, 2.2);
+                color += BlackbodyChromaticity(localTemperature) * (excitation * 3.8);
+            }
+
             // Blended surfaces are drawn into their own target after the opaque pass, where the resolved
             // scene colour and depth can be read back. Refract the scene behind the surface with a normal-based
             // screen offset, tint it by the base colour and fade where the surface meets geometry.
@@ -1561,7 +1581,8 @@ internal static partial class ShaderSources
             multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
         );
 
-        return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, PushBlock, PbrFragmentBody);
+        return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, PushBlock,
+            PlumeSpectrum.GlslBlackbody(), PbrFragmentBody);
     }
 
     // A full-screen triangle generated from the vertex index; used by the sky and the composite pass.
@@ -1722,13 +1743,6 @@ internal static partial class ShaderSources
         // Resolved linear HDR scene colour.
         layout(set = 0, binding = 8) uniform sampler2D sceneColor;
 
-        // Scene depth (MSAA or single sample) for the atmospheric integration distance.
-        #if MSAA_DEPTH
-        layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
-        #else
-        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
-        #endif
-
         // Additive bloom chain, half resolution.
         layout(set = 1, binding = 0) uniform sampler2D bloomMap;
 
@@ -1744,20 +1758,6 @@ internal static partial class ShaderSources
         """;
 
     private const string CompositeFragmentBody = """
-        // Reversed-Z scene depth: the nearest covered sample is the largest value; 0 is the far plane.
-        float CompositeSceneDepth()
-        {
-        #if MSAA_DEPTH
-            ivec2 pixel = ivec2(gl_FragCoord.xy);
-            return max(
-                max(texelFetch(sceneDepth, pixel, 0).r, texelFetch(sceneDepth, pixel, 1).r),
-                max(texelFetch(sceneDepth, pixel, 2).r, texelFetch(sceneDepth, pixel, 3).r)
-            );
-        #else
-            return texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
-        #endif
-        }
-
         // ACES fit, same curve the forward pass used before the HDR target existed.
         vec3 ToneMapAces(vec3 color)
         {
@@ -1782,10 +1782,82 @@ internal static partial class ShaderSources
                 hdr = mix(hdr, ssr.rgb, clamp(ssr.a * frame.effectParams.y, 0.0, 1.0));
             }
 
-            // Atmospheric scattering: integrate the density column along this pixel's view ray, up to the scene
-            // depth when it hits geometry (aerial perspective + planet limb halo) or to the edge of the atmosphere
-            // for sky pixels. Additive in linear radiance over the extinguished background: the sky thins with
-            // altitude and pressure continuously instead of switching to a bare star field.
+            // Atmosphere scattering has already been applied to the opaque scene before the additive
+            // particles / plume / plasma were drawn, so emissive effects sit on top of it.
+
+            // Transparent surfaces rendered into their own target (they refract the resolved scene); the layer
+            // is premultiplied, so compositing is a lerp towards it.
+            vec4 transparent = textureLod(transparentMap, uv, 0.0);
+            hdr = (hdr * (1.0 - clamp(transparent.a, 0.0, 1.0))) + transparent.rgb;
+
+            // Exposure, then bloom: the chain already carries the exposed highlights, so it is added after the
+            // exposure multiply and before the tone curve. That keeps bright embers glowing instead of turning
+            // into flat white patches.
+            vec3 exposed = (hdr * frame.postParams.x)
+                + (textureLod(bloomMap, uv, 0.0).rgb * frame.bloomParams.z);
+
+            vec3 mapped = ToneMapAces(exposed);
+
+            // The swapchain format is UNORM, so the sRGB transfer lives here rather than in hardware.
+            mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+
+            // One code unit of interleaved gradient noise: cheap, and it breaks up banding in the sky and
+            // in the broad falloffs the tone curve produces.
+            float dither = (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5)
+                / 255.0;
+
+            outColor = vec4(mapped + dither, 1.0);
+        }
+        """;
+
+
+    /// <summary>
+    ///     Fullscreen atmosphere pass: integrates single-scattered Rayleigh + Mie light along each pixel's view
+    ///     ray against the opaque scene (depth-capped aerial perspective and the planet limb halo) and writes the
+    ///     result into the working HDR target. Runs right after the opaque scene pass and BEFORE the additive
+    ///     particle / plume / plasma passes, so emissive effects are never attenuated or washed out by the
+    ///     atmosphere behind them.
+    /// </summary>
+    private const string AtmosphereFragmentHead = """
+        layout(location = 0) in vec2 vNdc;
+        layout(location = 0) out vec4 outColor;
+        layout(set = 0, binding = 8) uniform sampler2D sceneColor;
+
+        #if MSAA_DEPTH
+        layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
+        #else
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+        #endif
+        """;
+
+    private const string AtmosphereFragmentBody = """
+        // Reversed-Z scene depth: the nearest covered sample is the largest value; 0 is the far plane.
+        float AtmosphereSceneDepth()
+        {
+        #if MSAA_DEPTH
+            ivec2 pixel = ivec2(gl_FragCoord.xy);
+            return max(
+                max(texelFetch(sceneDepth, pixel, 0).r, texelFetch(sceneDepth, pixel, 1).r),
+                max(texelFetch(sceneDepth, pixel, 2).r, texelFetch(sceneDepth, pixel, 3).r)
+            );
+        #else
+            return texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
+        #endif
+        }
+
+        void main()
+        {
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            vec4 scene = textureLod(sceneColor, uv, 0.0);
+            vec3 hdr = scene.rgb;
+
+        __ATMOSPHERE_BLOCK__
+
+            outColor = vec4(hdr, scene.a);
+        }
+        """;
+
+    private const string AtmosphereScatterBlock = """
             float atmosphereDensity = clamp(frame.atmosphereParams.z, 0.0, 1.0);
             if (atmosphereDensity > 0.0)
             {
@@ -1797,7 +1869,7 @@ internal static partial class ShaderSources
                     + (frame.cameraUp.xyz * (-vNdc.y * tanHalfFov))
                 );
 
-                float depth = CompositeSceneDepth();
+                float depth = AtmosphereSceneDepth();
                 float maxDistance = -1.0;
                 if (depth > 0.0)
                 {
@@ -1846,31 +1918,26 @@ internal static partial class ShaderSources
 
                 hdr = (hdr * transmittance) + scattered;
             }
-
-            // Transparent surfaces rendered into their own target (they refract the resolved scene); the layer
-            // is premultiplied, so compositing is a lerp towards it.
-            vec4 transparent = textureLod(transparentMap, uv, 0.0);
-            hdr = (hdr * (1.0 - clamp(transparent.a, 0.0, 1.0))) + transparent.rgb;
-
-            // Exposure, then bloom: the chain already carries the exposed highlights, so it is added after the
-            // exposure multiply and before the tone curve. That keeps bright embers glowing instead of turning
-            // into flat white patches.
-            vec3 exposed = (hdr * frame.postParams.x)
-                + (textureLod(bloomMap, uv, 0.0).rgb * frame.bloomParams.z);
-
-            vec3 mapped = ToneMapAces(exposed);
-
-            // The swapchain format is UNORM, so the sRGB transfer lives here rather than in hardware.
-            mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
-
-            // One code unit of interleaved gradient noise: cheap, and it breaks up banding in the sky and
-            // in the broad falloffs the tone curve produces.
-            float dither = (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5)
-                / 255.0;
-
-            outColor = vec4(mapped + dither, 1.0);
-        }
         """;
+
+    /// <summary>Builds the fullscreen atmosphere-composite stage for the scene's depth sample count.</summary>
+    public static string AtmosphereFragment(bool multisampledDepth)
+    {
+        string prelude = SkyPrelude.Replace(
+            "#version 450",
+            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+        );
+
+        string body = AtmosphereFragmentBody.Replace("__ATMOSPHERE_BLOCK__", AtmosphereScatterBlock);
+
+        return string.Join(
+            Environment.NewLine + Environment.NewLine,
+            prelude,
+            AtmosphereFragmentHead,
+            FrameBlock,
+            body
+        );
+    }
 
     /// <summary>Composite stage for the scene's sample count (the atmosphere reads the depth attachment).</summary>
     public static string CompositeFragment(bool multisampledDepth)

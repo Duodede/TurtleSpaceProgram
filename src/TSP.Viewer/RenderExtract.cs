@@ -4,6 +4,7 @@ using Brutal.Numerics;
 using TSP.Render;
 using TSP.Core.Numerics;
 using TSP.Core.Parts;
+using TSP.Core.Physics;
 using TSP.Core.Rendering;
 using TSP.Core.Terrain;
 using TSP.Core.Vessels;
@@ -156,8 +157,28 @@ internal sealed class RenderExtract
     /// <summary>Renderer handle of the emissive inner-nozzle cone drawn while the engine burns.</summary>
     private int _engineGlowHandle = -1;
 
-    /// <summary>Unlit additive billboards at the nozzle exit that keep the flame bright from every end-on direction.</summary>
-    private readonly ParticleInstance[] _exitGlowParticles = new ParticleInstance[2];
+    /// <summary>Per-frame additive particle buffer: two nozzle-exit glow sprites plus the ablation embers.</summary>
+    private readonly ParticleInstance[] _particles;
+
+    /// <summary>CPU ember pool for ablation fragments (swept aft, radiatively cooled, blackbody coloured).</summary>
+    private readonly ReentryParticlePool _reentryParticles;
+
+    /// <summary>Embers spawned per kilogram of ablated heat-shield mass.</summary>
+    private const float EmbersPerKgAblated = 16000f;
+
+    /// <summary>Minimum ember shedding rate from the hottest part once it is visibly hot (per second).</summary>
+    private const float MinHotSheddingRate = 480f;
+
+    /// <summary>Maximum ember spawns processed in one frame; keeps a big ablation burst from stalling the frame.</summary>
+    private const int MaxEmberSpawnsPerFrame = 96;
+
+    private float _reentrySpawnCredit;
+    private uint _reentryRandom = 0x51F15EEDu;
+
+    /// <summary>Reused axisymmetric body profile (ship frame, 4 floats per segment) for the shock shell.</summary>
+    private readonly float4[] _plasmaProfile = new float4[Scene.MaxPlasmaProfileSegments];
+    private int _plasmaProfileCount;
+    private VesselAssembly? _plasmaProfileAssembly;
 
     /// <summary>Wall-clock time (plumeTime seconds) the current burn started, or negative when idle.</summary>
     private float _burnStartTime = -1.0f;
@@ -187,12 +208,17 @@ internal sealed class RenderExtract
     public RenderExtract(
         VulkanRenderer renderer,
         int patchResolution,
-        IReadOnlyDictionary<string, BodyTextureIndices>? bodyTextures = null)
+        IReadOnlyDictionary<string, BodyTextureIndices>? bodyTextures = null,
+        bool lowQuality = false)
     {
         ArgumentNullException.ThrowIfNull(renderer);
 
         _renderer = renderer;
         _bodyTextures = bodyTextures;
+
+        int emberCapacity = lowQuality ? ReentryParticlePool.LowCapacity : ReentryParticlePool.HighCapacity;
+        _reentryParticles = new ReentryParticlePool(emberCapacity);
+        _particles = new ParticleInstance[emberCapacity + 2];
 
         // Planet-scale geometry must be single-sided: the flight view's depth range spans
         // ship metres to a planet many thousands of km away, so a front-facing triangle and
@@ -233,7 +259,7 @@ internal sealed class RenderExtract
             Objects = _objects,
             Lines = _lines.Lines,
             Lights = _lights,
-            Particles = _exitGlowParticles,
+            Particles = _particles,
             Exposure = SceneExposure,
             Ambient = new float3(SceneAmbient, SceneAmbient * 1.1f, SceneAmbient * 1.6f),
             BloomIntensity = 0.25f,
@@ -434,6 +460,7 @@ internal sealed class RenderExtract
         _scene.LineCount = 0;
         _scene.PlumeCount = 0;
         _scene.ParticleCount = 0;
+        _scene.PlasmaCount = 0;
     }
 
     /// <summary>
@@ -469,7 +496,8 @@ internal sealed class RenderExtract
     ///     Queues the whole vessel. <paramref name="shipAxis" /> is the body +Y (thrust axis) and
     ///     <paramref name="rollAxis" /> the body +Z, both in world space.
     /// </summary>
-    public void AddVessel(Double3 baseWorld, Double3 eye, Double3 shipAxis, Double3 rollAxis)
+    public void AddVessel(Double3 baseWorld, Double3 eye, Double3 shipAxis, Double3 rollAxis,
+        ReadOnlySpan<double> partTemperatures = default)
     {
         float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1.0f, ToLocalDir(shipAxis), ToLocalDir(rollAxis));
 
@@ -484,12 +512,13 @@ internal sealed class RenderExtract
             if (_partVisuals[i] is { } visual)
             {
                 float4x4 placement = float4x4.CreateTranslation(0f, _partBaseOffsets[i], 0f) * model;
+                float partHeat = i < partTemperatures.Length ? (float)partTemperatures[i] : 0f;
                 foreach (PartSubmesh submesh in visual.Submeshes)
                 {
                     if (_objectCount >= _objects.Length)
                         return;
 
-                    AddObject(submesh.Handle, submesh.Material, submesh.Transform * placement);
+                    AddObject(submesh.Handle, submesh.Material, submesh.Transform * placement, surfaceTemperatureK: partHeat);
                 }
 
                 continue;
@@ -498,7 +527,101 @@ internal sealed class RenderExtract
             if (_partMeshes[i] < 0 || _objectCount >= _objects.Length)
                 continue;
 
-            AddObject(_partMeshes[i], _partMaterial, model);
+            AddObject(_partMeshes[i], _partMaterial, model,
+                surfaceTemperatureK: i < partTemperatures.Length ? (float)partTemperatures[i] : 0f);
+        }
+    }
+
+    /// <summary>
+    ///     Publishes the direction the craft moves relative to the air (world space) as the shared render-space
+    ///     reentry wind. Drives the blackbody windward/lee gradient and the shock/plasma shell orientation.
+    /// </summary>
+    public void SetReentryWind(Double3 worldRelativeAirVelocity)
+    {
+        double speed = worldRelativeAirVelocity.Length;
+        _scene.ReentryWind = speed > 1.0e-3 ? ToLocalDir(worldRelativeAirVelocity / speed) : default;
+    }
+
+    /// <summary>
+    ///     Publishes the vessel's shock / plasma / condensation shell for this frame. None is emitted while both
+    ///     strengths are below a half percent, so the pass costs nothing in vacuum or at rest.
+    /// </summary>
+    public void SetReentryPlasma(Vessel vessel, Double3 baseWorld, Double3 shipAxis, Double3 eye)
+    {
+        _scene.PlasmaCount = 0;
+
+        ReentryThermalState thermal = vessel.Thermal;
+        if (thermal.PlasmaStrength < 0.005)
+            return;
+
+        AirData air = vessel.AirData;
+        double speed = air.RelativeAirVelocity.Length;
+        if (!air.Valid || speed < 1.0)
+            return;
+
+        Double3 center = baseWorld + (shipAxis * (_vesselLength * 0.5));
+        VehicleGeometry geometry = vessel.VehicleGeometry;
+        BuildPlasmaProfile(vessel);
+
+        _scene.Plasmas[0] = new PlasmaInstance
+        {
+            Position = ToLocal(center, eye),
+            Wind = ToLocalDir(air.RelativeAirVelocity / speed),
+            ShipAxis = ToLocalDir(shipAxis.Normalized),
+            Profile = _plasmaProfile,
+            ProfileSegmentCount = _plasmaProfileCount,
+            ShipRadius = MathF.Max((float)geometry.MaxRadius, 0.1f),
+            ShipHalfLength = MathF.Max(_vesselLength * 0.5f, 0.1f),
+            PlasmaStrength = (float)thermal.PlasmaStrength,
+            ShockTemperatureK = (float)thermal.ShockTemperatureK,
+            Mach = (float)air.Mach,
+            Seed = 0.37f,
+        };
+        _scene.PlasmaCount = 1;
+    }
+
+    /// <summary>
+    ///     Rebuilds the axisymmetric body profile (ship axial y from the vessel midpoint, radius at each end)
+    ///     from the assembly's part geometry. Cylinders/cones are one linear segment; the ogive nose is split
+    ///     into four so its curved silhouette is followed closely. Cached per assembly instance.
+    /// </summary>
+    private void BuildPlasmaProfile(Vessel vessel)
+    {
+        if (ReferenceEquals(_plasmaProfileAssembly, vessel.Assembly) && _plasmaProfileCount > 0)
+            return;
+
+        _plasmaProfileAssembly = vessel.Assembly;
+        _plasmaProfileCount = 0;
+
+        VehicleGeometry geometry = vessel.VehicleGeometry;
+        double mid = geometry.Length * 0.5;
+
+        for (int i = 0; i < geometry.Parts.Count && _plasmaProfileCount < _plasmaProfile.Length; i++)
+        {
+            PartGeometry part = geometry.Parts[i];
+            double y0 = part.BottomHeight - mid;
+            double y1 = (part.BottomHeight + part.Length) - mid;
+            double rb = part.BottomDiameter * 0.5;
+            double rt = part.TopDiameter * 0.5;
+
+            if (part.Shape == PartShape.Ogive && _plasmaProfileCount + 4 <= _plasmaProfile.Length)
+            {
+                const int slices = 4;
+                for (int k = 0; k < slices; k++)
+                {
+                    double t0 = k / (double)slices;
+                    double t1 = (k + 1) / (double)slices;
+                    _plasmaProfile[_plasmaProfileCount++] = new float4(
+                        (float)(y0 + ((y1 - y0) * t0)),
+                        (float)(y0 + ((y1 - y0) * t1)),
+                        (float)ShapeAerodynamics.RadiusAt(part, t0),
+                        (float)ShapeAerodynamics.RadiusAt(part, t1));
+                }
+            }
+            else
+            {
+                _plasmaProfile[_plasmaProfileCount++] = new float4((float)y0, (float)y1, (float)rb, (float)rt);
+            }
         }
     }
 
@@ -725,14 +848,14 @@ internal sealed class RenderExtract
             // Waterfall cone shells are hollow, so on the exhaust axis the bright core projects as a thin ring
             // hidden behind the bell; these fill that axis with light from both ends (the first calibrated
             // brightness that read best in-game).
-            _exitGlowParticles[0] = new ParticleInstance
+            _particles[0] = new ParticleInstance
             {
                 Position = exitCenter + downstream * 0.18f,
                 Size = VesselPlumeExitRadius * 2.7f,
                 Color = new float3(1.15f, 1.55f, 2.30f) * (2.4f * lit),
                 Alpha = Math.Clamp(lit, 0.0f, 1.0f) * 0.85f,
             };
-            _exitGlowParticles[1] = new ParticleInstance
+            _particles[1] = new ParticleInstance
             {
                 Position = exitCenter + downstream * 0.55f,
                 Size = VesselPlumeExitRadius * 5.6f,
@@ -744,6 +867,152 @@ internal sealed class RenderExtract
 
         _scene.Plumes[0] = plume;
         _scene.PlumeCount = 1;
+    }
+
+    /// <summary>
+    ///     Steps the ablation ember pool and appends its sprites to the scene particle buffer. Spawning is driven
+    ///     by the hottest ablating part's mass-loss rate (16k embers/kg), with a floor of 480 embers/s shed by
+    ///     the hottest part once it exceeds ~900 K so the trail is still populated at the 2 km/s regime before
+    ///     sustained ablation begins. The pool itself lives in TSP.Render (pure maths) and is covered by the
+    ///     headless smoke runner.
+    /// </summary>
+    public void StepReentryParticles(
+        Vessel vessel,
+        Double3 baseWorld,
+        Double3 shipAxis,
+        Double3 rollAxis,
+        Double3 eye,
+        float dt)
+    {
+        dt = Math.Clamp(dt, 0f, 0.05f);
+        AirData air = vessel.AirData;
+        ReentryThermalState thermal = vessel.Thermal;
+
+        double speed = air.RelativeAirVelocity.Length;
+        float slipSpeed = (float)Math.Clamp(speed * 0.045, 18.0, 170.0);
+        _reentryParticles.Update(dt, slipSpeed, (float)thermal.AmbientTemperatureK);
+
+        if (!air.Valid || speed < 1.0)
+            return;
+
+        // Highest ablative mass loss drives the dense ember stream; if ablation has not kicked in yet,
+        // the hottest heated part still sheds a floor of incandescent embers (visible from ~2 km/s up).
+        double ablationRate = 0.0;
+        int hotPart = -1;
+        int hottestPart = -1;
+        double hottestTemperature = 0.0;
+        for (int i = 0; i < thermal.PartCount; i++)
+        {
+            if (thermal.AblationRateKgPerS[i] > ablationRate)
+            {
+                ablationRate = thermal.AblationRateKgPerS[i];
+                hotPart = i;
+            }
+
+            if (thermal.TemperatureK[i] > hottestTemperature)
+            {
+                hottestTemperature = thermal.TemperatureK[i];
+                hottestPart = i;
+            }
+        }
+
+        VehicleGeometry geometry = vessel.VehicleGeometry;
+        Double3 axis = shipAxis.Normalized;
+        double midHeight = geometry.Length * 0.5;
+        Double3 centerWorld = baseWorld + (axis * midHeight);
+
+        int spawnPart = hotPart >= 0 ? hotPart : hottestPart;
+        double hotSheddingRate = MinHotSheddingRate
+            * ReentryThermalModel.SmoothStep(700.0, 1200.0, hottestTemperature);
+        double spawnRate = Math.Max(ablationRate * EmbersPerKgAblated, hotSheddingRate);
+
+        if (spawnPart >= 0 && spawnRate > 1.0e-3 && spawnPart < geometry.Parts.Count && !shipAxis.Equals(default))
+        {
+            _reentrySpawnCredit += (float)(spawnRate * dt);
+            int spawnCount = Math.Min((int)_reentrySpawnCredit, MaxEmberSpawnsPerFrame);
+            _reentrySpawnCredit -= spawnCount;
+            if (spawnCount > 0)
+            {
+                Double3 right = rollAxis - (axis * Double3.Dot(rollAxis, axis));
+                if (right.LengthSquared < 1.0e-9)
+                {
+                    Double3 hint = Math.Abs(axis.Y) < 0.9 ? new Double3(0.0, 1.0, 0.0) : new Double3(1.0, 0.0, 0.0);
+                    right = Double3.Cross(axis, hint);
+                }
+
+                right = right.Normalized;
+                Double3 forward = Double3.Cross(axis, right).Normalized;
+
+                Double3 wind = air.RelativeAirVelocity / speed;
+                Double3 e1 = Double3.Cross(wind, Math.Abs(wind.Y) < 0.95 ? new Double3(0.0, 1.0, 0.0) : new Double3(1.0, 0.0, 0.0)).Normalized;
+                Double3 e2 = Double3.Cross(wind, e1).Normalized;
+
+                PartGeometry part = geometry.Parts[spawnPart];
+                float partTemperature = (float)thermal.TemperatureK[spawnPart];
+
+                for (int spawn = 0; spawn < spawnCount && _reentryParticles.Count < _reentryParticles.Capacity; spawn++)
+                {
+                    float t = 0.06f + (0.66f * NextReentryRandom());
+                    float phi = NextReentryRandom() * MathF.Tau;
+                    double radius = ShapeAerodynamics.RadiusAt(part, t);
+                    Double3 radial = (right * Math.Cos(phi)) + (forward * Math.Sin(phi));
+                    double axial = part.BottomHeight + (part.Length * t);
+                    Double3 offset = (axis * (axial - midHeight)) + (radial * radius);
+
+                    double alongOffset = Double3.Dot(offset, wind);
+                    Double3 lateralOffset = offset - (wind * alongOffset);
+                    double alongLateral1 = Double3.Dot(lateralOffset, e1);
+                    double alongLateral2 = Double3.Dot(lateralOffset, e2);
+
+                    Double3 outward = ((radial * 0.85) + (axis * (t > 0.45f ? 0.35 : -0.12))).Normalized;
+                    float outSpeed = 6f + (NextReentryRandom() * 12f);
+                    double outwardAlong = Double3.Dot(outward, wind);
+                    Double3 outwardLateral = outward - (wind * outwardAlong);
+
+                    _reentryParticles.Emit(new ReentryParticleSpawn
+                    {
+                        Along = (float)alongOffset + ((NextReentryRandom() - 0.5f) * 0.25f),
+                        LateralX = (float)alongLateral1 + ((NextReentryRandom() - 0.5f) * 0.25f),
+                        LateralY = (float)alongLateral2 + ((NextReentryRandom() - 0.5f) * 0.25f),
+                        AlongVelocity = ((float)outwardAlong * outSpeed) + ((NextReentryRandom() - 0.5f) * 8f),
+                        LateralVelocityX = ((float)Double3.Dot(outwardLateral, e1) * outSpeed) + ((NextReentryRandom() - 0.5f) * 7f),
+                        LateralVelocityY = ((float)Double3.Dot(outwardLateral, e2) * outSpeed) + ((NextReentryRandom() - 0.5f) * 7f),
+                        TemperatureK = partTemperature * (0.86f + (0.28f * NextReentryRandom())),
+                        Size = 0.06f + (0.13f * NextReentryRandom() * NextReentryRandom()),
+                        Lifetime = 0.85f + (1.15f * NextReentryRandom()),
+                    });
+                }
+            }
+        }
+
+        if (_reentryParticles.Count == 0)
+            return;
+
+        int baseCount = Math.Clamp(_scene.ParticleCount, 0, _particles.Length);
+        if (baseCount >= _particles.Length)
+            return;
+
+        Double3 windRenderWorld = air.RelativeAirVelocity / speed;
+        Double3 e1World = Double3.Cross(windRenderWorld, Math.Abs(windRenderWorld.Y) < 0.95 ? new Double3(0.0, 1.0, 0.0) : new Double3(1.0, 0.0, 0.0)).Normalized;
+        Double3 e2World = Double3.Cross(windRenderWorld, e1World).Normalized;
+
+        int appended = _reentryParticles.WriteTo(
+            _particles.AsSpan(baseCount),
+            ToLocal(centerWorld, eye),
+            ToLocalDir(windRenderWorld),
+            ToLocalDir(e1World),
+            ToLocalDir(e2World));
+        _scene.ParticleCount = baseCount + appended;
+    }
+
+    private float NextReentryRandom()
+    {
+        uint x = _reentryRandom;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        _reentryRandom = x;
+        return (x & 0x00FFFFFFu) / 16777216.0f;
     }
 
     /// <summary>Emission colour of the hot nozzle interior (linear HDR, hydrolox blue-white).</summary>
@@ -928,7 +1197,8 @@ internal sealed class RenderExtract
         Material material,
         float4x4 model,
         float3 detailOriginHi = default,
-        float3 detailOriginLo = default)
+        float3 detailOriginLo = default,
+        float surfaceTemperatureK = 0f)
     {
         _objects[_objectCount++] = new SceneObject
         {
@@ -937,6 +1207,7 @@ internal sealed class RenderExtract
             MeshIndex = meshHandle,
             DetailOriginHi = detailOriginHi,
             DetailOriginLo = detailOriginLo,
+            SurfaceTemperatureK = surfaceTemperatureK,
         };
     }
 

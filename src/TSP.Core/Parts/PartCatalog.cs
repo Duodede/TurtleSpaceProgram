@@ -32,7 +32,8 @@ public static class PartCatalog
         dryMass: 300.0,
         diameter: 3.0,       // 底面（喷管出口，朝外）
         length: 2.4,
-        topDiameter: 1.2)    // 顶面（接贮箱）
+        topDiameter: 1.2,    // 顶面（接贮箱）
+        thermal: PartThermal.Engine)
         .With(new EngineModule(thrust: 60_000.0, isp: 100_000.0))
         // 矢量：±5°、最快 20°/s、响应带宽 12 rad/s。
         // 参考现实中的上面级发动机（±3°~±8°），太小控制不了大船，
@@ -46,7 +47,8 @@ public static class PartCatalog
         shape: PartShape.Cylinder,
         dryMass: 1_200.0,
         diameter: StandardDiameter,
-        length: 6.0)
+        length: 6.0,
+        thermal: PartThermal.Tank)
         .With(new TankModule(capacity: 1_500.0));
 
     /// <summary>
@@ -60,7 +62,8 @@ public static class PartCatalog
         dryMass: 80.0,
         diameter: StandardDiameter,
         length: 3.6,
-        topDiameter: 0.12);   // 近似尖顶，供碰撞/着陆采样使用
+        topDiameter: 0.12,   // 近似尖顶，供碰撞/着陆采样使用
+        thermal: PartThermal.NoseShield);
 
     /// <summary>
     /// 3 m 控制模块：扁柱，含指令舱、反作用轮与 RCS。
@@ -75,7 +78,8 @@ public static class PartCatalog
         shape: PartShape.FlatCylinder,
         dryMass: 500.0,
         diameter: StandardDiameter,
-        length: 1.2)
+        length: 1.2,
+        thermal: PartThermal.Control)
         .With(new CommandModule(crewed: true))
         .With(new ReactionWheelModule(torque: 5_000.0, maxMomentum: 4_000.0))
         // RCS 每轴 2000 N·m、力臂 2 m、单组元推进剂 ve 2900 m/s
