@@ -3128,3 +3128,30 @@ Reentry Particle Effect (Renewed)（粒子触发/预算、尾迹滞后坑）与 
 根因：几何着色器 `bool isStreak = streakRand > 0.70 && entrySpeed > 0.35; if (isStreak) { 换蓝紫 ×1.6/×1.5/×1.3；effectLen ×2；alpha ×2 }`——布尔开关在 entrySpeed 跨 0.35 时整批丝带一帧变紫，减速回落时一帧变红。
 改为连续量：`plasmaMix = smoothstep(0.18, 0.55, entrySpeed)`（entrySpeed 由 Core 平滑的 EntryStrength 导出，随大气密度/动压/速度连续变化）、`streakW = smoothstep(0.68, 0.98, streakRand)`、`blueW = saturate(plasmaMix·(0.40+0.60·streakW))`；warm/blue 两套色按 blueW 混合，`streakBoost = 1 + plasmaMix·streakW` 施加到 effectLen 与 alpha（替代 ×2 跳变）。冒烟断言改为检查 `plasmaMix`/`streakBoost` 且不得出现 `bool isStreak`。
 截图：`firefly_seq_260.png`（52.8 km，紫）、`firefly_seq_380.png`（40.2 km，紫白 + 发动机表面金黄热）、`firefly_seq_820.png`/`1200.png`（减速段尾流变淡）——沿时间轴无跳变。
+
+## 48. `/` 暂停时姿态与发动机仍可操作（2026-12-25）
+
+**反馈**：按 `/` 暂停后，姿态仍可控制（手动/SAS），发动机也仍能开关。
+
+**根因**：`/` 路径只冻结了 `simTime` 推进，没有冻结控制与姿态：
+- `StepAttitude` 只判 `!menuOpen`，漏了 `!paused`（ESC 菜单设 `menuOpen` 所以没这问题，`/` 不设）；
+- 键处理与主循环控制块在 `paused` 时照常把 WASD/Shift/Ctrl 写进 `key*` / `throttle` / `vessel.Control.*`，
+  `SyncTo` 仍以同一 `simTime` 每帧调用：Shift/Ctrl/Z/X 改 `Control.Throttle` 后 `TryBeginManualThrust` 立刻点火/关机；
+- 面板 `Abort burn` / `Place on ground` 按钮与 `Execute` 也还能直接改状态。
+
+**修法**（`src/TSP.Viewer/Program.cs`）：
+- `ClearHeldInput` 同时清 `toggleSasRequested / toggleRcsRequested / placeOnGroundRequested`；`/` 暂停时调用它。
+- 把 `OnKey` 回调提取为 `HandleKey(key, action)`（便于 `--pause-test` 注入）；`/` 移出第二段 switch 提前处理；
+  暂停期间只放行 `F / M / C / Tab / 1-3 / , .`（镜头/视图/焦点/时间挡位），其余按键全部丢弃（含轴键的 Press/Repeat/Release）。
+- 主循环控制块（油门增量、SAS/RCS 开关、`Control.Pitch/Yaw/Roll/Throttle`、`G` 放置、节点自动对准、`--burn` 覆盖）
+  整体包进 `if (!paused && !menuOpen)`；`StepAttitude` 改为 `if (!paused && !menuOpen)`。
+- 面板按钮：`Place on ground`、`Abort burn` 在 `paused` 时 `BeginDisabled`；`Execute` 点击加 `&& !paused`。
+- 新增回归参数 `--pause-test`：第 20 帧把船摆到与顺行垂直并开 SAS，第 30 帧 `/` 暂停并快照
+  （姿态四元数、角速度、`simTime`、throttle、`Control.Throttle/Pitch`、`IsBurning`、RCS、Sas），
+  第 40–45 帧经 `HandleKey` 模拟 W / LeftShift / Z / T / R / G，第 90 帧比对并恢复。
+
+**验证**：`dotnet artifacts/chk_pause/TSP.Viewer.dll --orbit --alt 200 --quality low --pause-test --frames 120`
+→ `[pause-test] paused=True sas=PROGRADE w=0.015`（确实带着残余角速度/错位进入暂停），
+第 90 帧 `[pause-test] PASS dOrient=0.00 dOmega=0.00 dTime=0.000 throttle=0.00/0.00 ctlThrottle=0.00/0.00
+pitch=0.00/0.00 burning=False/False rcs=True/True sas=PROGRADE/PROGRADE`，恢复后 `paused=False`，正常退出。
+（正式 `bin/Release` 构建时游戏进程还在运行锁着 exe，需关闭后 `scripts\build.cmd` 部署。）

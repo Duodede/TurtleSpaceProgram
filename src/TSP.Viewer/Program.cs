@@ -485,6 +485,20 @@ static unsafe void Run()
     // 验证最小化期间不提交 0×0 交换链、恢复后能正常重建出帧。
     bool minimizeTest = Environment.GetCommandLineArgs().Contains("--minimize-test");
 
+    // --pause-test：第 20 帧开 SAS（保持对姿态的持续力矩需求），第 30 帧按 `/` 暂停并快照，
+    // 第 40 帧起模拟按 W/Shift/Z/T/R/G，第 90 帧比对状态——暂停期间姿态、油门、发动机、
+    // SAS/RCS 都必须保持不变。配 --frames 120 做无人值守回归（需要 --orbit，避免地面接触干扰）。
+    bool pauseTest = Environment.GetCommandLineArgs().Contains("--pause-test");
+    Quat pauseTestOrientation = Quat.Identity;
+    Double3 pauseTestAngularVelocity = Double3.Zero;
+    double pauseTestSimTime = 0.0;
+    double pauseTestThrottle = 0.0;
+    double pauseTestControlThrottle = 0.0;
+    double pauseTestControlPitch = 0.0;
+    bool pauseTestBurning = false;
+    bool pauseTestRcs = false;
+    SasMode pauseTestSas = SasMode.Manual;
+
     // 开局是否直接把船放在母星地表（船轴朝天顶、静止）。
     //
     // 默认**是**：地面接触（Bepu）是当前开发的主战场，直接开窗就该看到飞船坐在地上，
@@ -645,9 +659,12 @@ static unsafe void Run()
     {
         keyPitchUp = keyPitchDown = keyYawLeft = keyYawRight = false;
         keyRollLeft = keyRollRight = keyThrottleUp = keyThrottleDown = false;
+        toggleSasRequested = false;
+        toggleRcsRequested = false;
+        placeOnGroundRequested = false;
     }
 
-    host.Window.OnKey += (handle, key, _, action, _) =>
+    void HandleKey(GlfwKey key, GlfwKeyAction action)
     {
         // 轴类按键（WASD/QE/Shift/Ctrl）要区分按下与松开；
         // **按住时 GLFW 会发 Repeat**：Repeat 必须继续视为"按住"，否则超过系统重复延迟（约 0.5 s）
@@ -682,8 +699,62 @@ static unsafe void Run()
             return;
         }
 
+        // `/` 暂停时间（不呼出菜单）：暂停时冻结姿态、油门/发动机、SAS/RCS 等全部飞船操纵，
+        // 并且屏蔽游戏键位（WASD/Shift/Ctrl/Z/X/T/R/G），只保留镜头/视图切换。
+        if (pressed && key == GlfwKey.Slash)
+        {
+            paused = !paused;
+            if (paused) ClearHeldInput();
+            Log.Info(paused ? "[pause] paused" : "[pause] resumed");
+            return;
+        }
+
         // 菜单打开时屏蔽所有游戏内输入，避免在暂停界面里误触快捷键/操作飞船。
         if (menuOpen) return;
+
+        // `/` 暂停期间只允许切换镜头/视图/焦点/时间挡位；飞船操纵键全部丢弃。
+        // 姿态由主循环的 StepAttitude 门控，这里还要挡住油门、SAS/RCS 开关和放置键，
+        // 否则暂停时仍能改 Control.Throttle → SyncTo 会直接点着发动机。
+        if (paused)
+        {
+            if (pressed)
+            {
+                switch (key)
+                {
+                    case GlfwKey.F:
+                        if (!flightView) trackVessel = !trackVessel;
+                        break;
+                    case GlfwKey.M:
+                        flightView = !flightView;
+                        break;
+                    case GlfwKey.C:
+                        chaseCamera = !chaseCamera;
+                        break;
+                    case GlfwKey.Tab:
+                        CycleFocus();
+                        break;
+                    case GlfwKey.Number1:
+                        FocusOn(system.Root);
+                        break;
+                    case GlfwKey.Number2:
+                        FocusOn(system.Require("tulth"));
+                        break;
+                    case GlfwKey.Number3:
+                        FocusOn(system.Require("tunar"));
+                        break;
+                    case GlfwKey.Comma:
+                        warpIndex = Math.Max(0, warpIndex - 1);
+                        timeScale = warpRates[warpIndex];
+                        break;
+                    case GlfwKey.Period:
+                        warpIndex = Math.Min(warpRates.Length - 1, warpIndex + 1);
+                        timeScale = warpRates[warpIndex];
+                        break;
+                }
+            }
+
+            return;
+        }
 
         switch (key)
         {
@@ -714,10 +785,6 @@ static unsafe void Run()
             case GlfwKey.Period:
                 warpIndex = Math.Min(warpRates.Length - 1, warpIndex + 1);
                 timeScale = warpRates[warpIndex];
-                break;
-
-            case GlfwKey.Slash:
-                paused = !paused;
                 break;
 
             case GlfwKey.F:
@@ -774,7 +841,9 @@ static unsafe void Run()
                 placeOnGroundRequested = true;
                 break;
         }
-    };
+    }
+
+    host.Window.OnKey += (_, key, _, action, _) => HandleKey(key, action);
 
     host.Window.OnMouseButton += (_, button, action, _) =>
     {
@@ -1243,6 +1312,73 @@ static unsafe void Run()
             double frameSeconds = Math.Max(0.0, now - lastTime);
             lastTime = now;
 
+            if (pauseTest)
+            {
+                if (Log.Frame == 20)
+                {
+                    // 故意把船摆到与顺行垂直的方向，再给姿态控制器一个持续力矩需求：
+                    // 暂停若不冻结 StepAttitude，它会继续转动（dOrient/dOmega 会变）。
+                    vessel.AlignThrustAxis(Double3.UnitY);
+                    vessel.Sas = SasMode.Prograde;
+                }
+                else if (Log.Frame == 30)
+                {
+                    HandleKey(GlfwKey.Slash, GlfwKeyAction.Press);
+                    pauseTestOrientation = vessel.Attitude.Orientation;
+                    pauseTestAngularVelocity = vessel.Attitude.AngularVelocity;
+                    pauseTestSimTime = simTime;
+                    pauseTestThrottle = throttle;
+                    pauseTestControlThrottle = vessel.Control.Throttle;
+                    pauseTestControlPitch = vessel.Control.Pitch;
+                    pauseTestBurning = vessel.IsBurning;
+                    pauseTestRcs = vessel.Control.RcsEnabled;
+                    pauseTestSas = vessel.Sas;
+                    Log.Info($"[pause-test] paused={paused} sas={FormatSasMode(vessel.Sas)} " +
+                             $"thr={vessel.Control.Throttle:F2} w={vessel.Attitude.AngularVelocity.Length:F3}");
+                }
+                else if (Log.Frame >= 40 && Log.Frame <= 45)
+                {
+                    // 暂停期间尝试操作：姿态、油门、SAS、RCS、放地面——全部必须被丢弃。
+                    switch (Log.Frame)
+                    {
+                        case 40: HandleKey(GlfwKey.W, GlfwKeyAction.Press); break;
+                        case 41: HandleKey(GlfwKey.LeftShift, GlfwKeyAction.Press); break;
+                        case 42: HandleKey(GlfwKey.Z, GlfwKeyAction.Press); break;
+                        case 43: HandleKey(GlfwKey.T, GlfwKeyAction.Press); break;
+                        case 44: HandleKey(GlfwKey.R, GlfwKeyAction.Press); break;
+                        case 45: HandleKey(GlfwKey.G, GlfwKeyAction.Press); break;
+                    }
+                }
+                else if (Log.Frame == 90)
+                {
+                    double orientationDelta = (pauseTestOrientation.Conjugate * vessel.Attitude.Orientation)
+                        .ToRotationVector().Length;
+                    double omegaDelta = (vessel.Attitude.AngularVelocity - pauseTestAngularVelocity).Length;
+                    bool pass = paused
+                        && orientationDelta < 1e-12
+                        && omegaDelta < 1e-12
+                        && simTime == pauseTestSimTime
+                        && throttle == pauseTestThrottle
+                        && vessel.Control.Throttle == pauseTestControlThrottle
+                        && vessel.Control.Pitch == pauseTestControlPitch
+                        && vessel.IsBurning == pauseTestBurning
+                        && vessel.Control.RcsEnabled == pauseTestRcs
+                        && vessel.Sas == pauseTestSas;
+
+                    Log.Info($"[pause-test] {(pass ? "PASS" : "FAIL")} paused={paused} " +
+                             $"dOrient={orientationDelta:E2} dOmega={omegaDelta:E2} dTime={simTime - pauseTestSimTime:F3} " +
+                             $"throttle={throttle:F2}/{pauseTestThrottle:F2} " +
+                             $"ctlThrottle={vessel.Control.Throttle:F2}/{pauseTestControlThrottle:F2} " +
+                             $"pitch={vessel.Control.Pitch:F2}/{pauseTestControlPitch:F2} " +
+                             $"burning={vessel.IsBurning}/{pauseTestBurning} " +
+                             $"rcs={vessel.Control.RcsEnabled}/{pauseTestRcs} " +
+                             $"sas={FormatSasMode(vessel.Sas)}/{FormatSasMode(pauseTestSas)}");
+
+                    HandleKey(GlfwKey.Slash, GlfwKeyAction.Press);
+                    Log.Info($"[pause-test] resumed paused={paused}");
+                }
+            }
+
             // 窗口最小化时 GLFW 报 0×0 帧缓冲。Vulkan 交换链不能是 0 尺寸：继续用旧交换链提交
             // 会把设备打丢（实测 VK_ERROR_DEVICE_LOST，随后恢复窗口即崩）。
             // 这里整帧跳过：不推进仿真、不 NewFrame/Render、不提交 GPU；恢复窗口后请求重建交换链。
@@ -1367,87 +1503,93 @@ static unsafe void Run()
             // 输入是语义量（-1..1），键位只在这里映射一次；以后接手柄/触屏只改这一段。
             double frameSecondsForControl = Math.Min(frameSeconds, 0.1);
 
-            if (keyThrottleUp) throttle = Math.Min(1.0, throttle + frameSecondsForControl);
-            if (keyThrottleDown) throttle = Math.Max(0.0, throttle - frameSecondsForControl);
-
-            if (toggleSasRequested)
+            // 暂停（`/` 或 ESC 菜单）时冻结全部飞船操纵：既不消费油门/SAS/RCS/放置/自动对准，
+            // 也不写 vessel.Control —— 否则按住 Shift/Ctrl 或 Z/X 会改 Control.Throttle，
+            // SyncTo 在暂停的同一 simTime 上仍会触发 TryBeginManualThrust，发动机在暂停中开关。
+            if (!paused && !menuOpen)
             {
-                toggleSasRequested = false;
+                if (keyThrottleUp) throttle = Math.Min(1.0, throttle + frameSecondsForControl);
+                if (keyThrottleDown) throttle = Math.Max(0.0, throttle - frameSecondsForControl);
 
-                // T：SAS 总开关（任意模式按 T 都关掉；关着时按 T 进入稳定模式并按当前姿态锁住）。
-                if (vessel.Sas == SasMode.Manual)
+                if (toggleSasRequested)
                 {
-                    vessel.EngageHold();
-                    ui.Say("sas hold", simTime);
+                    toggleSasRequested = false;
+
+                    // T：SAS 总开关（任意模式按 T 都关掉；关着时按 T 进入稳定模式并按当前姿态锁住）。
+                    if (vessel.Sas == SasMode.Manual)
+                    {
+                        vessel.EngageHold();
+                        ui.Say("sas hold", simTime);
+                    }
+                    else
+                    {
+                        vessel.Sas = SasMode.Manual;
+                        ui.Say("sas off", simTime);
+                    }
                 }
-                else
+
+                if (toggleRcsRequested)
+                {
+                    toggleRcsRequested = false;
+                    vessel.Control.RcsEnabled = !vessel.Control.RcsEnabled;
+                    ui.Say(vessel.Control.RcsEnabled ? "rcs on" : "rcs off", simTime);
+                }
+
+                // 姿态控制（KSP 语义，见 AttitudeControl.cs 的体轴约定）：
+                //   W/S 低头/抬头（W = 朝腹部 −Z 转；S = 朝背部 +Z 转），A/D 朝左/右偏航，
+                //   Q/E 从尾部朝前看逆时针/顺时针滚转（E = 绕体 +Y 正向）。
+                vessel.Control.Pitch = (keyPitchUp ? 1.0 : 0.0) - (keyPitchDown ? 1.0 : 0.0);
+                vessel.Control.Yaw = (keyYawLeft ? 1.0 : 0.0) - (keyYawRight ? 1.0 : 0.0);
+                vessel.Control.Roll = (keyRollRight ? 1.0 : 0.0) - (keyRollLeft ? 1.0 : 0.0);
+                vessel.Control.Throttle = throttle;
+
+                if (placeOnGroundRequested)
+                {
+                    placeOnGroundRequested = false;
+
+                    // 放在当前星下点：方向取飞船相对天体的单位向量。
+                    // 放在卫星旁边时也成立，地形会按当前天体自动退化成球面。
+                    Double3 up = vessel.PositionAt(simTime).Normalized;
+
+                    if (vessel.HasTerrainForCurrentBody)
+                        vessel.PlaceOnSurface(terrainSurface, up, simTime);
+                    else
+                        vessel.PlaceOnSurface(up, simTime);
+
+                    throttle = 0.0;
+                    warpIndex = 0;
+                    timeScale = warpRates[warpIndex];
+                    ui.Say("placed on ground", simTime);
+                }
+
+                // 有节点时自动对准：把船头指向点火方向（节点点火必须对准才会触发）。
+                // 只在 SAS 关闭或已经在跟踪节点时接管——玩家手动选了 Prograde 等方向模式就尊重玩家选择，
+                // 否则每帧都会被强行改回 TrackDirection（按下 V 切模式像没反应）。
+                if (vessel.Node is { IsEmpty: false } burnNode)
+                {
+                    if (vessel.Sas is SasMode.Manual or SasMode.TrackDirection)
+                    {
+                        // 用 PendingBurnDirection（当前时刻的节点方向），
+                        // 不是 DeltaVVector（历元时刻的向量）——见 Vessel 里的注释。
+                        vessel.SasTargetDirection = vessel.PendingBurnDirection();
+                        vessel.Sas = SasMode.TrackDirection;
+                    }
+                }
+                else if (vessel.Sas == SasMode.TrackDirection)
                 {
                     vessel.Sas = SasMode.Manual;
-                    ui.Say("sas off", simTime);
                 }
+
+                // --burn：无人值守点火。超过燃烧时长后收油门（物理会自然接管）。
+                if (burnSeconds >= 0.0)
+                    vessel.Control.Throttle = simTime < burnSeconds ? 1.0 : 0.0;
             }
-
-            if (toggleRcsRequested)
-            {
-                toggleRcsRequested = false;
-                vessel.Control.RcsEnabled = !vessel.Control.RcsEnabled;
-                ui.Say(vessel.Control.RcsEnabled ? "rcs on" : "rcs off", simTime);
-            }
-
-            // 姿态控制（KSP 语义，见 AttitudeControl.cs 的体轴约定）：
-            //   W/S 低头/抬头（W = 朝腹部 −Z 转；S = 朝背部 +Z 转），A/D 朝左/右偏航，
-            //   Q/E 从尾部朝前看逆时针/顺时针滚转（E = 绕体 +Y 正向）。
-            vessel.Control.Pitch = (keyPitchUp ? 1.0 : 0.0) - (keyPitchDown ? 1.0 : 0.0);
-            vessel.Control.Yaw = (keyYawLeft ? 1.0 : 0.0) - (keyYawRight ? 1.0 : 0.0);
-            vessel.Control.Roll = (keyRollRight ? 1.0 : 0.0) - (keyRollLeft ? 1.0 : 0.0);
-            vessel.Control.Throttle = throttle;
-
-            if (placeOnGroundRequested)
-            {
-                placeOnGroundRequested = false;
-
-                // 放在当前星下点：方向取飞船相对天体的单位向量。
-                // 放在卫星旁边时也成立，地形会按当前天体自动退化成球面。
-                Double3 up = vessel.PositionAt(simTime).Normalized;
-
-                if (vessel.HasTerrainForCurrentBody)
-                    vessel.PlaceOnSurface(terrainSurface, up, simTime);
-                else
-                    vessel.PlaceOnSurface(up, simTime);
-
-                throttle = 0.0;
-                warpIndex = 0;
-                timeScale = warpRates[warpIndex];
-                ui.Say("placed on ground", simTime);
-            }
-
-            // 有节点时自动对准：把船头指向点火方向（节点点火必须对准才会触发）。
-            // 只在 SAS 关闭或已经在跟踪节点时接管——玩家手动选了 Prograde 等方向模式就尊重玩家选择，
-            // 否则每帧都会被强行改回 TrackDirection（按下 V 切模式像没反应）。
-            if (vessel.Node is { IsEmpty: false } burnNode)
-            {
-                if (vessel.Sas is SasMode.Manual or SasMode.TrackDirection)
-                {
-                    // 用 PendingBurnDirection（当前时刻的节点方向），
-                    // 不是 DeltaVVector（历元时刻的向量）——见 Vessel 里的注释。
-                    vessel.SasTargetDirection = vessel.PendingBurnDirection();
-                    vessel.Sas = SasMode.TrackDirection;
-                }
-            }
-            else if (vessel.Sas == SasMode.TrackDirection)
-            {
-                vessel.Sas = SasMode.Manual;
-            }
-
-            // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
-            Log.Stage("sim sync");
-            // --burn：无人值守点火。超过燃烧时长后收油门（物理会自然接管）。
-            if (burnSeconds >= 0.0)
-                vessel.Control.Throttle = simTime < burnSeconds ? 1.0 : 0.0;
 
             // SAS 方向模式跟随 HUD 的速度口径：SURFACE 用相对地面速度（v−Ω×r），ORBIT 用相对轨道速度。
             vessel.SasFrame = speedFrame == 0 ? SasReferenceFrame.Surface : SasReferenceFrame.Orbit;
 
+            // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
+            Log.Stage("sim sync");
             vessel.SyncTo(system, simTime);
 
 
@@ -1460,8 +1602,9 @@ static unsafe void Run()
             // 与时间加速无关。这不是偷懒——KSP 在高时间加速下直接禁止姿控，
             // 我们的自动驾驶需要在节点前把船对准，所以改成"一直可转"，
             // 但转速仍受真实作动力矩限制，不会因为 warp 1e5 就瞬间转头。
-            // 暂停菜单打开时整个仿真冻结（包括姿态），否则菜单里船还会继续被 SAS 转动。
-            if (!menuOpen && vessel.ContactSolver is null && !vessel.IsBurning)
+            // `/` 暂停与 ESC 菜单都冻结整个仿真（包括姿态），否则暂停时 SAS/手动输入还会继续转；
+            // 有接触求解器或正在点火时姿态由物理步内部推进，主循环不再重复积分。
+            if (!paused && !menuOpen && vessel.ContactSolver is null && !vessel.IsBurning)
                 vessel.StepAttitude(frameSecondsForControl);
 
             // 地面状态转换只打一行：落地/起飞是否真的发生，比看画面可靠。
@@ -2561,6 +2704,7 @@ static void DrawPanel(
             }
         }
 
+        if (paused) ImGui.BeginDisabled();
         if (ImGui.Button("Place on ground"u8))
         {
             Guarded("place on ground", () =>
@@ -2573,6 +2717,7 @@ static void DrawPanel(
                     vessel.PlaceOnSurface(up, currentTime);
             });
         }
+        if (paused) ImGui.EndDisabled();
 
         ImGui.TextDisabled("G place on ground / land by impact");
 
@@ -2629,8 +2774,10 @@ static void DrawPanel(
             ImGui.Text($"  elapsed   {Num(vessel.BurnElapsedTime, "F1"),10} s");
             ImGui.Text($"  accel     {Num(vessel.ThrustAcceleration, "F2"),10} m/s2");
 
+            if (paused) ImGui.BeginDisabled();
             if (ImGui.Button("Abort burn"u8))
                 vessel.AbortBurn();
+            if (paused) ImGui.EndDisabled();
         }
         else if (vessel.Node is { } node)
         {
@@ -2679,7 +2826,7 @@ static void DrawPanel(
             bool hasDeltaV = node.DeltaV > 1e-9;
             if (!hasDeltaV) ImGui.BeginDisabled();
 
-            if (ImGui.Button("Execute"u8))
+            if (ImGui.Button("Execute"u8) && !paused)
             {
                 // 这里要写 ref 参数，不能用 lambda，只能显式 try/catch。
                 try

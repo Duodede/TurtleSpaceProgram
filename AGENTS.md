@@ -720,6 +720,13 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
     ⚠️ HUD/导航球/SAS 按钮画在 `GetForegroundDrawList()` 上，**始终盖在 ImGui 窗口之上**——菜单打开时必须跳过
     绘制它们，否则菜单会被 HUD 盖住；设置页/菜单按钮文字用前景 draw list 按字号重绘（默认字体 13px 在 46px 按钮里太小）。
     `--menu`/`--settings` 仅作无人值守截图调试开关。
+    ⚠️ `/` 暂停（`paused`，不呼出菜单）必须与菜单一样冻结全部飞船操纵：键处理里暂停时只放行镜头/视图/焦点/时间挡位键，
+    其余按键（WASD/QE/Shift/Ctrl/Z/X/T/R/G）一律丢弃；主循环的控制块用 `if (!paused && !menuOpen)` 包住
+    油门/SAS/RCS/放置/节点自动对准/`--burn`，`StepAttitude` 也要 `!paused && !menuOpen`。
+    旧版只把 `menuOpen` 当冻结条件，导致 `/` 暂停时 SAS 与手动姿态继续转、Shift/Ctrl/Z/X 还能改 `Control.Throttle`
+    让 `SyncTo` 点着/关掉发动机。面板的 `Place on ground` / `Abort burn` 暂停时禁用，`Execute` 暂停时忽略点击。
+    回归开关 `--pause-test`（配 `--orbit --alt 200 --frames 120`）：第 20 帧故意错位姿态并开 SAS、第 30 帧 `/` 暂停并快照、
+    第 40–45 帧模拟 W/Shift/Z/T/R/G、第 90 帧比对姿态/油门/发动机/SAS/RCS；日志应为 `[pause-test] PASS`。
   - **Patched conic 轨迹**（`TSP.Core/Orbital/PatchedConicTrajectory.cs`）：`Predict(system, body, orbit, startTime,
     maxSegments, segmentsPerPatch)` 每段找"离开当前 SOI / 进入子天体 SOI"最早事件，在边界用
     `SoiTransition.ToParentFrame/ToChildFrame` 切参考系并接下一段。段数就是总段数（含当前段，默认 4）。
@@ -832,6 +839,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--node-markers` | 调试用：强制打开升/降交点（AN/DN）标记（默认关；等价于 ESC → SETTINGS 里的 `AN / DN markers`；Ap/Pe 不受影响） |
 | `--map-yaw <弧度>` / `--map-pitch <弧度>` | 调试用：地图视图初始机位（目检标记遮挡用） |
 | `--minimize-test` | 调试用：第 60 帧最小化、第 150 帧恢复（配 `--frames 240` 回归最小化/恢复不崩） |
+| `--pause-test` | 调试用：暂停冻结回归（配 `--orbit --alt 200 --frames 120`；第 30 帧 `/` 暂停、40–45 帧乱按 W/Shift/Z/T/R/G、第 90 帧比对状态，日志 `[pause-test] PASS`） |
 | `--time <秒>` | 调试用：初始游戏时刻（例如 `21600` = 6 h 后；目检自转相位/落点） |
 | `--speed-orbit` | 调试用：速度 HUD 启动即为 ORBIT 口径（默认 SURFACE，点击可切） |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |
