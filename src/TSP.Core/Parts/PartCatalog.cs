@@ -9,7 +9,7 @@ namespace TSP.Core.Parts;
 /// 零件目录：从 <c>data/parts/*.cfg</c> 读取所有 <see cref="PartDefinition" />。
 ///
 /// 部件完全数据驱动（KSP 风格）：几何与质量是 PART 顶层的键，每个功能是一个 MODULE 块
-/// （engine / gimbal / tank / command / reaction-wheel / rcs / thermal）。加一种新零件不用改代码，
+/// （engine / gimbal / tank / command / battery / reaction-wheel / rcs / thermal）。加一种新零件不用改代码，
 /// 加一个新功能模块则实现 <see cref="PartModule" /> 并在 <see cref="ParseModule" /> 里登记名字。
 /// </summary>
 public static class PartCatalog
@@ -206,6 +206,9 @@ public static class PartCatalog
 
             case "command":
                 return new CommandModule(node.GetBool("crewed", true));
+
+            case "battery":
+                return new BatteryModule(RequireDouble(node, "capacity", moduleContext));
 
             case "reaction-wheel":
                 return new ReactionWheelModule(

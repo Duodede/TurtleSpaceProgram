@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using TSP.Core.Data;
 using TSP.Core.Numerics;
 using TSP.Core.Parts;
@@ -66,6 +67,36 @@ public class PartDataTests
         Assert.True(noseThermal!.Thermal.IsAblative);
         Assert.Equal(18.0, noseThermal.Thermal.AblatorMassKg, 9);
         Assert.Equal(noseThermal.Thermal, nose.Thermal);
+    }
+
+    [Fact]
+    public void 新增的电池动量轮与三种分离器来自cfg且排在原四件之后()
+    {
+        IReadOnlyList<PartDefinition> parts = PartCatalog.All();
+        Assert.Equal(
+            new[]
+            {
+                "tsp-engine-3m", "tsp-tank-3m", "tsp-control-3m", "tsp-nose-3m",
+                "tsp-battery-3m", "tsp-reactionwheel-3m", "tsp-separator-3m",
+                "tsp-hot-separator-3m", "tsp-side-separator-3m",
+            },
+            new List<string>(parts.Select(p => p.Id)));
+
+        PartDefinition battery = PartCatalog.Require("tsp-battery-3m");
+        Assert.Contains(battery.Modules, m => m is BatteryModule { Capacity: 3600.0 });
+        Assert.Equal(3.0, battery.Diameter, 9);
+        Assert.Equal(1.2, battery.Length, 9);
+
+        PartDefinition wheel = PartCatalog.Require("tsp-reactionwheel-3m");
+        Assert.Contains(wheel.Modules, m => m is ReactionWheelModule { Torque: 30000.0 });
+        Assert.Equal(1.2, wheel.Length, 9);
+
+        Assert.Equal(0.5, PartCatalog.Require("tsp-separator-3m").Length, 9);
+        Assert.Equal(0.8, PartCatalog.Require("tsp-hot-separator-3m").Length, 9);
+
+        PartDefinition side = PartCatalog.Require("tsp-side-separator-3m");
+        Assert.Equal(0.6, side.Diameter, 9);
+        Assert.Equal(0.9, side.Length, 9);
     }
 
     [Fact]

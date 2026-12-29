@@ -2034,6 +2034,43 @@ Check("atmosphere scattering runs before additive FX and composite only tone-map
     return null;
 });
 
+Check("part LOD policy switches on distance with hysteresis and clamps to loaded levels", () =>
+{
+    // First frame picks the band directly from the distance.
+    if (PartLodPolicy.Select(-1, 10f, 3) != 0)
+        return "initial 10 m should pick LOD0";
+    if (PartLodPolicy.Select(-1, 60f, 3) != 1)
+        return "initial 60 m should pick LOD1";
+    if (PartLodPolicy.Select(-1, 300f, 3) != 2)
+        return "initial 300 m should pick LOD2";
+
+    // Inside the dead band the previous level is kept in both directions.
+    const float h = PartLodPolicy.Hysteresis;
+    float nearEdge = PartLodPolicy.Lod1Distance;
+    if (PartLodPolicy.Select(0, nearEdge * (1f + (h * 0.5f)), 3) != 0)
+        return "LOD0 should stay inside the coarse dead band below the switch threshold";
+    if (PartLodPolicy.Select(0, nearEdge * (1f + (h * 1.5f)), 3) != 1)
+        return "LOD0 should step to LOD1 once beyond threshold*(1+h)";
+    if (PartLodPolicy.Select(1, nearEdge * (1f - (h * 0.5f)), 3) != 1)
+        return "LOD1 should stay inside the fine dead band above the switch threshold";
+    if (PartLodPolicy.Select(1, nearEdge * (1f - (h * 1.5f)), 3) != 0)
+        return "LOD1 should step back to LOD0 once below threshold*(1-h)";
+
+    float farEdge = PartLodPolicy.Lod2Distance;
+    if (PartLodPolicy.Select(1, farEdge * (1f + (h * 1.5f)), 3) != 2)
+        return "LOD1 should step to LOD2 beyond Lod2Distance*(1+h)";
+    if (PartLodPolicy.Select(2, farEdge * (1f - (h * 1.5f)), 3) != 1)
+        return "LOD2 should step back to LOD1 below Lod2Distance*(1-h)";
+
+    // A missing LOD file shortens the chain: selection never exceeds the loaded levels.
+    if (PartLodPolicy.Select(-1, 300f, 1) != 0)
+        return "a part with only LOD0 must stay at level 0";
+    if (PartLodPolicy.Select(-1, 300f, 2) != 1)
+        return "a part with LOD0+LOD1 must clamp at level 1";
+
+    return null;
+});
+
 GltfImporterChecks.Run(Check);
 
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");

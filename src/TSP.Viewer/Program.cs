@@ -399,7 +399,7 @@ static unsafe void Run()
         (float)sunTravelAtStart.Y,
         (float)sunTravelAtStart.Z);
 
-    IReadOnlyDictionary<string, TSP.Render.GltfContent>? partModels = null;
+    IReadOnlyDictionary<string, PartModel>? partModels = null;
     if (useModels)
     {
         partModels = PartModelCatalog.Load(PartModelCatalog.ManifestPath, Environment.CurrentDirectory, textureSources);

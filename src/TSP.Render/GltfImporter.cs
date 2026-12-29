@@ -36,7 +36,65 @@ public static class GltfImporter
 
         using var loader = new GltfLoader(path);
         Gltf document = loader.GltfJson;
+        ValidateDocument(document, path);
 
+        (bool[] colorUse, bool[] dataUse) = ClassifyTextureUse(document);
+        TextureSource[] textures = LoadTextures(loader, document, colorUse, dataUse, path);
+        int[] slots = new int[textures.Length];
+        for (int i = 0; i < slots.Length; i++)
+            slots[i] = i;
+
+        Material[] materials = LoadMaterials(document, slots, path);
+        (MeshData[] meshes, SceneObject[] objects) = LoadGeometry(loader, document, materials, path);
+
+        return new GltfContent(meshes, objects, textures);
+    }
+
+    /// <summary>
+    ///     Loads a glTF whose textures may already be in a shared renderer texture table — the LOD1/LOD2 files
+    ///     of a part reference the same PNGs as LOD0, and uploading them again would exhaust the fixed texture
+    ///     slots. Images are matched by resolved file path and sRGB role through <paramref name="slotsByImageKey" />.
+    ///     Material texture indices in the returned content are already global slots into
+    ///     <paramref name="textureTable" />; <see cref="GltfContent.Textures" /> holds only the sources this call
+    ///     appended (none when every map was reused).
+    /// </summary>
+    public static GltfContent LoadShared(
+        string path,
+        List<TextureSource> textureTable,
+        Dictionary<string, int> slotsByImageKey
+    )
+    {
+        ArgumentNullException.ThrowIfNull(textureTable);
+        ArgumentNullException.ThrowIfNull(slotsByImageKey);
+
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("glTF path is empty.", nameof(path));
+
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"glTF file not found: '{path}'", path);
+
+        using var loader = new GltfLoader(path);
+        Gltf document = loader.GltfJson;
+        ValidateDocument(document, path);
+
+        (bool[] colorUse, bool[] dataUse) = ClassifyTextureUse(document);
+        (TextureSource[] added, int[] slots) = LoadTexturesShared(
+            loader,
+            document,
+            colorUse,
+            dataUse,
+            path,
+            textureTable,
+            slotsByImageKey
+        );
+        Material[] materials = LoadMaterials(document, slots, path);
+        (MeshData[] meshes, SceneObject[] objects) = LoadGeometry(loader, document, materials, path);
+
+        return new GltfContent(meshes, objects, added);
+    }
+
+    private static void ValidateDocument(Gltf document, string path)
+    {
         if (document.ExtensionsRequired is { Length: > 0 })
         {
             foreach (string required in document.ExtensionsRequired)
@@ -45,13 +103,6 @@ public static class GltfImporter
                         $"'{path}' requires {required}, which this importer does not support"
                     );
         }
-
-        (bool[] colorUse, bool[] dataUse) = ClassifyTextureUse(document);
-        TextureSource[] textures = LoadTextures(loader, document, colorUse, dataUse, path);
-        Material[] materials = LoadMaterials(document, textures.Length, path);
-        (MeshData[] meshes, SceneObject[] objects) = LoadGeometry(loader, document, materials, path);
-
-        return new GltfContent(meshes, objects, textures);
     }
 
     /// <summary>
@@ -139,6 +190,92 @@ public static class GltfImporter
         return textures;
     }
 
+    /// <summary>
+    ///     Like <see cref="LoadTextures" />, but every external image is looked up in the shared table by its
+    ///     resolved full path (plus sRGB role) before decoding, so sibling LOD files reuse the LOD0 uploads.
+    /// </summary>
+    private static (TextureSource[] Added, int[] Slots) LoadTexturesShared(
+        GltfLoader loader,
+        Gltf document,
+        bool[] colorUse,
+        bool[] dataUse,
+        string path,
+        List<TextureSource> textureTable,
+        Dictionary<string, int> slotsByImageKey
+    )
+    {
+        if (document.Textures is null || document.Textures.Length == 0)
+            return ([], []);
+
+        int count = document.Textures.Length;
+        var slots = new int[count];
+
+        string baseDirectory = Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".";
+        string fullDocumentPath = Path.GetFullPath(path);
+        var added = new List<TextureSource>();
+
+        for (int i = 0; i < count; i++)
+        {
+            int? sourceIndex = document.Textures[i].Source;
+            if (sourceIndex is null)
+                throw new InvalidOperationException($"Texture {i} in '{path}' has no image source");
+
+            if (document.Images is null || sourceIndex.Value < 0 || sourceIndex.Value >= document.Images.Length)
+                throw new InvalidOperationException(
+                    $"Texture {i} in '{path}' references missing image {sourceIndex.Value}"
+                );
+
+            Image image = document.Images[sourceIndex.Value];
+            string name = string.IsNullOrEmpty(image.Name) ? $"texture{i}" : image.Name;
+            TextureSampler sampler = MapSampler(document, document.Textures[i].Sampler);
+            bool srgb = colorUse[i] || !dataUse[i];
+            string suffix = $"{(srgb ? "srgb" : "linear")}:{(int)sampler.WrapU},{(int)sampler.WrapV}," +
+                            $"{(int)sampler.MinFilter},{(int)sampler.MagFilter},{(int)sampler.MipFilter}";
+
+            string key;
+            Func<TextureSource> decode;
+
+            if (image.BufferView is { } viewIndex)
+            {
+                // Embedded images have no file identity shared across documents; key them per document.
+                key = $"embedded:{fullDocumentPath}#{name}|{suffix}";
+                decode = () => TextureSource.FromEncoded(name, loader.GetBufferView(viewIndex), sampler, srgb);
+            }
+            else if (string.IsNullOrEmpty(image.Uri))
+            {
+                throw new InvalidOperationException(
+                    $"Image {sourceIndex.Value} in '{path}' has neither bufferView nor uri"
+                );
+            }
+            else if (image.Uri.StartsWith("data:", StringComparison.Ordinal))
+            {
+                key = $"data:{fullDocumentPath}#{name}|{suffix}";
+                decode = () => TextureSource.FromEncoded(name, DecodeDataUri(image.Uri), sampler, srgb);
+            }
+            else
+            {
+                string fullImagePath = Path.GetFullPath(
+                    Path.Combine(baseDirectory, Uri.UnescapeDataString(image.Uri))
+                );
+                key = $"file:{fullImagePath}|{suffix}";
+                decode = () => TextureSource.FromFile(fullImagePath, sampler, srgb);
+            }
+
+            if (!slotsByImageKey.TryGetValue(key, out int slot))
+            {
+                slot = textureTable.Count;
+                TextureSource source = decode();
+                textureTable.Add(source);
+                slotsByImageKey[key] = slot;
+                added.Add(source);
+            }
+
+            slots[i] = slot;
+        }
+
+        return (added.ToArray(), slots);
+    }
+
     /// <summary>Maps glTF's numeric sampler constants onto our sampler state; defaults match the spec.</summary>
     private static TextureSampler MapSampler(Gltf document, int? samplerIndex)
     {
@@ -171,7 +308,7 @@ public static class GltfImporter
         );
     }
 
-    private static Material[] LoadMaterials(Gltf document, int textureCount, string path)
+    private static Material[] LoadMaterials(Gltf document, int[] textureSlots, string path)
     {
         if (document.Materials is null || document.Materials.Length == 0)
             return [Material.Dielectric(new float3(0.8f, 0.8f, 0.8f), 0.8f)];
@@ -188,15 +325,15 @@ public static class GltfImporter
                 Emissive = source.EmissiveFactor,
                 Metallic = pbr?.MetallicFactor ?? 1.0f,
                 Roughness = pbr?.RoughnessFactor ?? 1.0f,
-                BaseColorTexture = TextureSlot(pbr?.BaseColorTexture?.Index, textureCount, i, "baseColor", path),
+                BaseColorTexture = TextureSlot(pbr?.BaseColorTexture?.Index, textureSlots, i, "baseColor", path),
                 MetallicRoughnessTexture = TextureSlot(
                     pbr?.MetallicRoughnessTexture?.Index,
-                    textureCount,
+                    textureSlots,
                     i,
                     "metallicRoughness",
                     path
                 ),
-                NormalTexture = TextureSlot(source.NormalTexture?.Index, textureCount, i, "normal", path),
+                NormalTexture = TextureSlot(source.NormalTexture?.Index, textureSlots, i, "normal", path),
                 NormalScale = source.NormalTexture?.Scale ?? 1.0f,
                 DetailTexture = -1,
                 DetailNormalTexture = -1,
@@ -218,17 +355,17 @@ public static class GltfImporter
         return materials;
     }
 
-    private static int TextureSlot(int? index, int textureCount, int materialIndex, string slot, string path)
+    private static int TextureSlot(int? index, int[] textureSlots, int materialIndex, string slot, string path)
     {
         if (index is null)
             return -1;
 
-        if (index.Value < 0 || index.Value >= textureCount)
+        if (index.Value < 0 || index.Value >= textureSlots.Length)
             throw new InvalidOperationException(
-                $"Material {materialIndex} ({slot}) in '{path}' references texture {index.Value}, table has {textureCount}"
+                $"Material {materialIndex} ({slot}) in '{path}' references texture {index.Value}, table has {textureSlots.Length}"
             );
 
-        return index.Value;
+        return textureSlots[index.Value];
     }
 
     private static (MeshData[] Meshes, SceneObject[] Objects) LoadGeometry(

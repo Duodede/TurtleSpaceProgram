@@ -28,7 +28,7 @@ tests/TSP.Render.Smoke/           渲染器 headless 冒烟（退出码 0 = 全�
 tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
 tools/TSP.Assets/                 模型资产拉取/校验 CLI（data/models/manifest.json ↔ GitHub Releases）
-tools/blender/                    占位零件建模脚本（build_parts.py，导出 glTF）；规则/经验见 README.md（改模型必读）
+tools/blender/                    占位零件建模（Blender MCP 建模；optimize_parts.py 导出 glTF + 三级 LOD）；规则/经验见 README.md（改模型必读）
 tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，不在 slnx 里）
 scripts/                          启动脚本：play（不编译）/ test-window / build / run-viewer / run-tests / open-log
 data/terrain/                     地形素材（height/color/planet-* 不入库；detail 的旧灰度图与真实 PBR 八图入库）
@@ -87,7 +87,7 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
   逐字节一致，启动时检查设备 `MaxPushConstantsSize`（桌面 GPU 均为 256）。改字段只准在 16 字节对齐边界插
   `vec4`，冒烟测试锁偏移。
 - `Material`：金属度-粗糙度（glTF 2.0 参数化）。`BaseColorTexture` / `MetallicRoughnessTexture` / `NormalTexture`
-  是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 48（构造时传入 `TextureSource[]`）。
+  是**渲染器纹理表里的下标，-1 = 无贴图**，表容量 `MaxTextures` = 96（构造时传入 `TextureSource[]`）。
   `AlphaMode`（Opaque / Mask / Blend）、`DoubleSided`、三个反射开关（`PlanarReflection` / `ReflectionProbe` /
   `ScreenSpaceReflection`），以及球面贴图/多级细节字段（`SphericalMapping`、`DetailTexture`、`DetailScale`、
   `DetailStrength`、`DetailNormalTexture`、`DetailNormalStrength`，以及远距大纹理基址 `DetailTextureLevel1` /
@@ -146,25 +146,65 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - `RemoveMesh(handle)`：把槽置空，缓冲**在下一帧边界**（等过 fence 之后 `FlushPendingMeshFree`）才释放。
   因此"这一帧不再画"可以立刻调用它，不需要自己等 GPU。
 - **被 `RemoveMesh` 掉的 handle 不会被复用。** handle 数是单调增长的，别设计"回收再分配"。
-- 材质纹理、光源、粒子都有固定上限（48 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/48 槽，四个零件占位模型
-  共 21 槽（发动机 body 3 张；贮箱/控制舱/头锥各 body 3 张 + 专用顶底盖 `caps` 3 张），合计 **48/48**（已满，再加贴图须先扩槽）。
+- 材质纹理、光源、粒子都有固定上限（96 / 8 / 4096）：超了是被截断，不是报错。Tulth 目前占 27/96 槽，9 个零件模型
+  共 54 槽（发动机 3 张；贮箱/控制舱/头锥/动量轮/分离环带端盖的 body+caps 各 6 张；电池与热分离环各 9 张 =
+  body + caps + **内底面 `_inner`**；侧分离器无端盖贴图只 3 张），合计 **81/96**（`MaxTextures` 已从 48 扩到 96，
+  着色器 `materialTextures[96]` 同步）。再加带贴图零件前先算槽位。
+- **建模规范（硬性，2026-12-29 起）**：所有零件建模/改模**一律通过 Blender MCP** 在运行中的 Blender 里用
+  bpy/bmesh 等工具完成（已弃用「纯 Python 脚本拼几何体」的方式），形状与贴图按用户当次要求做；**每个模型
+  （含以后新建的零件）必须一次做好三级 LOD**：`<part>.gltf`(LOD0) / `<part>_lod1.gltf` / `<part>_lod2.gltf`
+  （Decimate COLLAPSE，约 45–55% / 18–25% 三角面，同源共用贴图、保持包络）。**每个面都必须有专门为它设计的
+  贴图**：`body` 面一律绕周柱面投影（`v = z/height`，水平面也一样，不许回落到平面采样 body 图）；
+  `caps` / `inner` 面用径向圆盘 UV 且必须属于绕零件轴心的岛；无贴图材质（Accent/Copper/Steel/Pipe）只许出现在
+  `accent` 对象上。导出后必须跑 `tools/blender/audit_part_textures.py` 并 `AUDIT PASS`（0 违规），否则说明有面
+  在"用别的地方的贴图"。详见 `tools/blender/README.md` 顶部「建模流程规范」。
+- **models-v7 管线是 `tools/blender/optimize_parts.py`**（上述 MCP 建模的脚本化等价实现：在 `build_parts.py` 的
+  贴图/材质/UV 帮助函数上重做几何：连续回转壳 + 倒角盒 + 倒角/球头拉杆，替代 v6 的几何体拼接；并为电池托盘甲板、
+  热分离环导流碟生成专用内底面贴图与 `<part>_inner` 材质）。每件已导出三级 LOD；引擎已接部件 LOD 切换
+  （见下方 `PartLodPolicy` 说明）。
 - **零件模型是 glTF 2.0 + GitHub Releases**（**动手改模型前先读 `tools/blender/README.md`**：坐标/规格、UV 投影、端盖贴图、
   ORM 通道、打包发布、踩过的坑都在那份指南里）：`data/models/manifest.json` 入库（url / SHA-256 / 文件清单），
-  当前发布 `models-v5`；模型 body 的 UV 必须是绕轴一致的投影（`tools/blender/build_parts.py::project_body_uv`，
+  当前发布 `models-v7`；模型 body 的 UV 必须是绕轴一致的投影（`tools/blender/build_parts.py::project_body_uv`，
   u 连续绕周、v = z / 高度），不要用 smart-project 乱岛——否则条带/接缝贴图在游戏里会错位。**顶/底盖不能直接采
-  绕周 body 贴图**：贮箱、控制舱与头锥的 ±Z 平面盖面单独用 `caps` 材质与径向设计的端盖贴图（贮箱：径向瓣缝/环焊缝/
-  中心加注口+螺栓圈；控制舱：中心舱盖/十字甲板缝/四个检修口/黄黑警示环/钢圈；头锥：底盖安装法兰盘/螺栓圈/中心堵盖），
+  绕周 body 贴图**：贮箱、控制舱、头锥与 5 个新模块（电池、动量轮、分离环、热分离环、侧分离器）的 ±Z 平面盖面
+  单独用 `caps` 材质与径向设计的端盖贴图（贮箱：径向瓣缝/环焊缝/中心加注口+螺栓圈；控制舱：设备甲板；头锥：安装法兰盘；
+  电池：8 电芯舱+端子块；动量轮：转子盘+径向槽；分离器：对接口+螺栓圈；热分离环：烧蚀瓦）；侧分离器是无端盖薄板，不生成 caps。
   由 `assign_cap_material` 按 `|normal.z|>0.8 且 z≈0 或 z≈height` 的平盖面分出。发动机顶/底是内部喉罩，不用 caps 材质。
-- **贮箱外观约定（models-v5）**：筒体光滑、无整圈横向加强环；body 贴图只留纵向面板缝，不画横向焊缝/铆钉行。
-  z=2.70–3.30 m 为箱间段（2 道框环 + 16 条竖向加强筋，贴图对应行 232–280）；+X 侧外置降液管（主管/法兰/进出口短管/卡箍）。
+- **新增零件（models-v6）**：`tsp-battery-3m`（FlatCylinder，1.2 m，320 kg，`battery capacity=3600`）：底板托盘上排 8 节独立
+  圆柱电芯（深蓝套筒 + 4 个黄色闪电符号、深色电池盖、铜端子与汇流排接到中央电学舱），中央舱顶盖是电池+闪电徽标（闪电
+  下端必须是尖的），外圈 8 根立柱 + 上下箍圈 + 顶端围环；`tsp-reactionwheel-3m`（FlatCylinder，1.2 m，480 kg，`reaction-wheel torque=30000`）：
+  **侧面封闭的厚壁筒体（内孔 r=1.34，仅上下开口）**，内部一套三轴陀螺式组件：3 块互相垂直的实心圆盘（底部水平 Z 盘 r0.95、
+  上方 YZ 平面 X 盘 r0.46、XZ 平面 Y 盘 r0.42，各带轮毂/压环/轴）；`tsp-separator-3m`（Cylinder，0.5 m，130 kg，**真正的空心环**：
+  外径 1.50 / 内径 1.24 的闭环截面）；`tsp-hot-separator-3m`（Cylinder，0.8 m，260 kg，**苏联 R-7/联盟式热分离环**）；
+  `tsp-side-separator-3m`（FlatCylinder，直径 0.6 × 0.9 m，70 kg，**KSP TT-38K/TT-70 式径向分离板**：0.16×0.34×0.90 m 竖板 +
+  中央黄黑警示条 + 2 个分离接口 + 4 根斜撑接方形连接垫块；用 `project_box_uv` 盒投影，无端盖贴图）。`battery` 是新模块
+  （`BatteryModule` / `AssemblyStats.ElectricChargeCapacity`），电力系统未实现前只做容量汇总。三种分离器目前只有结构与质量，
+  分离/级间逻辑尚未接入。电池的铜端子用 `Copper`、动量轮飞轮用 `Steel`、降液管用 `Pipe` 无贴图材质（不占纹理槽）。
+- **贮箱外观约定（models-v6）**：筒体光滑、无整圈横向加强环；body 贴图只留纵向面板缝，不画横向焊缝/铆钉行。
+  z=2.70–3.30 m 为箱间段（2 道框环 + **64 条密排竖向加强筋**，贴图行 204–308 为**纯白漆、无 checker/无接缝**）；
+  +X 侧外置**粗降液管**（浅灰色 `Pipe` 材质，主管 r=0.165 m、中段法兰 r=0.215；**上下两端是嵌入箱体的半球形端盖**，不是圆盘凸缘）。
+  **土星 5 号黑白滚转块涂装**：白漆底 + 上/下两条高块 checker（各两行 64 px≈0.75 m 高的 4 象限交错黑白块，行 28–156 与
+  336–464）+ 底部石墨黑裙（行 472–512）；头锥底部色带同样换成黑色（不是橙色）。色块按 u/v 轴对齐，不要改成斜纹/渐变/扁块。
+- **3 m 柱体端面规则（models-v6）**：可堆叠回转件的顶/底端面外径做到 1.46–1.50、端圈倒角 ≤0.02 m（bevel body 0.008 /
+  accent 0.006），相邻零件叠起来才没有环向黑缝、外表面连续。
 - **头锥 `tsp-nose-3m`**：`PartShape.Ogive`，底裙 r=1.50 + 切线卵形到 z=3.60，干重 80 kg；默认装配
   `VesselAssembly.Default()` 按 发动机→贮箱→控制舱→头锥 堆叠（总干重 2080 kg、总长 13.2 m）。
   `.gltf` / `.bin` / 贴图由 `scripts\fetch-models.cmd`（`tools/TSP.Assets`）拉到 `data/models/<part>/`（gitignore）。
-  `PartModelCatalog`（Viewer）在构造 `RenderHost` 之前加载模型，把模型贴图并入纹理表并把材质里的本地下标加上基址；
-  `RenderExtract.RegisterVessel(assembly, partModels)` 按 `PartDefinition.Id` 找模型，子网格变换按
+  `PartModelCatalog`（Viewer）在构造 `RenderHost` 之前按 `<entry>` + 同目录 `<stem>_lod1.gltf` / `<stem>_lod2.gltf`
+  约定加载每个零件的三级 LOD（缺失更粗级只缩短链、回退到最近可用级；`GltfImporter.LoadShared` 按图片路径+sRGB+采样器
+  复用 LOD0 的贴图槽，**不会**为 LOD1/LOD2 再占 `MaxTextures` 槽——9 件仍是 81/96）；
+  `RenderExtract.RegisterVessel(assembly, partModels)` 按 `PartDefinition.Id` 找模型，为每级 LOD 各上传一套子网格句柄，
+  `AddVessel` 每帧按相机到零件中心的距离经 `TSP.Render.PartLodPolicy` 选一级绘制：**≤36 m LOD0、36–120 m LOD1、
+  >120 m LOD2**，边界带 `Hysteresis = 0.12` 迟滞（变粗需超过阈值×(1+h)、变细需低于阈值×(1−h)）防抖动，
+  未加载的级数自动钳制；VAB 摆件/竖栏图标固定 LOD0。子网格变换按
   `节点变换 × 零件堆叠偏移 × 船体矩阵` 组合；manifest 未登记的零件退回程序化圆柱，`--no-models` 强制程序化。
   模型由 `tools/blender/build_parts.py` 生成（Blender 导出 `GLTF_SEPARATE`；`GltfImporter` 补齐了 accessor
-  `ByteOffset`/`byteStride`、缺失法线/切线生成、顶点色、sRGB 区分与 `DoubleSided`）。资产不进库，别把 `.gltf`/`.bin`/模型贴图提交。
+  `ByteOffset`/`byteStride`、缺失法线/切线生成、顶点色、sRGB 区分与 `DoubleSided`）。`project_body_uv` 按**连通网格岛
+  自己的轴心**做柱面投影（偏心电芯/立柱不再被全局轴心切成错位贴图；单回转体不变）。**每新增或修改一个零件模型，
+  必须跑 `tools/blender/render_part_shots.py` 给该零件留一张标准预览图到 `artifacts/screenshots/parts/<partId>.png`**
+  （规则见 `tools/blender/README.md` §7）。资产不进库，别把 `.gltf`/`.bin`/模型贴图提交。**发布时机规则**：只改模型时默认只更新
+  本地 `data/models/`（必要时刷新 `artifacts/screenshots/parts/` 预览），**不要自行打包/上传 Release**；只有用户明确说「上传」
+  或「push」时才重新打包上传 GitHub Release 并同步 `manifest.json`（用户说 push 时连模型重建 + 上传一起做）。
 
 ### 3.5 坐标、单位与浮点原点
 
@@ -483,7 +523,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
   - 着色器从宏观 albedo 判 biome 权重（草=绿占优、沙=偏红且不绿、雪=高亮、其余为岩，水/海冰跳过细节），
     albedo 除以该层实测线性均值后作为纹理对比系数乘到宏颜色上，法线在宏观法线贴图之后扰动 `n`，roughness
     从 normal 贴图 alpha 读入后调制 ORM 粗糙度。
-- 贴图上到渲染器固定的 48 槽纹理表（`RenderHost` 构造函数传入 `TextureSource[]`，`VulkanRenderer` 构造时上传）：
+- 贴图上到渲染器固定的 96 槽纹理表（`RenderHost` 构造函数传入 `TextureSource[]`，`VulkanRenderer` 构造时上传）：
   Tulth 占 27 槽（albedo / normal / ORM + 3 级 × (4 细节 albedo + 4 细节 normal)）；其余天体仍是顶点色球体。
   旧的 `TerrainDetailAssets` 512² 灰度图集生成器保留为早期工具/测试，但渲染路径不再上传它。
 - 地形 patch 的顶点色在带贴图的天体上置白（避免贴图×顶点色双重着色）。顶点属性 `Position` 是**减锚点后的半径比小量**
@@ -1054,7 +1094,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
   `1/sqrt(Σw²)` 补方差，albedo 截断使亮度低约 1–3%）；远级是连续噪声场，叠 3 格只为打散 1.24 km 周期，
   无照片边缘/小图叠加。按屏幕足迹 L0 淡向 L1（48→16 px 占屏带），L1 在自身占屏 128→64 px 淡向 L2，
   L2 在其占屏 128→32 px 淡回宏观图（约 >5.7 km 开始淡、23 km 淡完）；权重和 ≤1，余量回到层均值/零扰动/
-  roughness 0.72，过渡连续。三级共 +21 MiB 显存（512² RGBA8 × 16 张含 mip），纹理表 27/48 槽（+15 槽给零件模型）；只有 Tulth 有，
+  roughness 0.72，过渡连续。三级共 +21 MiB 显存（512² RGBA8 × 16 张含 mip），纹理表 27/96 槽（+51 槽给 9 个零件模型）；只有 Tulth 有，
   Tolar/Tunar 无细节；远级是程序化大尺度变化（不是新实拍地貌，纹理细节频率受 512²/周期约束）；
   四套细节的环境遮挡未单独使用（normal alpha 只装 roughness），水面/海冰不采样 detail；
   低对比度的浓雾地表在 8 位输出上还会出现 1–3 级的量化等高线（dither 只部分打散）；

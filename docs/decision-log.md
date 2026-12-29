@@ -3392,3 +3392,157 @@ VAB 移动部件时子部件跟着动；文件保存并可从 VAB 拿出来在�
 **验证**：`dotnet test tests/TSP.Core.Tests -c Release`（排除 2 条既有失败）**375/375**；
 Viewer Release 构建 0 错误；18 件 craft 上升仿真（Hold/Prograde）到 Mach 3.7 / 71 km，
 轮子动量累计到 ~9e5 N·m·s 仍稳定，Hold `ω≈0`，Prograde 残余滚转被压到 <1e-4 rad/s。
+
+## 51. 新增五个 3 m 零件模型 + 土星 5 号黑白块涂装（models-v6，2026-12-29）
+
+**需求**：给项目加更多模型——3 m 电池模块、3 m 独立动量轮模块、侧分离器、分离环、热分离环；现有的
+3 m 燃料罐加土星 5 号黑白块（滚转块）涂装。
+
+**实现**：
+- 建模（`tools/blender/build_parts.py`，Blender 5.3.1 后台导出，全部走原有 `lathe/project_body_uv/caps` 管线）：
+  - `tsp-battery-3m`：1.2 m 高 FlatCylinder，蓝灰设备舱 + 8 组凸起电芯舱与卡箍、上下母线环、4 个接线盒；
+    端盖为 8 电芯舱轮廓 + 中央端子块 + 琥珀警示环 + 螺栓圈。
+  - `tsp-reactionwheel-3m`：1.2 m 高 FlatCylinder，拉丝钢鼓 + 3 道箍/6 条竖筋 + 顶底轴承毂（带 8 螺栓）+ 4 个驱动盒；
+    端盖为同心沟槽转子盘 + 12 条径向槽 + 轴承毂。
+  - `tsp-separator-3m`：0.5 m 高堆叠分离环，白色双法兰 + 内凹黑色夹紧带腰 + 8 个爆炸螺栓药筒 + 4 个推离弹簧座。
+  - `tsp-hot-separator-3m`：0.8 m 高热分离环，上下实心端框 + 12 根深色桁架立柱 + 6 块通风盖板 + 内导流锥，
+    端盖为烧蚀瓦纹热盾。
+  - `tsp-side-separator-3m`：直径 0.8 m × 高 0.9 m 的侧贴径向分离药筒（翻边 + 夹紧带 + 4 药筒 + 4 推离弹簧），
+    侧贴在 3 m 箭体上时 VAB 偏移 1.5+0.4+0.02=1.92 m 正好贴面；端盖为安装底板。
+  - `tsp-tank-3m` body 贴图换成土星 5 号滚转块：白漆底、上下两圈 4 象限 × 2 行交错黑白块、箱间段黑白灰交替块、
+    底部石墨黑裙；保留纵向面板缝与降液管。
+- 部件配置：新增 `data/parts/{battery,reactionwheel,separator,hot_separator,side_separator}.cfg`，`sortOrder` 50–90
+  （排在原四件之后，默认装配不变）。`battery` 是新 MODULE：`BatteryModule`（`capacity`，`AssemblyStats.ElectricChargeCapacity`，
+  电力系统落地前只汇总）；动量轮模块 `torque=30000/maxMomentum=60000/powerDraw=300`；三种分离器暂只有结构/质量，分离逻辑未接。
+- 纹理槽：`VulkanRenderer.MaxTextures` 48 → 96，`ShaderSources.cs` 两处 `materialTextures[48]` → `[96]`；
+  9 个模型合计 27 地形 + 3 发动机 + 8×6 = **78/96** 槽。冒烟 `VerifyLocalModels()` 期望表补 5 件。
+- 资产：`manifest.json` 升到 `models-v6`，9 个 zip 已发布到 GitHub Release `models-v6`；本机 `TSP.Assets verify` 通过。
+
+**验证**：
+- Blender 导出 9 件成功（`CAPS` 面数：tank 432、control 288、nose 144、battery 144、reactionwheel 288、separator 288、
+  hot-separator 288、side-separator 256）；`dotnet build TSP.slnx -c Release` 0 错误。
+- `TSP.Render.Smoke` 的 9 件本地模型检查通过（高度/底面/包络半径/6 张贴图/2 张 sRGB 全部符合）；唯一失败是既有
+  「USSA76 大气 12 km 处密度跳变」检查，与本轮无关。
+- Core 测试（`_scratch/TestRunner` 反射运行，因本机 `dotnet test` 的 testhost 报 Win32 拒绝访问）：**376 通过 / 2 既有失败**
+  （`SurfaceContactTests.RestingVessel_ShouldNotSinkOrDrift`、`TerrainDetailLodAssetsTests...SaneTexels`，均为既有已知失败）；
+  新增 `PartDataTests.新增的电池动量轮与三种分离器来自cfg且排在原四件之后`。
+- Viewer `--vab-demo` 日志：`已加载 9 个零件模型，纹理表 78/96`，9 件按顺序堆叠渲染正常；
+  `--vab --craft _scratch/newparts.craft` 截图 `artifacts/screenshots/vab_new_parts_close.png` 可见电池/动量轮/分离环/热分离环
+  叠放及侧贴的侧分离器；Blender 预览 `artifacts/screenshots/preview_{new_row,new_row_close,battery,side_separator,stack_v6,tank_v6}.png`。
+
+### 51.1 改版：分离环改为空心环、电池改为独立电芯+闪电符号、热分离环改为苏联式开放桁架（2026-12-29）
+
+**反馈**：分离环不是 KSP 那种实心盘，应该是中间空心、像戒指一样的环；分离环与热分离环照 KSP 风格做；电池要加电力（闪电）
+符号，并且看起来像一块块电池组装起来而不是一个圆筒；热分离环参考苏联火箭（R-7/联盟）的热分离环。
+
+**改版**：
+- `tsp-separator-3m`：改为真正的空心环（闭环环形截面，外径 1.50、内孔 1.24、高 0.50，中间贯通），去掉实心端盖；
+  保留外凹黑色夹紧带腰、8 个爆炸螺栓药筒、4 个推离弹簧座，新增 8 个内壁导向凸台；端盖材质只落在环面外圈。
+- `tsp-battery-3m`：改为「电池组」结构——底板托盘上排 8 节独立圆柱电芯（半径 0.34、高 0.92），每节有深蓝套筒贴图
+  （金色端子带 + 圆周重复 4 个黄色闪电符号）、深色电芯盖与两道卡箍、铜端子（新无贴图 `Copper` 材质）、8 根铜汇流排接中央
+  电学舱；外圈 8 根立柱 + 上下箍圈固定；中央舱顶盖是黄色电池轮廓 + 深色内窗 + 闪电的电池徽标（端盖贴图中心）。
+  电池模型因此导出 4 个绘制对象（body/caps/accent+copper），纹理仍 6 张。
+- `tsp-hot-separator-3m`：改为苏联 R-7/联盟式开放桁架热分离环——上下两道空心端框 + 8 根立柱 + 16 跨 ×2 斜撑 X 型
+  钢桁架（新增 `make_strut` 两点圆柱），底部内侧一块碟形钛合金导流热盾；贴图换成橄榄绿漆钢 + 掉漆 + 烟熏。无实心封盖。
+  （参考：R-7 基础级与上面级之间钢制桁架 + 基础级顶端钛合金防热板；联盟 5 号/联盟号开放格子级间段。）
+- 资产重新导出并覆盖 `models-v6` 发布（9 个 zip），`manifest.json` 哈希同步更新；本机删掉电池目录重跑 `TSP.Assets fetch`
+  确认从 Release 下载并校验通过。
+
+**验证**：`dotnet build TSP.slnx -c Release` 0 错误；`TSP.Render.Smoke` 的 9 件本地模型检查通过（唯一失败仍是既有的 USSA76
+12 km 密度跳变检查）；Viewer `--vab --craft _scratch/newparts.craft` 日志 `已加载 9 个零件模型，纹理表 78/96`，电池为 4 个绘制
+对象 / 31744 三角面；Blender 预览 `artifacts/screenshots/preview_{battery,battery_top,separator_ring,hot_separator,stack_v6}.png`。
+
+### 51.2 修复偏心件贴图错位 + 固化「每个零件一张预览图」规则（2026-12-29）
+
+**问题**：热分离环立柱/端框与电池 8 节电芯的贴图出现错位、被切碎。根因是 `project_body_uv` 用**零件全局轴心**
+（原点）算角度，再把每个面按 `center_angle` 展开：偏心的小圆柱（电芯）和立柱各自落到不同的 u 段，同一个闪电符号/漆面
+被相邻面采样成碎片。
+
+**修复**：
+- `project_body_uv` 改为按**连通网格岛自己的中心**（并查集求连通分量 → 岛内顶点均值）做柱面/顶面投影；单回转体的岛心
+  就是零件轴，行为与原来逐字节等价；偏心电芯、桁架立柱各自得到完整、连续的 u/v，电芯上 4 个闪电符号与桁架橄榄绿漆面
+  不再错位。顶面平面映射同样以岛心为原点。
+- 热分离环贴图纹理顺带收干净：去掉大块迷彩状掉漆，改为纵向烟熏条带 + 少量掉漆，端框/立柱与导流盾颜色统一为
+  橄榄绿漆钢。
+- 全量重导 9 件模型、重新打包上传 `models-v6`，`manifest.json` 哈希更新；`TSP.Assets verify` 通过，删掉电池目录重新
+  `fetch` 确认 Release 可下载校验；`dotnet build TSP.slnx -c Release` 0 错误；`TSP.Render.Smoke` 9 件模型检查通过
+  （唯一失败仍是既有的 USSA76 12 km 密度跳变检查）。
+
+**固化规则**：新增 `tools/blender/render_part_shots.py`，对每个零件从 `data/models/<part>/<part>.gltf` 自动按包围盒取景，
+输出固定的 `artifacts/screenshots/parts/<partId>.png`（768²，Cycles CPU 24 采样）。规则写入 `tools/blender/README.md` §7
+与 `AGENTS.md`：**每新增或修改一个部件模型，必须重跑该脚本给该零件留一张预览图**。本轮已生成全部 9 件：
+`artifacts/screenshots/parts/tsp-{engine,tank,control,nose,battery,reactionwheel,separator,hot-separator,side-separator}-3m.png`。
+
+### 51.3 端面倒角收小、土星 5 号黑白块拉高、贮箱降液管加粗（2026-12-29）
+
+**反馈**：各圆柱部件上下端倒角偏大，叠起来像有一圈缝、外表面不连续；贮箱黑白方格太扁，要像土星 5 号那样更高更长；
+贮箱外置降液管太细，要像真实火箭一样粗。
+
+**改动**：
+- 全部可堆叠 3 m 回转件（`tsp-tank/control/battery/reactionwheel/separator/hot-separator`，以及 nose 底裙与侧分离器端面）
+  把端面外径做到 1.46–1.50、端圈倒角从 0.035–0.07 收到 0.012–0.02；`export_part` bevel 降为 body 0.008 / accent 0.006。
+  battery 补了一圈顶端空心围环（r 1.44–1.50）使上端也有完整 3 m 外圈；control 侧壁由 1.42 放到 1.48（RCS 吊舱/舷窗/
+  舱门同步外移），`UV_BOUNDS` 端面半径：control 1.46、reactionwheel 1.48、side-separator 0.37。
+- 贮箱涂装：上下两条 checker 各拉成两行 64 px（≈0.75 m/块，整条 1.5 m 高，行 28–156 与 336–464），箱间段 checker 扩到
+  行 204–308（两行 52 px 黑白灰交替），底部黑裙行 472–512；黑白块明显更高更长，接近土星 5 号滚转块比例。
+- 贮箱降液管：主管半径 0.070 → **0.125 m**（48 段），法兰半径 0.165、进出口短管半径 0.125/法兰 0.172、卡箍加宽到
+  0.34×0.085，位置略内收使外缘仍在 1.5 m 包络 + 容差内。
+
+**验证**：重导 9 件并刷新 `artifacts/screenshots/parts/*.png`（含新的 tank/battery/control/reactionwheel）；
+`dotnet build TSP.slnx -c Release` 0 错误；`TSP.Render.Smoke` 9 件模型尺寸/贴图检查通过（唯一失败仍是既有的 USSA76 12 km
+密度跳变检查）；重新打包上传 `models-v6`、`TSP.Assets verify` 通过；整船预览 `preview_stack_v6.png` 可见各段外径齐平、无环缝。
+
+### 51.4 箱间段纯白+密排筋、降液管半球端盖、三轴盘式动量轮、KSP 式侧分离板、鼻锥黑色带（2026-12-29，仅本地）
+
+**反馈改动**：
+- 贮箱：箱间段（z 2.70–3.30 m，纹理行 204–308）改为**纯白漆、无 checker/无纵向接缝**；竖向加强筋 16 → **64 条**（0.055×0.040×0.56 m 密排）。
+  降液管 r 0.125 → **0.165 m**、中段法兰 r 0.215，材质改浅灰 `Pipe`（无贴图）；去掉上下两端的圆盘法兰/径向短管，改为两个
+  **r=0.175 m 的半球形端盖**（球心在管端、嵌入箱壁，外表只露半球弧面）。
+- 电池：闪电符号多边形改为标准形状（宽顶 + **下端尖点**），端盖徽标缩放 y/0.50 不再裁掉底部尖角；电芯套筒上的 4 个闪电同步更新。
+- 动量轮：外圈改为**侧面封闭的厚壁筒**（内孔 r=1.34，仅上下开口，端面环形盖贴图），筒内放三轴陀螺式组件——3 块互相垂直的
+  **实心圆盘**（底部水平 Z 盘 r0.95、YZ 面 X 盘 r0.46、XZ 面 Y 盘 r0.42，各带轮毂/压环/轴，`Steel` 无贴图材质）；顶部轴承盖缩到 r0.22
+  不再挡住内盘。参考：卫星反馈轮/CMG 三轴陀螺图。
+- 侧分离器：改为 **KSP TT-38K/TT-70 式径向分离板**——0.16×0.34×0.90 m 竖向薄板（内侧贴箭体，diameter 0.8→0.6 cfg）、
+  中央黄黑竖直警示条（新贴图，`project_box_uv` 盒投影免错位）、2 个圆形分离接口（铜芯）、4 根斜撑 + 4 个方形连接垫块；
+  去掉端盖贴图（3 张 body 贴图，1 sRGB）。
+- 鼻锥：底部色带由橙色改为黑色（与贮箱黑块同色），其它不动。
+- 纹理槽：27 地形 + 3 发动机 + 7 件 ×6 + 侧分离器 3 = **75/96**。
+
+**流程规则**：此后改模型默认**只更新本地 `data/models/` 并刷新 `artifacts/screenshots/parts/<partId>.png`，不打包/不上传 Release**；
+只有用户明确说「上传」或「push」时才重建模型 + 打包上传 Release 并同步 `manifest.json`（已写入 AGENTS.md 与 tools/blender/README.md §5）。
+本轮未上传，`manifest.json` / models-v6 Release 保持上一次已发布状态。
+
+**本地验证**：`dotnet build TSP.slnx -c Release` 0 错误；`TSP.Render.Smoke` 9 件本地模型检查通过（唯一失败仍是既有的 USSA76 12 km
+密度跳变检查）；`PartDataTests` 8/8 通过；9 件预览图已刷新。
+
+## 52. 部件三级 LOD 按距离切换（2026-12-29）
+
+**需求**：火箭零部件的 LOD 随相机距离逐渐变化精度（三级 LOD 模型已在 `data/models/<partId>/` 下导出，但引擎此前只读 LOD0）。
+
+**实现**：
+- **文件约定**：`PartModelCatalog`（Viewer）对 manifest 的每个 `entry` 按同目录 `<stem>_lod1.gltf` / `<stem>_lod2.gltf`
+  加载整条 LOD 链，返回 `PartModel`（`Levels[]` + LOD0 局部包围球中心/半径）。仍不需要改 `manifest.json` 的
+  release 清单；缺失更粗级只打印提示并缩短链，远距回退到最近可用级。
+- **贴图共享**：`GltfImporter.LoadShared(path, textureTable, slotsByImageKey)` 按「图片绝对路径 + sRGB/线性 + 采样器状态」
+  查共享槽，命中则复用，材质里的贴图下标直接映射到全局槽；只有新增图片才解码并追加。LOD1/LOD2 与 LOD0 共用同一套 PNG，
+  因此不增加纹理槽（9 件合计仍 81/96）。
+- **选择策略**：`TSP.Render.PartLodPolicy`（渲染器侧纯函数，可 headless 测试）：相机到零件包围球中心的距离
+  ≤36 m 画 LOD0、36–120 m 画 LOD1、>120 m 画 LOD2；`Hysteresis = 0.12`，变粗需 > 阈值×(1+h)、变细需 < 阈值×(1−h)，
+  首帧按当前距离直接取档；`availableLevels` 少于 3 时自动钳制，避免缺文件时选空。
+- **渲染接入**：`RenderExtract.RegisterVessel` 为每件零件的每级 LOD 各上传一套网格句柄（`PartLodVisual`，容量按各层最多
+  绘制对象数算），`AddVessel` 每帧按 `PartLodVisual.Center` 经 `placement` 变换到相机相对位置求距离、选档、只画该级；
+  档位变化打 `[lod]` 日志。`ReleaseVesselMeshes` 释放所有层级的句柄。VAB 摆件与竖栏图标固定用 LOD0。
+- **测试**：`TSP.Render.Smoke` 新增 `PartLodPolicy` 档位/迟滞/缺级钳制检查与 `GltfImporter.LoadShared` 贴图复用检查；
+  本地模型检查追加 LOD 链检查（文件存在时：绘制对象数/贴图数一致、三角面递减且 LOD1 占 30–70%、LOD2 占 10–32%、
+  高度/底面/外径包络不变）。
+
+**验证**：`dotnet build TSP.slnx -c Release` 0 错误（新增 0 警告）；`TSP.Render.Smoke` 全部新增检查与 9 件本地模型/LOD 链
+检查通过，唯一失败仍是既有的 USSA76 12 km 密度跳变检查；Viewer 日志确认 9 件按 `27408/13164/4468 ...` 载入且纹理表
+仍 81/96；`--distance 24 → 全部 LOD0`、`--distance 60 → 全部 LOD1`、`--distance 250 → 全部 LOD2`（`artifacts/screenshots/lod_*.png`
+外观一致、无缺面）；`--vab-demo` 截图正常（VAB 仍 LOD0）。
+
+**发布（models-v7，2026-12-29）**：按用户「push + 上传模型」要求重跑 `tools/blender/optimize_parts.py` 重建 9 件模型
+（输出 `_scratch/models_v7_release`，9 件 LOD 三角面与本地一致），`audit_part_textures.py` **AUDIT PASS（0 违规）**；
+同步到 `data/models/` 后按 `<part>/` zip 打包到 `_scratch/release_v7`（每件包含 LOD0 + `_lod1` + `_lod2` 的 gltf/bin 与共用贴图），
+`manifest.json` 升到 `models-v7`（108 个文件、9 个模型，`TSP.Assets verify` 通过），上传 GitHub Release `models-v7`；
+代码与清单随本次提交推送到 `main`。

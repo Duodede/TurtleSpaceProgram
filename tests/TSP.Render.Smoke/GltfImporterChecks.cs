@@ -26,6 +26,7 @@ internal static class GltfImporterChecks
             File.WriteAllBytes(Path.Combine(directory, "pixel.png"), Convert.FromBase64String(PngBase64));
 
             check("gltf importer reads geometry, material, textures and node transform", () => VerifyFixture(path));
+            check("gltf shared loader reuses textures across sibling LOD files", () => VerifySharedTextureReuse(path));
 
             string badPath = Path.Combine(directory, "unsupported.gltf");
             File.WriteAllText(
@@ -83,17 +84,25 @@ internal static class GltfImporterChecks
         if (!Directory.Exists(modelsDirectory))
             return null; // assets not fetched on this machine; the fixture check above covers the importer
 
-        // Tank, control module and nose cone also carry a dedicated radial end-cap texture set
-        // (+3 maps, +1 sRGB albedo): 27 terrain + 3 engine + 6 tank + 6 control + 6 nose = 48/48 slots.
-        (string PartId, float Height, float Radius, int Textures, int ColorTextures)[] expected =
+        // models-v7: every part except engine/side-separator carries dedicated radial cap textures; the battery
+        // (tray deck) and the hot-stage separator (deflector floor / inner frame faces) additionally carry a
+        // dedicated `inner` texture set (9 textures, 3 sRGB). Slot budget: 27 terrain + 3 engine + 5 parts × 6
+        // + battery 9 + hot-separator 9 + side-separator 3 = 81/96.
+        // The tank tolerance is wider because the external feed downcomer protrudes past the 1.5 m barrel.
+        (string PartId, float Height, float Radius, int Textures, int ColorTextures, float RadialTolerance)[] expected =
         [
-            ("tsp-engine-3m", 2.4f, 1.2f, 3, 1),
-            ("tsp-tank-3m", 6.0f, 1.5f, 6, 2),
-            ("tsp-control-3m", 1.2f, 1.5f, 6, 2),
-            ("tsp-nose-3m", 3.6f, 1.5f, 6, 2),
+            ("tsp-engine-3m", 2.4f, 1.2f, 3, 1, 0.06f),
+            ("tsp-tank-3m", 6.0f, 1.5f, 6, 2, 0.16f),
+            ("tsp-control-3m", 1.2f, 1.5f, 6, 2, 0.06f),
+            ("tsp-nose-3m", 3.6f, 1.5f, 6, 2, 0.06f),
+            ("tsp-battery-3m", 1.2f, 1.5f, 9, 3, 0.06f),
+            ("tsp-reactionwheel-3m", 1.2f, 1.5f, 6, 2, 0.06f),
+            ("tsp-separator-3m", 0.5f, 1.5f, 6, 2, 0.06f),
+            ("tsp-hot-separator-3m", 0.8f, 1.5f, 9, 3, 0.06f),
+            ("tsp-side-separator-3m", 0.9f, 0.3f, 3, 1, 0.06f),
         ];
 
-        foreach ((string partId, float height, float radius, int textureCount, int expectedColors) in expected)
+        foreach ((string partId, float height, float radius, int textureCount, int expectedColors, float radialTolerance) in expected)
         {
             string path = Path.Combine(modelsDirectory, partId, $"{partId}.gltf");
             if (!File.Exists(path))
@@ -149,10 +158,124 @@ internal static class GltfImporterChecks
             if (MathF.Abs(minY) > 0.05f)
                 return $"{partId}: model starts at Y={minY:F3}, expected bottom at 0";
 
-            // Keep the nominal envelope: no vertex beyond the part radius + a few mm for bevel/hardware.
-            if (MathF.Abs(maxRadial - radius) > 0.06f)
-                return $"{partId}: max radial extent {maxRadial:F3} m, expected about {radius:F1} m";
+            // Keep the nominal envelope: no vertex beyond the part radius + its tolerance for protruded hardware.
+            if (MathF.Abs(maxRadial - radius) > radialTolerance)
+                return $"{partId}: max radial extent {maxRadial:F3} m, expected about {radius:F1} m (±{radialTolerance:F2})";
+
+            string? lodProblem = VerifyLodChain(partId, path, content, height, radius, radialTolerance);
+            if (lodProblem is not null)
+                return lodProblem;
         }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Checks the sibling LOD files of one part (<c>&lt;stem&gt;_lod1.gltf</c> / <c>_lod2.gltf</c>) when they are
+    ///     present: same draw objects, coarser triangle ratios and the same envelope. Missing files are tolerated so a
+    ///     release predating LODs still passes; the runtime then keeps drawing the nearest available level.
+    /// </summary>
+    private static string? VerifyLodChain(
+        string partId,
+        string lod0Path,
+        GltfContent lod0,
+        float height,
+        float radius,
+        float radialTolerance)
+    {
+        string directory = Path.GetDirectoryName(lod0Path)!;
+        string stem = Path.GetFileNameWithoutExtension(lod0Path);
+        int lod0Triangles = CountTriangles(lod0);
+        int previousTriangles = lod0Triangles;
+
+        for (int level = 1; level <= 2; level++)
+        {
+            string lodPath = Path.Combine(directory, $"{stem}_lod{level}.gltf");
+            if (!File.Exists(lodPath))
+                continue;
+
+            GltfContent content = GltfImporter.Load(lodPath);
+            if (content.Objects.Length != lod0.Objects.Length)
+                return $"{partId} LOD{level}: {content.Objects.Length} draw objects, expected {lod0.Objects.Length}";
+
+            if (content.Textures.Length != lod0.Textures.Length)
+                return $"{partId} LOD{level}: {content.Textures.Length} textures, expected {lod0.Textures.Length}";
+
+            int triangles = CountTriangles(content);
+            if (triangles >= previousTriangles)
+                return $"{partId} LOD{level}: {triangles} triangles is not fewer than the previous level ({previousTriangles})";
+
+            float ratio = triangles / (float)lod0Triangles;
+            (float lo, float hi) = level == 1 ? (0.30f, 0.70f) : (0.10f, 0.32f);
+            if (ratio < lo || ratio > hi)
+                return $"{partId} LOD{level}: {ratio:P0} of LOD0 triangles, expected {lo:P0}..{hi:P0}";
+
+            (float minY, float maxY, float maxRadial) = MeasureBounds(content);
+            if (MathF.Abs((maxY - minY) - height) > 0.08f)
+                return $"{partId} LOD{level}: height {maxY - minY:F3} m, expected {height:F2} m";
+            if (MathF.Abs(minY) > 0.05f)
+                return $"{partId} LOD{level}: model starts at Y={minY:F3}, expected bottom at 0";
+            if (MathF.Abs(maxRadial - radius) > radialTolerance + 0.02f)
+                return $"{partId} LOD{level}: max radial extent {maxRadial:F3} m, expected about {radius:F1} m";
+
+            previousTriangles = triangles;
+        }
+
+        return null;
+    }
+
+    private static int CountTriangles(GltfContent content)
+    {
+        int triangles = 0;
+        foreach (MeshData mesh in content.Meshes)
+            triangles += mesh.Indices.Length / 3;
+        return triangles;
+    }
+
+    private static (float MinY, float MaxY, float MaxRadial) MeasureBounds(GltfContent content)
+    {
+        float minY = float.MaxValue, maxY = float.MinValue, maxRadial = 0f;
+        foreach (SceneObject item in content.Objects)
+        {
+            MeshData mesh = content.Meshes[item.MeshIndex];
+            foreach (MeshVertex v in mesh.Vertices)
+            {
+                float3 p = TransformPosition(item.Model, v.Position);
+                minY = MathF.Min(minY, p.Y);
+                maxY = MathF.Max(maxY, p.Y);
+                maxRadial = MathF.Max(maxRadial, MathF.Sqrt((p.X * p.X) + (p.Z * p.Z)));
+            }
+        }
+
+        return (minY, maxY, maxRadial);
+    }
+
+    private static string? VerifySharedTextureReuse(string path)
+    {
+        var table = new List<TextureSource>();
+        var slots = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        GltfContent first = GltfImporter.LoadShared(path, table, slots);
+        if (table.Count != 2 || first.Textures.Length != 2)
+            return $"first shared load put {table.Count} textures in the table ({first.Textures.Length} returned), expected 2 (colour + linear)";
+
+        // Fixture textures 1 and 2 are the same linear PNG: the shared loader should have collapsed them.
+        SceneObject firstObject = first.Objects[0];
+        if (firstObject.Material.BaseColorTexture != 0
+            || firstObject.Material.MetallicRoughnessTexture != 1
+            || firstObject.Material.NormalTexture != 1)
+            return $"first shared load mapped slots {firstObject.Material.BaseColorTexture}/" +
+                   $"{firstObject.Material.MetallicRoughnessTexture}/{firstObject.Material.NormalTexture}, expected 0/1/1";
+
+        GltfContent second = GltfImporter.LoadShared(path, table, slots);
+        if (table.Count != 2 || second.Textures.Length != 0)
+            return $"second shared load duplicated textures: table={table.Count}, added={second.Textures.Length}";
+
+        SceneObject secondObject = second.Objects[0];
+        if (secondObject.Material.BaseColorTexture != 0
+            || secondObject.Material.MetallicRoughnessTexture != 1
+            || secondObject.Material.NormalTexture != 1)
+            return "second shared load did not reuse the global slots";
 
         return null;
     }

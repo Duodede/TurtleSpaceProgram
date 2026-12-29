@@ -40,6 +40,9 @@ public struct AssemblyStats
     /// <summary>RCS 满力矩时的推进剂消耗（kg/s）。</summary>
     public double RcsMassFlow;
 
+    /// <summary>电池可储存的电量（EC）。电力系统尚未实现，目前只做汇总/诊断。</summary>
+    public double ElectricChargeCapacity;
+
     /// <summary>发动机矢量最大摆角（rad，单侧）。</summary>
     public double GimbalRange;
 
@@ -220,6 +223,26 @@ public sealed class ReactionWheelModule : PartModule
         stats.ReactionWheelMomentum += MaxMomentum;
         stats.Torque += Torque;
     }
+}
+
+/// <summary>
+/// 电池组：声明可储存的电量。电力系统（发电/耗电/电量消耗）还没实现，这里只把容量汇总进统计，
+/// 和 <see cref="ReactionWheelModule.PowerDraw" /> 一样先做记录，等电力系统落地再接。
+/// </summary>
+public sealed class BatteryModule : PartModule
+{
+    public BatteryModule(double capacity)
+    {
+        if (capacity < 0.0) throw new ArgumentOutOfRangeException(nameof(capacity));
+        Capacity = capacity;
+    }
+
+    public override string Name => "battery";
+
+    /// <summary>可储存的电量（EC）。</summary>
+    public double Capacity { get; }
+
+    public override void Accumulate(ref AssemblyStats stats) => stats.ElectricChargeCapacity += Capacity;
 }
 
 /// <summary>

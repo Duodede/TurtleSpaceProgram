@@ -174,8 +174,11 @@ internal sealed class RenderExtract
     // 尺寸随当前载具部件数增长（RegisterVessel 里按需扩容），不设固定上限：VAB 里搭的载具部件数不受限。
     private int[] _partMeshes = [];
 
-    /// <summary>glTF-backed sub-meshes per part, or null when the part falls back to the procedural cylinder.</summary>
-    private PartVisual?[] _partVisuals = [];
+    /// <summary>glTF-backed sub-meshes per LOD level for each part, or null when the part falls back to the procedural cylinder.</summary>
+    private PartLodVisual?[] _partVisuals = [];
+
+    /// <summary>LOD level drawn last frame per vessel part (-1 = not selected yet), feeding hysteresis.</summary>
+    private int[] _partLodLevels = [];
 
     /// <summary>
     ///     Coarse revolved proxy of the whole stack (stations × 28 segments, ~1k triangles) — the input of the
@@ -419,7 +422,7 @@ internal sealed class RenderExtract
     /// </summary>
     public void RegisterVessel(
         VesselAssembly assembly,
-        IReadOnlyDictionary<string, GltfContent>? partModels = null
+        IReadOnlyDictionary<string, PartModel>? partModels = null
     )
     {
         ArgumentNullException.ThrowIfNull(assembly);
@@ -427,14 +430,15 @@ internal sealed class RenderExtract
         CoreMesh[] parts = assembly.BuildMeshes(segments: 28);
 
         // 部件数与每个模型的子网格数都不设硬上限：按实际载具算需要的绘制对象容量并扩容。
+        // 每帧一个零件只画一个 LOD 层级，容量按各层级里最多的绘制对象数算。
         int neededObjects = MaxBodies + MaxTerrainPatches + 16;
         for (int i = 0; i < parts.Length; i++)
         {
             PartInstance instance = assembly.Parts[i];
             neededObjects += partModels is not null
-                             && partModels.TryGetValue(instance.Definition.Id, out GltfContent? model)
-                             && model.Objects.Length > 0
-                ? model.Objects.Length
+                             && partModels.TryGetValue(instance.Definition.Id, out PartModel? model)
+                             && model.Levels.Length > 0
+                ? MaxObjectsPerLevel(model)
                 : 1;
         }
 
@@ -446,8 +450,9 @@ internal sealed class RenderExtract
         if (_partMeshes.Length < parts.Length)
         {
             _partMeshes = new int[parts.Length];
-            _partVisuals = new PartVisual?[parts.Length];
+            _partVisuals = new PartLodVisual?[parts.Length];
             _partOffsets = new float3[parts.Length];
+            _partLodLevels = new int[parts.Length];
         }
 
         if (_engineGlowHandle < 0)
@@ -459,20 +464,29 @@ internal sealed class RenderExtract
             _partMeshes[i] = -1;
             _partOffsets[i] = new float3((float)instance.OffsetX, (float)instance.BaseOffset, (float)instance.OffsetZ);
             _partVisuals[i] = null;
+            _partLodLevels[i] = -1;
 
             if (partModels is not null
-                && partModels.TryGetValue(instance.Definition.Id, out GltfContent? model)
-                && model.Objects.Length > 0)
+                && partModels.TryGetValue(instance.Definition.Id, out PartModel? model)
+                && model.Levels.Length > 0)
             {
-                var submeshes = new PartSubmesh[model.Objects.Length];
-                for (int j = 0; j < submeshes.Length; j++)
+                // 每级 LOD 的子网格各上传一次并长期持有；AddVessel 按相机距离选一级来画。
+                var levels = new PartSubmesh[model.Levels.Length][];
+                for (int level = 0; level < levels.Length; level++)
                 {
-                    SceneObject item = model.Objects[j];
-                    RenderMesh mesh = model.Meshes[item.MeshIndex];
-                    submeshes[j] = new PartSubmesh(_renderer.AddMesh(mesh), item.Material, item.Model);
+                    GltfContent content = model.Levels[level];
+                    var submeshes = new PartSubmesh[content.Objects.Length];
+                    for (int j = 0; j < submeshes.Length; j++)
+                    {
+                        SceneObject item = content.Objects[j];
+                        RenderMesh mesh = content.Meshes[item.MeshIndex];
+                        submeshes[j] = new PartSubmesh(_renderer.AddMesh(mesh), item.Material, item.Model);
+                    }
+
+                    levels[level] = submeshes;
                 }
 
-                _partVisuals[i] = new PartVisual(submeshes);
+                _partVisuals[i] = new PartLodVisual(levels, model.Center);
                 continue;
             }
 
@@ -494,8 +508,9 @@ internal sealed class RenderExtract
         {
             if (_partVisuals[i] is { } visual)
             {
-                foreach (PartSubmesh submesh in visual.Submeshes)
-                    _renderer.RemoveMesh(submesh.Handle);
+                foreach (PartSubmesh[] level in visual.Levels)
+                    foreach (PartSubmesh submesh in level)
+                        _renderer.RemoveMesh(submesh.Handle);
                 _partVisuals[i] = null;
             }
             else if (_partMeshes[i] >= 0)
@@ -512,6 +527,18 @@ internal sealed class RenderExtract
         }
 
         _partMeshCount = 0;
+    }
+
+    private static int MaxObjectsPerLevel(PartModel model)
+    {
+        int max = 1;
+        foreach (GltfContent content in model.Levels)
+        {
+            if (content.Objects.Length > max)
+                max = content.Objects.Length;
+        }
+
+        return max;
     }
 
     /// <summary>
@@ -702,7 +729,7 @@ internal sealed class RenderExtract
     /// </summary>
     public void RegisterVabParts(
         IReadOnlyList<PartDefinition> parts,
-        IReadOnlyDictionary<string, GltfContent>? partModels = null)
+        IReadOnlyDictionary<string, PartModel>? partModels = null)
     {
         ArgumentNullException.ThrowIfNull(parts);
 
@@ -712,10 +739,12 @@ internal sealed class RenderExtract
 
         foreach (PartDefinition part in parts)
         {
+            // VAB 里摆件/看图标始终用 LOD0（装配需要全细节）；距离 LOD 只用于飞行中的火箭。
             if (partModels is not null
-                && partModels.TryGetValue(part.Id, out GltfContent? model)
-                && model.Objects.Length > 0)
+                && partModels.TryGetValue(part.Id, out PartModel? partModel)
+                && partModel.Lod0.Objects.Length > 0)
             {
+                GltfContent model = partModel.Lod0;
                 var submeshes = new PartSubmesh[model.Objects.Length];
                 var iconSubmeshes = new PartSubmesh[model.Objects.Length];
                 for (int j = 0; j < submeshes.Length; j++)
@@ -1089,7 +1118,22 @@ internal sealed class RenderExtract
             {
                 float4x4 placement = float4x4.CreateTranslation(_partOffsets[i].X, _partOffsets[i].Y, _partOffsets[i].Z) * model;
                 float partHeat = i < partTemperatures.Length ? (float)partTemperatures[i] : 0f;
-                foreach (PartSubmesh submesh in visual.Submeshes)
+
+                // 相机在渲染空间原点；零件中心跟着 placement 变换得到相机相对位置，按距离选 LOD 档位。
+                float3 center = TransformPoint(placement, visual.Center);
+                float distance = MathF.Sqrt((center.X * center.X) + (center.Y * center.Y) + (center.Z * center.Z));
+                int previousLevel = _partLodLevels[i];
+                int level = PartLodPolicy.Select(previousLevel, distance, visual.Levels.Length);
+                _partLodLevels[i] = level;
+                if (level != previousLevel)
+                {
+                    Log.Info(
+                        $"[lod] part[{i}] {_partOffsets[i].Y:F1} m: " +
+                        $"{(previousLevel < 0 ? "初始" : $"LOD{previousLevel}")} → LOD{level}（距离 {distance:F1} m）"
+                    );
+                }
+
+                foreach (PartSubmesh submesh in visual.Levels[level])
                 {
                     if (_objectCount >= _objects.Length)
                         return;
@@ -1164,13 +1208,29 @@ internal sealed class RenderExtract
         _scene.PlasmaCount = 1;
     }
 
-    /// <summary>One glTF-backed part: the sub-mesh handles, materials and node transforms uploaded once.</summary>
+    /// <summary>One glTF-backed VAB part/icon: the sub-mesh handles, materials and node transforms uploaded once.</summary>
     private sealed class PartVisual(PartSubmesh[] submeshes)
     {
         public PartSubmesh[] Submeshes { get; } = submeshes;
     }
 
+    /// <summary>One vessel part's sub-meshes at every loaded LOD level (finest → coarsest) plus its local centre.</summary>
+    private sealed class PartLodVisual(PartSubmesh[][] levels, float3 center)
+    {
+        public PartSubmesh[][] Levels { get; } = levels;
+
+        public float3 Center { get; } = center;
+    }
+
     private readonly record struct PartSubmesh(int Handle, Material Material, float4x4 Transform);
+
+    /// <summary>Row-vector transform: <c>p * m</c> (matches the renderer's vertex transform).</summary>
+    private static float3 TransformPoint(float4x4 m, float3 p) =>
+        new(
+            (p.X * m.X.X) + (p.Y * m.Y.X) + (p.Z * m.Z.X) + m.W.X,
+            (p.X * m.X.Y) + (p.Y * m.Y.Y) + (p.Z * m.Z.Y) + m.W.Y,
+            (p.X * m.X.Z) + (p.Y * m.Y.Z) + (p.Z * m.Z.Z) + m.W.Z
+        );
 
     /// <summary>
     ///     Queues one visible terrain patch and keeps the renderer's mesh for it up to date.
