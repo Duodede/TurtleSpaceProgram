@@ -288,6 +288,118 @@ public sealed class MultiEngineDynamicsTests
             $"并排助推器阻力应明显大于单筒：single={singleDrag:F0}N side={sideDrag:F0}N");
     }
 
+    /// <summary>用户当前的 11 件三柱布局（核心箭体 + 左右侧挂助推器，各带自己的头锥）。</summary>
+    private static VesselAssembly CustomElevenPart()
+    {
+        var layout = new List<CraftPart>
+        {
+            Part("tsp-control-3m", -1, PartAttachKind.Root, 0.0, 0.0, 0.0),
+            Part("tsp-tank-3m", 0, PartAttachKind.StackBottom, 0.0, -3.6, 0.0),
+            Part("tsp-tank-3m", 0, PartAttachKind.StackTop, 0.0, 3.6, 0.0),
+            Part("tsp-nose-3m", 2, PartAttachKind.StackTop, 0.0, 8.4, 0.0),
+            Part("tsp-engine-3m", 1, PartAttachKind.StackBottom, 0.0, -7.8, 0.0),
+            Part("tsp-tank-3m", 1, PartAttachKind.Surface, 3.019659, -3.657791, -0.045407),
+            Part("tsp-engine-3m", 5, PartAttachKind.StackBottom, 3.019659, -7.857791, -0.045407),
+            Part("tsp-tank-3m", 1, PartAttachKind.Surface, -3.019841, -3.683887, 0.030945),
+            Part("tsp-engine-3m", 7, PartAttachKind.StackBottom, -3.019841, -7.883887, 0.030945),
+            Part("tsp-nose-3m", 7, PartAttachKind.StackTop, -3.019841, 1.116113, 0.030945),
+            Part("tsp-nose-3m", 5, PartAttachKind.StackTop, 3.019659, 1.142209, -0.045407),
+        };
+        return VesselAssembly.FromLayout("custom11", layout);
+    }
+
+    [Fact]
+    public void ThreeColumnCraft_WithNoses_IsStaticallyStableNearMach1()
+    {
+        VesselAssembly assembly = CustomElevenPart();
+        VehicleGeometry geometry = VehicleGeometry.FromAssembly(assembly, assembly.PropellantCapacity);
+
+        Assert.Equal(3, geometry.Columns.Count);
+        // 线性法向力按柱横截面积分配后，压心应在湿质心之后（尾部一侧）。
+        Assert.True(geometry.CenterOfPressureOffset < -0.05,
+            $"三柱带助推头锥的压心应低于质心，实际 offset={geometry.CenterOfPressureOffset:F3} m");
+
+        // Mach 0.99 小攻角：法向力抵抗侧滑，力矩应把船头拉回来（静稳定）。
+        double speed = 336.0;
+        double alpha = 2.0 * Math.PI / 180.0;
+        Double3 relativeVelocity = new(speed * Math.Sin(alpha), speed * Math.Cos(alpha), 0.0);
+        const double rho = 0.66;
+        double q = 0.5 * rho * speed * speed;
+        var air = new AirData(true, 6000.0, rho, 47_000.0, 340.0, q, speed / 340.0,
+            Double3.Zero, relativeVelocity);
+        MassProperties mass = MassProperties.FromAssembly(assembly, assembly.PropellantCapacity);
+        var context = new AeroContext(air, mass, geometry, Quat.Identity, 0.0, PhysicsConstants.FixedDt,
+            Double3.Zero, 0.0);
+        var forces = new ForceAccumulator();
+        ShapeAerodynamics.Instance.Accumulate(context, ref forces);
+
+        Assert.True(forces.Force.X < 0.0, "侧滑的 +X 速度应被法向力抵抗");
+        Assert.True(forces.Torque.Z < 0.0,
+            $"静稳定载具在正攻角下应产生低头恢复力矩，实际 τz={forces.Torque.Z:F0} N·m");
+    }
+
+    /// <summary>五发动机径向捆绑的 18 件布局（推力中心偏离湿质心约 2 cm ≈ 5.8 kN·m）。</summary>
+    private static VesselAssembly CustomFiveEngineCraft()
+    {
+        var layout = new List<CraftPart>
+        {
+            Part("tsp-control-3m", -1, PartAttachKind.Root, 0.0, 0.0, 0.0),
+            Part("tsp-tank-3m", 0, PartAttachKind.StackBottom, 0.0, -3.6, 0.0),
+            Part("tsp-tank-3m", 0, PartAttachKind.StackTop, 0.0, 3.6, 0.0),
+            Part("tsp-tank-3m", 1, PartAttachKind.StackBottom, 0.0, -9.6, 0.0),
+            Part("tsp-nose-3m", 2, PartAttachKind.StackTop, 0.0, 8.4, 0.0),
+            Part("tsp-engine-3m", 3, PartAttachKind.StackBottom, 0.0, -13.8, 0.0),
+            Part("tsp-tank-3m", 3, PartAttachKind.Surface, 3.018816, -9.593672, 0.084553),
+            Part("tsp-engine-3m", 6, PartAttachKind.StackBottom, 3.018816, -13.793672, 0.084553),
+            Part("tsp-tank-3m", 3, PartAttachKind.Surface, -0.220357, -9.545479, 3.01195),
+            Part("tsp-engine-3m", 8, PartAttachKind.StackBottom, -0.220357, -13.745479, 3.01195),
+            Part("tsp-tank-3m", 3, PartAttachKind.Surface, -2.992852, -9.557141, -0.404024),
+            Part("tsp-engine-3m", 10, PartAttachKind.StackBottom, -2.992852, -13.757141, -0.404024),
+            Part("tsp-tank-3m", 3, PartAttachKind.Surface, 0.124366, -9.666696, -3.017438),
+            Part("tsp-engine-3m", 12, PartAttachKind.StackBottom, 0.124366, -13.866696, -3.017438),
+            Part("tsp-nose-3m", 1, PartAttachKind.Surface, 2.996504, -5.192619, 0.375985),
+            Part("tsp-nose-3m", 10, PartAttachKind.StackTop, -2.992852, -4.757141, -0.404024),
+            Part("tsp-nose-3m", 12, PartAttachKind.StackTop, 0.124366, -4.866696, -3.017438),
+            Part("tsp-nose-3m", 8, PartAttachKind.StackTop, -0.220357, -4.745479, 3.01195),
+        };
+        return VesselAssembly.FromLayout("custom18", layout);
+    }
+
+    [Fact]
+    public void SasHold_WithOffCenterThrust_StaysControlledPastOldWheelBudget()
+    {
+        VesselAssembly assembly = CustomFiveEngineCraft();
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
+        var orbit = new Orbit(
+            new OrbitalElements(ParkingRadius, 0.0, 0.0, 0.0, 0.0, 0.0),
+            tulth.GravitationalParameter);
+        var vessel = new Vessel("c18", "custom18", tulth, orbit, assembly, assembly.PropellantCapacity);
+        vessel.AttitudePhysicsEnabled = true;
+        vessel.AlignThrustAxis(orbit.StateAt(0.0).Velocity.Normalized);
+        vessel.EngageHold();
+        Quat target = vessel.Attitude.Orientation;
+        vessel.Control.Throttle = 1.0;
+
+        double clock = 0.0;
+        for (int i = 0; i < 400; i++)
+        {
+            clock += 0.1;
+            vessel.SyncTo(system, clock);
+        }
+
+        Assert.True(vessel.IsManualThrusting, "40 s 后仍应在手动点火");
+        Assert.True(vessel.ReactionWheels.Momentum.Length > 80_000.0,
+            "持续偏心推力应让轮子累计吸收大量角动量（旧模型会在这里饱和并失控）");
+        Double3 w = vessel.Attitude.AngularVelocity;
+        Assert.True(Math.Abs(w.Y) < 5e-4, $"SAS Hold 不应出现持续滚转：ωy={w.Y:E3}");
+        Assert.True(w.Length < 5e-3, $"SAS Hold 下角速度应被压住，实际 {w}");
+        double error = 2.0 * Math.Acos(Math.Clamp(Math.Abs(Double3.Dot(
+            vessel.Attitude.Orientation.Rotate(Double3.UnitY),
+            target.Rotate(Double3.UnitY))), 0.0, 1.0));
+        Assert.True(error < 0.01, $"SAS Hold 姿态漂移 {error * 180.0 / Math.PI:F2}°");
+    }
+
     private static ForceAccumulator EvaluateDrag(VesselAssembly assembly, double speed)
     {
         VehicleGeometry geometry = VehicleGeometry.FromAssembly(assembly, assembly.PropellantCapacity);

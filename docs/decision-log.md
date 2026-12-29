@@ -3334,3 +3334,61 @@ VAB 移动部件时子部件跟着动；文件保存并可从 VAB 拿出来在�
   `AttitudeTests`（RCS 开关不改力矩不烧推进剂）、`MultiEngineDynamicsTests`（无 gimbal + 气动并排柱测试）。
 
 **验证**：`dotnet test tests/TSP.Core.Tests -c Release`（排除 2 条既有失败）见后续记录；Viewer 构建 0 错误。
+
+### 50.4 修复：带侧挂助推器的自制载具在跨声速翻倒（2026-12-29）
+
+**现象**：11 件三柱布局（核心贮箱×2 + 左右侧挂助推器，各自带头锥）看起来左右对称，
+但升空到 Mach ≈1 附近会翻倒；SAS Prograde 在 60 s 左右姿态发散。
+
+**根因**：`ShapeAerodynamics` 的线性细长体法向力按**全船零件侧面积**分配。
+细长体理论中一根柱的线性法向力 ∝ 该柱最大横截面积（与柱长无关），旧算法让更长的核心柱
+（侧面积 50.3 m²）拿到远超侧挂短柱（28.7 m²）的份额，压心被拉向核心头锥一侧。
+实测该 craft 压心 7.309 m / 湿质心 6.991 m（`CenterOfPressureOffset=+0.318 m`，静不稳定）；
+跨声速时动压与 Prandtl-Glauert 升力斜率增大，失稳力矩增大，SAS 反作用轮持续抵抗直到
+动量饱和（80 000 N·m·s）后翻倒。
+
+**修复**：
+- `Aerodynamics.cs` 线性法向力改为**按柱分配**：外层按柱最大横截面积 / `ReferenceArea` 加权，
+  柱内再按零件侧面积分配；二次横流阻力仍按零件侧面积（局部阻力，与柱长有关）。
+- `VehicleGeometry.CenterOfPressureHeight` 用同一口径（柱压心按柱截面积加权），
+  单柱时退化为原侧面积形心（默认火箭结果不变）。
+- 修复后同一 11 件 craft：`CP=6.823 m < CoM=6.991 m`（`offset=-0.168 m`，静稳定）。
+  全油门无 SAS 垂直起飞仿真到 Mach 1.5 攻角仅 0.1°；SAS Hold/Prograde 均不再翻倒。
+
+**验证**：
+- 新增 `MultiEngineDynamicsTests.ThreeColumnCraft_WithNoses_IsStaticallyStableNearMach1`
+  （3 柱/压心在质心之后 / Mach 0.99 正攻角恢复力矩 τz<0）；
+- `dotnet test tests/TSP.Core.Tests -c Release`（排除 2 条既有失败）**374/374** 通过；
+- Viewer 独立输出 `-o artifacts/chkTransonic` 构建 0 错误（正式 bin 被运行中的 Viewer 锁定，需退出游戏后重建）。
+
+
+### 50.5 修复：SAS 开启后不明原因的滚转与多轴运动（2026-12-29）
+
+**现象**：18 件五发动机径向捆绑 craft（`mass=21300 kg, thrust=300000 N, Ixx≈6.66e5`）
+开启 SAS 后，起飞/上升过程中出现缓慢滚转和横向摆动；约几十秒后姿态失控。
+
+**根因（两条叠加）**：
+1. **反作用轮饱和**：该 craft 的推力中心偏离湿质心约 2 cm → 持续偏心推力力矩 ≈ 5.8 kN·m。
+   SAS 必须持续用轮子反向平衡，但轮子仍按 80 000 N·m·s 预算饱和：`Momentum.X` 约 14 s 就满，
+   `Momentum.Y/Z` 随后也满；轮子一饱和，剩余力矩无法抵消偏心推力，姿态开始绕多轴发散并滚转。
+   当前载具没有 RCS/摆动喷管，没有任何卸动量手段——在无 RCS 设计下保留饱和必然导致"开 SAS
+   一会儿就无故乱转"。
+2. **角速度死区过大**：`TorqueToAlign` / `TorqueToHoldOrientation` 用同一个 `Deadband=0.004 rad`
+   判断角速度（0.23°/s），SAS 把低于它的残余滚转当"已停稳"不再阻尼；SAS Prograde 不锁定滚转，
+   于是残留 `ω_y≈-0.003 rad/s` 匀速慢滚（160 s 转约 27°）。
+
+**修复**：
+- `ReactionWheelState.AvailableTorque` 不再随累计动量衰减（只要 `maxTorque>0` 恒返回上限）；
+  `Momentum` 继续累计但只作诊断。`AttitudeAuthority.From` 无 RCS 分支改为满轮力矩制动、RateCap=∞。
+  `control.cfg` 去掉 `maxMomentum`（`ReactionWheelModule.MaxMomentum` 保留兼容字段）。
+- `AttitudeController` 拆分 `Deadband=0.004 rad` 与 `RateDeadband=2e-4 rad/s`；两个控制器都改用后者判断
+  角速度死区，残余滚转/偏航会被真正阻尼掉。
+- Viewer HUD：`wheel` 行从"饱和百分比"改为显示轮子最大力矩（`wheel 40000 N.m  tq ...`）。
+- 测试：`AttitudeTests.反作用轮只限力矩不再随动量饱和`；新增
+  `MultiEngineDynamicsTests.SasHold_WithOffCenterThrust_StaysControlledPastOldWheelBudget`
+  （18 件五发动机布局、同步 40 s 点火、轮子动量超过旧 80k 预算后仍保持姿态误差 <0.01 rad、
+  `|ωy|<5e-4`）。
+
+**验证**：`dotnet test tests/TSP.Core.Tests -c Release`（排除 2 条既有失败）**375/375**；
+Viewer Release 构建 0 错误；18 件 craft 上升仿真（Hold/Prograde）到 Mach 3.7 / 71 km，
+轮子动量累计到 ~9e5 N·m·s 仍稳定，Hold `ω≈0`，Prograde 残余滚转被压到 <1e-4 rad/s。

@@ -679,10 +679,12 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
     - ⚠️ **姿态控制器不要退回直接 PD**：大型自制载具（9 件侧挂）横轴惯量可达 ~2.8e5 kg·m²，
       旧轮子 4000 N·m·s 预算 / 30% 限速会把角速度压到 0.017 rad/s，SAS 看起来"不收敛/姿态混乱"。
       现在是串级 P/P + 制动距离曲线：`AttitudeAuthority.From` 由 Vessel 按当前可用力矩算出每轴
-      `BrakeAcceleration` / `RateCap`——无 RCS 时按轮子半力矩、角速度限在动量预算 **50%** 内
-      （到峰值时轮子刚好还剩一半力矩，与制动曲线假设一致）；控制器
-      `ω_target_i = clamp(AngleGain·e_i, ±sqrt(2·a_brake·0.7·|e_i|), MaxRate, RateCap_i)`、
+      `BrakeAcceleration`；**轮子不再饱和**（`ReactionWheelState.AvailableTorque` 恒为上限，
+      `Momentum` 只做诊断），无 RCS 时按满轮力矩制动、RateCap=∞（只受 MaxRate=0.9 限制）。
+      控制器 `ω_target_i = clamp(AngleGain·e_i, ±sqrt(2·a_brake·0.7·|e_i|), MaxRate)`、
       `α = RateGain·(ω_target − ω)`。`AngleGain=1.6, RateGain=4·AngleGain` 小角度临界阻尼。
+      死区分离：角度 `Deadband=0.004 rad`、角速度 `RateDeadband=2e-4 rad/s`（共用 0.004 会留下
+      0.23°/s 的匀速慢滚——SAS Prograde 在大惯量自制载具上表现为"不明原因滚转"）。
       回归：`AttitudeOvershootTests`（30/90/150/180° 均要求过零后 < 0.02 rad）+
       `MultiEngineDynamicsTests.CustomAsymmetricCraft_SasTrackDirection_Converges/SasHold_RestoresOrientation`。
       另：`TorqueToAlign` 在正好反向（180°）时叉积为零、旋转轴欠定，回退用体 X 轴转出去，

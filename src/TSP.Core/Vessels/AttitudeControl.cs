@@ -142,29 +142,23 @@ public struct GimbalState
 /// <summary>
 /// 反作用轮状态。
 ///
-/// 与 RCS 的本质区别：**它不消耗推进剂，靠动量交换产生力矩**，
-/// 所以有"饱和"——轮子转速到上限后就没有力矩了，必须用 RCS 卸载。
-/// KSP 原版不建模饱和（轮子无限用），这也是"KSP 的姿控太强"的原因之一；
-/// 我们建模它，因为它是真实航天器最重要的约束之一，而且它给玩家一个
-/// 明确的决策：什么时候该用 RCS 卸动量。
+/// 早期模型让轮子按动量预算饱和（需要 RCS 卸载）。但当前零件目录没有 RCS 喷口、
+/// 发动机也不摆动，轮子是唯一姿控执行器；如果保留饱和，载具只要有一点推力偏心
+/// （例如 18 件四助推 craft 的推力中心差 2 cm ≈ 5.8 kN·m），SAS 持续抵消外部力矩
+/// 十几秒就会把轮子撑满，随后无故失控翻滚——玩家看到的就是"不明原因的滚转"。
+/// 因此现在轮子只保留力矩上限、不再随累计动量衰减；<see cref="Momentum" /> 仅作诊断记录。
 /// </summary>
 public struct ReactionWheelState
 {
-    /// <summary>轮子积累的角动量（体坐标系，N·m·s）。</summary>
+    /// <summary>轮子累计吸收的角动量（体坐标系，N·m·s；诊断用，不影响可用力矩）。</summary>
     public Double3 Momentum;
 
-    /// <summary>
-    /// 当前可用的力矩（N·m）：随着动量接近上限线性衰减到 0。
-    /// 这是简化处理——真实反作用轮的饱和曲线取决于电机与轮速，
-    /// 但"接近饱和时力矩下降"这个定性行为是对的。
-    /// </summary>
+    /// <summary>当前可用的力矩（N·m）：只要电机上限 > 0 就恒定给出，不再随动量衰减。</summary>
     public readonly double AvailableTorque(double maxTorque, double maxMomentum, int axis)
     {
-        if (maxTorque <= 0.0) return 0.0;
-        if (maxMomentum <= 0.0) return maxTorque;
-
-        double used = Math.Abs(Component(Momentum, axis)) / maxMomentum;
-        return maxTorque * Math.Clamp(1.0 - used, 0.0, 1.0);
+        _ = maxMomentum;
+        _ = axis;
+        return maxTorque > 0.0 ? maxTorque : 0.0;
     }
 
     /// <summary>轮子对船体施加力矩 τ 时，轮子自身动量反向积累。</summary>
@@ -237,23 +231,18 @@ public readonly struct AttitudeAuthority
             return new AttitudeAuthority(brake, infinite);
         }
 
-        // 无 RCS（当前零件没有 RCS）：轮子是唯一执行器，没有外部卸动量手段，
-        // 可用力矩随动量线性衰减。峰值角速度按 50% 动量预算限速：到达峰值时
-        // 轮子还剩一半力矩，正好等于下面制动曲线假定的一半力矩（减速时动量回落，
-        // 力矩只会更大）。旧的 30% 在大型自制载具上把角速度限到 0.02 rad/s 量级，
-        // 看起来像"SAS 不收敛/姿态控制混乱"。
-        double budgetFraction = 0.50;
-        double halfTorque = 0.5 * wheelMaxTorque;
+        // 无 RCS（当前零件没有 RCS）：轮子是唯一执行器，且不再饱和（见 ReactionWheelState）。
+        // 可用力矩恒为 wheelMaxTorque，所以制动能力按满力矩算、角速度只受 MaxRate 限制。
+        // 旧版用动量预算限速 / 半力矩制动；载具只要有一点推力偏心，持续反力矩就会
+        // 让轮子达到动量上限，表现为 SAS 开一会儿后突然滚转/乱动。
+        _ = wheelMomentumCapacity;
+        double brakeTorque = wheelMaxTorque;
         var wheelBrake = new Double3(
-            halfTorque / inertiaAxis.X,
-            halfTorque / inertiaAxis.Y,
-            halfTorque / inertiaAxis.Z);
-        double momentumBudget = budgetFraction * wheelMomentumCapacity;
-        var wheelCap = new Double3(
-            momentumBudget / inertiaAxis.X,
-            momentumBudget / inertiaAxis.Y,
-            momentumBudget / inertiaAxis.Z);
-        return new AttitudeAuthority(wheelBrake, wheelCap);
+            brakeTorque / inertiaAxis.X,
+            brakeTorque / inertiaAxis.Y,
+            brakeTorque / inertiaAxis.Z);
+        return new AttitudeAuthority(wheelBrake, new Double3(
+            double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity));
     }
 }
 
@@ -279,8 +268,14 @@ public static class AttitudeController
     /// <summary>制动距离曲线余量：按"理论制动距离的 70%"限速，留给离散采样和跟踪滞后。</summary>
     public const double BrakeMargin = 0.70;
 
-    /// <summary>死区（rad）：误差与角速度都小于它时才停机，否则推进剂会被无意义的抖动烧光。</summary>
+    /// <summary>角度死区（rad）：指向误差小于它且角速度也进入速率死区时才停机。</summary>
     public const double Deadband = 0.004;
+
+    /// <summary>
+    /// 角速度死区（rad/s）。不能沿用角度死区 0.004：那是 0.23°/s，SAS 会把低于它的
+    /// 残余滚转/偏航当成"已停稳"而不再阻尼，大惯量自制载具上表现为匀速慢滚。
+    /// </summary>
+    public const double RateDeadband = 2.0e-4;
 
     /// <summary>
     /// 按误差方向生成期望角速度：角度大时限速在制动曲线内，接近目标时退化为线性。
@@ -334,7 +329,7 @@ public static class AttitudeController
         Double3 omega = attitude.AngularVelocity;
 
         // 死区只在"误差小且角速度也小"时生效，否则会放走残余角速度。
-        if (angle < Deadband && omega.Length < Deadband) return Double3.Zero;
+        if (angle < Deadband && omega.Length < RateDeadband) return Double3.Zero;
 
         Double3 axisBody;
         if (sin > 1e-9)
@@ -375,7 +370,7 @@ public static class AttitudeController
             .ToRotationVector();
         Double3 omega = attitude.AngularVelocity;
 
-        if (errorBody.Length < Deadband && omega.Length < Deadband)
+        if (errorBody.Length < Deadband && omega.Length < RateDeadband)
             return Double3.Zero;
 
         Double3 desiredRate = ShapeDesiredRate(errorBody, authority);

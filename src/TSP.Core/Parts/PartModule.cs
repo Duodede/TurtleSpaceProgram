@@ -185,12 +185,11 @@ public sealed class CommandModule : PartModule
 }
 
 /// <summary>
-/// 反作用轮。靠动量交换产生力矩，**不消耗推进剂**，但会饱和。
+/// 反作用轮。靠动量交换产生力矩，**不消耗推进剂**。
 ///
-/// 饱和是这个系统最重要的性质：轮子攒够角动量之后就没有控制能力了，
-/// 必须用 RCS 反喷把动量卸掉。KSP 原版没有建模它（轮子无限用），
-/// 所以原版的姿控"强得不真实"；我们建它，因为它给玩家一个真实的决策：
-/// 什么时候该省着用轮子、什么时候必须开 RCS。
+/// 早期模型让轮子按动量预算饱和；当前零件目录没有 RCS/矢量卸载手段，
+/// 轮子是唯一姿控执行器（见 <see cref="TSP.Core.Vessels.ReactionWheelState" />），
+/// 所以现在只限制力矩、不再随累计动量衰减；<see cref="MaxMomentum" /> 仅作存档/诊断兼容字段。
 /// </summary>
 public sealed class ReactionWheelModule : PartModule
 {
@@ -209,7 +208,7 @@ public sealed class ReactionWheelModule : PartModule
     /// <summary>每轴最大力矩（N·m）。</summary>
     public double Torque { get; }
 
-    /// <summary>可储存的最大角动量（N·m·s）。</summary>
+    /// <summary>名义角动量容量（N·m·s）；当前不用于饱和限制，仅兼容 cfg/诊断。</summary>
     public double MaxMomentum { get; }
 
     /// <summary>满力矩时的电功率（W）。电力系统做好之前只做记录。</summary>

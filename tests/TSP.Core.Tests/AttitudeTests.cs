@@ -125,30 +125,25 @@ public class AttitudeTests
     }
 
     [Fact]
-    public void 反作用轮饱和后不再提供力矩()
+    public void 反作用轮只限力矩不再随动量饱和()
     {
+        // 当前没有 RCS/矢量卸载手段：如果轮子还会饱和，持续推力偏心会让 SAS
+        // 在十几秒后无故失控。轮子力矩必须恒定可用，Momentum 只做诊断记录。
         var wheel = new ReactionWheelState();
         const double maxTorque = 100.0;
         const double maxMomentum = 200.0;
-
-        // 力矩随饱和线性衰减，所以是**指数逼近**而不是线性攒满：
-        // dh/dt = maxTorque·(1 − h/hmax)，时间常数 hmax/maxTorque = 2 s。
-        // 跑 50 秒（25 个时间常数）才能说"真的满了"。
         const double dt = 0.01;
+
         for (int i = 0; i < 5_000; i++)
         {
             double available = wheel.AvailableTorque(maxTorque, maxMomentum, 1);
+            Assert.Equal(maxTorque, available, 9);
             wheel.Spin(new Double3(0.0, available, 0.0), dt);
         }
 
-        Assert.True(wheel.Momentum.Length <= maxMomentum + 1e-6,
-            $"轮子角动量超过上限：{wheel.Momentum.Length:F3}");
-
-        Assert.True(wheel.Momentum.Length > maxMomentum * 0.99,
-            $"轮子没有攒到接近饱和：{wheel.Momentum.Length:F3}");
-
-        Assert.True(wheel.AvailableTorque(maxTorque, maxMomentum, 1) < maxTorque * 0.01,
-            "饱和之后仍然能输出接近满力矩");
+        Assert.True(wheel.Momentum.Length > maxMomentum,
+            $"诊断动量应继续累计（不再被上限截断）：{wheel.Momentum.Length:F1}");
+        Assert.Equal(maxTorque, wheel.AvailableTorque(maxTorque, maxMomentum, 1), 9);
     }
 
     [Fact]

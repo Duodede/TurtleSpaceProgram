@@ -128,7 +128,6 @@ public sealed class VehicleGeometry
 
         double maxRadius = 0.0;
         double sideAreaTotal = 0.0;
-        double cpMoment = 0.0;
         double length = 0.0;
         int topPartIndex = 0;
         int bottomPartIndex = 0;
@@ -172,7 +171,6 @@ public sealed class VehicleGeometry
 
             maxRadius = Math.Max(maxRadius, rMax);
             sideAreaTotal += sideArea;
-            cpMoment += sideArea * instance.CenterOffset;
             double top = instance.BaseOffset + d.Length;
             length = Math.Max(length, top);
             if (top > topExtent)
@@ -244,7 +242,34 @@ public sealed class VehicleGeometry
             referenceArea += Math.PI * columnRadius * columnRadius;
         }
 
-        double cpHeight = sideAreaTotal > 0.0 ? cpMoment / sideAreaTotal : length * 0.5;
+        // 线性法向力的压心：先求每根柱按侧面积的压心，再按柱最大横截面积加权
+        // （与 ShapeAerodynamics 的法向力分布同一口径；单柱时退化为侧面积形心）。
+        double cpMoment = 0.0;
+        foreach (int[] column in columns)
+        {
+            double columnSideArea = 0.0;
+            double columnMoment = 0.0;
+            for (int k = 0; k < column.Length; k++)
+            {
+                PartGeometry part = parts[column[k]];
+                columnSideArea += part.SideArea;
+                columnMoment += part.SideArea * part.CenterHeight;
+            }
+
+            double columnCp = columnSideArea > 1e-12
+                ? columnMoment / columnSideArea
+                : parts[column[0]].CenterHeight;
+            double columnRadius = 0.0;
+            for (int k = 0; k < column.Length; k++)
+            {
+                PartGeometry part = parts[column[k]];
+                columnRadius = Math.Max(columnRadius, Math.Max(part.BottomDiameter, part.TopDiameter) * 0.5);
+            }
+
+            cpMoment += columnCp * Math.PI * columnRadius * columnRadius;
+        }
+
+        double cpHeight = referenceArea > 1e-12 ? cpMoment / referenceArea : length * 0.5;
         double comHeight = MassProperties.FromAssembly(assembly, prop).CenterOfMassHeight;
 
         return new VehicleGeometry(length, maxRadius, referenceArea, sideAreaTotal, cpHeight, comHeight,

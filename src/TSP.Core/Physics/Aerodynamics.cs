@@ -193,14 +193,12 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
         double cosAlpha = absAxial / speed;
 
         // ── 几何汇总（每 tick 现算，零件只有几个，零分配） ──
-        double sideAreaTotal = 0.0;
         double wettedArea = 0.0;
         double rollRadiusIntegral = 0.0;
 
         for (int i = 0; i < geometry.Parts.Count; i++)
         {
             PartGeometry part = geometry.Parts[i];
-            sideAreaTotal += part.SideArea;
             double wet = WettedArea(part);
             wettedArea += wet;
             double averageRadius = 0.5 * (part.BottomDiameter + part.TopDiameter) * 0.5;
@@ -255,38 +253,65 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
         Double3 centerOfMass = context.MassProperties.CenterOfMassLocal;
         double crossflowCoefficient = 0.5 * rho * CrossflowDragCoefficient;
 
-        for (int i = 0; i < geometry.Parts.Count; i++)
+        // 线性细长体法向力按"柱"分：每根并排筒体的线性法向力 ∝ 自身最大横截面积
+        // （细长体理论 N = q·S_ref·C_Nα·α，与筒长无关），柱内再按零件侧面积分布。
+        // 旧实现按全船零件侧面积分布，长核心柱的线性法向力被放大，压心被拉向前方，
+        // 导致带侧挂助推器的自制载具在跨声速被误判成静不稳定。
+        foreach (int[] column in geometry.Columns)
         {
-            PartGeometry part = geometry.Parts[i];
+            if (column.Length == 0) continue;
 
-            // 零件中心相对湿质心的完整三维力臂（侧贴部件 X/Z 非零）。
-            var arm = new Double3(
-                part.OffsetX - centerOfMass.X,
-                part.CenterHeight - centerOfMass.Y,
-                part.OffsetZ - centerOfMass.Z);
+            double columnSideArea = 0.0;
+            double columnRadius = 0.0;
+            for (int k = 0; k < column.Length; k++)
+            {
+                PartGeometry part = geometry.Parts[column[k]];
+                columnSideArea += part.SideArea;
+                columnRadius = Math.Max(columnRadius, Math.Max(part.BottomDiameter, part.TopDiameter) * 0.5);
+            }
 
-            // 刚体旋转带来的当地速度差：u = v_rel + ω × r，取横向分量做横流。
-            Double3 localVelocity = velocityBody + Double3.Cross(angularVelocity, arm);
-            double localX = localVelocity.X;
-            double localZ = localVelocity.Z;
-            double localSpeed = Math.Sqrt((localX * localX) + (localZ * localZ));
-            if (localSpeed < 1e-12) continue;
+            double columnArea = Math.PI * columnRadius * columnRadius;
+            double columnWeight = geometry.ReferenceArea > 1e-12
+                ? columnArea / geometry.ReferenceArea
+                : 1.0 / geometry.Columns.Count;
+            if (columnWeight <= 0.0) continue;
 
-            double weight = sideAreaTotal > 1e-12 ? part.SideArea / sideAreaTotal : 1.0 / geometry.Parts.Count;
-            double linear = linearCoefficient * weight;
-            double quadratic = crossflowCoefficient * part.SideArea * localSpeed;
-            double scale = -(linear + quadratic);
+            for (int k = 0; k < column.Length; k++)
+            {
+                PartGeometry part = geometry.Parts[column[k]];
 
-            double fx = scale * localX;
-            double fz = scale * localZ;
-            forceX += fx;
-            forceZ += fz;
+                // 零件中心相对湿质心的完整三维力臂（侧贴部件 X/Z 非零）。
+                var arm = new Double3(
+                    part.OffsetX - centerOfMass.X,
+                    part.CenterHeight - centerOfMass.Y,
+                    part.OffsetZ - centerOfMass.Z);
 
-            // τ = r × F，F = (fx, 0, fz)。
-            Double3 torque = Double3.Cross(arm, new Double3(fx, 0.0, fz));
-            torqueX += torque.X;
-            torqueY += torque.Y;
-            torqueZ += torque.Z;
+                // 刚体旋转带来的当地速度差：u = v_rel + ω × r，取横向分量做横流。
+                Double3 localVelocity = velocityBody + Double3.Cross(angularVelocity, arm);
+                double localX = localVelocity.X;
+                double localZ = localVelocity.Z;
+                double localSpeed = Math.Sqrt((localX * localX) + (localZ * localZ));
+                if (localSpeed < 1e-12) continue;
+
+                double partWeight = columnSideArea > 1e-12
+                    ? part.SideArea / columnSideArea
+                    : 1.0 / column.Length;
+                double weight = columnWeight * partWeight;
+                double linear = linearCoefficient * weight;
+                double quadratic = crossflowCoefficient * part.SideArea * localSpeed;
+                double scale = -(linear + quadratic);
+
+                double fx = scale * localX;
+                double fz = scale * localZ;
+                forceX += fx;
+                forceZ += fz;
+
+                // τ = r × F，F = (fx, 0, fz)。
+                Double3 torque = Double3.Cross(arm, new Double3(fx, 0.0, fz));
+                torqueX += torque.X;
+                torqueY += torque.Y;
+                torqueZ += torque.Z;
+            }
         }
 
         // 滚转阻尼：湿表面摩擦对绕轴的角速度的阻力矩。

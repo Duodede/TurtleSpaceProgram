@@ -3287,14 +3287,11 @@ static void DrawPanel(
         ImGui.TextDisabled("G place on ground / land by impact");
 
         // ── 姿态 ──
-        // 这几个数是"手感"的唯一客观依据：轮子饱和了就转不动，矢量偏到头就没了，
-        // 对准误差决定点火会不会打偏。
+        // 这几个数是"手感"的唯一客观依据：轮子力矩上限、当前合力矩、对准误差。
+        // 反作用轮不再随累计动量饱和（当前没有 RCS/矢量可卸载），所以这里显示可用力矩而不是百分比。
         if (vessel.AttitudePhysicsEnabled)
         {
-            double wheelCapacity = vessel.Assembly?.ReactionWheelMomentum ?? 0.0;
-            double wheelUsed = wheelCapacity > 0.0
-                ? vessel.ReactionWheels.Momentum.Length / wheelCapacity
-                : 0.0;
+            double wheelMax = vessel.Assembly?.ReactionWheelTorque ?? 0.0;
 
             double error = vessel.BurnAlignmentError() * 180.0 / Math.PI;
             double gimbalRange = vessel.Assembly?.GimbalRange ?? 0.0;
@@ -3302,7 +3299,7 @@ static void DrawPanel(
 
             ImGui.Separator();
             ImGui.Text($"att  w {vessel.Attitude.AngularVelocity.Length,7:F3} rad/s");
-            ImGui.Text($"wheel {wheelUsed * 100.0,6:F0}%   tq {vessel.LastAttitudeTorque,7:F0} N.m");
+            ImGui.Text($"wheel {wheelMax,6:F0} N.m   tq {vessel.LastAttitudeTorque,7:F0} N.m");
             if (gimbalRange > 0.0)
             {
                 double gimbal = vessel.Gimbal.Deflection.Length * 180.0 / Math.PI;
