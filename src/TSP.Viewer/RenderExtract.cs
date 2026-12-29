@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Brutal.Numerics;
 using TSP.Render;
+using TSP.Core.Editor;
 using TSP.Core.Numerics;
 using TSP.Core.Parts;
 using TSP.Core.Physics;
@@ -39,13 +40,16 @@ internal sealed class RenderExtract
     /// <summary>Celestial bodies in the Tolar system, plus headroom for a moon added later.</summary>
     private const int MaxBodies = 8;
 
-    /// <summary>Ship parts in the stack-assembled vessel.</summary>
-    private const int MaxParts = 8;
-
-    /// <summary>Draw objects per modelled part (one per material primitive in the glTF file).</summary>
+    /// <summary>Draw objects per modelled part assumed by the initial capacity (models may have more).</summary>
     private const int MaxSubmeshesPerPart = 4;
 
-    private const int MaxObjects = MaxBodies + (MaxParts * MaxSubmeshesPerPart) + MaxTerrainPatches;
+    /// <summary>
+    ///     Initial per-frame object capacity. The object list grows on demand (see <see cref="EnsureObjectCapacity" />):
+    ///     a VAB craft can have arbitrarily many parts, and a fixed budget used to throw mid-launch.
+    /// </summary>
+    private const int InitialPartSlots = 16;
+
+    private const int MaxObjects = MaxBodies + (InitialPartSlots * MaxSubmeshesPerPart) + MaxTerrainPatches;
 
     /// <summary>
     ///     Frames a patch handle survives without being drawn. The patch cache uses the same 120-frame stale
@@ -114,9 +118,35 @@ internal sealed class RenderExtract
     // Fully qualified: the class exposes a Scene property, and the member name must not shadow the type name.
     private readonly TSP.Render.Scene _scene;
 
-    private readonly SceneObject[] _objects = new SceneObject[MaxObjects];
+    private SceneObject[] _objects = new SceneObject[MaxObjects];
 
     private readonly Light[] _lights = new Light[1];
+
+    // ── VAB（装配车间）专用资源 ─────────────────────────────────────────────
+    // 车间是一间 96×72×135 m 的无贴图盒子，只用顶点色区分地面/墙/顶；灯光用室内点光而非太阳，
+    // 这样不触发太阳级联阴影，也不会因为天花板把整个房间投进阴影而全黑。
+    // 3 盏室内点光 + 2 盏跟着相机走的竖栏图标补光（AddVabSidebarIcons 写入 [3]/[4]）。
+    private readonly Light[] _vabLights = new Light[5];
+    private readonly Material _vabRoomMaterial;
+    private readonly int _vabRoomMesh;
+
+    /// <summary>竖栏图标背后的暗色底板（单位方片，放相机前方垫在图标模型后面，避免透出房间）。</summary>
+    private readonly int _vabIconBackdropMesh;
+
+    /// <summary>VAB 竖栏零件按 Id 缓存的 glTF 子网格（与飞行器装配体分开，可自由摆放任意部件）。</summary>
+    private readonly Dictionary<string, PartVisual> _vabPartVisuals = new(StringComparer.Ordinal);
+
+    /// <summary>
+    ///     竖栏图标专用的一套材质副本：同一套模型网格与贴图，但压低金属度让点光能照出漫反射。
+    ///     零件原材质的金属度 0.85 只有很尖的镜面高光，在 50 px 的小图标里几乎全黑，看不出零件外形。
+    /// </summary>
+    private readonly Dictionary<string, PartVisual> _vabIconVisuals = new(StringComparer.Ordinal);
+
+    /// <summary>无 glTF 模型（或 --no-models）时 VAB 零件的程序化圆柱网格句柄。</summary>
+    private readonly Dictionary<string, int> _vabPartMeshes = new(StringComparer.Ordinal);
+
+    private const float VabExposure = 0.42f;
+    private const float VabAmbient = 0.20f;
 
     private readonly LineOverlay _lines = new();
 
@@ -141,10 +171,11 @@ internal sealed class RenderExtract
     /// <summary>Mesh handle and model scale per body id, resolved once at start-up.</summary>
     private readonly Dictionary<string, BodyMesh> _bodyMeshes = new(StringComparer.Ordinal);
 
-    private readonly int[] _partMeshes = new int[MaxParts];
+    // 尺寸随当前载具部件数增长（RegisterVessel 里按需扩容），不设固定上限：VAB 里搭的载具部件数不受限。
+    private int[] _partMeshes = [];
 
     /// <summary>glTF-backed sub-meshes per part, or null when the part falls back to the procedural cylinder.</summary>
-    private readonly PartVisual?[] _partVisuals = new PartVisual?[MaxParts];
+    private PartVisual?[] _partVisuals = [];
 
     /// <summary>
     ///     Coarse revolved proxy of the whole stack (stations × 28 segments, ~1k triangles) — the input of the
@@ -155,7 +186,8 @@ internal sealed class RenderExtract
     private const int ProxySegments = 32;
 
     /// <summary>Stack offset (metres along +Y) per part, used to place glTF sub-meshes in the vessel frame.</summary>
-    private readonly float[] _partBaseOffsets = new float[MaxParts];
+    /// <summary>每个零件底面中心在船体坐标里的偏移 (x, baseY, z)：侧贴部件 X/Z 非零。</summary>
+    private float3[] _partOffsets = [];
 
     /// <summary>Total stack length along +Y, doubles as the vessel's shadow-frustum half-extent centre.</summary>
     private float _vesselLength;
@@ -262,6 +294,12 @@ internal sealed class RenderExtract
         Material glowMaterial = Material.Dielectric(new float3(0.02f, 0.02f, 0.02f), 1.0f);
         glowMaterial.DoubleSided = true;
         _engineGlowBaseMaterial = glowMaterial;
+
+        Material vabRoomMaterial = Material.Dielectric(new float3(1.0f, 1.0f, 1.0f), 0.92f);
+        vabRoomMaterial.DoubleSided = true;
+        _vabRoomMaterial = vabRoomMaterial;
+        _vabRoomMesh = _renderer.AddMesh(BuildVabRoomMesh());
+        _vabIconBackdropMesh = _renderer.AddMesh(BuildVabIconBackdropMesh());
 
         // One scene object for the whole run: the ownership arrays never change size, only the counts do.
         _scene = new TSP.Render.Scene
@@ -388,10 +426,29 @@ internal sealed class RenderExtract
 
         CoreMesh[] parts = assembly.BuildMeshes(segments: 28);
 
-        if (parts.Length > MaxParts)
-            throw new InvalidOperationException(
-                $"The vessel has {parts.Length} parts but the extract budget is {MaxParts}"
-            );
+        // 部件数与每个模型的子网格数都不设硬上限：按实际载具算需要的绘制对象容量并扩容。
+        int neededObjects = MaxBodies + MaxTerrainPatches + 16;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            PartInstance instance = assembly.Parts[i];
+            neededObjects += partModels is not null
+                             && partModels.TryGetValue(instance.Definition.Id, out GltfContent? model)
+                             && model.Objects.Length > 0
+                ? model.Objects.Length
+                : 1;
+        }
+
+        EnsureObjectCapacity(neededObjects);
+
+        // 重新注册（从 VAB LAUNCH）先把上一艘船的网格还给渲染器，避免每次发射都漏一批句柄。
+        ReleaseVesselMeshes();
+
+        if (_partMeshes.Length < parts.Length)
+        {
+            _partMeshes = new int[parts.Length];
+            _partVisuals = new PartVisual?[parts.Length];
+            _partOffsets = new float3[parts.Length];
+        }
 
         if (_engineGlowHandle < 0)
             _engineGlowHandle = _renderer.AddMesh(BuildEngineGlowMesh());
@@ -399,19 +456,14 @@ internal sealed class RenderExtract
         for (int i = 0; i < parts.Length; i++)
         {
             PartInstance instance = assembly.Parts[i];
-            _partBaseOffsets[i] = (float)instance.BaseOffset;
+            _partMeshes[i] = -1;
+            _partOffsets[i] = new float3((float)instance.OffsetX, (float)instance.BaseOffset, (float)instance.OffsetZ);
             _partVisuals[i] = null;
 
             if (partModels is not null
                 && partModels.TryGetValue(instance.Definition.Id, out GltfContent? model)
                 && model.Objects.Length > 0)
             {
-                if (model.Objects.Length > MaxSubmeshesPerPart)
-                    throw new InvalidOperationException(
-                        $"Model for part '{instance.Definition.Id}' has {model.Objects.Length} draw objects, " +
-                        $"budget is {MaxSubmeshesPerPart}"
-                    );
-
                 var submeshes = new PartSubmesh[model.Objects.Length];
                 for (int j = 0; j < submeshes.Length; j++)
                 {
@@ -421,7 +473,6 @@ internal sealed class RenderExtract
                 }
 
                 _partVisuals[i] = new PartVisual(submeshes);
-                _partMeshes[i] = -1;
                 continue;
             }
 
@@ -434,6 +485,49 @@ internal sealed class RenderExtract
         // Sampled hull points → radius profile → low-poly stack proxy for the geometry-shader streak pass.
         CollectHullSamples(parts);
         _plasmaProxyHandle = _renderer.AddMesh(BuildPlasmaProxyMesh());
+    }
+
+    /// <summary>把上一艘载具占用过的网格句柄还给渲染器（真实释放在下一帧边界等过 fence 之后）。</summary>
+    private void ReleaseVesselMeshes()
+    {
+        for (int i = 0; i < _partMeshCount; i++)
+        {
+            if (_partVisuals[i] is { } visual)
+            {
+                foreach (PartSubmesh submesh in visual.Submeshes)
+                    _renderer.RemoveMesh(submesh.Handle);
+                _partVisuals[i] = null;
+            }
+            else if (_partMeshes[i] >= 0)
+            {
+                _renderer.RemoveMesh(_partMeshes[i]);
+                _partMeshes[i] = -1;
+            }
+        }
+
+        if (_plasmaProxyHandle >= 0)
+        {
+            _renderer.RemoveMesh(_plasmaProxyHandle);
+            _plasmaProxyHandle = -1;
+        }
+
+        _partMeshCount = 0;
+    }
+
+    /// <summary>
+    ///     保证本帧绘制对象数组至少能放 <paramref name="needed" /> 项。数组在第一次溢出时扩容到需求量的 2 倍，
+    ///     并把新数组重新挂到场景上——渲染器每帧按 <c>Scene.Objects</c> 读取，不需要重建场景。
+    /// </summary>
+    private void EnsureObjectCapacity(int needed)
+    {
+        if (needed <= _objects.Length)
+            return;
+
+        int capacity = Math.Max(needed, _objects.Length * 2);
+        var grown = new SceneObject[capacity];
+        Array.Copy(_objects, grown, _objectCount);
+        _objects = grown;
+        _scene.Objects = grown;
     }
 
     /// <summary>
@@ -583,11 +677,366 @@ internal sealed class RenderExtract
         // re-enables them below (far radius 0 leaves the single near cascade).
         _scene.ShadowRadiusFar = 0.0f;
 
+        // Restore the flight scene's lighting/exposure after a VAB frame (BeginVabFrame overrides them).
+        _scene.Lights = _lights;
+        _scene.Exposure = SceneExposure;
+        _scene.Ambient = new float3(SceneAmbient, SceneAmbient * 1.1f, SceneAmbient * 1.6f);
+        _scene.ShadowStrength = ShadowStrength;
+        _scene.PointShadowEnabled = false;
+        _scene.PlanarReflectionEnabled = false;
+        _scene.ReflectionProbeEnabled = false;
+        _scene.ScreenSpaceReflectionEnabled = false;
+
         _scene.ObjectCount = 0;
         _scene.LineCount = 0;
         _scene.PlumeCount = 0;
         _scene.ParticleCount = 0;
         _scene.PlasmaCount = 0;
+    }
+
+    // ── VAB（载具装配车间） ─────────────────────────────────────────────────
+
+    /// <summary>
+    ///     注册 VAB 竖栏可放置的零件网格（与飞行器装配体的堆叠注册分开，可按任意顺序摆到场景里）。
+    ///     有 glTF 模型就用模型子网格；缺失或 <c>--no-models</c> 时退回程序化圆柱。
+    /// </summary>
+    public void RegisterVabParts(
+        IReadOnlyList<PartDefinition> parts,
+        IReadOnlyDictionary<string, GltfContent>? partModels = null)
+    {
+        ArgumentNullException.ThrowIfNull(parts);
+
+        _vabPartVisuals.Clear();
+        _vabIconVisuals.Clear();
+        _vabPartMeshes.Clear();
+
+        foreach (PartDefinition part in parts)
+        {
+            if (partModels is not null
+                && partModels.TryGetValue(part.Id, out GltfContent? model)
+                && model.Objects.Length > 0)
+            {
+                var submeshes = new PartSubmesh[model.Objects.Length];
+                var iconSubmeshes = new PartSubmesh[model.Objects.Length];
+                for (int j = 0; j < submeshes.Length; j++)
+                {
+                    SceneObject item = model.Objects[j];
+                    RenderMesh mesh = model.Meshes[item.MeshIndex];
+                    int handle = _renderer.AddMesh(mesh);
+                    submeshes[j] = new PartSubmesh(handle, item.Material, item.Model);
+
+                    Material iconMaterial = item.Material;
+                    iconMaterial.Metallic *= 0.15f;
+                    iconMaterial.Roughness = MathF.Max(iconMaterial.Roughness, 0.45f);
+                    iconSubmeshes[j] = new PartSubmesh(handle, iconMaterial, item.Model);
+                }
+
+                _vabPartVisuals[part.Id] = new PartVisual(submeshes);
+                _vabIconVisuals[part.Id] = new PartVisual(iconSubmeshes);
+                continue;
+            }
+
+            CoreMesh fallback = ProceduralMesh.Cylinder(
+                (float)(part.Diameter * 0.5),
+                (float)(part.TopDiameter * 0.5),
+                (float)part.Length,
+                28,
+                part.Color);
+            _vabPartMeshes[part.Id] = _renderer.AddMesh(ToRenderMesh($"vab:{part.Id}", fallback));
+        }
+    }
+
+    /// <summary>VAB 帧开始：重置提取计数并切到室内场景（无天空、无太阳阴影、室内点光）。</summary>
+    public void BeginVabFrame(in ViewerCamera camera, double fovY, double near, double far)
+    {
+        _objectCount = 0;
+        _lines.Reset();
+        _frameRotation = 0.0;
+
+        _scene.Camera = new Camera
+        {
+            Position = default,
+            Target = ToLocalDir(camera.Forward),
+            Up = ToLocalDir(camera.Up),
+            FieldOfView = (float)fovY,
+            Near = (float)near,
+            Far = (float)far,
+        };
+
+        _scene.Sky = SkyMode.None;
+        _scene.SkyAltitude = 0f;
+        _scene.SkyDensityScale = 0f;
+        _scene.Background = new float3(0.015f, 0.017f, 0.022f);
+        _scene.EclipseSphere = default;
+        _scene.ShadowCenter = default;
+        _scene.ShadowRadiusFar = 0f;
+        _scene.ShadowStrength = 0f;
+        _scene.PointShadowEnabled = false;
+        _scene.PlanarReflectionEnabled = false;
+        _scene.ReflectionProbeEnabled = false;
+        _scene.ScreenSpaceReflectionEnabled = false;
+
+        // 没有方向光 = 不渲染太阳级联阴影、IBL 昼夜因子自动乘 0；室内亮度来自环境光 + 下面 3 盏点光。
+        _scene.Lights = _vabLights;
+        _scene.Exposure = VabExposure;
+        _scene.Ambient = new float3(VabAmbient, VabAmbient, VabAmbient);
+
+        _scene.ObjectCount = 0;
+        _scene.LineCount = 0;
+        _scene.PlumeCount = 0;
+        _scene.ParticleCount = 0;
+        _scene.PlasmaCount = 0;
+    }
+
+    /// <summary>排队 VAB 房间（96×72×135 m 无贴图盒子）并设置室内点光；坐标相对相机。</summary>
+    public void AddVabRoom(Double3 eye)
+    {
+        _vabLights[0] = Light.Point(ToLocal(new Double3(6.0, 108.0, 4.0), eye),
+            new float3(1.0f, 0.96f, 0.90f), 24000f, 320f);
+        _vabLights[1] = Light.Point(ToLocal(new Double3(-27.0, 78.0, 24.0), eye),
+            new float3(0.86f, 0.92f, 1.0f), 5200f, 200f);
+        _vabLights[2] = Light.Point(ToLocal(new Double3(27.0, 72.0, -22.0), eye),
+            new float3(1.0f, 0.93f, 0.84f), 5200f, 200f);
+        // 图标补光默认关掉；AddVabSidebarIcons 在本帧画竖栏图标时才会点亮 [3]/[4]。
+        // 注意必须用 Point 类型的零强度灯：default(Light) 的 Type 是 Directional，会被渲染器当成
+        // 太阳方向光去做级联阴影（零方向归一化直接除零）。
+        _vabLights[3] = Light.Point(default, default, 0f, 1f);
+        _vabLights[4] = Light.Point(default, default, 0f, 1f);
+
+        AddObject(_vabRoomMesh, _vabRoomMaterial,
+            ModelMatrix(ToLocal(Double3.Zero, eye), 1f, float3.UnitY, float3.UnitZ));
+    }
+
+    /// <summary>排队一个 VAB 部件（底面中心在 <paramref name="baseWorld"/>，部件轴 +Y 竖直向上）。</summary>
+    public void AddVabPart(string partId, Double3 baseWorld, Double3 eye)
+    {
+        float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1f, float3.UnitY, float3.UnitZ);
+
+        if (_vabPartVisuals.TryGetValue(partId, out PartVisual? visual))
+        {
+            foreach (PartSubmesh submesh in visual.Submeshes)
+            {
+                if (_objectCount >= _objects.Length) return;
+                AddObject(submesh.Handle, submesh.Material, submesh.Transform * model);
+            }
+
+            return;
+        }
+
+        if (_vabPartMeshes.TryGetValue(partId, out int handle) && _objectCount < _objects.Length)
+            AddObject(handle, _partMaterial, model);
+    }
+
+    /// <summary>一个竖栏图标槽位（屏幕像素：图标框中心与宽高，y 向下）；由 <c>VabUi.ItemIconRect</c> 得来。</summary>
+    public readonly record struct VabIconSlot(string PartId, float CenterX, float CenterY, float Width, float Height);
+
+    /// <summary>
+    ///     在 VAB 场景里画出左侧竖栏的零件图标：直接用零件的 3D 模型（与车间里放的是同一套网格/材质），
+    ///     放到相机前方固定深度的相机空间位置，屏幕投影正好落在竖栏给图标留出的透明框里。
+    ///     同时放一块暗色底板垫在模型后面，避免透明框里透出房间；并补两盏相机随身灯保证图标亮度不随镜头变。
+    /// </summary>
+    public void AddVabSidebarIcons(
+        in ViewerCamera camera,
+        double fovY,
+        int width,
+        int height,
+        ReadOnlySpan<VabIconSlot> slots)
+    {
+        if (slots.Length == 0 || width <= 0 || height <= 0) return;
+
+        const float depth = 0.9f;
+        const float backdropDepth = 1.06f;
+        const float fill = 0.82f;
+
+        float tanHalf = (float)Math.Tan(fovY * 0.5);
+        float aspect = width / (float)height;
+        float perPixelPerMeter = (2f * tanHalf) / height;
+
+        float iconMidX = 0f;
+        float iconMidY = 0f;
+
+        for (int i = 0; i < slots.Length; i++)
+        {
+            VabIconSlot slot = slots[i];
+            if (PartCatalog.Find(slot.PartId) is not { } part) continue;
+
+            float ndcX = ((slot.CenterX / width) * 2f) - 1f;
+            float ndcY = ((slot.CenterY / height) * 2f) - 1f;
+
+            // ── 底板：比图标格略大 2 px，盖住房间边缘 ──
+            float backX = ndcX * aspect * tanHalf * backdropDepth;
+            float backY = -ndcY * tanHalf * backdropDepth;
+            float backW = (slot.Width + 2f) * perPixelPerMeter * backdropDepth;
+            float backH = (slot.Height + 2f) * perPixelPerMeter * backdropDepth;
+            Double3 backCenterWorld = CameraSpaceToWorld(camera, backX, backY, backdropDepth);
+            float4x4 backModel = float4x4.CreateScale(backW, backH, 1f) * ModelMatrix(
+                ToLocal(backCenterWorld, camera.Eye), 1f,
+                ToLocalDir(camera.Up), ToLocalDir(camera.Forward));
+            if (_objectCount < _objects.Length)
+                AddObject(_vabIconBackdropMesh, _vabRoomMaterial, backModel);
+
+            // ── 模型：按槽位大小自适应缩放，中心落在槽位中心 ──
+            float xCam = ndcX * aspect * tanHalf * depth;
+            float yCam = -ndcY * tanHalf * depth;
+            iconMidX += xCam;
+            iconMidY += yCam;
+
+            float modelDiameter = (float)Math.Max(part.Diameter, part.TopDiameter);
+            float boxHWorld = slot.Height * perPixelPerMeter * depth;
+            float boxWWorld = slot.Width * perPixelPerMeter * depth;
+            float scale = MathF.Min(
+                boxHWorld * fill / (float)part.Length,
+                boxWWorld * fill / modelDiameter);
+            if (scale <= 1e-6f) continue;
+
+            Double3 centerWorld = CameraSpaceToWorld(camera, xCam, yCam, depth);
+
+            // 稍微俯视 + 绕模型竖轴侧转，露出一点立体感（正对着看圆柱就是个矩形）。
+            const double tilt = 0.16;
+            const double spin = 0.62;
+            Double3 upWorld = ((camera.Up * Math.Cos(tilt)) + (camera.Forward * Math.Sin(tilt))).Normalized;
+            Double3 forwardWorld = (camera.Forward * Math.Cos(spin)) + (camera.Right * Math.Sin(spin));
+
+            Double3 baseWorld = centerWorld - (upWorld * (scale * part.Length * 0.5));
+            float4x4 model = ModelMatrix(
+                ToLocal(baseWorld, camera.Eye),
+                scale,
+                ToLocalDir(upWorld),
+                ToLocalDir(forwardWorld));
+
+            if (_vabIconVisuals.TryGetValue(part.Id, out PartVisual? visual))
+            {
+                foreach (PartSubmesh submesh in visual.Submeshes)
+                {
+                    if (_objectCount >= _objects.Length) return;
+                    AddObject(submesh.Handle, submesh.Material, submesh.Transform * model);
+                }
+            }
+            else if (_vabPartMeshes.TryGetValue(part.Id, out int handle) && _objectCount < _objects.Length)
+            {
+                AddObject(handle, _partMaterial, model);
+            }
+        }
+
+        // 相机随身补光：放在图标区域附近（相机空间），小范围点光，对房间几乎无影响。
+        if (iconMidX != 0f || iconMidY != 0f)
+        {
+            float midX = iconMidX / slots.Length;
+            float midY = iconMidY / slots.Length;
+
+            const float iconLightRange = 2.2f;
+            Double3 keyWorld = CameraSpaceToWorld(camera, midX + 0.5, midY + 0.5, depth - 0.45);
+            _vabLights[3] = Light.Point(
+                ToLocal(keyWorld, camera.Eye), new float3(1.0f, 0.97f, 0.92f), 26f, iconLightRange);
+
+            Double3 fillWorld = CameraSpaceToWorld(camera, midX - 0.5, midY - 0.35, depth - 0.35);
+            _vabLights[4] = Light.Point(
+                ToLocal(fillWorld, camera.Eye), new float3(0.80f, 0.88f, 1.0f), 11f, iconLightRange);
+        }
+    }
+
+    private static Double3 CameraSpaceToWorld(in ViewerCamera camera, double x, double y, double z) =>
+        camera.Eye + (camera.Right * x) + (camera.Up * y) + (camera.Forward * z);
+
+    /// <summary>竖栏图标背后的单位方片（局部 XY 平面，[-0.5,0.5]²），深色顶点色。</summary>
+    private static RenderMesh BuildVabIconBackdropMesh()
+    {
+        float3 normal = new(0f, 0f, -1f);
+        float3 color = new(0.012f, 0.016f, 0.024f);
+
+        var vertices = new[]
+        {
+            new RenderVertex(new float3(-0.5f, -0.5f, 0f), normal, default, RenderVertex.DefaultTangent, color),
+            new RenderVertex(new float3(0.5f, -0.5f, 0f), normal, default, RenderVertex.DefaultTangent, color),
+            new RenderVertex(new float3(0.5f, 0.5f, 0f), normal, default, RenderVertex.DefaultTangent, color),
+            new RenderVertex(new float3(-0.5f, 0.5f, 0f), normal, default, RenderVertex.DefaultTangent, color),
+        };
+        uint[] indices = [0, 1, 2, 0, 2, 3];
+        return new RenderMesh("vab-icon-backdrop", vertices, indices);
+    }
+
+    /// <summary>
+    ///     构建 VAB 房间网格：地面 / 四壁 / 天花板六个四边形，法线朝房间内部，顶点色区分面。
+    ///     不依赖贴图；材质是纯白粗糙介质，颜色全部来自顶点色与灯光。
+    /// </summary>
+    private static RenderMesh BuildVabRoomMesh()
+    {
+        float halfWidth = (float)VabRoom.HalfWidth;
+        float halfDepth = (float)VabRoom.HalfDepth;
+        float height = (float)VabRoom.Height;
+
+        var vertices = new List<RenderVertex>(24);
+        var indices = new List<uint>(36);
+
+        void AddQuad(float3 a, float3 b, float3 c, float3 d, float3 normal, float3 color)
+        {
+            uint baseIndex = (uint)vertices.Count;
+            vertices.Add(new RenderVertex(a, normal, default, RenderVertex.DefaultTangent, color));
+            vertices.Add(new RenderVertex(b, normal, default, RenderVertex.DefaultTangent, color));
+            vertices.Add(new RenderVertex(c, normal, default, RenderVertex.DefaultTangent, color));
+            vertices.Add(new RenderVertex(d, normal, default, RenderVertex.DefaultTangent, color));
+            indices.Add(baseIndex);
+            indices.Add(baseIndex + 1);
+            indices.Add(baseIndex + 2);
+            indices.Add(baseIndex);
+            indices.Add(baseIndex + 2);
+            indices.Add(baseIndex + 3);
+        }
+
+        float3 up = new(0f, 1f, 0f);
+        float3 down = new(0f, -1f, 0f);
+        float3 floorColor = new(0.36f, 0.39f, 0.44f);
+        float3 wallColor = new(0.50f, 0.53f, 0.58f);
+        float3 sideWallColor = new(0.43f, 0.46f, 0.51f);
+        float3 ceilingColor = new(0.38f, 0.41f, 0.46f);
+
+        // 地面 y=0（法线 +Y）
+        AddQuad(
+            new float3(-halfWidth, 0f, -halfDepth),
+            new float3(-halfWidth, 0f, halfDepth),
+            new float3(halfWidth, 0f, halfDepth),
+            new float3(halfWidth, 0f, -halfDepth),
+            up, floorColor);
+
+        // 天花板 y=H（法线 −Y）
+        AddQuad(
+            new float3(-halfWidth, height, -halfDepth),
+            new float3(halfWidth, height, -halfDepth),
+            new float3(halfWidth, height, halfDepth),
+            new float3(-halfWidth, height, halfDepth),
+            down, ceilingColor);
+
+        // 前后墙 z = ∓halfDepth（法线朝内）
+        AddQuad(
+            new float3(-halfWidth, 0f, -halfDepth),
+            new float3(halfWidth, 0f, -halfDepth),
+            new float3(halfWidth, height, -halfDepth),
+            new float3(-halfWidth, height, -halfDepth),
+            new float3(0f, 0f, 1f), wallColor);
+
+        AddQuad(
+            new float3(halfWidth, 0f, halfDepth),
+            new float3(-halfWidth, 0f, halfDepth),
+            new float3(-halfWidth, height, halfDepth),
+            new float3(halfWidth, height, halfDepth),
+            new float3(0f, 0f, -1f), wallColor);
+
+        // 左右墙 x = ±halfWidth（法线朝内）
+        AddQuad(
+            new float3(-halfWidth, 0f, -halfDepth),
+            new float3(-halfWidth, height, -halfDepth),
+            new float3(-halfWidth, height, halfDepth),
+            new float3(-halfWidth, 0f, halfDepth),
+            new float3(1f, 0f, 0f), sideWallColor);
+
+        AddQuad(
+            new float3(halfWidth, 0f, -halfDepth),
+            new float3(halfWidth, 0f, halfDepth),
+            new float3(halfWidth, height, halfDepth),
+            new float3(halfWidth, height, -halfDepth),
+            new float3(-1f, 0f, 0f), sideWallColor);
+
+        return new RenderMesh("vab-room", vertices.ToArray(), indices.ToArray());
     }
 
     /// <summary>
@@ -638,7 +1087,7 @@ internal sealed class RenderExtract
         {
             if (_partVisuals[i] is { } visual)
             {
-                float4x4 placement = float4x4.CreateTranslation(0f, _partBaseOffsets[i], 0f) * model;
+                float4x4 placement = float4x4.CreateTranslation(_partOffsets[i].X, _partOffsets[i].Y, _partOffsets[i].Z) * model;
                 float partHeat = i < partTemperatures.Length ? (float)partTemperatures[i] : 0f;
                 foreach (PartSubmesh submesh in visual.Submeshes)
                 {
@@ -863,28 +1312,8 @@ internal sealed class RenderExtract
 
         _scene.PlumeTime = plumeTime;
 
-        // The assembly is authored with its origin at the bottom of the stack, so the nozzle plane sits one
-        // centre-of-mass height below the vessel's own origin.
-        Double3 nozzleWorld = vesselWorld - shipAxis * vessel.CenterOfMassHeight;
-
-        // The drawn hull uses shipAxis, so the flame has to leave the nozzle along the same axis; using the
-        // attitude solver's thrust direction here made the plume leave sideways from an upright-looking ship.
-        Double3 direction = -shipAxis;
-
-        float throttle = vessel.BurnPhase == BurnPhase.Burning
-            ? (float)Math.Clamp(vessel.Control.Throttle, 0.0, 1.0)
-            : 0.0f;
-
-        PlumeInstance plume = PlumeInstance.Create(
-            FuelType.Hydrolox,
-            ToLocal(nozzleWorld, eye),
-            ToLocalDir(direction.Normalized),
-            VesselPlumeLength,
-            VesselPlumeExitRadius,
-            throttle
-        );
-
-        plume.Nozzle.AreaRatio = VesselNozzleAreaRatio;
+        // 实际油门：手动点火看 Control.Throttle，节点点火恒为满推力（与 Vessel 物理同一口径）。
+        float throttle = (float)Math.Clamp(vessel.EffectiveThrottle, 0.0, 1.0);
 
         // A negative ignition time means "already running"; the light-up transient is driven from the wall clock
         // from the moment a burn starts, so the in-game engine lights with the same 0.25 s ramp and ignition flash
@@ -894,52 +1323,114 @@ internal sealed class RenderExtract
         {
             if (!_wasBurning || _burnStartTime < 0.0f)
                 _burnStartTime = plumeTime;
-
-            plume.IgnitionTime = -1.0f;
-            plume.Ignition = EngineIgnition.Evaluate(plumeTime - _burnStartTime);
         }
         else
         {
             _burnStartTime = -1.0f;
-            plume.IgnitionTime = -1.0f;
-            plume.Ignition = new EngineIgnitionState(0.0f, 0.0f, 0.0f, 0.0f);
         }
 
         _wasBurning = burning;
+        EngineIgnitionState ignition = burning
+            ? EngineIgnition.Evaluate(plumeTime - _burnStartTime)
+            : new EngineIgnitionState(0.0f, 0.0f, 0.0f, 0.0f);
 
         // The rocket physics wants the ambient pressure, which is the density exponential above the reference
         // sphere rather than the clearance over the local terrain below the ship. Scale by the body's surface
         // atmosphere: an airless body (Tunar) has zero ambient pressure at every altitude, so its plume cannot
         // pick up the sea-level contraction/expansion curve just because the altitude happens to be low.
         float atmosphereDensity = Math.Clamp(atmosphereDensityScale, 0.0f, 1.0f);
-        plume.AtmosphericPressure = SkyModel.PressureAtAltitude(radialAltitude) * atmosphereDensity;
+        float ambientPressure = SkyModel.PressureAtAltitude(radialAltitude) * atmosphereDensity;
+
+        // 船体原点（装配体底面中心 = 最低点轴线）从湿质心倒推；每个喷口再按自己的安装偏移放。
+        Quat orientation = vessel.Attitude.Orientation;
+        Double3 baseWorld = vesselWorld - orientation.Rotate(vessel.CenterOfMassLocal);
+
+        float lit = Math.Clamp(throttle, 0.0f, 1.0f) * MathF.Max(ignition.Combustion, 0.0f);
+        int plumeCount = 0;
+
+        if (assembly.Engines.Count == 0)
+        {
+            // 没有发动机的装配体（调试/测试）：保留旧的单羽流占位，方向沿 -shipAxis。
+            PlumeInstance legacy = BuildPlume(
+                baseWorld, -shipAxis, throttle, VesselPlumeLength, VesselPlumeExitRadius,
+                VesselNozzleAreaRatio, ambientPressure, ignition, eye);
+            _scene.Plumes[0] = legacy;
+            plumeCount = 1;
+            AddEngineGlow(baseWorld, shipAxis, lit, 1.0f, eye);
+        }
+        else
+        {
+            foreach (EngineMount engine in assembly.Engines)
+            {
+                if (plumeCount >= Scene.MaxPlumes)
+                    break;
+
+                Double3 nozzleWorld = baseWorld + orientation.Rotate(engine.NozzlePosition);
+
+                // 带矢量喷管的发动机按当前偏转方向喷（排气方向 = −推力方向），固定发动机沿船体 −Y。
+                Double3 thrustBody = engine.HasGimbal ? vessel.Gimbal.ThrustDirection : Double3.UnitY;
+                Double3 thrustWorld = orientation.Rotate(thrustBody);
+                Double3 exhaustWorld = -thrustWorld;
+
+                _scene.Plumes[plumeCount++] = BuildPlume(
+                    nozzleWorld, exhaustWorld, throttle,
+                    (float)engine.PlumeLength, (float)engine.NozzleExitRadius,
+                    (float)engine.NozzleAreaRatio, ambientPressure, ignition, eye);
+
+                float glowScale = (float)(engine.NozzleExitRadius / VesselPlumeExitRadius);
+                AddEngineGlow(nozzleWorld, thrustWorld, lit, glowScale, eye);
+            }
+        }
+
+        _scene.PlumeCount = plumeCount;
+    }
+
+    private PlumeInstance BuildPlume(
+        Double3 nozzleWorld,
+        Double3 exhaustDirection,
+        float throttle,
+        float length,
+        float exitRadius,
+        float areaRatio,
+        float ambientPressure,
+        EngineIgnitionState ignition,
+        Double3 eye)
+    {
+        PlumeInstance plume = PlumeInstance.Create(
+            FuelType.Hydrolox,
+            ToLocal(nozzleWorld, eye),
+            ToLocalDir(exhaustDirection.Normalized),
+            length,
+            exitRadius,
+            throttle
+        );
+
+        plume.Nozzle.AreaRatio = areaRatio;
+        plume.IgnitionTime = -1.0f;
+        plume.Ignition = ignition;
+        plume.AtmosphericPressure = ambientPressure;
         // Master gain on the Waterfall template brightness. The templates' _Brightness values are authored for
         // KSP's HDR camera; at 1.0 our exposure (0.7) + ACES turns the sea-level plume into a barely visible haze
         // over bright terrain, so the viewer scales every template's evaluated brightness. Clamped to 0..64 by
         // WaterfallPlume.BuildDraws; 24 reads well at sea level and in vacuum.
         plume.EmissionScale = 24.0f;
+        return plume;
+    }
 
-        // Engine light-up: while burning, the inside of the bell glows (emissive cone inside the real nozzle
-        // geometry). The two additive exit sprites that used to sit here were tuned for the old hand-authored
-        // four-layer plume; the Waterfall templates bring their own bright nozzle layers (core / shock /
-        // nozzleExit effects), so the sprites only washed the nozzle out into a white ball and are gone.
-        float lit = Math.Clamp(throttle, 0.0f, 1.0f) * MathF.Max(plume.Ignition.Combustion, 0.0f);
-        if (lit > 1.0e-4f)
-        {
-            float3 axis = ToLocalDir(shipAxis);
-            float3 exitCenter = ToLocal(nozzleWorld, eye);
+    /// <summary>
+    ///     发动机点火时喷口内壁的发光锥：每台发动机在各自喷口处放一个（按喷口半径缩放）。
+    /// </summary>
+    private void AddEngineGlow(Double3 nozzleWorld, Double3 thrustAxisWorld, float lit, float scale, Double3 eye)
+    {
+        if (lit <= 1.0e-4f || _engineGlowHandle < 0 || _objectCount >= _objects.Length)
+            return;
 
-            if (_engineGlowHandle >= 0 && _objectCount < _objects.Length)
-            {
-                Material glow = _engineGlowBaseMaterial;
-                glow.Emissive = EngineGlowColor * (EngineGlowIntensity * lit);
-                float3 forward = MathF.Abs(axis.Y) > 0.9f ? float3.UnitX : float3.UnitY;
-                AddObject(_engineGlowHandle, glow, ModelMatrix(exitCenter, 1.0f, axis, forward));
-            }
-        }
-
-        _scene.Plumes[0] = plume;
-        _scene.PlumeCount = 1;
+        float3 axis = ToLocalDir(thrustAxisWorld);
+        float3 exitCenter = ToLocal(nozzleWorld, eye);
+        Material glow = _engineGlowBaseMaterial;
+        glow.Emissive = EngineGlowColor * (EngineGlowIntensity * lit);
+        float3 forward = MathF.Abs(axis.Y) > 0.9f ? float3.UnitX : float3.UnitY;
+        AddObject(_engineGlowHandle, glow, ModelMatrix(exitCenter, scale, axis, forward));
     }
 
     /// <summary>
@@ -1031,16 +1522,19 @@ internal sealed class RenderExtract
                     float t = 0.06f + (0.66f * NextReentryRandom());
                     float phi = NextReentryRandom() * MathF.Tau;
                     double radius = ShapeAerodynamics.RadiusAt(part, t);
-                    Double3 radial = (right * Math.Cos(phi)) + (forward * Math.Sin(phi));
+                    Double3 partRadial = (right * Math.Cos(phi)) + (forward * Math.Sin(phi));
                     double axial = part.BottomHeight + (part.Length * t);
-                    Double3 offset = (axis * (axial - midHeight)) + (radial * radius);
+                    // 侧贴零件带 X/Z 偏移：粒子要从零件自己的位置喷出，而不是船体轴线。
+                    Double3 offset = (axis * (axial - midHeight))
+                                     + (forward * part.OffsetX) + (right * part.OffsetZ)
+                                     + (partRadial * radius);
 
                     double alongOffset = Double3.Dot(offset, wind);
                     Double3 lateralOffset = offset - (wind * alongOffset);
                     double alongLateral1 = Double3.Dot(lateralOffset, e1);
                     double alongLateral2 = Double3.Dot(lateralOffset, e2);
 
-                    Double3 outward = ((radial * 0.85) + (axis * (t > 0.45f ? 0.35 : -0.12))).Normalized;
+                    Double3 outward = ((partRadial * 0.85) + (axis * (t > 0.45f ? 0.35 : -0.12))).Normalized;
                     float outSpeed = 6f + (NextReentryRandom() * 12f);
                     double outwardAlong = Double3.Dot(outward, wind);
                     Double3 outwardLateral = outward - (wind * outwardAlong);

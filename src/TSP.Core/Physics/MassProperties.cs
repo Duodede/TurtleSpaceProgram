@@ -1,32 +1,42 @@
 using System;
 using System.Collections.Generic;
+using TSP.Core.Numerics;
 using TSP.Core.Parts;
 using TSP.Core.Vessels;
 
 namespace TSP.Core.Physics;
 
 /// <summary>
-/// 刚体的质量属性：湿质量、湿质心高度、体坐标系惯量。
+/// 刚体的质量属性：湿质量、湿质心位置、体坐标系惯量。
 ///
 /// 这是唯一的权威来源：姿态积分、Bepu 刚体、落点放置、接触采样和空气动力学几何
-/// 都必须读同一份数据。过去干质心（<see cref="VesselAssembly.CenterOfMassHeight"/>）
-/// 与含推进剂的湿质心混用，默认装配相差约 0.21 m。
+/// 都必须读同一份数据。质心用船体局部坐标的完整三维位置（侧贴部件会把质心拉离中轴）；
+/// <see cref="CenterOfMassHeight" /> 保留为 Y 分量，供轴对称的旧物理模型使用。
 /// </summary>
 public readonly struct MassProperties
 {
     /// <summary>总质量（干重 + 当前推进剂，kg）。</summary>
     public readonly double Mass;
 
-    /// <summary>湿质心距装配体原点（最底部）的高度（m）。</summary>
+    /// <summary>湿质心距装配体原点的高度（m，Y 分量）。</summary>
     public readonly double CenterOfMassHeight;
 
-    /// <summary>绕当前湿质心的体轴惯量（X/Z 横向，Y 轴向）。</summary>
+    /// <summary>湿质心在船体局部坐标里的位置（x 右、y 上、z 背，原点 = 整船最低点轴线处）。</summary>
+    public readonly Double3 CenterOfMassLocal;
+
+    /// <summary>绕当前湿质心的体轴惯量（X/Z 横向取平均，Y 轴向）。</summary>
     public readonly InertiaTensor Inertia;
 
     public MassProperties(double mass, double centerOfMassHeight, InertiaTensor inertia)
+        : this(mass, new Double3(0.0, centerOfMassHeight, 0.0), inertia)
+    {
+    }
+
+    public MassProperties(double mass, Double3 centerOfMassLocal, InertiaTensor inertia)
     {
         Mass = mass;
-        CenterOfMassHeight = centerOfMassHeight;
+        CenterOfMassLocal = centerOfMassLocal;
+        CenterOfMassHeight = centerOfMassLocal.Y;
         Inertia = inertia;
     }
 
@@ -45,7 +55,9 @@ public readonly struct MassProperties
         if (mass <= 0.0)
             return new MassProperties(0.0, 0.0, InertiaTensor.Zero);
 
-        double moment = 0.0;
+        double momentX = 0.0;
+        double momentY = 0.0;
+        double momentZ = 0.0;
         double totalCapacity = Math.Max(assembly.PropellantCapacity, 0.0);
 
         IReadOnlyList<PartInstance> parts = assembly.Parts;
@@ -63,14 +75,16 @@ public readonly struct MassProperties
                 partMass += prop * (share / totalCapacity);
             }
 
-            moment += partMass * instance.CenterOffset;
+            momentX += partMass * instance.OffsetX;
+            momentY += partMass * instance.CenterOffset;
+            momentZ += partMass * instance.OffsetZ;
         }
 
-        double centerOfMass = moment / mass;
+        var centerOfMass = new Double3(momentX / mass, momentY / mass, momentZ / mass);
         InertiaTensor inertia = InertiaTensor.FromAssembly(assembly, propellantMass);
         return new MassProperties(mass, centerOfMass, inertia);
     }
 
     public override string ToString() =>
-        $"m={Mass:F1}kg com={CenterOfMassHeight:F3}m {Inertia}";
+        $"m={Mass:F1}kg com=({CenterOfMassLocal.X:F3},{CenterOfMassLocal.Y:F3},{CenterOfMassLocal.Z:F3}) {Inertia}";
 }

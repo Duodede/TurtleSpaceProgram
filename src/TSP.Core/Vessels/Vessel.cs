@@ -381,8 +381,11 @@ public sealed class Vessel
         }
     }
 
-    /// <summary>湿质心距船底高度（m）。</summary>
+    /// <summary>湿质心距船底高度（m，Y 分量）。</summary>
     public double CenterOfMassHeight => MassProperties.CenterOfMassHeight;
+
+    /// <summary>湿质心在船体局部坐标里的完整位置（含侧贴导致的 X/Z 偏移）。</summary>
+    public Double3 CenterOfMassLocal => MassProperties.CenterOfMassLocal;
 
     /// <summary>
     /// 装配体外形几何摘要（迎风/侧面积、压心、参考面积），按装配体引用缓存。
@@ -426,6 +429,12 @@ public sealed class Vessel
 
     /// <summary>当前推重比产生的加速度（m/s²）。</summary>
     public double ThrustAcceleration => TotalMass > 0.0 ? Thrust / TotalMass : 0.0;
+
+    /// <summary>
+    /// 当前实际作用在发动机上的油门比例（0..1）：手动点火跟 <see cref="ControlInput.Throttle" />，
+    /// 机动节点点火恒为 1，未点火为 0。渲染羽流与物理共用这一口径。
+    /// </summary>
+    public double EffectiveThrottle => ActiveThrottle;
 
     /// <summary>剩余 Δv（m/s），齐奥尔科夫斯基公式。</summary>
     public double DeltaVRemaining =>
@@ -489,7 +498,12 @@ public sealed class Vessel
         if (dryMass <= 0.0) throw new ArgumentOutOfRangeException(nameof(dryMass));
         if (propellantMass < 0.0) throw new ArgumentOutOfRangeException(nameof(propellantMass));
         if (thrust < 0.0) throw new ArgumentOutOfRangeException(nameof(thrust));
-        if (exhaustVelocity <= 0.0) throw new ArgumentOutOfRangeException(nameof(exhaustVelocity));
+        // 没有发动机的 craft（VAB 里只搭了结构件）推力为 0、排气速度也为 0，必须允许发射；
+        // 只有"有推力却没有有效排气速度"才是物理上矛盾的数据。
+        if (thrust > 0.0 && exhaustVelocity <= 0.0)
+            throw new ArgumentOutOfRangeException(nameof(exhaustVelocity));
+        if (exhaustVelocity < 0.0)
+            throw new ArgumentOutOfRangeException(nameof(exhaustVelocity));
 
         if (Math.Abs(orbit.GravitationalParameter - body.GravitationalParameter) >
             Math.Abs(body.GravitationalParameter) * 1e-9)
@@ -663,9 +677,10 @@ public sealed class Vessel
 
         // 船体原点在质心，底环在质心下方湿质心高度。
         // 初始留 5 cm 净空，让接触求解器自己压实，不靠“硬塞进地面”获得支撑。
+        // 侧贴部件会让质心偏离中轴，所以用完整三维质心（姿态旋转后叠加）而不仅是高度。
         RebuildContactPoints();
-        double centerOfMassHeight = MassProperties.CenterOfMassHeight;
-        _position = up * (radiusHere + 0.05) + surfaceNormal * centerOfMassHeight;
+        Double3 centerOfMassLocal = MassProperties.CenterOfMassLocal;
+        _position = (up * (radiusHere + 0.05)) + Attitude.Orientation.Rotate(centerOfMassLocal);
         // 放在自转天体表面 = 随地面一起转：惯性速度是 Ω×r，相对地面速度为 0。
         // 姿态的惯性角速度也带随转分量（体固连系里相对角速度为 0）。
         _velocity = Body.SurfaceVelocityAt(_position);
@@ -1026,35 +1041,53 @@ public sealed class Vessel
             RefreshMassDependentState();
         }
 
-        // ── 发动机矢量 ──
-        // 反解：τ_x = −d·F·δz，τ_z = +d·F·δx  ⇒  δx = τ_z/(dF)，δz = −τ_x/(dF)
-        Double3 gimbalTorque = Double3.Zero;
+        // ── 发动机推力与矢量 ──
+        // 每台发动机的推力作用在自己的安装点：r × F 产生绕**湿质心**的力矩。
+        // 这同时覆盖两种情况：侧挂助推器推力线不穿过质心（静推力力矩），
+        // 以及万向节偏转改变推力方向（控制力矩）。无装配体的旧测试船退化为单台中心发动机。
+        double throttle = ActiveThrottle;
+        Double3 residual = demand - wheelTorque - rcsTorque;
+        Double3 engineTorque = Double3.Zero;
 
-        if (IsBurning && Thrust > 0.0 && gimbalRange > 0.0 && Assembly is { GimbalArm: > 0.0 } withEngine)
+        if (gimbalRange > 0.0)
         {
-            double armTorque = Thrust * withEngine.GimbalArm;   // 每弧度偏转产生的力矩（N·m/rad）
-            var targetDeflection = new Double3(
-                (demand - wheelTorque - rcsTorque).Z / armTorque,
-                0.0,
-                -(demand - wheelTorque - rcsTorque).X / armTorque);
+            // 多台带矢量发动机共用同一偏转指令；有效力臂按当前推力加权（轴向，相对湿质心）。
+            double armTorque = 0.0;
+            if (Assembly is { } withEngines)
+            {
+                Double3 com = MassProperties.CenterOfMassLocal;
+                foreach (EngineMount engine in withEngines.Engines)
+                {
+                    if (!engine.HasGimbal) continue;
+                    armTorque += engine.Thrust * (com.Y - engine.Position.Y);
+                }
+
+                armTorque *= throttle;
+            }
 
             GimbalState gimbal = Gimbal;
-            gimbal.Step(targetDeflection, gimbalRange, withEngine.GimbalResponse, withEngine.GimbalSlewRate, dt);
-            Gimbal = gimbal;
+            double gimbalResponse = Assembly?.GimbalResponse ?? 12.0;
+            double gimbalSlew = Assembly?.GimbalSlewRate ?? 1.0;
+            if (IsBurning && throttle > 0.0 && Math.Abs(armTorque) > 1e-6)
+            {
+                var targetDeflection = new Double3(
+                    residual.Z / armTorque,
+                    0.0,
+                    -residual.X / armTorque);
+                gimbal.Step(targetDeflection, gimbalRange, gimbalResponse, gimbalSlew, dt);
+            }
+            else
+            {
+                gimbal.Step(Double3.Zero, gimbalRange, gimbalResponse, gimbalSlew, dt);
+            }
 
-            // 矢量偏转后的推力对船体产生的力矩：r × F
-            Double3 thrustBody = Gimbal.ThrustDirection * Thrust;
-            var engineOffset = new Double3(0.0, -withEngine.GimbalArm, 0.0);
-            gimbalTorque = Double3.Cross(engineOffset, thrustBody);
-        }
-        else if (gimbalRange > 0.0)
-        {
-            GimbalState gimbal = Gimbal;
-            gimbal.Step(Double3.Zero, gimbalRange, Assembly?.GimbalResponse ?? 12.0, Assembly?.GimbalSlewRate ?? 1.0, dt);
             Gimbal = gimbal;
         }
 
-        Double3 totalTorque = wheelTorque + rcsTorque + gimbalTorque + aeroTorqueBody;
+        if (throttle > 0.0)
+            AccumulateEngineThrust(throttle, out _, out engineTorque);
+
+        Double3 totalTorque = wheelTorque + rcsTorque + engineTorque + aeroTorqueBody;
         LastAttitudeTorque = totalTorque.Length;
 
         // 有求解器时不在这里积分姿态：力矩交给刚体的角冲量，和接触一起解算。
@@ -1233,6 +1266,59 @@ public sealed class Vessel
         }
     }
 
+    /// <summary>本步实际作用在发动机上的油门比例（0 = 没点火）。</summary>
+    private double ActiveThrottle => AerodynamicThrottleFraction;
+
+    /// <summary>
+    /// 把所有发动机的推力按各自的安装点累加成船体系合力与绕湿质心的合力矩。
+    /// 带矢量喷管的发动机跟随 <see cref="Gimbal" /> 偏转，固定发动机始终沿 +Y。
+    /// 没有装配体（旧构造测试船）时退化为单台位于质心的发动机、无力矩。
+    /// </summary>
+    private void AccumulateEngineThrust(double throttle, out Double3 bodyForce, out Double3 bodyTorque)
+    {
+        bodyForce = Double3.Zero;
+        bodyTorque = Double3.Zero;
+
+        if (!IsBurning || throttle <= 0.0 || Thrust <= 0.0)
+            return;
+
+        VesselAssembly? assembly = Assembly;
+        if (assembly is null || assembly.Engines.Count == 0)
+        {
+            bodyForce = Gimbal.ThrustDirection * (Thrust * throttle);
+            return;
+        }
+
+        Double3 centerOfMass = MassProperties.CenterOfMassLocal;
+        Double3 gimbalDirection = Gimbal.ThrustDirection;
+
+        foreach (EngineMount engine in assembly.Engines)
+        {
+            Double3 direction = engine.HasGimbal ? gimbalDirection : Double3.UnitY;
+            Double3 force = direction * (engine.Thrust * throttle);
+            Double3 arm = engine.Position - centerOfMass;
+            bodyForce += force;
+            bodyTorque += Double3.Cross(arm, force);
+        }
+    }
+
+    /// <summary>
+    /// 当前推力合力的世界方向（单位向量）。多发动机且偏转不同时按矢量合成，
+    /// 取代旧的"单一船体轴"方向；单台发动机时与 <see cref="ThrustDirection" /> 一致。
+    /// </summary>
+    private Double3 ThrustForceDirectionWorld(double throttle)
+    {
+        if (!IsBurning || throttle <= 0.0 || Thrust <= 0.0)
+            return ThrustDirection();
+
+        AccumulateEngineThrust(throttle, out Double3 bodyForce, out _);
+        double lengthSquared = bodyForce.LengthSquared;
+        if (lengthSquared < 1e-18)
+            return ThrustDirection();
+
+        return Attitude.ToWorld(bodyForce * (1.0 / Math.Sqrt(lengthSquared)));
+    }
+
     /// <summary>当前推力向量（世界坐标，N）。没在点火就是零。</summary>
     internal Double3 SolverThrustForce
     {
@@ -1241,8 +1327,14 @@ public sealed class Vessel
             if (!IsBurning || Thrust <= 0.0) return Double3.Zero;
 
             double throttle = _manualBurn ? Math.Clamp(Control.Throttle, 0.0, 1.0) : 1.0;
+            if (throttle <= 0.0) return Double3.Zero;
 
-            return ThrustDirection() * (Thrust * throttle);
+            // 旧的无姿态节点模式：推力直接沿节点方向，不走发动机安装几何。
+            if (!_manualBurn && !AttitudePhysicsEnabled)
+                return ThrustDirection() * (Thrust * throttle);
+
+            AccumulateEngineThrust(throttle, out Double3 bodyForce, out _);
+            return Attitude.ToWorld(bodyForce);
         }
     }
 
@@ -1791,7 +1883,9 @@ public sealed class Vessel
             IntegrateAttitude(dt, aeroTorqueBody);
         }
 
-        Double3 direction = ThrustDirection();
+        Double3 direction = (!_manualBurn && !AttitudePhysicsEnabled)
+            ? ThrustDirection()
+            : ThrustForceDirectionWorld(throttle);
         double mu = Body.GravitationalParameter;
         Double3 aeroAcceleration = aeroForceWorld / mass;
 
@@ -2186,8 +2280,14 @@ public sealed class Vessel
 
                 if (IsBurning && dt > 0.0)
                 {
-                    Double3 thrustDirection = ThrustDirection();
+                    Double3 thrustDirection = (!_manualBurn && !AttitudePhysicsEnabled)
+                        ? ThrustDirection()
+                        : ThrustForceDirectionWorld(throttle);
                     force += thrustDirection * (dvCapacity / dt * mass);
+
+                    // 偏置发动机/矢量喷管的力矩进接触力矩积分（旧弹簧接触路径）。
+                    AccumulateEngineThrust(throttle, out _, out Double3 engineTorqueBody);
+                    torqueWorld += Attitude.ToWorld(engineTorqueBody);
 
                     PropellantMass = Math.Max(0.0, PropellantMass - burned);
                     BurnRemainingDeltaV -= dvCapacity;

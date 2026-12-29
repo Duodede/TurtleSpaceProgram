@@ -11,6 +11,10 @@ public readonly struct PartGeometry
     /// <summary>零件中心距装配体原点的高度（m）。</summary>
     public readonly double CenterHeight;
 
+    /// <summary>零件几何中心在船体横向的偏移（米，相对整船最低点轴线；侧贴非零）。</summary>
+    public readonly double OffsetX;
+    public readonly double OffsetZ;
+
     public readonly double BottomHeight;
     public readonly double Length;
     public readonly double BottomDiameter;
@@ -25,11 +29,17 @@ public readonly struct PartGeometry
 
     public readonly PartShape Shape;
 
+    /// <summary>零件是否带发动机模块（底部阻力的喷流遮蔽按发动机零件算）。</summary>
+    public readonly bool HasEngine;
+
     public PartGeometry(double centerHeight, double bottomHeight, double length,
         double bottomDiameter, double topDiameter, double dryMass,
-        double axialArea, double sideArea, PartShape shape)
+        double axialArea, double sideArea, PartShape shape,
+        double offsetX = 0.0, double offsetZ = 0.0, bool hasEngine = false)
     {
         CenterHeight = centerHeight;
+        OffsetX = offsetX;
+        OffsetZ = offsetZ;
         BottomHeight = bottomHeight;
         Length = length;
         BottomDiameter = bottomDiameter;
@@ -38,6 +48,7 @@ public readonly struct PartGeometry
         AxialArea = axialArea;
         SideArea = sideArea;
         Shape = shape;
+        HasEngine = hasEngine;
     }
 }
 
@@ -49,7 +60,8 @@ public sealed class VehicleGeometry
 {
     private VehicleGeometry(double length, double maxRadius, double referenceArea,
         double sideArea, double centerOfPressureHeight, double centerOfMassHeight,
-        PartGeometry[] parts)
+        PartGeometry[] parts, int[] axialOrder, int topPartIndex, int bottomPartIndex,
+        int[][] columns)
     {
         Length = length;
         MaxRadius = maxRadius;
@@ -58,6 +70,10 @@ public sealed class VehicleGeometry
         CenterOfPressureHeight = centerOfPressureHeight;
         CenterOfMassHeight = centerOfMassHeight;
         Parts = parts;
+        AxialOrder = axialOrder;
+        TopPartIndex = topPartIndex;
+        BottomPartIndex = bottomPartIndex;
+        Columns = columns;
     }
 
     public double Length { get; }
@@ -79,23 +95,45 @@ public sealed class VehicleGeometry
 
     public IReadOnlyList<PartGeometry> Parts { get; }
 
+    /// <summary>
+    /// 零件下标按中心高度从下到上的顺序。VAB 的部件树里零件顺序是放置顺序（根可能在任何位置），
+    /// 轴向气动/热计算不能假设 <see cref="Parts" /> 已经按高度排好。
+    /// </summary>
+    public int[] AxialOrder { get; }
+
+    /// <summary>最靠船头（最高顶点）的零件下标（原数组 <see cref="Parts" /> 中的下标）。</summary>
+    public int TopPartIndex { get; }
+
+    /// <summary>最靠船尾（最低底面）的零件下标。</summary>
+    public int BottomPartIndex { get; }
+
+    /// <summary>
+    /// 轴向"柱"（同一 X/Z 轴线上堆叠的零件，从下到上）。VAB 树里侧贴助推器各自成柱：
+    /// 轴向阻力/台阶/波阻按柱分别计算，才能反映自制载具实际有几根并排的筒体。
+    /// </summary>
+    public IReadOnlyList<int[]> Columns { get; }
+
     /// <summary>外接半径（m），用于 CCD/步长估计与粗碰撞体。</summary>
     public double BoundingRadius => Parts.Count == 0 ? 0.0 : Math.Sqrt(MaxRadius * MaxRadius + Length * Length * 0.25);
 
     public static VehicleGeometry FromAssembly(VesselAssembly? assembly, double propellantMass = 0.0)
     {
         if (assembly is null || assembly.Parts.Count == 0)
-            return new VehicleGeometry(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, Array.Empty<PartGeometry>());
+            return new VehicleGeometry(0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                Array.Empty<PartGeometry>(), Array.Empty<int>(), -1, -1, Array.Empty<int[]>());
 
         double totalCapacity = Math.Max(assembly.PropellantCapacity, 0.0);
         double prop = totalCapacity > 0.0 ? Math.Clamp(propellantMass, 0.0, totalCapacity) : 0.0;
         var parts = new List<PartGeometry>(assembly.Parts.Count);
 
         double maxRadius = 0.0;
-        double maxArea = 0.0;
         double sideAreaTotal = 0.0;
         double cpMoment = 0.0;
         double length = 0.0;
+        int topPartIndex = 0;
+        int bottomPartIndex = 0;
+        double topExtent = double.NegativeInfinity;
+        double bottomExtent = double.PositiveInfinity;
 
         IReadOnlyList<PartInstance> assemblyParts = assembly.Parts;
         for (int i = 0; i < assemblyParts.Count; i++)
@@ -110,6 +148,13 @@ public sealed class VehicleGeometry
             double axialArea = Math.PI * radiusNow * radiusNow;
             // 侧向投影：直径沿长度积分；圆柱为 D·L，截锥用平均直径。
             double sideArea = (d.Diameter + d.TopDiameter) * 0.5 * d.Length;
+            bool hasEngine = false;
+            foreach (PartModule module in d.Modules)
+                if (module is EngineModule)
+                {
+                    hasEngine = true;
+                    break;
+                }
 
             parts.Add(new PartGeometry(
                 centerHeight: instance.CenterOffset,
@@ -120,18 +165,89 @@ public sealed class VehicleGeometry
                 dryMass: d.DryMass,
                 axialArea: axialArea,
                 sideArea: sideArea,
-                shape: d.Shape));
+                shape: d.Shape,
+                offsetX: instance.OffsetX,
+                offsetZ: instance.OffsetZ,
+                hasEngine: hasEngine));
 
             maxRadius = Math.Max(maxRadius, rMax);
-            maxArea = Math.Max(maxArea, axialArea);
             sideAreaTotal += sideArea;
             cpMoment += sideArea * instance.CenterOffset;
-            length = Math.Max(length, instance.BaseOffset + d.Length);
+            double top = instance.BaseOffset + d.Length;
+            length = Math.Max(length, top);
+            if (top > topExtent)
+            {
+                topExtent = top;
+                topPartIndex = i;
+            }
+
+            if (instance.BaseOffset < bottomExtent)
+            {
+                bottomExtent = instance.BaseOffset;
+                bottomPartIndex = i;
+            }
+        }
+
+        var axialOrder = new int[parts.Count];
+        for (int i = 0; i < axialOrder.Length; i++) axialOrder[i] = i;
+        Array.Sort(axialOrder, (a, b) =>
+        {
+            int cmp = parts[a].CenterHeight.CompareTo(parts[b].CenterHeight);
+            return cmp != 0 ? cmp : a.CompareTo(b);
+        });
+
+        // 按水平位置把零件分"柱"：同轴堆叠的属于同一根，侧贴助推器各自成柱。
+        const double columnTolerance = 0.05;
+        var columnLists = new List<List<int>>();
+        for (int i = 0; i < parts.Count; i++)
+        {
+            List<int>? found = null;
+            foreach (List<int> column in columnLists)
+            {
+                int first = column[0];
+                double dx = parts[i].OffsetX - parts[first].OffsetX;
+                double dz = parts[i].OffsetZ - parts[first].OffsetZ;
+                if ((dx * dx) + (dz * dz) <= columnTolerance * columnTolerance)
+                {
+                    found = column;
+                    break;
+                }
+            }
+
+            if (found is null)
+            {
+                found = new List<int>();
+                columnLists.Add(found);
+            }
+
+            found.Add(i);
+        }
+
+        var columns = new List<int[]>(columnLists.Count);
+        double referenceArea = 0.0;
+        foreach (List<int> column in columnLists)
+        {
+            column.Sort((a, b) =>
+            {
+                int cmp = parts[a].CenterHeight.CompareTo(parts[b].CenterHeight);
+                return cmp != 0 ? cmp : a.CompareTo(b);
+            });
+            columns.Add(column.ToArray());
+
+            double columnRadius = 0.0;
+            foreach (int index in column)
+            {
+                PartGeometry part = parts[index];
+                columnRadius = Math.Max(columnRadius, Math.Max(part.BottomDiameter, part.TopDiameter) * 0.5);
+            }
+
+            referenceArea += Math.PI * columnRadius * columnRadius;
         }
 
         double cpHeight = sideAreaTotal > 0.0 ? cpMoment / sideAreaTotal : length * 0.5;
         double comHeight = MassProperties.FromAssembly(assembly, prop).CenterOfMassHeight;
 
-        return new VehicleGeometry(length, maxRadius, maxArea, sideAreaTotal, cpHeight, comHeight, parts.ToArray());
+        return new VehicleGeometry(length, maxRadius, referenceArea, sideAreaTotal, cpHeight, comHeight,
+            parts.ToArray(), axialOrder, topPartIndex, bottomPartIndex, columns.ToArray());
     }
 }

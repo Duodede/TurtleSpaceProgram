@@ -212,7 +212,11 @@ public sealed class Scene
     /// <summary>Upper bound on sun-shadow cascades; each cascade is one layer of the 2048² shadow array.</summary>
     public const int MaxShadowCascades = 4;
 
-    public required SceneObject[] Objects { get; init; }
+    /// <summary>
+    ///     Draw list for the frame. Parsed per frame, so the host may swap in a larger array when a craft
+    ///     outgrows the initial capacity (see <c>RenderExtract.EnsureObjectCapacity</c>).
+    /// </summary>
+    public required SceneObject[] Objects { get; set; }
 
     /// <summary>
     ///     How many entries of <see cref="Objects" /> are live. Negative means "all of them", which suits scenes

@@ -230,7 +230,8 @@ public static class ReentryThermalModel
             double dy = windBody.Y / speed;
             frontFacing = Math.Abs(dy);
             sideFacing = Math.Sqrt(Math.Max(0.0, 1.0 - (dy * dy)));
-            frontIndex = dy >= 0.0 ? partCount - 1 : 0;
+            // 迎风端取几何上最高/最低的零件（VAB 部件树顺序不是按高度排的，不能取首尾下标）。
+            frontIndex = dy >= 0.0 ? geometry.TopPartIndex : geometry.BottomPartIndex;
         }
 
         double speedCubed = speed * speed * speed;

@@ -38,8 +38,11 @@ public static class LandingGear
         }
 
         var points = new List<Double3>(assembly.Parts.Count * RingsPerPart * RingPoints);
-        // 接触点相对**当前湿质心**（含推进剂），与 MassProperties / Bepu / 姿态共用同一个原点。
-        double centerOfMass = MassProperties.FromAssembly(assembly, propellantMass).CenterOfMassHeight;
+        // 接触点相对**当前湿质心**（含推进剂）的完整三维位置，与 MassProperties / Bepu / 姿态共用同一个原点。
+        MassProperties wet = MassProperties.FromAssembly(assembly, propellantMass);
+        double centerOfMass = wet.CenterOfMassHeight;
+        double centerOfMassX = wet.CenterOfMassLocal.X;
+        double centerOfMassZ = wet.CenterOfMassLocal.Z;
 
         for (int i = 0; i < assembly.Parts.Count; i++)
         {
@@ -55,14 +58,16 @@ public static class LandingGear
                                 (part.TopDiameter * 0.5 - part.Diameter * 0.5) * t;
 
                 double y = instance.BaseOffset + part.Length * t - centerOfMass;
-                AddRing(points, y, radius, RingPoints);
+                AddRing(points, y, radius, RingPoints, instance.OffsetX - centerOfMassX,
+                    instance.OffsetZ - centerOfMassZ);
             }
         }
 
         return points.ToArray();
     }
 
-    private static void AddRing(List<Double3> points, double y, double radius, int count)
+    private static void AddRing(List<Double3> points, double y, double radius, int count,
+        double centerX, double centerZ)
     {
         // 半径为零的“尖顶”不需要采样点；否则会堆出一圈重合点。
         if (radius <= 1e-6) return;
@@ -71,9 +76,9 @@ public static class LandingGear
         {
             double angle = System.Math.Tau * i / count;
             points.Add(new Double3(
-                System.Math.Cos(angle) * radius,
+                centerX + (System.Math.Cos(angle) * radius),
                 y,
-                System.Math.Sin(angle) * radius));
+                centerZ + (System.Math.Sin(angle) * radius)));
         }
     }
 }

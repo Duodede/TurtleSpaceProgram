@@ -144,11 +144,11 @@ public sealed class BepuContactWorld : IDisposable
 
         _defaultInertia = massProperties.Inertia;
         _lastInertia = massProperties.Inertia;
-        _bodyShape = BuildCompoundShape(assembly, propellantMass, massProperties.CenterOfMassHeight);
+        _bodyShape = BuildCompoundShape(assembly, propellantMass, massProperties.CenterOfMassLocal);
         _compoundShape = true;
     }
 
-    private TypedIndex BuildCompoundShape(VesselAssembly assembly, double propellantMass, double centerOfMassHeight)
+    private TypedIndex BuildCompoundShape(VesselAssembly assembly, double propellantMass, Double3 centerOfMass)
     {
         double totalCapacity = Math.Max(assembly.PropellantCapacity, 0.0);
         double prop = totalCapacity > 0.0 ? Math.Clamp(propellantMass, 0.0, totalCapacity) : 0.0;
@@ -162,7 +162,11 @@ public sealed class BepuContactWorld : IDisposable
                 float bottomRadius = (float)(part.Diameter * 0.5);
                 float topRadius = (float)(part.TopDiameter * 0.5);
                 float length = (float)part.Length;
-                float centerY = (float)(instance.CenterOffset - centerOfMassHeight);
+                // 刚体原点在**湿质心**：复合体里的每个零件都要减去完整三维质心（侧贴时 X/Z 非零），
+                // 只减 Y 会让偏置载具的碰撞体相对画出来的模型横向错位。
+                float offsetX = (float)(instance.OffsetX - centerOfMass.X);
+                float centerY = (float)(instance.CenterOffset - centerOfMass.Y);
+                float offsetZ = (float)(instance.OffsetZ - centerOfMass.Z);
 
                 // 重量权重用零件当前湿质量：CompoundBuilder 的重心只用于校验/排序，
                 // 实际刚体惯量由 BodyDescription 显式传入的 MassProperties 决定。
@@ -175,7 +179,9 @@ public sealed class BepuContactWorld : IDisposable
                     weight += (float)(prop * (share / totalCapacity));
                 }
 
-                var pose = new RigidPose(new Vector3(0f, centerY, 0f), Quaternion.Identity);
+                var pose = new RigidPose(
+                    new Vector3(offsetX, centerY, offsetZ),
+                    Quaternion.Identity);
 
                 if (part.Shape is PartShape.Cylinder or PartShape.FlatCylinder)
                 {
@@ -202,7 +208,7 @@ public sealed class BepuContactWorld : IDisposable
                     // （截锥体积质心偏下，默认装配最低点会抬高约 0.37 m → 船整体陷进地面）。
                     var hull = new ConvexHull(points.ToArray(), _pool, out Vector3 hullCenter);
                     var hullPose = new RigidPose(
-                        new Vector3(hullCenter.X, centerY + hullCenter.Y, hullCenter.Z),
+                        new Vector3(offsetX + hullCenter.X, centerY + hullCenter.Y, offsetZ + hullCenter.Z),
                         Quaternion.Identity);
                     builder.Add(hull, hullPose, weight);
                 }
@@ -373,20 +379,34 @@ public sealed class BepuContactWorld : IDisposable
 
     private static BodyInertia ToBodyInertia(float mass, InertiaTensor inertia)
     {
-        float transverse = (float)Math.Max(inertia.Transverse, 1e-6);
-        float axial = (float)Math.Max(inertia.Axial, 1e-6);
+        // 完整 3×3 对称逆张量：侧贴/偏置载具的惯量非对角项（Ixy/Ixz/Iyz）必须交给刚体，
+        // 否则刚体绕斜轴转动时角加速度方向是错的。
+        if (!inertia.InverseMatrix(out double xx, out double xy, out double xz,
+                out double yy, out double yz, out double zz))
+        {
+            return new BodyInertia
+            {
+                InverseMass = 1f / mass,
+                InverseInertiaTensor = new Symmetric3x3
+                {
+                    XX = 1f / (float)Math.Max(inertia.Transverse, 1e-6),
+                    YY = 1f / (float)Math.Max(inertia.Axial, 1e-6),
+                    ZZ = 1f / (float)Math.Max(inertia.Transverse, 1e-6),
+                },
+            };
+        }
+
         return new BodyInertia
         {
             InverseMass = 1f / mass,
-            // 体轴：X/Z 横向、Y 轴向。
             InverseInertiaTensor = new Symmetric3x3
             {
-                XX = 1f / transverse,
-                YY = 1f / axial,
-                ZZ = 1f / transverse,
-                YX = 0f,
-                ZX = 0f,
-                ZY = 0f,
+                XX = (float)xx,
+                YY = (float)yy,
+                ZZ = (float)zz,
+                YX = (float)xy,
+                ZX = (float)xz,
+                ZY = (float)yz,
             },
         };
     }

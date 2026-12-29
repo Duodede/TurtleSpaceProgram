@@ -207,11 +207,13 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
             rollRadiusIntegral += wet * averageRadius * averageRadius * averageRadius;
         }
 
-        double baseArea = BaseArea(geometry.Parts);
-        double engineBaseArea = Math.PI * Math.Pow(RadiusAt(geometry.Parts[0], 0.0), 2);
+        // 柱按 X/Z 轴线划分（VAB 里侧贴助推器各自成柱）：底部投影、迎风台阶与波阻都逐柱算，
+        // 参考面积 = 各柱最大横截面之和，并排助推器不会再被当成单筒火箭。
+        double baseArea = geometry.ReferenceArea;
+        double engineBaseArea = EngineBaseArea(geometry);
         double stepBaseArea = Math.Max(baseArea - engineBaseArea, 0.0);
-        double flatFaceArea = FrontalFaceArea(geometry.Parts);
-        double waveIntegral = ForebodyWaveIntegral(geometry.Parts);
+        double flatFaceArea = FrontalFaceArea(geometry);
+        double waveIntegral = ForebodyWaveIntegral(geometry);
 
         // ── 轴向阻力系数（按最大横截面归一） ──
         double reynolds = rho * speed * Math.Max(geometry.Length, 1.0) / ReferenceViscosity;
@@ -250,17 +252,23 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
         double linearCoefficient = 0.5 * rho * absAxial * area * BodyLiftSlope * liftMachFactor;
         // 0.5·ρ·|v_axial|·S·C_Nα 的单位是 N/(m/s)：乘当地法向速度得到力。
         Double3 angularVelocity = context.AngularVelocityBody;
-        double centerOfMass = context.MassProperties.CenterOfMassHeight;
+        Double3 centerOfMass = context.MassProperties.CenterOfMassLocal;
         double crossflowCoefficient = 0.5 * rho * CrossflowDragCoefficient;
 
         for (int i = 0; i < geometry.Parts.Count; i++)
         {
             PartGeometry part = geometry.Parts[i];
-            double arm = part.CenterHeight - centerOfMass;
 
-            // 刚体旋转带来的当地横流速度：u = v_perp + ω × r，r = (0, arm, 0)。
-            double localX = velocityBody.X - (angularVelocity.Z * arm);
-            double localZ = velocityBody.Z + (angularVelocity.X * arm);
+            // 零件中心相对湿质心的完整三维力臂（侧贴部件 X/Z 非零）。
+            var arm = new Double3(
+                part.OffsetX - centerOfMass.X,
+                part.CenterHeight - centerOfMass.Y,
+                part.OffsetZ - centerOfMass.Z);
+
+            // 刚体旋转带来的当地速度差：u = v_rel + ω × r，取横向分量做横流。
+            Double3 localVelocity = velocityBody + Double3.Cross(angularVelocity, arm);
+            double localX = localVelocity.X;
+            double localZ = localVelocity.Z;
             double localSpeed = Math.Sqrt((localX * localX) + (localZ * localZ));
             if (localSpeed < 1e-12) continue;
 
@@ -274,9 +282,11 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
             forceX += fx;
             forceZ += fz;
 
-            // r × F，r=(0,arm,0)：X = arm·Fz，Z = −arm·Fx。
-            torqueX += arm * fz;
-            torqueZ -= arm * fx;
+            // τ = r × F，F = (fx, 0, fz)。
+            Double3 torque = Double3.Cross(arm, new Double3(fx, 0.0, fz));
+            torqueX += torque.X;
+            torqueY += torque.Y;
+            torqueZ += torque.Z;
         }
 
         // 滚转阻尼：湿表面摩擦对绕轴的角速度的阻力矩。
@@ -343,82 +353,93 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
     }
 
     /// <summary>
-    /// 从尾部看去的底部投影面积：同轴堆叠里靠后的发动机喷管/台阶会被更靠后的最大截面遮挡，
-    /// 不能把每一级“上大下小”的环形底面直接相加（否则 tank→engine 的台阶会把发动机喷管
-    /// 已经遮住的环面重复计入，底部阻力翻倍）。底部投影取全船最大半径对应的圆面积。
+    /// 各柱底部发动机喷口投影面积之和（只有柱底零件带发动机模块时才计入喷流遮蔽）。
+    /// 参考面积用 <see cref="VehicleGeometry.ReferenceArea" />（各柱最大横截面积之和）。
     /// </summary>
-    private static double BaseArea(IReadOnlyList<PartGeometry> parts)
+    private static double EngineBaseArea(VehicleGeometry geometry)
     {
-        double maxRadius = 0.0;
-        for (int i = 0; i < parts.Count; i++)
+        double area = 0.0;
+        foreach (int[] column in geometry.Columns)
         {
-            PartGeometry part = parts[i];
-            maxRadius = Math.Max(maxRadius, RadiusAt(part, 0.0));
-            maxRadius = Math.Max(maxRadius, RadiusAt(part, 1.0));
-            if (part.Shape == PartShape.Ogive)
-                maxRadius = Math.Max(maxRadius, part.BottomDiameter * 0.5);
+            if (column.Length == 0) continue;
+            PartGeometry bottom = geometry.Parts[column[0]];
+            if (!bottom.HasEngine) continue;
+            double radius = RadiusAt(bottom, 0.0);
+            area += Math.PI * radius * radius;
         }
 
-        return Math.PI * maxRadius * maxRadius;
+        return area;
     }
 
-    /// <summary>迎风平面（顶部平头 + 上小下大的迎风台阶环面）的总面积。</summary>
-    private static double FrontalFaceArea(IReadOnlyList<PartGeometry> parts)
+    /// <summary>各柱迎风平面（顶部平头 + 上小下大的迎风台阶环面）的面积之和。</summary>
+    private static double FrontalFaceArea(VehicleGeometry geometry)
     {
-        double topRadius = RadiusAt(parts[parts.Count - 1], 1.0);
-        double area = Math.PI * topRadius * topRadius;
+        IReadOnlyList<PartGeometry> parts = geometry.Parts;
+        double area = 0.0;
 
-        for (int i = 0; i < parts.Count - 1; i++)
+        foreach (int[] column in geometry.Columns)
         {
-            double lowerTop = RadiusAt(parts[i], 1.0);
-            double upperBottom = RadiusAt(parts[i + 1], 0.0);
-            if (lowerTop > upperBottom + 1e-4)
-                area += Math.PI * ((lowerTop * lowerTop) - (upperBottom * upperBottom));
+            if (column.Length == 0) continue;
+
+            double topRadius = RadiusAt(parts[column[^1]], 1.0);
+            area += Math.PI * topRadius * topRadius;
+
+            for (int k = 0; k < column.Length - 1; k++)
+            {
+                double lowerTop = RadiusAt(parts[column[k]], 1.0);
+                double upperBottom = RadiusAt(parts[column[k + 1]], 0.0);
+                if (lowerTop > upperBottom + 1e-4)
+                    area += Math.PI * ((lowerTop * lowerTop) - (upperBottom * upperBottom));
+            }
         }
 
         return area;
     }
 
     /// <summary>
-    /// 前体表面压力波阻积分 ∫ sin³θ dA（m²）。只统计从顶部向下、尚未被台阶遮挡的
+    /// 各柱前体表面压力波阻积分 ∫ sin³θ dA（m²）。每根柱从顶部向下、尚未被台阶遮挡的
     /// 迎风压缩面；一遇到"上宽下窄"的突然台阶就停止（后面的表面处于尾流里）。
     /// </summary>
-    private static double ForebodyWaveIntegral(IReadOnlyList<PartGeometry> parts)
+    private static double ForebodyWaveIntegral(VehicleGeometry geometry)
     {
+        IReadOnlyList<PartGeometry> parts = geometry.Parts;
         double integral = 0.0;
 
-        for (int i = parts.Count - 1; i >= 0; i--)
+        foreach (int[] column in geometry.Columns)
         {
-            PartGeometry part = parts[i];
-
-            if (i < parts.Count - 1)
+            for (int k = column.Length - 1; k >= 0; k--)
             {
-                double upperBottom = RadiusAt(parts[i + 1], 0.0);
-                double lowerTop = RadiusAt(part, 1.0);
-                if (upperBottom > lowerTop + 1e-4)
-                    break;
-            }
+                PartGeometry part = parts[column[k]];
 
-            int slices = part.Shape == PartShape.Ogive ? OgiveSlices : 1;
-            double previousRadius = RadiusAt(part, 1.0);
-
-            for (int s = 1; s <= slices; s++)
-            {
-                double t = 1.0 - ((double)s / slices);
-                double currentRadius = RadiusAt(part, t);
-                double dy = part.Length / slices;
-                double dr = currentRadius - previousRadius;
-
-                if (dr > 1e-6)
+                if (k < column.Length - 1)
                 {
-                    double slope = dr / dy;
-                    double sinTheta = slope / Math.Sqrt(1.0 + (slope * slope));
-                    double slant = Math.Sqrt((dy * dy) + (dr * dr));
-                    double stripArea = Math.PI * (currentRadius + previousRadius) * slant;
-                    integral += sinTheta * sinTheta * sinTheta * stripArea;
+                    double upperBottom = RadiusAt(parts[column[k + 1]], 0.0);
+                    double lowerTop = RadiusAt(part, 1.0);
+                    if (upperBottom > lowerTop + 1e-4)
+                        break;
                 }
 
-                previousRadius = currentRadius;
+                int slices = part.Shape == PartShape.Ogive ? OgiveSlices : 1;
+                double previousRadius = RadiusAt(part, 1.0);
+
+                for (int s = 1; s <= slices; s++)
+                {
+                    double t = 1.0 - ((double)s / slices);
+                    double currentRadius = RadiusAt(part, t);
+                    double dy = part.Length / slices;
+                    double dr = currentRadius - previousRadius;
+
+                    if (dr > 1e-6)
+                    {
+                        double slope = dr / dy;
+                        double sinTheta = slope / Math.Sqrt(1.0 + (slope * slope));
+                        double slant = Math.Sqrt((dy * dy) + (dr * dr));
+                        double stripArea = Math.PI * (currentRadius + previousRadius) * slant;
+                        integral += sinTheta * sinTheta * sinTheta * stripArea;
+                    }
+
+                    previousRadius = currentRadius;
+                }
             }
         }
 

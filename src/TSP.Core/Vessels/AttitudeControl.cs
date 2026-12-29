@@ -24,7 +24,7 @@ public struct ControlInput
     /// <summary>油门 [0, 1]。</summary>
     public double Throttle;
 
-    /// <summary>RCS 是否开启。关掉之后只剩反作用轮与发动机矢量。</summary>
+    /// <summary>RCS 开关（保留给未来带 RCS 喷口的零件；当前载具 RcsTorque=0，开关无效果）。</summary>
     public bool RcsEnabled;
 
     public static ControlInput Neutral => new() { RcsEnabled = true };
@@ -222,7 +222,7 @@ public readonly struct AttitudeAuthority
         in InertiaTensor inertia,
         bool rcsEnabled)
     {
-        var inertiaAxis = new Double3(inertia.Transverse, inertia.Axial, inertia.Transverse);
+        Double3 inertiaAxis = inertia.AxisMoments;
         bool useRcs = rcsEnabled && rcsAvailable.LengthSquared > 1e-12;
 
         if (useRcs)
@@ -237,10 +237,12 @@ public readonly struct AttitudeAuthority
             return new AttitudeAuthority(brake, infinite);
         }
 
-        // 无 RCS：轮子没有外部卸动量手段，可用力矩随动量线性衰减。
-        // 把峰值角速度限制在动量预算的 15% 内，保证到达峰值时力矩至少还有 ~85%
-        // （减速时轮子动量回落，力矩只会更大）；同时按当前可用力矩的一半作为制动能力。
-        double budgetFraction = 0.30;
+        // 无 RCS（当前零件没有 RCS）：轮子是唯一执行器，没有外部卸动量手段，
+        // 可用力矩随动量线性衰减。峰值角速度按 50% 动量预算限速：到达峰值时
+        // 轮子还剩一半力矩，正好等于下面制动曲线假定的一半力矩（减速时动量回落，
+        // 力矩只会更大）。旧的 30% 在大型自制载具上把角速度限到 0.02 rad/s 量级，
+        // 看起来像"SAS 不收敛/姿态控制混乱"。
+        double budgetFraction = 0.50;
         double halfTorque = 0.5 * wheelMaxTorque;
         var wheelBrake = new Double3(
             halfTorque / inertiaAxis.X,

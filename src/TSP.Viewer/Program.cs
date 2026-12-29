@@ -7,6 +7,7 @@ using Brutal.GlfwApi;
 using Brutal.ImGuiApi;
 using Brutal.Numerics;
 using Brutal.VulkanApi;
+using TSP.Core.Editor;
 using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
@@ -622,6 +623,35 @@ static unsafe void Run()
     string[] launchArgs = Environment.GetCommandLineArgs();
     bool menuOpen = launchArgs.Contains("--menu") || launchArgs.Contains("--settings");
     bool settingsOpen = launchArgs.Contains("--settings");
+
+    // VAB（载具装配车间）：从 ESC 菜单进入，进入后冻结游戏仿真并渲染独立的 96×72×135 m 车间。
+    // --vab 启动即进车间（截图/调试）；--vab-demo 预放各部件供目检；--vab-test 无人值守自检。
+    bool vabDemo = launchArgs.Contains("--vab-demo");
+    bool vabTest = launchArgs.Contains("--vab-test");
+    bool vabMenuStart = launchArgs.Contains("--vab-menu");
+    // --vab-launch-test：放好整船 → 保存 craft → 走 LAUNCH 流程切到飞行视图（无人值守验证）。
+    bool vabLaunchTest = launchArgs.Contains("--vab-launch-test");
+    bool vabSideDemo = launchArgs.Contains("--vab-side-demo");
+    bool vabActive = launchArgs.Contains("--vab") || vabDemo || vabTest || vabMenuStart || vabLaunchTest || vabSideDemo;
+    var vab = new VabSession { MenuOpen = vabMenuStart };
+    const string VabCraftPath = "saves/tulsat-1.craft";
+
+    // 相机、线投影与 VAB 拾取共用的纵向视场角（弧度）。
+    const double fovY = 1.0;
+
+    ViewerCamera VabCameraNow() => ViewerCamera.FromOrbit(
+        new Double3(0.0, vab.Camera.FocusY, 0.0),
+        vab.Camera.Yaw, vab.Camera.Pitch, vab.Camera.Distance, fovY);
+
+    // 鼠标是否点在已放置的部件上（VAB）：点中部件是"拿起来"，不能同时触发相机拖拽旋转。
+    bool VabPointerHitsPart(double mx, double my)
+    {
+        if (vab.Craft.IsEmpty || vab.Craft.IsCarrying) return false;
+        ViewerCamera cam = VabCameraNow();
+        return TryVabMouseRay(new float2((float)mx, (float)my), cam, host.Width, host.Height, out Double3 dir)
+            && vab.Craft.Raycast(cam.Eye, dir, out _, out _);
+    }
+
     double lastTime = Glfw.Time;
     int lastGroundState = -1;
 
@@ -654,6 +684,7 @@ static unsafe void Run()
     bool toggleSasRequested = false;
     bool toggleRcsRequested = false;
     bool placeOnGroundRequested = false;
+    bool shiftDown = false;
 
     void ClearHeldInput()
     {
@@ -662,6 +693,7 @@ static unsafe void Run()
         toggleSasRequested = false;
         toggleRcsRequested = false;
         placeOnGroundRequested = false;
+        shiftDown = false;
     }
 
     void HandleKey(GlfwKey key, GlfwKeyAction action)
@@ -673,6 +705,30 @@ static unsafe void Run()
         bool down = action is GlfwKeyAction.Press or GlfwKeyAction.Repeat;
         bool pressed = action == GlfwKeyAction.Press;
         bool released = action == GlfwKeyAction.Release;
+
+        if (key is GlfwKey.LeftShift or GlfwKey.RightShift)
+            shiftDown = down;
+
+        // VAB 模式只响应 ESC（携带中先取消携带，否则开关 VAB 菜单）；其它键不驱动飞行器。
+        if (vabActive)
+        {
+            if (pressed && key == GlfwKey.Escape)
+            {
+                if (vab.Craft.IsCarrying)
+                {
+                    vab.CancelCarry();
+                    Log.Info("[vab] carry cancelled");
+                }
+                else
+                {
+                    vab.MenuOpen = !vab.MenuOpen;
+                    vab.CancelCarry();
+                    Log.Info(vab.MenuOpen ? "[vab] menu open" : "[vab] menu closed");
+                }
+            }
+
+            return;
+        }
 
         // ESC 是菜单键，不再直接退出游戏：菜单/设置页里返回上一层，主界面里呼出暂停菜单。
         if (pressed && key == GlfwKey.Escape)
@@ -847,6 +903,28 @@ static unsafe void Run()
 
     host.Window.OnMouseButton += (_, button, action, _) =>
     {
+        if (vabActive)
+        {
+            if (button == GlfwMouseButton.Left)
+            {
+                if (action == GlfwButtonAction.Press)
+                {
+                    var pointer = new float2((float)lastX, (float)lastY);
+                    bool overSidebar = VabUi.IsOverSidebar(pointer.X, pointer.Y, host.Height, host.UiScale);
+                    bool overButtons = VabUi.IsOverTopButtons(pointer, host.Width, host.UiScale);
+                    // 点中已放部件 = 拿起来调整位置，不能同时开始拖相机。
+                    dragging = !vab.MenuOpen && !vab.Craft.IsCarrying && !overSidebar && !overButtons
+                        && !VabPointerHitsPart(lastX, lastY);
+                }
+                else if (action == GlfwButtonAction.Release)
+                {
+                    dragging = false;
+                }
+            }
+
+            return;
+        }
+
         if (menuOpen)
         {
             dragging = false;
@@ -859,6 +937,17 @@ static unsafe void Run()
 
     host.Window.OnCursorPos += (_, pos) =>
     {
+        if (vabActive)
+        {
+            // VAB：拖动空白处绕房间中心竖轴旋转；拿着部件或菜单打开时不转镜头。
+            if (dragging && !vab.MenuOpen && !vab.Craft.IsCarrying)
+                vab.Camera.Orbit(pos.X - lastX, pos.Y - lastY);
+
+            lastX = pos.X;
+            lastY = pos.Y;
+            return;
+        }
+
         if (menuOpen)
         {
             lastX = pos.X;
@@ -886,6 +975,20 @@ static unsafe void Run()
 
     host.Window.OnScroll += (_, offset) =>
     {
+        if (vabActive)
+        {
+            // VAB：滚轮上下移动镜头；Shift+滚轮拉近/拉远（竖栏上滚动不动镜头）。
+            if (vab.MenuOpen) return;
+            if (VabUi.IsOverSidebar((float)lastX, (float)lastY, host.Height, host.UiScale)) return;
+
+            if (shiftDown)
+                vab.Camera.Zoom(offset.Y);
+            else
+                vab.Camera.Elevate(offset.Y);
+
+            return;
+        }
+
         if (menuOpen || ImGui.GetIO().WantCaptureMouse) return;
 
         if (flightView)
@@ -935,6 +1038,17 @@ static unsafe void Run()
     }
 
     VesselAssembly assembly = VesselAssembly.Default();
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int craftIndex = Array.IndexOf(argv, "--craft");
+        if (craftIndex >= 0 && craftIndex + 1 < argv.Length)
+        {
+            string craftPath = argv[craftIndex + 1];
+            assembly = VesselCraftFile.LoadAssembly(craftPath);
+            Console.WriteLine($"[craft] 已加载 {craftPath}：{assembly.Parts.Count} 个部件，干重 {assembly.DryMass:F0} kg");
+            Log.Info($"[craft] loaded {craftPath} parts={assembly.Parts.Count} mass={assembly.DryMass:F0}kg");
+        }
+    }
 
     var vessel = new Vessel(
         id: "tulsat-1",
@@ -1265,10 +1379,128 @@ static unsafe void Run()
     extract.RegisterBodies(system, terrainSurfaces);
     extract.RegisterVessel(assembly, partModels);
 
+    // VAB 竖栏：直接取零件目录（当前 4 个：发动机 / 贮箱 / 控制舱 / 头锥），新增零件自动出现在栏里。
+    IReadOnlyList<PartDefinition> vabParts = PartCatalog.All();
+    extract.RegisterVabParts(vabParts, partModels);
+    var vabIconSlots = new RenderExtract.VabIconSlot[vabParts.Count];
+
+    // 从 VAB 的 LAUNCH 按钮（或 --vab-launch-test）把当前装配好的树状载具投入飞行：
+    // 用同一份布局生成新的 VesselAssembly，重新注册渲染网格，放到母星阳面地面并重建 Bepu 求解器。
+    // 游戏时间、时间倍率、暂停/菜单、输入状态全部重置为地面开局。
+    void LaunchVabCraft()
+    {
+        List<CraftPart> layout = vab.Craft.ExportLayout();
+        VesselAssembly launched = VesselAssembly.FromLayout("Tulsat-1", layout);
+        assembly = launched;
+
+        vessel = new Vessel(
+            id: "tulsat-1",
+            displayName: launched.Name,
+            body: homeBody,
+            orbit: new Orbit(
+                new OrbitalElements(homeBody.Radius + 200_000.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                homeBody.GravitationalParameter),
+            assembly: launched,
+            propellantMass: launched.PropellantCapacity);
+
+        vessel.AttitudePhysicsEnabled = !Environment.GetCommandLineArgs().Contains("--no-attitude");
+        vessel.Control.RcsEnabled = true;
+        vessel.Aerodynamics = ShapeAerodynamics.Instance;
+
+        extract.RegisterVessel(launched, partModels);
+
+        simTime = 0.0;
+        warpIndex = 0;
+        timeScale = warpRates[warpIndex];
+        paused = false;
+        menuOpen = false;
+        settingsOpen = false;
+        flightView = true;
+        chaseCamera = false;
+        trackVessel = false;
+        throttle = 0.0;
+        vessel.Control.Throttle = 0.0;
+        ClearHeldInput();
+        dragging = false;
+
+        focus = homeBody;
+        terrainBody = homeBody;
+        terrainSurface = terrainSurfaces[homeBody.Id];
+        vessel.AttachSurface(terrainSurface);
+
+        Double3 launchTowardSun = (system.Root.AbsolutePositionAt(simTime) - terrainBody.AbsolutePositionAt(simTime)).Normalized;
+        Double3 launchSunBody = terrainBody.DirectionToBody(launchTowardSun, simTime);
+        Double3 launchDirection = terrainBody.DirectionToWorld(
+            FindSunlitLandingSpot(terrainSurface, launchSunBody), simTime);
+        vessel.PlaceOnSurface(terrainSurface, launchDirection, simTime);
+
+        if (useBepu)
+        {
+            bepuWorld?.Dispose();
+            bepuWorld = new BepuContactWorld(terrainSurface, launched, vessel.PropellantMass);
+            RebuildSolverInBodyFrame(bepuWorld, vessel, launchDirection, simTime);
+            vessel.ContactSolver = bepuWorld;
+        }
+
+        lastGroundState = -1;
+        lastTime = Glfw.Time;
+        ui.Plan = null;
+        ui.Say("launched from VAB", simTime);
+        Log.Info($"[vab-launch] launched parts={launched.Parts.Count} mass={vessel.TotalMass:F0}kg " +
+                 $"thrust={launched.Thrust:F0}N length={launched.Length:F1}m landed={vessel.IsOnSurface}");
+    }
+
+    // 带 --craft <file> 进 VAB（含 --vab / --vab-launch-test）时直接把存档载入车间，用来复现/验证
+    // "多部件 craft 保存→发射" 这条链路；未给 --craft 时按下面的演示栈布置。
+    string vabCraftPreviewPath = string.Empty;
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int index = Array.IndexOf(argv, "--craft");
+        if (vabActive && index >= 0 && index + 1 < argv.Length)
+        {
+            vabCraftPreviewPath = argv[index + 1];
+            try
+            {
+                vab.Craft.LoadCraft(vabCraftPreviewPath);
+                Log.Info($"[vab] loaded craft from --craft parts={vab.Craft.Count} path={vabCraftPreviewPath}");
+            }
+            catch (Exception exception)
+            {
+                Log.Warn($"[vab] --craft load failed: {exception.Message}");
+                vabCraftPreviewPath = string.Empty;
+            }
+        }
+    }
+
+    if (vabCraftPreviewPath.Length == 0 && (vabDemo || vabLaunchTest || vabSideDemo))
+    {
+        // 无人值守目检：把目录零件按真实节点顺序堆成一枚火箭悬在车间半空（发动机→贮箱→控制舱→头锥）。
+        vab.Craft.ClickSidebarPart(vabParts[0].Id);
+        for (int i = 1; i < vabParts.Count; i++)
+            vab.Craft.PlaceAttached(vabParts[i].Id, i - 1, onTop: true);
+        Log.Info($"[vab] demo stacked {vab.Craft.Count} parts");
+
+        if (vabSideDemo)
+        {
+            // 侧贴演示：再拿一个贮箱，射线指向主贮箱（索引 1）中段侧壁，吸到 +Z 侧。
+            VabPartPlacement mainTank = vab.Craft.Parts[1];
+            PartDefinition mainDef = PartCatalog.Require(mainTank.PartId);
+            double midY = mainTank.CenterY(mainDef);
+            vab.Craft.ClickSidebarPart("tsp-tank-3m");
+            bool snapped = vab.Craft.TrySnapCarryByRay(
+                new Double3(0.0, midY, 30.0), new Double3(0.0, 0.0, -1.0), out int sideHit);
+            VabPartPlacement? sidePlaced = snapped ? vab.Craft.ConfirmCarry() : null;
+            Log.Info($"[vab] side demo snapped={snapped} hit={sideHit} placed={sidePlaced is not null} " +
+                     $"count={vab.Craft.Count}");
+        }
+    }
+
+    bool vabTestDone = false;
+
     // ── 主循环 ──────────────────────────────────────────────
     // aspect 与 fovY 是相机、线投影与 ImGui HUD 共用的两个量；aspect 每帧按当前交换链尺寸重算，
     // 这样窗口缩放后画面不会被横向拉伸。HUD 的像素常量按 1440 高度等比缩放。
-    const double fovY = 1.0;
+    // （fovY 在 VAB 输入回调之前已声明，供拾取与相机共用。）
 
     int consecutiveErrors = 0;
     string lastStateSignature = string.Empty;
@@ -1406,6 +1638,317 @@ static unsafe void Run()
                 Log.Info($"[render] 窗口从最小化恢复（{framebufferNow.X}x{framebufferNow.Y}），下一帧重建交换链");
             }
 
+            // ── VAB（载具装配车间）整帧分支 ──
+            // 独立场景：96×72×135 m 无贴图车间 + 左侧部件竖栏 + 放置/携带部件；冻结游戏时间与飞行器状态。
+            if (vabActive)
+            {
+                Log.Stage("vab");
+                host.BeginUiFrame();
+
+                float2 mouse = ImGui.GetIO().MousePos;
+                bool clicked = ImGui.IsMouseClicked(ImGuiMouseButton.Left);
+                bool mouseDown = ImGui.IsMouseDown(ImGuiMouseButton.Left);
+                bool rightClicked = ImGui.IsMouseClicked(ImGuiMouseButton.Right);
+                bool requestExit = false;
+                bool launchRequested = false;
+
+                bool SaveVabCraft()
+                {
+                    if (vab.Craft.IsEmpty)
+                    {
+                        vab.Status = "Nothing to save";
+                        return false;
+                    }
+
+                    if (vab.Craft.IsCarrying)
+                    {
+                        vab.Status = "Finish carry first";
+                        return false;
+                    }
+
+                    try
+                    {
+                        vab.Craft.SaveCraft(VabCraftPath, "Tulsat-1");
+                        vab.Status = $"Saved {VabCraftPath}";
+                        Log.Info($"[vab] saved parts={vab.Craft.Count} path={VabCraftPath}");
+                        return true;
+                    }
+                    catch (Exception exception)
+                    {
+                        vab.Status = "Save failed";
+                        Log.Warn($"[vab] save failed: {exception.Message}");
+                        return false;
+                    }
+                }
+
+                if (vabTest && !vabTestDone)
+                {
+                    if (Log.Frame == 10)
+                    {
+                        // 首件：点击竖栏 → 悬浮在房间半空（不落地）。
+                        vab.OnSidebarPartPressed(vabParts[0]);
+                        VabPartPlacement first = vab.Craft.Parts[0];
+                        bool floating = vab.Craft.Count == 1 && !vab.Craft.IsCarrying
+                            && first.BaseY > 1.0
+                            && Math.Abs(first.CenterY(vabParts[0]) - (VabRoom.Height * 0.5)) < 1e-6;
+                        Log.Info($"[vab-test] frame10 floating={floating} baseY={first.BaseY:F2} count={vab.Craft.Count}");
+                    }
+                    else if (Log.Frame == 20)
+                    {
+                        // 第二件：点竖栏 → 携带；吸附到首件顶部节点。
+                        vab.OnSidebarPartPressed(vabParts[1]);
+                        PartDefinition secondDef = vabParts[1];
+                        bool carrying = vab.Craft.IsCarrying && vab.Craft.CarriedPartId == secondDef.Id;
+                        bool snapped = vab.Craft.TrySnapCarryTo(0, preferAbove: true);
+                        VabPartPlacement first = vab.Craft.Parts[0];
+                        bool aligned = snapped && vab.Craft.CarrySnapped
+                            && Math.Abs(vab.Craft.CarryBaseY - (first.BaseY + vabParts[0].Length)) < 1e-9
+                            && Math.Abs(vab.Craft.CarryX - first.X) < 1e-9
+                            && Math.Abs(vab.Craft.CarryZ - first.Z) < 1e-9;
+                        Log.Info($"[vab-test] frame20 carrying={carrying} snapped={snapped} alignedAbove={aligned} carried={vab.Craft.CarriedPartId}");
+                    }
+                    else if (Log.Frame == 30)
+                    {
+                        // 帧间 UI 循环会把未指向部件的携带状态清成自由预览，这里重新吸附一次再确认。
+                        bool placedSecond = vab.Craft.TrySnapCarryTo(0, preferAbove: true)
+                            && vab.Craft.ConfirmCarry() is not null
+                            && vab.Craft.Count == 2 && !vab.Craft.IsCarrying;
+
+                        // 点击已放部件拿起 → 改接到下方 → 确认；再拿起一次并取消，验证还原到原位。
+                        VabPartPlacement originalSecond = vab.Craft.Parts[1];
+                        PartDefinition secondDef = vabParts[1];
+                        VabPartPlacement first = vab.Craft.Parts[0];
+
+                        bool pickedUp = vab.Craft.TryPickUpPart(1) && vab.Craft.IsCarrying && vab.Craft.Count == 1;
+                        bool snappedBelow = vab.Craft.TrySnapCarryTo(0, preferAbove: false);
+                        bool reattachedBelow = snappedBelow
+                            && Math.Abs(vab.Craft.CarryBaseY - (first.BaseY - secondDef.Length)) < 1e-9;
+                        bool confirmedBelow = vab.Craft.ConfirmCarry() is not null && vab.Craft.Count == 2;
+                        VabPartPlacement moved = vab.Craft.Parts[1];
+
+                        bool pickedCancelRestore;
+                        if (vab.Craft.TryPickUpPart(1))
+                        {
+                            int beforeCancel = vab.Craft.Count;
+                            vab.Craft.CancelCarry();
+                            VabPartPlacement restored = vab.Craft.Parts[^1];
+                            pickedCancelRestore = beforeCancel == 1 && !vab.Craft.IsCarrying && vab.Craft.Count == 2
+                                && restored == moved;
+                        }
+                        else
+                        {
+                            pickedCancelRestore = false;
+                        }
+
+                        double yawBefore = vab.Camera.Yaw;
+                        double focusBefore = vab.Camera.FocusY;
+                        double distanceBefore = vab.Camera.Distance;
+                        vab.Camera.Orbit(80.0, 0.0);
+                        bool yawChanged = Math.Abs(vab.Camera.Yaw - yawBefore) > 1e-6;
+                        vab.Camera.Elevate(1.0);
+                        bool elevated = vab.Camera.FocusY > focusBefore;
+                        vab.Camera.Zoom(1.0);
+                        bool zoomed = vab.Camera.Distance < distanceBefore;
+                        bool cameraInside = Math.Abs(vab.Camera.EyeX) <= VabRoom.HalfWidth
+                            && Math.Abs(vab.Camera.EyeZ) <= VabRoom.HalfDepth
+                            && vab.Camera.EyeY > 0.0 && vab.Camera.EyeY < VabRoom.Height;
+
+                        bool pass = placedSecond && pickedUp && reattachedBelow && confirmedBelow
+                            && pickedCancelRestore && yawChanged && elevated && zoomed && cameraInside;
+                        Log.Info($"[vab-test] {(pass ? "PASS" : "FAIL")} placedSecond={placedSecond} " +
+                                 $"pickedUp={pickedUp} reattachedBelow={reattachedBelow} confirmedBelow={confirmedBelow} " +
+                                 $"pickedCancelRestore={pickedCancelRestore} yawChanged={yawChanged} elevated={elevated} " +
+                                 $"zoomed={zoomed} cameraInside={cameraInside} count={vab.Craft.Count}");
+                        vabTestDone = true;
+                    }
+                }
+
+                if (vabLaunchTest && Log.Frame == 30)
+                {
+                    // 无人值守：保存 craft 并走 LAUNCH 流程切到飞行（后续帧截图/日志验证在飞船上）。
+                    if (SaveVabCraft()) launchRequested = true;
+                    Log.Info($"[vab-launch-test] frame30 saved={vab.Status} launch={launchRequested} parts={vab.Craft.Count}");
+                }
+
+                if (vab.MenuOpen)
+                {
+                    vab.CarryPressHeld = false;
+                    if (clicked)
+                    {
+                        if (VabUi.HitMenuButton(0, mouse, host.Width, host.Height, uiScale))
+                            vab.MenuOpen = false;
+                        else if (VabUi.HitMenuButton(1, mouse, host.Width, host.Height, uiScale))
+                            requestExit = true;
+                    }
+                }
+                else
+                {
+                    bool overSidebar = VabUi.IsOverSidebar(mouse.X, mouse.Y, host.Height, uiScale);
+                    bool overButtons = VabUi.IsOverTopButtons(mouse, host.Width, uiScale);
+                    bool overExit = VabUi.HitExitButton(mouse, host.Width, uiScale);
+                    bool overCanvas = !overSidebar && !overButtons;
+
+                    if (clicked && overExit)
+                    {
+                        requestExit = true;
+                    }
+                    else if (clicked && VabUi.HitLoadButton(mouse, host.Width, uiScale))
+                    {
+                        if (File.Exists(VabCraftPath))
+                        {
+                            try
+                            {
+                                vab.Craft.LoadCraft(VabCraftPath);
+                                vab.Status = $"Loaded {VabCraftPath}";
+                                Log.Info($"[vab] loaded parts={vab.Craft.Count} path={VabCraftPath}");
+                            }
+                            catch (Exception exception)
+                            {
+                                vab.Status = "Load failed";
+                                Log.Warn($"[vab] load failed: {exception.Message}");
+                            }
+                        }
+                        else
+                        {
+                            vab.Status = "No saved craft";
+                        }
+                    }
+                    else if (clicked && VabUi.HitSaveButton(mouse, host.Width, uiScale))
+                    {
+                        SaveVabCraft();
+                    }
+                    else if (clicked && VabUi.HitLaunchButton(mouse, host.Width, uiScale))
+                    {
+                        if (SaveVabCraft()) launchRequested = true;
+                    }
+                    else if (clicked && overSidebar)
+                    {
+                        int item = VabUi.HitSidebarItem(mouse, vabParts.Count, uiScale);
+                        if (item >= 0)
+                            vab.OnSidebarPartPressed(vabParts[item]);
+                    }
+
+                    if (!requestExit && !launchRequested)
+                    {
+                        ViewerCamera pickCamera = VabCameraNow();
+                        bool hasRay = TryVabMouseRay(mouse, pickCamera, host.Width, host.Height, out Double3 rayDir);
+
+                        // 携带中：鼠标射线指向已放部件 → 吸附到它的顶部/底部节点；没指到 → 自由预览跟随鼠标。
+                        if (vab.Craft.IsCarrying && overCanvas && hasRay)
+                        {
+                            if (!vab.Craft.TrySnapCarryByRay(pickCamera.Eye, rayDir, out _))
+                            {
+                                Double3 planePoint = new(0.0, vab.Camera.FocusY, 0.0);
+                                if (TryVabPlaneHit(pickCamera, rayDir, planePoint, out Double3 freeHit))
+                                    vab.Craft.MoveCarryFree(freeHit.X, freeHit.Y, freeHit.Z);
+                            }
+                        }
+
+                        // 画布左键：携带中 → 吸附状态下确认放置；空手 → 点中已放部件就拿起来调整位置。
+                        if (clicked && overCanvas)
+                        {
+                            if (vab.Craft.IsCarrying)
+                            {
+                                if (vab.Craft.ConfirmCarry() is not null)
+                                    vab.CarryPressHeld = false;
+                            }
+                            else if (hasRay && vab.Craft.Raycast(pickCamera.Eye, rayDir, out int hitIndex, out _))
+                            {
+                                vab.TryPickUp(hitIndex);
+                            }
+                        }
+
+                        // 从竖栏/部件上按下并拖到画面后松手：吸附上了才放置，否则保持携带。
+                        if (vab.Craft.IsCarrying && vab.CarryPressHeld && !mouseDown)
+                        {
+                            if (overCanvas && vab.Craft.CarrySnapped)
+                                vab.Craft.ConfirmCarry();
+                            vab.CarryPressHeld = false;
+                        }
+
+                        if (vab.Craft.IsCarrying && rightClicked)
+                            vab.CancelCarry();
+                    }
+                }
+
+                ViewerCamera vabCamera = VabCameraNow();
+
+                VabUi.Draw(host.Width, host.Height, uiScale, vab, vabParts);
+
+                extract.BeginVabFrame(vabCamera, fovY, near: 0.05, far: 300.0);
+                extract.AddVabRoom(vabCamera.Eye);
+
+                foreach (VabPartPlacement placed in vab.Craft.Parts)
+                    extract.AddVabPart(placed.PartId, new Double3(placed.X, placed.BaseY, placed.Z), vabCamera.Eye);
+
+                if (vab.Craft.IsCarrying)
+                {
+                    foreach (VabPartPlacement carried in vab.Craft.CarriedParts)
+                        extract.AddVabPart(carried.PartId, new Double3(carried.X, carried.BaseY, carried.Z), vabCamera.Eye);
+                }
+
+                if (!vab.MenuOpen)
+                {
+                    // 竖栏图标直接用零件 3D 模型：放在相机前方的屏幕位置，正好落在竖栏预留的透明图标框里。
+                    VabUi.FillIconSlots(vabParts, uiScale, vabIconSlots);
+                    extract.AddVabSidebarIcons(vabCamera, fovY, host.Width, host.Height, vabIconSlots);
+                }
+
+                extract.EndFrame();
+
+                Log.Stage("imgui render");
+                host.EndUiFrame();
+                Log.Stage("draw");
+                host.Draw(extract.Scene);
+                Log.Stage("present");
+
+                if (Log.Frame == 1)
+                    Log.Info($"[boot] 首帧提交于启动后 {(Environment.TickCount64 - bootTick) / 1000.0:F2}s（{(lowQuality ? "low" : "high")} 画质）");
+
+                if (!shotTaken && screenshotRequest is not null && Log.Frame >= shotFrame)
+                {
+                    shotTaken = true;
+
+                    string written = host.SaveLastFrame(screenshotRequest);
+                    Log.Info($"[shot] 已保存 {written}（{host.Width}x{host.Height}）");
+                    host.Window.ShouldClose = true;
+                }
+
+                if (framesToRun > 0 && Log.Frame >= framesToRun)
+                {
+                    double elapsed = now - runStartTime;
+                    double fps = elapsed > 1e-6 ? framesToRun / elapsed : 0.0;
+                    Log.Info($"[frames] reached {framesToRun} frames in {elapsed:F1}s ({fps:F1} fps), closing");
+                    host.Window.ShouldClose = true;
+                }
+
+                if (launchRequested)
+                {
+                    vabActive = false;
+                    vab.MenuOpen = false;
+                    if (vab.Craft.IsCarrying) vab.CancelCarry();
+                    ClearHeldInput();
+                    dragging = false;
+                    LaunchVabCraft();
+                    Log.Info("[vab] launch -> flight");
+                }
+                else if (requestExit)
+                {
+                    vabActive = false;
+                    vab.MenuOpen = false;
+                    vab.CancelCarry();
+                    menuOpen = true;
+                    settingsOpen = false;
+                    paused = true;
+                    ClearHeldInput();
+                    dragging = false;
+                    Log.Info("[vab] exit -> pause menu");
+                }
+
+                consecutiveErrors = 0;
+                continue;
+            }
+
             // --stress：每帧把两套相机推到边界，并在两种视图与两种飞行相机之间来回切。
             // 存在的意义是把"某些相机/轨道组合下崩溃"这类问题逼出来——
             // 手动拖动很难恰好撞上那个组合。
@@ -1531,8 +2074,16 @@ static unsafe void Run()
                 if (toggleRcsRequested)
                 {
                     toggleRcsRequested = false;
-                    vessel.Control.RcsEnabled = !vessel.Control.RcsEnabled;
-                    ui.Say(vessel.Control.RcsEnabled ? "rcs on" : "rcs off", simTime);
+                    // 当前零件目录没有 RCS 喷口：开关 RCS 不改变任何力矩，也就不提供假开关。
+                    if ((vessel.Assembly?.RcsTorque ?? 0.0) > 0.0)
+                    {
+                        vessel.Control.RcsEnabled = !vessel.Control.RcsEnabled;
+                        ui.Say(vessel.Control.RcsEnabled ? "rcs on" : "rcs off", simTime);
+                    }
+                    else
+                    {
+                        ui.Say("no rcs thrusters", simTime);
+                    }
                 }
 
                 // 姿态控制（KSP 语义，见 AttitudeControl.cs 的体轴约定）：
@@ -2402,9 +2953,9 @@ static unsafe void Run()
                     }
                 }
 
-                // 飞船零件：装配体原点是船体最底部，把质心对齐到轨道位置——
+                // 飞船零件：装配体原点是船体底面中心，把湿质心（含侧贴导致的 X/Z 偏移）对齐到轨道位置——
                 // 否则飞船会绕着屁股转，点火时看起来像在翻跟头。
-                Double3 baseWorld = vesselWorld - shipAxis * vessel.CenterOfMassHeight;
+                Double3 baseWorld = vesselWorld - vessel.Attitude.Orientation.Rotate(vessel.CenterOfMassLocal);
                 extract.AddVessel(baseWorld, camera.Eye, shipAxis, shipRollAxis, vessel.Thermal.TemperatureK);
                 extract.SetReentryWind(vessel.AirData.RelativeAirVelocity);
 
@@ -2429,10 +2980,24 @@ static unsafe void Run()
             {
                 // ESC 菜单：暂停界面取代面板/HUD/导航球（HUD 用 foreground draw list，不隐藏会盖住菜单）。
                 Log.Stage("pause menu");
+                bool enterVab = false;
                 if (DrawPauseMenu(ref menuOpen, ref settingsOpen, ref paused, ref predictedOrbitCount,
-                        ref showNodeMarkers, host.Width, host.Height, uiScale))
+                        ref showNodeMarkers, ref enterVab, host.Width, host.Height, uiScale))
                 {
                     host.Window.ShouldClose = true;
+                }
+
+                if (enterVab)
+                {
+                    vabActive = true;
+                    vab.MenuOpen = false;
+                    vab.CancelCarry();
+                    menuOpen = false;
+                    settingsOpen = false;
+                    paused = true;
+                    ClearHeldInput();
+                    dragging = false;
+                    Log.Info("[vab] enter from pause menu");
                 }
             }
             else
@@ -2732,13 +3297,24 @@ static void DrawPanel(
                 : 0.0;
 
             double error = vessel.BurnAlignmentError() * 180.0 / Math.PI;
-            double gimbal = vessel.Gimbal.Deflection.Length * 180.0 / Math.PI;
+            double gimbalRange = vessel.Assembly?.GimbalRange ?? 0.0;
+            bool hasRcs = (vessel.Assembly?.RcsTorque ?? 0.0) > 0.0;
 
             ImGui.Separator();
             ImGui.Text($"att  w {vessel.Attitude.AngularVelocity.Length,7:F3} rad/s");
             ImGui.Text($"wheel {wheelUsed * 100.0,6:F0}%   tq {vessel.LastAttitudeTorque,7:F0} N.m");
-            ImGui.Text($"gim  {gimbal,6:F1} deg   aim {error,5:F1} deg");
-            ImGui.Text($"sas  {FormatSasMode(vessel.Sas)}   rcs {(vessel.Control.RcsEnabled ? "ON" : "OFF")}");
+            if (gimbalRange > 0.0)
+            {
+                double gimbal = vessel.Gimbal.Deflection.Length * 180.0 / Math.PI;
+                ImGui.Text($"gim  {gimbal,6:F1} deg   aim {error,5:F1} deg");
+            }
+            else
+            {
+                ImGui.Text($"aim {error,5:F1} deg");
+            }
+
+            string rcsText = hasRcs ? $"   rcs {(vessel.Control.RcsEnabled ? "ON" : "OFF")}" : string.Empty;
+            ImGui.Text($"sas  {FormatSasMode(vessel.Sas)}{rcsText}");
             ImGui.TextDisabled("T sas on/off / mode buttons left of navball");
 
             // 油门的显示要把"真的在烧"和"只是把杆推上去了"分开：
@@ -3795,10 +4371,12 @@ static bool DrawPauseMenu(
     ref bool paused,
     ref int predictedOrbitCount,
     ref bool showNodeMarkers,
+    ref bool enterVab,
     int width,
     int height,
     float scale)
 {
+    enterVab = false;
     // 半透明暗幕直接画在背景 draw list 上（不遮住接下来要画的菜单窗口）。
     ImGui.GetBackgroundDrawList().AddRectFilled(
         new float2(0f, 0f),
@@ -3835,6 +4413,15 @@ static bool DrawPauseMenu(
                 menuOpen = false;
                 settingsOpen = false;
                 paused = false;
+            }
+
+            cursorY += buttonH + (14f * scale);
+            ImGui.SetCursorPos(new float2(buttonX, cursorY));
+            if (PauseMenuButton("ENTER VAB", "##pause_vab", new float2(buttonW, buttonH), buttonFont))
+            {
+                enterVab = true;
+                menuOpen = false;
+                settingsOpen = false;
             }
 
             cursorY += buttonH + (14f * scale);
@@ -3989,6 +4576,42 @@ static (Double3 A, Double3 B)[] BuildStarField(int count, int seed)
     }
 
     return field;
+}
+
+/// <summary>
+/// VAB 鼠标拾取：把屏幕像素转成一条世界射线（未归一化，t 沿射线单调）。
+/// 射线随后交给 VabCraft 做部件圆柱拾取/节点吸附，或与相机朝向的平面求交做自由预览。
+/// </summary>
+static bool TryVabMouseRay(float2 mouse, in ViewerCamera camera, int width, int height, out Double3 direction)
+{
+    direction = default;
+    if (width <= 0 || height <= 0 || camera.Focal <= 0.0)
+        return false;
+
+    double ndcX = ((mouse.X / width) * 2.0) - 1.0;
+    double ndcY = ((mouse.Y / height) * 2.0) - 1.0;
+    double aspect = width / (double)height;
+
+    direction = camera.Forward
+                + (camera.Right * (ndcX * aspect / camera.Focal))
+                - (camera.Up * (ndcY / camera.Focal));
+    return direction.LengthSquared > 1e-18;
+}
+
+/// <summary>把鼠标射线打到过 <paramref name="planePoint"/> 且垂直于相机朝向的平面上（自由携带预览用）。</summary>
+static bool TryVabPlaneHit(in ViewerCamera camera, in Double3 direction, Double3 planePoint, out Double3 hit)
+{
+    hit = default;
+    double denominator = Double3.Dot(direction, camera.Forward);
+    if (Math.Abs(denominator) < 1e-9)
+        return false;
+
+    double t = Double3.Dot(planePoint - camera.Eye, camera.Forward) / denominator;
+    if (t <= 0.0)
+        return false;
+
+    hit = camera.Eye + (direction * t);
+    return true;
 }
 
 readonly struct ViewerCamera

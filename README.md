@@ -20,6 +20,7 @@ KSP 风格的围绕龟龟展开的 3D 航天模拟游戏，使用 VibeCoding 开
 | `scripts/` | 启动脚本（见下） |
 | `data/terrain/` | 地形素材（高度/颜色图首次启动现生成，细节贴图入库） |
 | `data/models/` | 零件模型清单 `manifest.json` 入库；glTF 资产走 GitHub Releases，由 `scripts\fetch-models.cmd` 拉取校验 |
+| `data/parts/` | 部件定义 cfg（KSP 风格 `PART` + `MODULE` 块，数据驱动）；测试发动机比冲 1630 s |
 | `docs/` | 决策记录、ADR、尾焰计划（`docs/plume/`） |
 | `artifacts/screenshots/` | `--shot` 的截图输出（gitignore） |
 | `logs/` | 运行日志与崩溃现场（gitignore） |
@@ -74,6 +75,11 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--map-yaw <弧度>` / `--map-pitch <弧度>` | 调试用：指定地图视图初始机位（目检标记遮挡等） |
 | `--minimize-test` | 调试用：第 60 帧最小化、第 150 帧恢复（配 `--frames 240` 回归最小化/恢复不崩） |
 | `--pause-test` | 调试用：第 20 帧故意错位姿态并开 SAS，第 30 帧 `/` 暂停，第 40–45 帧乱按 W/Shift/Z/T/R/G，第 90 帧比对姿态/油门/发动机/SAS/RCS 不变（配 `--orbit --frames 120`） |
+| `--vab` | 启动即进入 VAB（96×72×135 m 无贴图车间 + 左侧部件竖栏）；`--vab-demo` 预放整船目检；`--vab-menu` 启动即打开 VAB 菜单 |
+| `--vab-side-demo` | 调试用：整船再侧贴一个贮箱到主贮箱侧面，目检侧贴 |
+| `--vab-launch-test` | 调试用：堆好整船 → 保存 craft → 走 LAUNCH 流程切到飞行（配 `--frames 90`，日志有 `[vab-launch]`） |
+| `--vab-test` | 调试用：VAB 自检（首件悬浮 / 节点吸附 / 拿起改接 / 取消还原 / 镜头，配 `--frames 100`，日志应有 `[vab-test] PASS`） |
+| `--craft <文件>` | 启动时加载 craft 文件（VAB `SAVE` 生成的 `saves/*.craft`）作为飞行载具；与 `--vab` / `--vab-launch-test` 同用时会先把该 craft 载入 VAB（用来复现多部件保存→发射） |
 | `--time <秒>` | 调试用：初始游戏时刻（如 `21600` = 6 小时后，目检自转相位/落点） |
 | `--speed-orbit` | 调试用：速度读数启动即 ORBIT 口径（默认 SURFACE，点击可切） |
 
@@ -82,6 +88,20 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 可在设置页 `AN / DN markers` 单独打开（Ap/Pe 始终显示）；悬停显示数值（AN/DN 额外显示轨道倾角 `inc`），
 左键常驻（再点取消）；标记的字符会被行星/天体遮挡，也会被左侧信息栏与导航球等 UI 覆盖；
 高度/速度与导航球在地图视图也显示。
+
+VAB（`ESC → ENTER VAB`）：车间是 96 m × 72 m × 135 m 的无贴图空间，左侧竖栏列出 `data/parts/*.cfg` 定义的全部零件
+（当前发动机 / 贮箱 / 控制舱 / 头锥 4 个）。载具是一棵以**首件为根**的树：
+- 空场景点竖栏部件 → 根部件悬浮在车间半空；再点竖栏部件进入携带，鼠标指向已放部件：
+  - 指向**顶/底端**（端帽或上下两端）→ 吸附到堆叠节点（顶部/底部，被占用自动改试另一节点）；
+  - 指向**中段侧壁** → 侧贴到该部件侧面（径向偏开、保持竖直）。
+  点击确认放置；右键 / `ESC` 取消。没指向部件时只是自由预览，不能确认。
+- **点击已放部件会连同它的整棵子树一起拿起**，移动时子部件跟着动；取消会整棵树放回原位。
+- 右上角 `LOAD` / `SAVE` / `LAUNCH` / `EXIT VAB`：`SAVE` 写入 `saves/tulsat-1.craft`，`LOAD` 读回，
+  `LAUNCH` 保存后把当前装配直接投入飞行（母星阳面地面开局）。也可以用 `--craft <文件>` 在启动时加载 craft。
+- 拖动空白处绕中心竖轴旋转、滚轮上下移动、`Shift+滚轮` 缩放。竖栏图标直接用零件 3D 模型渲染。
+
+部件数据驱动：几何/质量与每个功能（`engine`/`gimbal`/`tank`/`command`/`reaction-wheel`/`rcs`/`thermal`）
+都写在 `data/parts/*.cfg` 的 `PART { ... MODULE { ... } }` 里；测试发动机比冲为 **1630 s**。
 
 轨道预测按 KSP 的 patched conics 风格绘制：Tulth 转移到 Tunar 时，Tunar 的飞掠双曲线贴在 **Tunar 当前所在位置**，
 并标出进入/离开 Tunar SOI 的两个点与时间（悬停/常驻可看）。

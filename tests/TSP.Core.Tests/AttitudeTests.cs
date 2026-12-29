@@ -220,7 +220,7 @@ public class AttitudeTests
 
         double torque = vessel.StepAttitude(0.01);
 
-        double authority = vessel.Assembly!.ReactionWheelTorque + vessel.Assembly.RcsTorque;
+        double authority = vessel.Assembly!.ReactionWheelTorque;
         double limit = authority * Math.Sqrt(3.0) + 1e-6;
 
         Assert.True(torque <= limit, $"合力矩 {torque:F1} 超过上限 {limit:F1}");
@@ -228,20 +228,31 @@ public class AttitudeTests
     }
 
     [Fact]
-    public void RCS会消耗推进剂()
+    public void RCS开关不改变姿控力矩也不消耗推进剂()
     {
-        Vessel vessel = CreateVessel();
-        vessel.AttitudePhysicsEnabled = true;
-        vessel.Control.Pitch = 1.0;
+        // 当前载具没有 RCS 喷口：RcsEnabled 开/关只应是一个空开关，不能改变力矩或烧推进剂。
+        Vessel on = CreateVessel();
+        Vessel off = CreateVessel();
+        on.AttitudePhysicsEnabled = true;
+        off.AttitudePhysicsEnabled = true;
+        on.Control.Pitch = 1.0;
+        off.Control.Pitch = 1.0;
+        on.Control.RcsEnabled = true;
+        off.Control.RcsEnabled = false;
+        double before = on.PropellantMass;
 
-        double before = vessel.PropellantMass;
+        double torqueOn = 0.0;
+        double torqueOff = 0.0;
+        for (int i = 0; i < 20; i++)
+        {
+            torqueOn = on.StepAttitude(0.01);
+            torqueOff = off.StepAttitude(0.01);
+        }
 
-        // 轮子满力矩 5000 N·m / 4000 N·m·s，0.8 秒饱和；跑 2 秒逼出 RCS
-        for (int i = 0; i < 200; i++)
-            vessel.StepAttitude(0.01);
-
-        Assert.True(vessel.PropellantMass < before,
-            $"RCS 没有消耗推进剂：{before:F3} → {vessel.PropellantMass:F3}");
+        Assert.Equal(0.0, on.Assembly!.RcsTorque, 9);
+        Assert.Equal(torqueOn, torqueOff, 6);
+        Assert.Equal(on.Attitude.AngularVelocity.X, off.Attitude.AngularVelocity.X, 6);
+        Assert.Equal(before, on.PropellantMass, 9);
     }
 
     [Fact]

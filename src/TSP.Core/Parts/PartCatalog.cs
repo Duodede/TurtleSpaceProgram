@@ -1,101 +1,267 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using TSP.Core.Data;
 
 namespace TSP.Core.Parts;
 
 /// <summary>
-/// 零件目录。对应 KSP 的 GameData 里那一堆 cfg，只不过现在是强类型代码。
+/// 零件目录：从 <c>data/parts/*.cfg</c> 读取所有 <see cref="PartDefinition" />。
 ///
-/// 四个零件凑成"一艘完整的船"：
-///   发动机（推力 + 比冲） + 贮箱（容量） + 控制模块（指令 + 姿控） + 头锥（气动外形占位）。
-///
-/// 数值刻意与前一批的测试飞船对齐：干重合计 2080 kg（含头锥 80 kg）、推进剂 1500 kg、
-/// 推力 60 kN、比冲 100000 s。这样"换成零件拼装"之后，飞行表现和之前同一套物理模型一致，
-/// 不会出现"只是重构了一下，结果轨道全变了"这种没法排查的偏差。
+/// 部件完全数据驱动（KSP 风格）：几何与质量是 PART 顶层的键，每个功能是一个 MODULE 块
+/// （engine / gimbal / tank / command / reaction-wheel / rcs / thermal）。加一种新零件不用改代码，
+/// 加一个新功能模块则实现 <see cref="PartModule" /> 并在 <see cref="ParseModule" /> 里登记名字。
 /// </summary>
 public static class PartCatalog
 {
     /// <summary>统一环直径（m）。1.25 / 2.5 / 3.75 是 KSP 的常用档，我们用 3 m。</summary>
     public const double StandardDiameter = 3.0;
 
-    /// <summary>
-    /// 3 m 液体发动机：60 kN 真空推力，测试用 100000 s 比冲。
-    ///
-    /// 形状是**倒锥**：底面（喷管出口）3 m 朝下，向上收窄到 1.2 m 接到贮箱。
-    /// 喷管本来就是喇叭口 —— 大端朝外、小端朝内。写成上大下小会变成头锥，
-    /// 那是整流罩的形状，装反了等于把发动机当成了整流罩。
-    /// </summary>
-    public static PartDefinition Engine => new PartDefinition(
-        id: "tsp-engine-3m",
-        displayName: "Tulsat Engine 3m",
-        shape: PartShape.Cone,
-        dryMass: 300.0,
-        diameter: 3.0,       // 底面（喷管出口，朝外）
-        length: 2.4,
-        topDiameter: 1.2,    // 顶面（接贮箱）
-        thermal: PartThermal.Engine)
-        .With(new EngineModule(thrust: 60_000.0, isp: 100_000.0))
-        // 矢量：±5°、最快 20°/s、响应带宽 12 rad/s。
-        // 参考现实中的上面级发动机（±3°~±8°），太小控制不了大船，
-        // 太大又会像 KSP 那样"晃一下就把船甩过去"。
-        .With(new GimbalModule(rangeDegrees: 5.0, slewRateDegreesPerSecond: 20.0, response: 12.0));
+    private static readonly object Gate = new();
+    private static List<PartDefinition>? _parts;
+    private static Dictionary<string, PartDefinition>? _byId;
+    private static string? _loadedDirectory;
 
-    /// <summary>3 m 贮箱：6 m 长，装 1500 kg 推进剂。</summary>
-    public static PartDefinition Tank => new PartDefinition(
-        id: "tsp-tank-3m",
-        displayName: "Tulsat Tank 3m",
-        shape: PartShape.Cylinder,
-        dryMass: 1_200.0,
-        diameter: StandardDiameter,
-        length: 6.0,
-        thermal: PartThermal.Tank)
-        .With(new TankModule(capacity: 1_500.0));
-
-    /// <summary>
-    /// 3 m 头锥 / 整流罩：3.6 m 高的切线卵形，装在最顶端。
-    /// 质量只计入干重（无动力模块），几何与原模型 tsp-nose-3m 一致。
-    /// </summary>
-    public static PartDefinition Nose => new PartDefinition(
-        id: "tsp-nose-3m",
-        displayName: "Tulsat Nose Cone 3m",
-        shape: PartShape.Ogive,
-        dryMass: 80.0,
-        diameter: StandardDiameter,
-        length: 3.6,
-        topDiameter: 0.12,   // 近似尖顶，供碰撞/着陆采样使用
-        thermal: PartThermal.NoseShield);
-
-    /// <summary>
-    /// 3 m 控制模块：扁柱，含指令舱、反作用轮与 RCS。
-    ///
-    /// 反作用轮 5000 N·m、可存 4000 N·m·s——满力矩下 0.8 秒就饱和，
-    /// 逼玩家在大角度机动时改用 RCS。这是刻意的：KSP 原版轮子无限用，
-    /// 结果"只要堆轮子就能转"，姿态控制失去了成本。
-    /// </summary>
-    public static PartDefinition Control => new PartDefinition(
-        id: "tsp-control-3m",
-        displayName: "Tulsat Control 3m",
-        shape: PartShape.FlatCylinder,
-        dryMass: 500.0,
-        diameter: StandardDiameter,
-        length: 1.2,
-        thermal: PartThermal.Control)
-        .With(new CommandModule(crewed: true))
-        .With(new ReactionWheelModule(torque: 5_000.0, maxMomentum: 4_000.0))
-        // RCS 每轴 2000 N·m、力臂 2 m、单组元推进剂 ve 2900 m/s
-        // → 满力矩流量约 0.34 kg/s。主发动机比冲虽高，RCS 是另一套系统。
-        .With(new RcsModule(torquePerAxis: 2_000.0, exhaustVelocity: 2_900.0, armLength: 2.0));
-
-    /// <summary>按 Id 取零件，供数据文件与存档引用。</summary>
-    public static PartDefinition? Find(string id) => id switch
+    /// <summary>目录里全部零件的顺序（按 cfg 的 sortOrder 再按文件名）。</summary>
+    public static IReadOnlyList<PartDefinition> All()
     {
-        "tsp-engine-3m" => Engine,
-        "tsp-tank-3m" => Tank,
-        "tsp-control-3m" => Control,
-        "tsp-nose-3m" => Nose,
-        _ => null,
-    };
+        EnsureLoaded();
+        return _parts!;
+    }
 
-    /// <summary>目录里的全部零件（每次调用返回新实例，避免共享可变状态）。</summary>
-    public static IReadOnlyList<PartDefinition> All() => new[] { Engine, Tank, Control, Nose };
+    /// <summary>按 Id 取零件，供数据文件、craft 存档与 VAB 引用。</summary>
+    public static PartDefinition? Find(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        EnsureLoaded();
+        return _byId!.TryGetValue(id, out PartDefinition? part) ? part : null;
+    }
+
+    public static PartDefinition Require(string id) =>
+        Find(id) ?? throw new KeyNotFoundException($"零件目录里没有 Id='{id}'（来自 {PartsDirectory}）。");
+
+    // 常用零件的快捷入口（目录里按名称查；不存在时抛异常，让启动期就报出来）。
+    public static PartDefinition Engine => Require("tsp-engine-3m");
+    public static PartDefinition Tank => Require("tsp-tank-3m");
+    public static PartDefinition Control => Require("tsp-control-3m");
+    public static PartDefinition Nose => Require("tsp-nose-3m");
+
+    /// <summary>仓库里 <c>data</c> 目录的位置（可被 <c>TSP_DATA_DIR</c> 覆盖）。</summary>
+    public static string DataDirectory => ResolveDataDirectory();
+
+    public static string PartsDirectory => Path.Combine(DataDirectory, "parts");
+
+    /// <summary>
+    /// 定位 <c>data</c>：环境变量 <c>TSP_DATA_DIR</c> 优先，其次从当前目录 / 程序目录向上找
+    /// 含 <c>data/parts</c> 的祖先目录（测试与工具从 bin 下运行也能找到仓库数据）。
+    /// </summary>
+    public static string ResolveDataDirectory()
+    {
+        string? overrideDir = Environment.GetEnvironmentVariable("TSP_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(overrideDir))
+            return overrideDir;
+
+        foreach (string start in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
+        {
+            string? directory = start;
+            for (int depth = 0; depth < 10 && !string.IsNullOrEmpty(directory); depth++)
+            {
+                string candidate = Path.Combine(directory, "data");
+                if (Directory.Exists(Path.Combine(candidate, "parts")))
+                    return candidate;
+
+                string? parent = Path.GetDirectoryName(directory);
+                if (parent == directory) break;
+                directory = parent;
+            }
+        }
+
+        return Path.Combine(Environment.CurrentDirectory, "data");
+    }
+
+    /// <summary>强制重新读取 cfg（测试里换目录/改文件后用）。</summary>
+    public static void Reload()
+    {
+        lock (Gate)
+        {
+            _parts = null;
+            _byId = null;
+            _loadedDirectory = null;
+        }
+
+        EnsureLoaded();
+    }
+
+    /// <summary>从指定目录加载全部 *.cfg（文件名任意，按 cfg 的 sortOrder 排序）。</summary>
+    public static void LoadFromDirectory(string directory)
+    {
+        if (!Directory.Exists(directory))
+            throw new DirectoryNotFoundException($"部件配置目录不存在: '{directory}'（应有 data/parts/*.cfg）。");
+
+        var loaded = new List<(int SortOrder, string File, PartDefinition Part)>();
+
+        foreach (string path in Directory.GetFiles(directory, "*.cfg"))
+        {
+            ConfigNode document = ConfigNode.LoadFile(path);
+            foreach (ConfigNode partNode in document.ChildrenNamed("PART"))
+            {
+                PartDefinition part = ParsePart(partNode, path);
+                loaded.Add((partNode.GetInt("sortOrder", 100), Path.GetFileName(path), part));
+            }
+        }
+
+        if (loaded.Count == 0)
+            throw new InvalidDataException($"部件配置目录 '{directory}' 里没有任何 PART 定义。");
+
+        loaded.Sort((a, b) =>
+        {
+            int order = a.SortOrder.CompareTo(b.SortOrder);
+            return order != 0 ? order : string.CompareOrdinal(a.File, b.File);
+        });
+
+        var parts = new List<PartDefinition>(loaded.Count);
+        var byId = new Dictionary<string, PartDefinition>(StringComparer.Ordinal);
+        foreach ((_, string file, PartDefinition part) in loaded)
+        {
+            if (!byId.TryAdd(part.Id, part))
+                throw new InvalidDataException($"部件 Id 重复: '{part.Id}'（{file}）。");
+
+            parts.Add(part);
+        }
+
+        lock (Gate)
+        {
+            _parts = parts;
+            _byId = byId;
+            _loadedDirectory = directory;
+        }
+    }
+
+    private static void EnsureLoaded()
+    {
+        string directory = PartsDirectory;
+        lock (Gate)
+        {
+            if (_parts is not null && string.Equals(_loadedDirectory, directory, StringComparison.Ordinal))
+                return;
+        }
+
+        LoadFromDirectory(directory);
+    }
+
+    private static PartDefinition ParsePart(ConfigNode node, string file)
+    {
+        string context = $"{Path.GetFileName(file)} 的 PART";
+
+        string id = RequireString(node, "name", context);
+        string displayName = node.GetString("displayName", id);
+        PartShape shape = ParseShape(RequireString(node, "shape", context), context);
+
+        double dryMass = RequireDouble(node, "dryMass", context);
+        double diameter = RequireDouble(node, "diameter", context);
+        double length = RequireDouble(node, "length", context);
+        double topDiameter = node.GetDouble("topDiameter", diameter);
+
+        var modules = new List<PartModule>();
+        PartThermal? thermal = null;
+
+        foreach (ConfigNode moduleNode in node.ChildrenNamed("MODULE"))
+        {
+            PartModule module = ParseModule(moduleNode, context);
+            modules.Add(module);
+            if (module is ThermalModule thermalModule)
+                thermal = thermalModule.Thermal;
+        }
+
+        var definition = new PartDefinition(id, displayName, shape, dryMass, diameter, length, topDiameter, thermal);
+        foreach (PartModule module in modules)
+            definition.With(module);
+
+        return definition;
+    }
+
+    private static PartModule ParseModule(ConfigNode node, string context)
+    {
+        string name = RequireString(node, "name", context + " 的 MODULE").Trim().ToLowerInvariant();
+        string moduleContext = $"{context} 的 MODULE '{name}'";
+
+        switch (name)
+        {
+            case "engine":
+                return new EngineModule(
+                    RequireDouble(node, "thrust", moduleContext),
+                    RequireDouble(node, "isp", moduleContext),
+                    node.GetDouble("nozzleExitRadius", EngineModule.DefaultNozzleExitRadius),
+                    node.GetDouble("nozzleAreaRatio", EngineModule.DefaultNozzleAreaRatio),
+                    node.GetDouble("plumeLength", EngineModule.DefaultPlumeLength));
+
+            case "gimbal":
+                return new GimbalModule(
+                    RequireDouble(node, "rangeDegrees", moduleContext),
+                    node.GetDouble("slewRateDegreesPerSecond", 20.0),
+                    node.GetDouble("response", 12.0));
+
+            case "tank":
+                return new TankModule(RequireDouble(node, "capacity", moduleContext));
+
+            case "command":
+                return new CommandModule(node.GetBool("crewed", true));
+
+            case "reaction-wheel":
+                return new ReactionWheelModule(
+                    RequireDouble(node, "torque", moduleContext),
+                    node.GetDouble("maxMomentum", 4_000.0),
+                    node.GetDouble("powerDraw", 400.0));
+
+            case "rcs":
+                return new RcsModule(
+                    RequireDouble(node, "torquePerAxis", moduleContext),
+                    node.GetDouble("exhaustVelocity", 2_900.0),
+                    node.GetDouble("armLength", 2.0));
+
+            case "thermal":
+                PartThermal fallback = PartThermal.Default;
+                return new ThermalModule(new PartThermal
+                {
+                    Absorptivity = node.GetDouble("absorptivity", fallback.Absorptivity),
+                    Emissivity = node.GetDouble("emissivity", fallback.Emissivity),
+                    HeatCapacityJPerK = node.GetDouble("heatCapacityJPerK", fallback.HeatCapacityJPerK),
+                    MaxSkinTemperatureK = node.GetDouble("maxSkinTemperatureK", fallback.MaxSkinTemperatureK),
+                    AblatorMassKg = node.GetDouble("ablatorMassKg", fallback.AblatorMassKg),
+                    AblationOnsetK = node.GetDouble("ablationOnsetK", fallback.AblationOnsetK),
+                    AblationEnthalpyJPerKg = node.GetDouble("ablationEnthalpyJPerKg", fallback.AblationEnthalpyJPerKg),
+                    ReferenceRadiusM = node.GetDouble("referenceRadiusM", fallback.ReferenceRadiusM),
+                    ShieldedExposure = node.GetDouble("shieldedExposure", fallback.ShieldedExposure),
+                    LateralExposure = node.GetDouble("lateralExposure", fallback.LateralExposure),
+                    HeatedAreaFraction = node.GetDouble("heatedAreaFraction", fallback.HeatedAreaFraction),
+                });
+
+            default:
+                throw new InvalidDataException($"{context}: 未知的 MODULE 类型 '{name}'。");
+        }
+    }
+
+    private static PartShape ParseShape(string text, string context)
+    {
+        if (Enum.TryParse(text, ignoreCase: true, out PartShape shape))
+            return shape;
+        throw new InvalidDataException($"{context}: 未知的 shape '{text}'（可选 Cylinder/Cone/Ogive/FlatCylinder）。");
+    }
+
+    private static string RequireString(ConfigNode node, string key, string context)
+    {
+        string? value = node.GetString(key);
+        if (string.IsNullOrWhiteSpace(value))
+            throw new InvalidDataException($"{context} 缺少字段 '{key}'。");
+        return value;
+    }
+
+    private static double RequireDouble(ConfigNode node, string key, string context)
+    {
+        double value = node.GetDouble(key);
+        if (double.IsNaN(value) || double.IsInfinity(value))
+            throw new InvalidDataException(
+                $"{context} 缺少数值字段 '{key}'（或不是合法数字：'{node.GetString(key)}'）。");
+        return value;
+    }
 }

@@ -79,13 +79,29 @@ public sealed class EngineModule : PartModule
 {
     public static readonly double StandardGravity = 9.80665;
 
-    public EngineModule(double thrust, double isp)
+    /// <summary>未在 cfg 里写羽流参数时的默认值（与 tsp-engine-3m 的模型喷口一致）。</summary>
+    public const double DefaultNozzleExitRadius = 1.2;
+    public const double DefaultNozzleAreaRatio = 9.0;
+    public const double DefaultPlumeLength = 8.0;
+
+    public EngineModule(
+        double thrust,
+        double isp,
+        double nozzleExitRadius = DefaultNozzleExitRadius,
+        double nozzleAreaRatio = DefaultNozzleAreaRatio,
+        double plumeLength = DefaultPlumeLength)
     {
         if (thrust <= 0.0) throw new ArgumentOutOfRangeException(nameof(thrust));
         if (isp <= 0.0) throw new ArgumentOutOfRangeException(nameof(isp));
+        if (nozzleExitRadius <= 0.0) throw new ArgumentOutOfRangeException(nameof(nozzleExitRadius));
+        if (nozzleAreaRatio <= 0.0) throw new ArgumentOutOfRangeException(nameof(nozzleAreaRatio));
+        if (plumeLength <= 0.0) throw new ArgumentOutOfRangeException(nameof(plumeLength));
 
         Thrust = thrust;
         Isp = isp;
+        NozzleExitRadius = nozzleExitRadius;
+        NozzleAreaRatio = nozzleAreaRatio;
+        PlumeLength = plumeLength;
     }
 
     public override string Name => "engine";
@@ -95,6 +111,15 @@ public sealed class EngineModule : PartModule
 
     /// <summary>真空比冲（s）。</summary>
     public double Isp { get; }
+
+    /// <summary>喷口出口半径（m，渲染羽流与喷口内壁发光用）。</summary>
+    public double NozzleExitRadius { get; }
+
+    /// <summary>喷管面积比（出口/喉部，羽流激波间距用）。</summary>
+    public double NozzleAreaRatio { get; }
+
+    /// <summary>真空设计羽流长度（m，渲染用；实际长度随环境气压缩短）。</summary>
+    public double PlumeLength { get; }
 
     /// <summary>有效排气速度 ve = Isp · g₀（m/s）。</summary>
     public double ExhaustVelocity => Isp * StandardGravity;
@@ -284,6 +309,23 @@ public sealed class RcsModule : PartModule
         stats.RcsMassFlow += MassFlow;
         stats.Torque += Torque;
     }
+}
+
+/// <summary>
+/// 气动热 / 热防护参数模块（对应 KSP 部件 cfg 里的热属性）。
+/// 把 <see cref="PartThermal" /> 也做成模块，是为了让"每个功能一个 MODULE 块"这条约定没有例外：
+/// 零件的几何与质量写在 PART 顶层，热参数、发动机、贮箱、姿控……全部由 MODULE 提供。
+/// </summary>
+public sealed class ThermalModule : PartModule
+{
+    public ThermalModule(PartThermal thermal)
+    {
+        Thermal = thermal;
+    }
+
+    public override string Name => "thermal";
+
+    public PartThermal Thermal { get; }
 }
 
 /// <summary>模块的小工具。</summary>

@@ -515,8 +515,8 @@ solver plume ladder（仅 PlumeStyle.Solver）
   `1.83e-4·√(ρ/R_n)·V³`、`εσT⁴` 辐射冷却、烧蚀剂质量损失 + 吹气减阻、`11000·tanh` 解离截断的激波温度、
   等离子连续门控）。`Vessel.Thermal` 每零件温度/烧蚀剂/热流 + 整船 `ShockTemperatureK` / `PlasmaStrength`；
   在 `LocalFlight` 固定 tick（自由飞行、点火、地面）推进，OnRails 只做被动辐射冷却；`ResetThermal`
-  （放置到地面 / `SetStateForTest`）会重新装满烧蚀剂并回到环境温度。零件热参数在 `PartDefinition.Thermal`
-  （`PartThermal.*` 预设）：头锥 `tsp-nose-3m` 是默认烧蚀防热层（18 kg、1500 K 起始、12 MJ/kg）；
+  （放置到地面 / `SetStateForTest`）会重新装满烧蚀剂并回到环境温度。零件热参数来自 cfg 的 `MODULE { name = thermal }`
+  （映射到 `PartDefinition.Thermal`；`PartThermal.*` 静态预设仅作默认回落）：头锥 `tsp-nose-3m` 是默认烧蚀防热层（18 kg、1500 K 起始、12 MJ/kg）；
   其余零件按**薄壁表皮热容**（≈表面积×1–2 kJ/m²K，不是整件质量）加热，峰值时贮箱/控制舱/发动机都会到
   ~950–1200 K 的红热温区（全船红热是需求，不是过头）。
   暴露系数按攻角分解：`exposure = |cos α|·(迎风端 1 / 其余 ShieldedExposure) + |sin α|·LateralExposure`
@@ -671,15 +671,20 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       玩家选了 Prograde 等方向模式不被每帧覆盖；节点消失后 TrackDirection 自动回 Manual。
     - `TorqueToAlign` / `TorqueToHoldOrientation` 的死区只在"误差与角速度都小"时归零；
       松手时目标≈当前指向仍有残余角速度，必须继续阻尼才能刹住。
-    - ⚠️ **姿态控制器不要退回直接 PD**：本船横轴惯量约 2.2e4 kg·m²，反作用轮 4000 N·m·s
-      动量预算在 5000 N·m 下 0.8 s 就饱和，之后只剩 RCS 2000 N·m（约 0.09 rad/s²）。
-      旧版直接 PD（1.6/2.4）输出被硬限幅后 90° 机动会超调十几度。
+    - **当前执行器（2026-12-29）**：控制模块只有反作用轮（`data/parts/control.cfg`：`torque = 40000`、
+      `maxMomentum = 80000`）；**没有 RCS 模块、发动机也没有 gimbal 模块**（当前零件不能摆喷管）。
+      `ControlInput.RcsEnabled` 与 `RcsModule`/`GimbalModule`/`GimbalState` 仍保留为未来零件的能力，
+      但当前目录下 `RcsTorque=0`、`GimbalRange=0`，开关 RCS 不改变任何力矩（`AttitudeTests.RCS开关...` 锁住）。
+      Viewer HUD 在没有 RCS/矢量能力时隐藏对应行，R 键提示 `no rcs thrusters`。
+    - ⚠️ **姿态控制器不要退回直接 PD**：大型自制载具（9 件侧挂）横轴惯量可达 ~2.8e5 kg·m²，
+      旧轮子 4000 N·m·s 预算 / 30% 限速会把角速度压到 0.017 rad/s，SAS 看起来"不收敛/姿态混乱"。
       现在是串级 P/P + 制动距离曲线：`AttitudeAuthority.From` 由 Vessel 按当前可用力矩算出每轴
-      `BrakeAcceleration` / `RateCap`——RCS 开时刹车按 RCS 力矩（轮子可能已饱和），
-      RCS 关时按轮子半力矩并把角速度限在动量预算 30% 内；控制器
+      `BrakeAcceleration` / `RateCap`——无 RCS 时按轮子半力矩、角速度限在动量预算 **50%** 内
+      （到峰值时轮子刚好还剩一半力矩，与制动曲线假设一致）；控制器
       `ω_target_i = clamp(AngleGain·e_i, ±sqrt(2·a_brake·0.7·|e_i|), MaxRate, RateCap_i)`、
       `α = RateGain·(ω_target − ω)`。`AngleGain=1.6, RateGain=4·AngleGain` 小角度临界阻尼。
-      回归：`AttitudeOvershootTests`（30/90/150/180° 带 RCS、90/180° 无 RCS 均要求过零后 < 0.02 rad）。
+      回归：`AttitudeOvershootTests`（30/90/150/180° 均要求过零后 < 0.02 rad）+
+      `MultiEngineDynamicsTests.CustomAsymmetricCraft_SasTrackDirection_Converges/SasHold_RestoresOrientation`。
       另：`TorqueToAlign` 在正好反向（180°）时叉积为零、旋转轴欠定，回退用体 X 轴转出去，
       否则会完全不出力矩卡死。
   - ⚠️ **GLFW 按键处理必须把 `GlfwKeyAction.Repeat` 当成"按住"**：轴类键（WASD/QE/Shift/Ctrl）用
@@ -727,6 +732,94 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
     让 `SyncTo` 点着/关掉发动机。面板的 `Place on ground` / `Abort burn` 暂停时禁用，`Execute` 暂停时忽略点击。
     回归开关 `--pause-test`（配 `--orbit --alt 200 --frames 120`）：第 20 帧故意错位姿态并开 SAS、第 30 帧 `/` 暂停并快照、
     第 40–45 帧模拟 W/Shift/Z/T/R/G、第 90 帧比对姿态/油门/发动机/SAS/RCS；日志应为 `[pause-test] PASS`。
+  - **数据驱动部件系统与树状载具（2026-12-28 重做）**：
+    - 部件定义在 `data/parts/*.cfg`（KSP 风格 `PART { name/displayName/shape/dryMass/diameter/topDiameter/length/sortOrder ... }`，
+      每个功能一个 `MODULE { name = ... }` 块）。当前 cfg 在用 `engine`（thrust、isp、`nozzleExitRadius/nozzleAreaRatio/plumeLength`；
+      **isp = 1630 s**，不挂 gimbal）、`tank`、`command`、`reaction-wheel`（`torque = 40000`、`maxMomentum = 80000`）、
+      `thermal`（映射 `PartThermal` 字段）；`gimbal`/`rcs` 的模块类与解析保留但当前没有零件挂。
+      `TSP.Core.Data.ConfigNode` 是通用 cfg 解析/序列化（`//`、`#` 注释、嵌套块、`key = value`、带引号值）；`PartCatalog` 从
+      `data/parts/*.cfg` 加载（`TSP_DATA_DIR` 可覆盖；否则从当前目录/程序目录向上找 `data/parts`），按 `sortOrder`
+      排序；未知 MODULE/shape/缺字段直接抛 `InvalidDataException`。加零件只加 cfg，加功能加 `PartModule` 子类 +
+      `ParseModule` 登记。`PartCatalog.Engine/Tank/Control/Nose` 仍按 Id 查 cfg。
+    - `PartInstance` 变成树节点：`Definition, ParentIndex, Attach(PartAttachKind: Root/StackTop/StackBottom/Surface),
+      Position(中心，船体局部坐标，原点 = 整船最低点)`；`CenterOffset`/`BaseOffset` 保留为 `Position.Y` 的旧口径，
+      `OffsetX/OffsetZ` 给侧贴。`VesselAssembly.FromLayout(name, IReadOnlyList<CraftPart>)` 是唯一构建入口
+      （`CraftPart(PartId, Parent, Attach, X, Y, Z)` 相对根中心），`Stack()` 仍按旧单链快捷构造；校验唯一根/无环/
+      父下标合法/零件存在。`CenterOfMassHeight` 保留，新增 `CenterOfMassPosition` 与 `MassProperties.CenterOfMassLocal`
+      （三维质心）；`InertiaTensor` 是完整 3×3 对称张量（六分量 + 解析求逆，X/Z 横向不再合并成均值），
+      `LandingGear`/Bepu 复合凸体（零件偏移减去完整三维质心）/`BuildMeshes`/`RenderExtract`（`_partOffsets`）/
+      Program 的 `baseWorld`/`Vessel.PlaceOnSurface` 都按三维偏移处理。
+      **飞行物理按 2026-12-29 修正**：`VesselAssembly.Engines`（`EngineMount`）逐台记录发动机位置、喷口、推力、
+      矢量参数与羽流几何（cfg 的 `nozzleExitRadius/nozzleAreaRatio/plumeLength`）；`Vessel.AccumulateEngineThrust`
+      把每台推力作用在各自安装点，`r × F` 产生绕**湿质心**的力矩（当前无 gimbal，方向恒为 +Y；未来挂 gimbal 会共用偏转）。
+      自由飞行与 Bepu 求解器（力矩并入 `SetControlTorque`）都走这一条；`SolverThrustForce` 与
+      `PhysicsStep` 的推力方向用合力方向。渲染 `SetVesselPlume` 每台发动机一个羽流 + 喷口内壁发光
+      （`Scene.MaxPlumes=8` 上限），用 `Vessel.EffectiveThrottle`（节点点火=1，手动看油门）。
+      气动按"柱"处理自制载具：`VehicleGeometry.Columns` 把同一 X/Z 轴线的零件归为一柱（侧贴助推器各自成柱），
+      `ReferenceArea`/底部投影/迎风台阶/波阻都逐柱求和；`PartGeometry` 带 `OffsetX/OffsetZ/HasEngine`，
+      横流按零件三维偏移与完整 ω×r 算力矩；`AxialOrder/TopPartIndex/BottomPartIndex` 供热与旧接口，
+      `ReentryThermal` 迎风端取 Top/BottomPartIndex；再入粒子从侧贴零件自己的 X/Z 位置喷出。
+      ⚠️ 仍是近似的部分：每根柱做独立细长体（不模拟柱间遮挡/干扰流场）、再入等离子 proxy 仍是绕船轴的旋转体、
+      RCS 模块虽有每轴汇总模型但当前无零件挂载、`Gimbal` 类保留但当前发动机不摆动。
+    - `VesselCraftFile`：craft 文本存档 `SHIP { name, partCount, PART { part, parent, attach, x, y, z } }`
+      （`x/y/z` 相对根中心，`0.######` 格式）；`Save/Load/LoadAssembly`。VAB `SAVE/LOAD/LAUNCH` 用
+      `saves/tulsat-1.craft`（`/saves/` 已加入 gitignore），启动参数 `--craft <文件>` 直接加载为飞行载具。
+  - **VAB 载具装配车间（2026-12-28）**：
+    - Core `src/TSP.Core/Editor/`：`VabRoom`（宽 96 / 深 72 / 高 135 m，`WallMargin=1.5`，`ClampPart`/`Fits`/`Contains`）、
+      `VabCraft`、`VabOrbitCamera`。
+      - 放置模型（树状，2026-12-28 重做）：首件是**根**，悬浮在房间半空（中心在 `Height/2`）；其余部件挂在已有部件上：
+        `TrySnapCarryTo(target, preferAbove)` 接顶部/底部节点（节点占用 `IsNodeOccupied` 或出房间时改试另一节点）；
+        `TrySnapCarryByRay(origin, dir, out hitIndex)` 用 `RaycastDetailed`（圆柱近似，返回命中点与 Side/TopCap/BottomCap）：
+        端帽或侧壁上下 20% → 堆叠节点；中段侧壁 → `PartAttachKind.Surface` 侧贴（径向偏开 parentR+childR+0.02，
+        中心 Y 跟命中点并钳进房间，所有携带件都要 `CarryFitsAt`）。
+      - `TryPickUpPart(index)` 拿起的是**整棵子树**（BFS 收集后代；移出 `_parts`，`_carryNodes` 存相对根中心的本地偏移，
+        记住 `_carryOriginal` 快照）。`MoveCarryFree` 按子树包围盒整体钳进房间；`ConfirmCarry` 仅在 `CarrySnapped` 时
+        把子树追加回列表（根接 `_carryAttachParent`，后代父下标映射到新位置）；`CancelCarry` 用快照整棵还原。
+        `CarriedParts` 给渲染/UI 画全部携带件；`ExportLayout`/`FromLayout`/`SaveCraft`/`LoadCraft` 与 `CraftPart` 互转。
+      - `VabOrbitCamera`：默认注视 `Height/2`、`DefaultDistance=26`、`MaxFocusY=130`；`Orbit`/`Elevate`/`Zoom`；
+        `MaxInsideDistance()` 把眼点限制在房间内。
+      回归 `VabRoomTests`（26 项）+ `PartDataTests`（cfg/树/craft）。
+    - Viewer `VabUi.cs`：**只用 draw list + 手工命中测试**画左侧竖栏（`PartCatalog.All()` 当前 4 件；显示名去掉
+      "Tulsat " 前缀）+ 右上 `LOAD / SAVE / LAUNCH / EXIT VAB`（`LoadRect/SaveRect/LaunchRect/ExitRect`，
+      `IsOverTopButtons`）+ 底部操作提示 + ESC 的 `VAB MENU`（RESUME / EXIT TO GAME）。`VabSession.Status` 显示
+      保存/读取结果。布局函数同时供绘制和命中测试使用；不要改成 ImGui 窗口。UI 文案必须纯 ASCII。
+      ⚠️ **竖栏图标框必须“挖空”两层底色**：`DrawSidebar` 的竖栏总底色与卡片底色都拆成图标框外的四块/条带绘制
+      （draw list 不能擦除）。只挖卡片不挖竖栏底色，图标会被 235 alpha 的底色盖成近黑。
+    - 交互（`VabSession` + Program 的 VAB 整帧分支）：
+      - 竖栏点击：空场景 → 首件悬浮放置；非空 → 携带（`CarryPressHeld=true`）。
+      - 画布点击（空手）：用鼠标射线 `Raycast` 已放部件 → 命中就 `TryPickUpPart` 拿起整棵子树（`OnMouseButton` 用
+        `VabPointerHitsPart` 避免同一次按下又开始拖相机）。
+      - 携带中每帧（鼠标在画布上）：`TrySnapCarryByRay` 吸附；没吸附成功时用鼠标射线与过焦点、垂直相机朝向的
+        平面求交（`TryVabPlaneHit`）做自由预览；点击画布只在 `CarrySnapped` 时 `ConfirmCarry`；拖出竖栏松手
+        吸附上才放置；右键 / ESC `CancelCarry`（拿起的部件还原原位）。
+      - 拖动空白处绕房间中心竖轴旋转（携带中/竖栏/退出按钮/部件上不转镜头）；滚轮 `Elevate` 上下、`Shift+滚轮`
+        `Zoom`。`OnMouseButton/OnCursorPos/OnScroll/HandleKey` 都必须先分支 `vabActive`。
+    - 渲染（`RenderExtract`）：`RegisterVabParts`（glTF 子网格或程序化圆柱，`--no-models` 可退）、
+      `BeginVabFrame`、`AddVabRoom`、`AddVabPart`、`AddVabSidebarIcons`。房间是 6 个朝内四边形（无贴图、顶点色
+      区分面）。**竖栏图标直接用零件 3D 模型**：`AddVabSidebarIcons` 把模型放在相机前方固定深度（0.9 m）的
+      相机空间位置，屏幕投影落在 `VabUi.ItemIconRect` 的透明框里（自适应缩放、微俯 + 绕竖轴侧转）；背后垫一块
+      深色底板（`_vabIconBackdropMesh`，深 1.06 m）防透出房间；另用 `_vabLights[3]/[4]` 两盏相机随身小范围点光。
+      图标用 `_vabIconVisuals` 里的材质副本（`Metallic ×0.15`、粗糙度 ≥0.45）：原零件金属度 0.85 在 50 px 图标
+      里几乎全黑，降金属度后漫反射才看得出外形；网格/贴图仍是同一套模型。
+      ⚠️ **`_vabLights` 里未用的槽必须是 `Light.Point(default, default, 0, 1)`，不能是 `default`**：`default(Light)`
+        的 `Type` 是 `Directional`，会被渲染器当成太阳方向光去算级联阴影，零方向 `float3.Normalize` 直接除零
+        （菜单打开跳过图标时必现 `DivideByZeroException`）。
+      ⚠️ **不要给 VAB 加方向光**：无方向光时太阳级联阴影不跑、IBL 昼夜因子=0；室内用点光 + `VabAmbient`。
+      `BeginFrame` 必须恢复游戏的光照/曝光（`_scene.Lights = _lights`、`Exposure`、`Ambient`、阴影开关），
+      否则从 VAB 退回游戏后场景用错灯光。
+    - 菜单流向：暂停菜单新增 `ENTER VAB`（`DrawPauseMenu(..., ref bool enterVab, ...)`）→ `vabActive=true`、
+      `menuOpen=false`、`paused=true`；主循环在最小化恢复之后走独立整帧分支（跳过游戏仿真/相机，自己
+      `BeginUiFrame` → VAB 交互和 `VabUi.Draw` → `extract.BeginVabFrame/AddVabRoom/AddVabPart/AddVabSidebarIcons`
+      → `EndUiFrame` → `Host.Draw` → 截图/帧数退出 → `continue`）。退出按钮 / 菜单 `EXIT TO GAME` → `vabActive=false`、
+      `menuOpen=true`、`paused=true`（回到暂停菜单，游戏保持冻结）。
+    - SAVE / LOAD / LAUNCH（Program）：`SaveVabCraft()` 只在非空且未携带时 `SaveCraft(saves/tulsat-1.craft)`；
+      `LAUNCH` 保存后置 `launchRequested`，VAB 分支末尾调本地函数 `LaunchVabCraft()`（定义在 `extract` 创建之后）：
+      用 `ExportLayout → VesselAssembly.FromLayout` 造新装配体、新建 `Vessel`、`extract.RegisterVessel` 重注册网格、
+      重置 simTime/warp/暂停/菜单/输入/相机焦点、`PlaceOnSurface` 放到母星阳面地面、重建 Bepu 求解器，
+      然后 `vabActive=false` 下一帧直接进飞行视图。`--craft <file>` 在启动时用 `VesselCraftFile.LoadAssembly` 加载。
+      `--vab` 启动即进 VAB；`--vab-demo` 按节点堆好整船（发动机→贮箱→控制舱→头锥）悬浮目检；`--vab-side-demo`
+      额外侧贴一个贮箱；`--vab-menu` 启动即开 VAB 菜单；`--vab-test` 自检（配 `--frames 100`，日志 `[vab-test] PASS`）；
+      `--vab-launch-test` 堆船 → 保存 → LAUNCH 切飞行（配 `--frames 90`，日志 `[vab-launch]`）。
   - **Patched conic 轨迹**（`TSP.Core/Orbital/PatchedConicTrajectory.cs`）：`Predict(system, body, orbit, startTime,
     maxSegments, segmentsPerPatch)` 每段找"离开当前 SOI / 进入子天体 SOI"最早事件，在边界用
     `SoiTransition.ToParentFrame/ToChildFrame` 切参考系并接下一段。段数就是总段数（含当前段，默认 4）。
@@ -840,6 +933,11 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--map-yaw <弧度>` / `--map-pitch <弧度>` | 调试用：地图视图初始机位（目检标记遮挡用） |
 | `--minimize-test` | 调试用：第 60 帧最小化、第 150 帧恢复（配 `--frames 240` 回归最小化/恢复不崩） |
 | `--pause-test` | 调试用：暂停冻结回归（配 `--orbit --alt 200 --frames 120`；第 30 帧 `/` 暂停、40–45 帧乱按 W/Shift/Z/T/R/G、第 90 帧比对状态，日志 `[pause-test] PASS`） |
+| `--vab` / `--vab-demo` / `--vab-menu` | 调试用：启动即进 VAB（96×72×135 m 无贴图车间 + 竖栏 + 3D 模型图标）/ 按节点堆好整船悬浮目检 / 启动即开 VAB 菜单 |
+| `--vab-side-demo` | 调试用：整船再侧贴一个贮箱到主贮箱侧面，目检侧贴 |
+| `--vab-launch-test` | 调试用：堆船 → 保存 craft → LAUNCH 切到飞行（配 `--frames 90`，日志 `[vab-launch]`） |
+| `--vab-test` | 调试用：VAB 自检（首件悬浮、节点吸附、拿起子树改接/取消还原、镜头边界；配 `--frames 100`，日志 `[vab-test] PASS`） |
+| `--craft <文件>` | 启动时加载 craft 文件（`saves/*.craft`）作为飞行载具 |
 | `--time <秒>` | 调试用：初始游戏时刻（例如 `21600` = 6 h 后；目检自转相位/落点） |
 | `--speed-orbit` | 调试用：速度 HUD 启动即为 ORBIT 口径（默认 SURFACE，点击可切） |
 | `--shot <path>` | 在第 40 帧把**渲染结果**回读存成 PNG（扩展名会被改成 `.png`），然后退出 |

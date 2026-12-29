@@ -3155,3 +3155,182 @@ Reentry Particle Effect (Renewed)（粒子触发/预算、尾迹滞后坑）与 
 第 90 帧 `[pause-test] PASS dOrient=0.00 dOmega=0.00 dTime=0.000 throttle=0.00/0.00 ctlThrottle=0.00/0.00
 pitch=0.00/0.00 burning=False/False rcs=True/True sas=PROGRADE/PROGRADE`，恢复后 `paused=False`，正常退出。
 （正式 `bin/Release` 构建时游戏进程还在运行锁着 exe，需关闭后 `scripts\build.cmd` 部署。）
+
+## 49. VAB 场景与部件放置（2026-12-28）
+
+**需求**：先做 VAB 界面：96×72×135 m 无贴图空间场景、空间内无物品；左侧部件竖栏（放当前部件），点击部件可脱出到空间内；
+空场景时点击直接放置；拖动空白处绕中心轴旋转、滚轮上下移动、Shift+滚轮拉近拉远；在菜单界面点击进入和退出。
+
+**实现**：
+- Core `src/TSP.Core/Editor/`：
+  - `VabRoom`：尺寸常量 96/72/135、`WallMargin=1.5`、`ClampFloorPoint`/`Contains`。
+  - `VabCraft`：地面放置列表；`ClickSidebarPart` 空场景直接放中心 (0,0)，非空进入携带；`MoveCarry` 钳进地面；
+    `ConfirmCarry`/`CancelCarry`；`PlaceAt` 供首件/演示/测试。
+  - `VabOrbitCamera`：`Orbit(dx,dy)` 绕中心竖轴旋转并限俯仰 `[-0.15,0.75]`、`Elevate(wheel)` 上下移动注视高度
+    `[8,104]`、`Zoom(wheel)` 按 1.15^−wheel 拉近拉远 `[5, MaxInsideDistance]`；`MaxInsideDistance()` 同时约束
+    水平（按当前偏航离最近墙）与垂直（当前注视高度+俯仰不穿顶/地），相机永远在房间内。
+  - 单测 `VabRoomTests` 16 项：尺寸、空场景直放、非空携带/确认/取消、钳制、换携带件、镜头绕轴/上下/缩放/全角度边界。
+- Viewer：
+  - `VabUi.cs`：`VabSession`（Craft/Camera/MenuOpen/CarryPressHeld），纯 draw-list 绘制竖栏（标题、图标剪影、
+    显示名去掉 "Tulsat " 前缀、尺寸/质量、底部状态）、右上 `EXIT VAB`、底部镜头提示、ESC 的 `VAB MENU`
+    （RESUME / EXIT TO GAME）；布局与命中测试共用 `ItemRect`/`ExitRect`/`MenuButtonRect`。
+  - `RenderExtract`：`RegisterVabParts`（glTF 子网格，缺模型回退程序化圆柱）、`BeginVabFrame`、`AddVabRoom`、
+    `AddVabPart`。房间 6 个朝内四边形，顶点色区分地面/墙/顶（无贴图）；3 盏室内点光 + 环境光，**不放方向光**
+    （避免太阳级联阴影与 IBL 昼光因子；`BeginFrame` 恢复游戏灯光/曝光/阴影开关）。
+  - `Program.cs`：暂停菜单新增 `ENTER VAB` 按钮（`DrawPauseMenu` 多一个 `ref bool enterVab`）；`vabActive` 整帧分支
+    （在最小化恢复后、游戏仿真前）：先处理鼠标（菜单/退出/竖栏/携带/射线拾取/右键取消）并 `VabUi.Draw`，
+    再构建 VAB 场景并 `host.Draw`。`OnMouseButton/OnCursorPos/OnScroll/HandleKey` 先分支 VAB：
+    拖动绕中心、滚轮 Elevate、Shift+滚轮 Zoom（`shiftDown`）、ESC 取消携带或开关 VAB 菜单、屏蔽游戏键位。
+    退出 → `vabActive=false; menuOpen=true; paused=true` 回暂停菜单。
+  - 调试参数：`--vab`、`--vab-demo`、`--vab-menu`、`--vab-test`。
+
+**验证**：
+- `VabRoomTests` 16/16；Core 全量 346 通过 / 2 既有失败（`TerrainDetailLodAssetsTests...SaneTexels` 历史、
+  `SurfaceContactTests.RestingVessel_ShouldNotSinkOrDrift` 纯远程 f7a1afe 同样失败）。
+- Viewer 构建 0 错误并部署 `bin/Release`；`--vab-test --quality low --frames 80` → 日志
+  `[vab-test] frame10 empty=True placedFirst=True count=1`、`frame20 carrying=True moved=True`、
+  `PASS placedSecond=True yawChanged=True elevated=True zoomed=True cameraInside=True count=2`。
+- 截图：`artifacts/screenshots/vab_empty.png`（空旷车间 + 竖栏 + EXIT VAB + 操作提示）、
+  `vab_demo2.png`（4 件零件成一排、模型与灯光正常、竖栏文字不裁切）、`vab_menu.png`（VAB 菜单）、
+  `vab_entry_menu.png`（暂停菜单 4 按钮布局正常）。
+
+### 49.1 VAB 迭代：首件悬浮、节点吸附、已放部件可拿起、竖栏模型图标（2026-12-28）
+
+**反馈**：首件应放在空中，其他部件与已放部件交互而不是放地面；已放部件可再次点击调整位置；部件栏图标直接用模型。
+
+**实现**：
+- Core `VabCraft` 重写为三维栈装配：`VabPartPlacement(PartId, X, BaseY, Z)`；首件 `SpawnBaseY=(Height−Length)/2` 悬浮房间半空；
+  `TrySnapCarryTo(target, preferAbove)` 按顶部/底部节点吸附（X/Z 对齐），节点占用（`IsNodeOccupied`）或出房间时回退另一节点、
+  两个都不行则不吸附；`TryPickUpPart` 拿起已放部件（移出列表、记住原位，`CancelCarry` 还原，`ConfirmCarry` 放到新位置）；
+  `TrySnapCarryByRay` + `Raycast`（竖直圆柱近似，落点上半→先试顶部、下半→先试底部）；`MoveCarryFree` 仅自由预览不可确认。
+- `VabRoom.ClampPart` 按半径+长度钳制；`VabOrbitCamera` 默认注视 `Height/2`（67.5 m）、`DefaultDistance=26`、`MaxFocusY=130`。
+- Viewer：`Program` VAB 分支改为射线拾取（点已放部件=拿起；携带中指向部件=吸附，空处=相机平面自由预览；确认需 `CarrySnapped`）；
+  `OnMouseButton` 用 `VabPointerHitsPart` 避免点部件时同时拖相机；`--vab-demo` 改为按节点堆整船悬空；`--vab-test` 扩为
+  悬浮/吸附/拿起/改接/取消还原/镜头全套断言。
+- 竖栏图标用模型：`RenderExtract.AddVabSidebarIcons` 把零件 glTF 模型放到相机前方 0.9 m 的相机空间位置（投影落在
+  `VabUi.ItemIconRect`），后方 `_vabIconBackdropMesh` 深色底板 + `_vabLights[3]/[4]` 两盏相机随身小范围点光；
+  图标材质用 `_vabIconVisuals` 副本（Metallic×0.15、粗糙度≥0.45），否则高金属度在 50 px 图标里全黑。
+  `VabUi.DrawSidebar` 竖栏总底色与卡片底色都按 `ItemIconRect` 挖空（只挖一层会被 235 alpha 底色盖暗）。
+  修正：`_vabLights` 未用槽必须是 `Light.Point(...,0,1)` 而非 `default`，否则 Type=Directional 被当太阳光导致
+  零方向归一化除零（菜单打开时必现）。
+
+**验证**：`VabRoomTests` 22/22；Core 352/352（排除两条既有失败：`TerrainDetailLodAssetsTests...SaneTexels`、
+`SurfaceContactTests.RestingVessel_ShouldNotSinkOrDrift`）；正式 `bin/Release` 构建 0 错误；`--vab-test --frames 100`
+日志三层均真（frame10 floating baseY=66.30、frame20 snapped alignedAbove、PASS 全部 True）；截图
+`artifacts/screenshots/vab2_demo_f.png`（整船悬在房间中心，竖栏 4 个图标为真实模型）、`crop_vab2_icons_f.png`、
+`vab2_after_test.png`（自检后贮箱接在发动机下方）、`vab2_menu.png`、`vab2_empty_f.png`。
+`TSP.Render.Smoke` 仍有一条与本次无关的 USSA76 大气密度跳变失败（协作者新代码，未动）。
+
+## 50. 重做部件系统：cfg 数据驱动、树状载具、侧贴、craft 存档与 VAB LAUNCH（2026-12-28）
+
+**需求**：部件与载具数据驱动；部件参考 KSP 用 cfg 定义功能并模块化；载具为树状（首件为根，每个部件吸附在前一个部件上）；
+VAB 移动部件时子部件跟着动；文件保存并可从 VAB 拿出来在游戏里使用；部件可侧贴；测试发动机比冲调到 1630 s。
+
+**实现**：
+- 配置解析：`TSP.Core.Data.ConfigNode`（KSP 风格块/键值/注释/引号，`Parse/SaveFile/ToText`）。
+- 部件数据驱动：`data/parts/{engine,tank,control,nose}.cfg`，`PART` 顶层写几何/质量/`sortOrder`，每个功能一个
+  `MODULE { name = ... }`（engine/gimbal/tank/command/reaction-wheel/rcs/thermal）。`PartCatalog` 改为扫描 cfg
+  （`TSP_DATA_DIR` 或向上查找 `data/parts`），未知模块/形状/缺字段抛错；`ThermalModule` 让热参数也成为模块。
+  测试发动机 `isp = 1630`（ve = 15984.84 m/s，60 kN 下流量约 3.75 kg/s）。
+- 树状载具：`PartInstance` 增加 `ParentIndex/Attach/Position`（中心，三维，原点=整船最低点）；新增
+  `PartAttachKind(Root/StackTop/StackBottom/Surface)` 与 `CraftPart(PartId, Parent, Attach, X, Y, Z)`；
+  `VesselAssembly.FromLayout` 统一从布局构建（校验唯一根/无环/父下标/零件存在），`Stack()` 保留旧快捷构造。
+  质心/惯量/接触点/Bepu 复合体/网格/渲染偏移/落地放置/程序 baseWorld 全部按三维偏移（含侧贴 X/Z）适配；
+  气动/热/矢量力臂仍按轴对称近似（横向力臂不参与力矩），已在 AGENTS 注明。
+- VAB 树编辑：`VabCraft` 内部节点带父下标与连接方式；`TryPickUpPart` 拿起整棵子树（本地偏移 + 快照还原），
+  `ConfirmCarry` 把子树接回新父节点；`TrySnapCarryByRay` + `RaycastDetailed` 区分端帽/侧壁：端帽或侧壁上下 20%
+  吸堆叠节点（占用/出界回退另一节点），中段侧壁侧贴（径向 parentR+childR+0.02，Y 跟命中点并钳进房间）；
+  `ExportLayout/FromLayout/SaveCraft/LoadCraft`。
+- craft 存档：`VesselCraftFile`（`SHIP { name PART { part parent attach x y z } }`，x/y/z 相对根中心），
+  默认 `saves/tulsat-1.craft`（`/saves/` 入 gitignore）；启动参数 `--craft <文件>` 可直接作为飞行载具。
+- Viewer：VabUi 右上角 `LOAD / SAVE / LAUNCH / EXIT VAB`；Program 新增 `SaveVabCraft()` 与 `LaunchVabCraft()`：
+  从 VAB 布局生成新 `VesselAssembly`/`Vessel`、重注册渲染网格、重置仿真状态、放到母星阳面地面、重建 Bepu 求解器后
+  直接进飞行视图；携带渲染改为遍历 `CarriedParts`。调试参数 `--vab-side-demo`、`--vab-launch-test`、`--craft`。
+
+**验证**：
+- Core 全量 363/363（排除两条既有失败 `TerrainDetailLodAssetsTests...SaneTexels`、`SurfaceContactTests.RestingVessel_ShouldNotSinkOrDrift`）；
+  新增 `PartDataTests`（cfg 顺序/1630s/模块/热参数/ConfigNode/树+侧贴装配体/质心惯量接触点网格/craft 往返）与
+  `VabRoomTests` 扩到 26 项（侧贴射线吸附、子树整体拿起/移动/取消还原/重吸附、craft 往返）。
+- 正式 `bin/Release` 构建 0 错误；`--vab-test --frames 100` 日志 `[vab-test] PASS`；
+  `--vab-side-demo` 截图 `artifacts/screenshots/vab3_side_final.png`（侧贴贮箱 + 四个按钮）；
+  `--vab-launch-test --frames 80` 日志 `[vab] saved parts=4` → `[vab-launch] launched parts=4 mass=3580kg thrust=60000N landed=True`，
+  截图 `vab3_launched.png`（飞行视图地面开局）；`--craft saves/tulsat-1.craft --orbit --alt 200` 正常加载；
+  `--craft saves/side-test.craft`（侧贴 5 件）地面开局与渲染截图 `side_flight.png` 正常。
+
+### 50.1 修复：VAB 部件超过 8 个时保存后 LAUNCH 无效、飞船无法控制（2026-12-28）
+
+**现象**：12 个部件的 craft 点 SAVE 成功，再点 LAUNCH 无效，回到飞行后飞船停在原地不受控制；日志出现
+`The vessel has 12 parts but the extract budget is 8`，栈在 `RenderExtract.RegisterVessel` ← `LaunchVabCraft`。
+
+**根因**：`RenderExtract` 把部件槽写死为 `MaxParts = 8`、场景对象数组写死为 `MaxObjects`。`LaunchVabCraft()`
+先执行了 `assembly = launched; vessel = new Vessel(...)`，再调 `extract.RegisterVessel()` 抛异常，结果停在
+"新船体已建、网格未注册、`paused` 仍为 true"的半切换状态。
+**修复**：
+- `RenderExtract` 去掉固定部件预算：部件偏移/网格/外观数组按载具部件数扩容；新增加载载具前的
+  `ReleaseVesselMeshes()` 归还上一艘船的网格句柄；`EnsureObjectCapacity()` 按"天体 + 地形 + 本船实际子网格数"
+  扩容绘制对象数组，并把新数组重新挂到 `Scene.Objects`（`Scene.Objects` 由 `init` 放开为 `set`）。
+- 去掉 glTF 模型子网格数 ≤4 的人为上限（`RegisterVabParts` / `RegisterVessel` 两处）。
+- 新增 `--vab` / `--vab-launch-test` 配合 `--craft <文件>` 预载 VAB 存档的入口，便于复现多部件链路。
+
+**验证**：`--quality low --vab-launch-test --craft saves/tulsat-1.craft --frames 120 --shot artifacts/screenshots/vab_launch12.png --shot-frame 100`：
+日志 `[vab] loaded craft from --craft parts=12` → `[vab-launch] launched parts=12 mass=15140kg thrust=180000N length=25.4m landed=True` →
+`state ... view=flight`（无 `paused`），无异常帧；截图 12 部件（主栈 + 两侧贴助推）立在地面；
+`--craft saves/tulsat-1.craft --orbit --frames 25` 启动加载正常；`dotnet test tests/TSP.Core.Tests -c Release` 363/363。
+
+### 50.2 飞行物理/渲染从"单链轴对称"升级到多发动机树状载具（2026-12-29）
+
+**问题**：做完 VAB 树状载具后，飞行侧仍沿用单链轴对称假设：
+- 推力只有全船一个合力、作用在质心，**偏置发动机（侧挂助推器）不产生力矩**；万向节只认第一台发动机的轴向力臂；
+- 渲染尾焰/喷口发光只在船底中心生成一个，不按发动机安装位置；
+- `InertiaTensor` 把 X/Z 横向惯量合成一个均值且无惯量积；Bepu 复合碰撞体只减质心 Y 不减 X/Z；
+- 气动/热按 `Parts` 数组顺序假设自下而上堆叠（VAB 树顺序根可任意）；气动横流只算 Y 力臂；
+- 节点自动点火时羽流读 `Control.Throttle`（可能为 0）→ 自动点火看不见尾焰；
+- 无发动机的 craft（只放结构件）发射时 `Vessel` 构造函数因 `exhaustVelocity=0` 抛异常。
+
+**实现**：
+- `EngineMount`/`VesselAssembly.Engines`：逐台发动机记录零件位置、喷口底面中心、推力、矢量参数与羽流几何；
+  `EngineModule` 增加 `nozzleExitRadius/nozzleAreaRatio/plumeLength`（cfg 可配，默认与 3 m 发动机模型一致）。
+- `Vessel.AccumulateEngineThrust`：各发动机推力分别作用在安装点，`r × F` 相对**湿质心**累加力矩；
+  带 gimbal 的发动机跟随共用 `Gimbal` 偏转；`IntegrateAttitude` 的总力矩 = 轮 + RCS + 发动机 + 气动
+  （Bepu 路径并入 `SetControlTorque`，自由飞行并入 `Attitude.Integrate`）；`PhysicsStep`/`SolverThrustForce`
+  的推力方向用发动机合力方向（节点无姿态旧分支保持节点方向）。
+- `RenderExtract.SetVesselPlume`：遍历 `assembly.Engines`，每个喷口位置生成自己的 `PlumeInstance`（数量上限
+  `Scene.MaxPlumes=8`）与喷口内壁发光；排气方向跟随万向节偏转；`Vessel.EffectiveThrottle` 统一物理/羽流油门口径。
+- `InertiaTensor`：完整三轴对称张量（XX/YY/ZZ/XY/XZ/YZ + 解析求逆），`FromAssembly` 按三维偏移累加；
+  保留旧构造与 `Transverse/Axial/About` 兼容；`AttitudeAuthority`/Bepu `BodyInertia` 改用完整矩阵。
+- Bepu `BuildCompoundShape` 零件偏移减去完整湿质心 `(X,Y,Z)`。
+- `VehicleGeometry`：`PartGeometry` 增 `OffsetX/OffsetZ`，新增 `AxialOrder/TopPartIndex/BottomPartIndex`；
+  气动轴向顺序/迎风台阶/波阻改用 `AxialOrder`，底部面积取真实最低零件，横流按三维力臂与完整 `ω×r` 算叉乘力矩。
+- `ReentryThermal` 迎风端用 `TopPartIndex/BottomPartIndex`；再入粒子从侧贴零件自己的 X/Z 位置喷出。
+- `Vessel` 构造函数允许 `thrust == 0 && exhaustVelocity == 0`（无发动机结构件可发射）。
+
+**验证**：
+- 新增 `MultiEngineDynamicsTests` 7 项（安装点/喷口、偏置发动机产生 +Z 力矩、对称双助推力矩抵消、
+  侧贴后 Izz>Ixx、VAB 根序与 `Stack()` 气动一致、热迎风端正确、无发动机可构造）；
+- `dotnet test tests/TSP.Core.Tests -c Release`（排除两条既有失败）**370/370** 通过；
+- `--craft artifacts/multi-verify.craft --orbit --burn 5 --shot artifacts/screenshots/multi_plume_orbit.png`
+  截图可见 3 个喷口各自羽流（日志无异常）；`--vab-launch-test --craft artifacts/multi-verify.craft --burn 3`
+  地面发射 12 件成功，截图 `artifacts/screenshots/vab_launch12_burn.png` 三个尾焰、`tq ~3.2 kN·m` 离地；
+- `--vab-launch-test --craft artifacts/no-engine.craft` 日志 `launched parts=3 mass=3280kg thrust=0N landed=True`，无异常。
+
+### 50.3 移除 RCS/发动机矢量的"假力矩"、加大动量轮、修自制载具姿态与气动（2026-12-29）
+
+**需求**：载具没有装 RCS 发动机，RCS 开关不应改变力矩；发动机目前不能摆动，去掉矢量带来的异常力矩；
+动量轮力矩加大；修复自制载具姿态控制有时混乱；气动要符合自制载具状态。
+
+**实现**：
+- `data/parts/control.cfg`：删掉 `rcs` MODULE；反作用轮 `torque 5000→40000`、`maxMomentum 4000→80000`
+  （按默认 2.2e4 惯量算横轴制动 0.9 rad/s²；大型 9 件侧挂 2.8e5 惯量也能 ~0.14 rad/s 机动）。
+- `data/parts/engine.cfg`：删掉 `gimbal` MODULE（发动机不摆动；不再产生万向节力矩）。
+- `AttitudeControl.AttitudeAuthority.From` 无 RCS 分支：`budgetFraction 0.30→0.50`。旧 30% 把动量预算
+  限得过死，9 件自制载具（Ixx≈2.8e5）SAS 峰值角速度只有 0.017 rad/s，看起来像姿态不收敛/混乱；
+  50% 时峰值处轮子正好还剩一半力矩，与制动曲线假设一致。回归：`CustomAsymmetricCraft_SasTrackDirection_Converges`、
+  `SasHold_RestoresOrientation`（9 件侧挂布局，40s 内收敛到 <0.02 rad）。
+- Viewer：`R` 键只在 `RcsTorque > 0` 时切换 RCS 并提示 `no rcs thrusters`；HUD 无 RCS/无 gimbal 能力时隐藏对应行。
+- 气动按"柱"：`VehicleGeometry.FromAssembly` 按水平 (X/Z) 位置把零件分组为 `Columns`（同轴堆叠同柱，侧贴助推器各自成柱），
+  `ReferenceArea` = 各柱最大横截面积之和；`PartGeometry` 增加 `HasEngine`。`ShapeAerodynamics` 的
+  `BaseArea`/`EngineBaseArea`/`FrontalFaceArea`/`ForebodyWaveIntegral` 全部逐柱计算，并排助推器不再被当成单筒火箭。
+- 测试更新：`PartTests`（反作用轮 40000、RcsTorque 0）、`PartDataTests`（无 gimbal/rcs 模块）、
+  `AttitudeTests`（RCS 开关不改力矩不烧推进剂）、`MultiEngineDynamicsTests`（无 gimbal + 气动并排柱测试）。
+
+**验证**：`dotnet test tests/TSP.Core.Tests -c Release`（排除 2 条既有失败）见后续记录；Viewer 构建 0 错误。

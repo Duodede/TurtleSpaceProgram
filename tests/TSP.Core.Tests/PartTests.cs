@@ -22,8 +22,8 @@ public class PartTests
         Assert.Equal(1_500.0, assembly.PropellantCapacity, 6);
         Assert.Equal(60_000.0, assembly.Thrust, 6);
 
-        // ve = Isp · g0 = 100000 × 9.80665
-        Assert.Equal(980_665.0, assembly.ExhaustVelocity, 3);
+        // ve = Isp · g0 = 1630 × 9.80665（测试发动机数据在 data/parts/engine.cfg）
+        Assert.Equal(1630.0 * 9.80665, assembly.ExhaustVelocity, 3);
 
         // 2.4 + 6.0 + 1.2 + 3.6
         Assert.Equal(13.2, assembly.Length, 6);
@@ -73,8 +73,8 @@ public class PartTests
     {
         VesselAssembly assembly = VesselAssembly.Default();
 
-        // ṁ = T / ve = 60000 / 980665
-        double expectedFlow = 60_000.0 / 980_665.0;
+        // ṁ = T / ve = 60000 / (1630 × 9.80665)
+        double expectedFlow = 60_000.0 / (1630.0 * 9.80665);
         Assert.Equal(expectedFlow, assembly.MassFlow, 9);
 
         // 再反算一次，确认没有把 ve 弄错
@@ -87,10 +87,10 @@ public class PartTests
         VesselAssembly assembly = VesselAssembly.Default();
 
         Assert.True(assembly.IsCommandable);
-        // Torque 是"姿控力矩合计"：反作用轮 5000 + RCS 2000
-        Assert.Equal(5_000.0, assembly.ReactionWheelTorque, 6);
-        Assert.Equal(2_000.0, assembly.RcsTorque, 6);
-        Assert.Equal(7_000.0, assembly.Torque, 6);
+        // Torque 是"姿控力矩合计"：反作用轮 40000（无 RCS，发动机不摆动）
+        Assert.Equal(40_000.0, assembly.ReactionWheelTorque, 6);
+        Assert.Equal(0.0, assembly.RcsTorque, 6);
+        Assert.Equal(40_000.0, assembly.Torque, 6);
     }
 
     [Fact]
@@ -106,7 +106,7 @@ public class PartTests
         var fromNumbers = new Vessel(
             "b", "B", tulth, orbit,
             dryMass: 2_080.0, propellantMass: 1_500.0,
-            thrust: 60_000.0, exhaustVelocity: 100_000.0 * 9.80665);
+            thrust: 60_000.0, exhaustVelocity: 1630.0 * 9.80665);
 
         Assert.Equal(fromNumbers.TotalMass, fromParts.TotalMass, 6);
         Assert.Equal(fromNumbers.DeltaVRemaining, fromParts.DeltaVRemaining, 3);

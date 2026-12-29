@@ -19,6 +19,9 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
+# ---- 玩家/测试保存的 craft 存档（VAB SAVE / LAUNCH 生成）----
+/saves/
+
 # ---- Logs / temp ----
 *.log
 *.tmp

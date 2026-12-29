@@ -7,40 +7,116 @@ using TSP.Core.Vessels;
 
 namespace TSP.Core.Parts;
 
-/// <summary>装配体里的一个零件实例：定义 + 它底面的高度。</summary>
+/// <summary>装配体里的一个零件实例：定义、树关系与几何中心位置。</summary>
 public readonly struct PartInstance
 {
     public readonly PartDefinition Definition;
 
-    /// <summary>底面距装配体原点（最底部）的高度（m）。</summary>
-    public readonly double BaseOffset;
+    /// <summary>父部件在 <see cref="VesselAssembly.Parts" /> 里的下标；根部件为 -1。</summary>
+    public readonly int ParentIndex;
 
-    public PartInstance(PartDefinition definition, double baseOffset)
+    /// <summary>相对父部件的连接方式。</summary>
+    public readonly PartAttachKind Attach;
+
+    /// <summary>
+    /// 几何中心在船体局部坐标里的位置（米）。原点在整船最低点、根部件轴线上：+Y 沿推力轴向上，
+    /// +X 右、+Z 背。侧贴部件的 X/Z 非零；所有部件保持竖直（零件轴 +Y）。
+    /// </summary>
+    public readonly Double3 Position;
+
+    public PartInstance(PartDefinition definition, int parentIndex, PartAttachKind attach, Double3 position)
     {
         Definition = definition;
-        BaseOffset = baseOffset;
+        ParentIndex = parentIndex;
+        Attach = attach;
+        Position = position;
     }
 
     /// <summary>几何中心距装配体原点的高度（m）。</summary>
-    public double CenterOffset => BaseOffset + Definition.Length * 0.5;
+    public double CenterOffset => Position.Y;
+
+    /// <summary>底面距装配体原点的高度（m）。</summary>
+    public double BaseOffset => Position.Y - (Definition.Length * 0.5);
+
+    public double OffsetX => Position.X;
+
+    public double OffsetZ => Position.Z;
 }
 
 /// <summary>
-/// 一艘由零件堆起来的船。
+/// 装配体里一台发动机的安装信息：位置、喷口与性能都从零件模块汇总。
+/// 船体坐标原点 = 整船最低点轴线处（与 <see cref="PartInstance.Position" /> 同系）。
+/// </summary>
+public readonly struct EngineMount
+{
+    public readonly int PartIndex;
+    public readonly double PartLength;
+
+    /// <summary>发动机零件几何中心（船体坐标）。</summary>
+    public readonly Double3 Position;
+
+    /// <summary>喷口底面中心（船体坐标，零件底面）。</summary>
+    public readonly Double3 NozzlePosition;
+
+    public readonly double Thrust;
+    public readonly double ExhaustVelocity;
+
+    /// <summary>本发动机是否带矢量喷管（来自零件自己的 gimbal 模块）。</summary>
+    public readonly bool HasGimbal;
+    public readonly double GimbalRange;
+    public readonly double GimbalSlewRate;
+    public readonly double GimbalResponse;
+
+    public readonly double NozzleExitRadius;
+    public readonly double NozzleAreaRatio;
+    public readonly double PlumeLength;
+
+    public EngineMount(
+        int partIndex,
+        double partLength,
+        Double3 position,
+        Double3 nozzlePosition,
+        double thrust,
+        double exhaustVelocity,
+        bool hasGimbal,
+        double gimbalRange,
+        double gimbalSlewRate,
+        double gimbalResponse,
+        double nozzleExitRadius,
+        double nozzleAreaRatio,
+        double plumeLength)
+    {
+        PartIndex = partIndex;
+        PartLength = partLength;
+        Position = position;
+        NozzlePosition = nozzlePosition;
+        Thrust = thrust;
+        ExhaustVelocity = exhaustVelocity;
+        HasGimbal = hasGimbal;
+        GimbalRange = gimbalRange;
+        GimbalSlewRate = gimbalSlewRate;
+        GimbalResponse = gimbalResponse;
+        NozzleExitRadius = nozzleExitRadius;
+        NozzleAreaRatio = nozzleAreaRatio;
+        PlumeLength = plumeLength;
+    }
+}
+
+/// <summary>
+/// 一艘由零件树组成的船。
 ///
-/// 现阶段的装配模型是**单链堆叠**：零件从下往上依次相接，不给分叉。
-/// 这是刻意的取舍——KSP 的树状附着需要 attach node 求解、子装配、对称镜像，
-/// 那是一整套 VAB 的工作量；而"火箭"在实际玩法里有九成就是一条链。
-/// 等真的需要助推器并排时，再引入树结构（届时 <see cref="PartInstance"/>
-/// 会多一个父节点索引，其余统计代码不变）。
+/// 载荷模型与 KSP 一致：第一个放下的部件是**根**（<see cref="PartAttachKind.Root" />），
+/// 其它每个部件都挂在某个已放部件上（顶部/底部堆叠节点，或侧贴表面），
+/// <see cref="PartInstance.ParentIndex" /> 记下这棵树。零件的几何中心可有 X/Z 偏移（侧贴），
+/// 但所有零件轴都沿船体 +Y，所以现有气动/热/惯量仍是轴向模型（横向偏移按平行轴定理计入）。
 ///
-/// 所有性能参数都是**从模块汇总出来的**，不是手填的：
-/// 想换发动机，换一个零件即可；想知道这艘船能不能起飞，读 <see cref="Thrust"/>。
+/// 所有性能参数都从模块汇总，不在代码里写死：零件来自 <c>data/parts/*.cfg</c>。
 /// </summary>
 public sealed class VesselAssembly
 {
     private readonly List<PartInstance> _parts = new();
     private readonly List<PartModule> _modules = new();
+    private readonly List<EngineMount> _engines = new();
 
     private VesselAssembly(string name)
     {
@@ -51,8 +127,14 @@ public sealed class VesselAssembly
 
     public IReadOnlyList<PartInstance> Parts => _parts;
 
-    /// <summary>全部模块，按零件从下到上的顺序。</summary>
+    /// <summary>全部模块（按零件顺序）。</summary>
     public IReadOnlyList<PartModule> Modules => _modules;
+
+    /// <summary>全部发动机安装点（每台发动机一条，按零件顺序）。</summary>
+    public IReadOnlyList<EngineMount> Engines => _engines;
+
+    /// <summary>整船最高点到最低点的高度（m，含侧贴件伸出的部分）。</summary>
+    public double Length { get; private set; }
 
     /// <summary>干质量合计（kg）。</summary>
     public double DryMass { get; private set; }
@@ -66,82 +148,144 @@ public sealed class VesselAssembly
     /// <summary>质量流量合计（kg/s）。</summary>
     public double MassFlow { get; private set; }
 
-    /// <summary>姿控力矩合计（N·m）。反作用轮 + RCS，面板显示用。</summary>
+    /// <summary>姿控力矩合计（N·m）。</summary>
     public double Torque { get; private set; }
 
-    /// <summary>反作用轮力矩（N·m，每轴）。</summary>
     public double ReactionWheelTorque { get; private set; }
 
-    /// <summary>反作用轮可储存角动量（N·m·s）。</summary>
     public double ReactionWheelMomentum { get; private set; }
 
-    /// <summary>RCS 力矩（N·m，每轴）。</summary>
     public double RcsTorque { get; private set; }
 
-    /// <summary>RCS 满力矩时的推进剂流量（kg/s）。</summary>
     public double RcsMassFlow { get; private set; }
 
-    /// <summary>发动机矢量最大摆角（rad）。</summary>
     public double GimbalRange { get; private set; }
 
-    /// <summary>发动机矢量最大偏转角速度（rad/s）。</summary>
     public double GimbalSlewRate { get; private set; }
 
-    /// <summary>发动机矢量二阶响应自然频率（rad/s）。</summary>
     public double GimbalResponse { get; private set; }
 
-    /// <summary>
-    /// 发动机喷口到质心的轴向距离（m，恒为正）。
-    /// 矢量偏转产生的力矩 = 推力 × 摆角 × 这个力臂，所以它同时是
-    /// "发动机能提供多少姿控能力"的分子。
-    /// </summary>
+    /// <summary>发动机喷口到质心的轴向距离（m，恒为正）。</summary>
     public double GimbalArm { get; private set; }
 
-    /// <summary>总长（m）。</summary>
-    public double Length => _parts.Count == 0 ? 0.0 : _parts[^1].BaseOffset + _parts[^1].Definition.Length;
-
-    /// <summary>
-    /// 干质量质心距底部的高度（m）。
-    /// 推进剂的质量分布暂时忽略——它在飞行中会移动，而渲染需要一个固定的船体基准点。
-    /// 等姿态动力学落地后，这里要改成"按当前剩余推进剂计算"。
-    /// </summary>
+    /// <summary>干质量质心距装配体底面原点的高度（m）。</summary>
     public double CenterOfMassHeight { get; private set; }
 
-    /// <summary>有效排气速度 ve = T / ṁ（m/s）。没有发动机时返回 0。</summary>
+    /// <summary>干质量质心在船体坐标里的完整位置（X/Z 在侧贴时非零）。</summary>
+    public Double3 CenterOfMassPosition { get; private set; }
+
     public double ExhaustVelocity => MassFlow > 0.0 ? Thrust / MassFlow : 0.0;
 
-    /// <summary>推重比（以指定总质量为基准）。</summary>
     public double ThrustToWeight(double totalMass, double gravity) =>
         totalMass > 0.0 && gravity > 0.0 ? Thrust / (totalMass * gravity) : 0.0;
 
-    /// <summary>是否装了指令舱（没有人或没有计算机的船不能控制）。</summary>
     public bool IsCommandable => _modules.Has<CommandModule>();
 
-    /// <summary>是否有发动机。</summary>
     public bool HasEngine => Thrust > 0.0;
 
     /// <summary>
-    /// 从下往上堆叠零件。返回的装配体已经算好全部统计量。
+    /// 从布局项（树 + 中心位置，坐标相对根部件中心）构建装配体并汇总全部统计量。
+    /// 这是 VAB 产物、craft 存档与 <see cref="Stack" /> 的统一入口。
     /// </summary>
+    public static VesselAssembly FromLayout(string name, IReadOnlyList<CraftPart> layout)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        if (layout.Count == 0)
+            throw new ArgumentException("装配体至少要有一个零件。", nameof(layout));
+
+        int rootIndex = -1;
+        for (int i = 0; i < layout.Count; i++)
+        {
+            CraftPart entry = layout[i];
+            if (string.IsNullOrWhiteSpace(entry.PartId))
+                throw new ArgumentException($"索引 {i} 的部件缺少 PartId。", nameof(layout));
+
+            bool isRoot = entry.Parent < 0;
+            if (entry.Parent >= layout.Count)
+                throw new ArgumentException($"索引 {i} 的父部件下标 {entry.Parent} 越界。", nameof(layout));
+            if (entry.Parent == i)
+                throw new ArgumentException($"索引 {i} 的父部件不能是自己。", nameof(layout));
+
+            if (isRoot)
+            {
+                if (entry.Attach != PartAttachKind.Root)
+                    throw new ArgumentException($"索引 {i} 没有父部件，attach 必须是 Root（实际 {entry.Attach}）。", nameof(layout));
+                if (rootIndex >= 0)
+                    throw new ArgumentException("装配体只能有一个根部件。", nameof(layout));
+                rootIndex = i;
+            }
+            else if (entry.Attach == PartAttachKind.Root)
+            {
+                throw new ArgumentException($"索引 {i} 有父部件，attach 不能是 Root。", nameof(layout));
+            }
+        }
+
+        if (rootIndex < 0)
+            throw new ArgumentException("装配体缺少根部件（parent = -1）。", nameof(layout));
+
+        // 防环：沿父链走，最多走 Count 步。
+        for (int i = 0; i < layout.Count; i++)
+        {
+            int walker = i;
+            for (int steps = 0; steps < layout.Count; steps++)
+            {
+                walker = layout[walker].Parent;
+                if (walker < 0) break;
+                if (walker == i)
+                    throw new ArgumentException($"索引 {i} 的父链有环。", nameof(layout));
+            }
+        }
+
+        // 布局坐标相对根中心；转成"整船最低点为 y=0"。
+        double minBottom = double.PositiveInfinity;
+        var definitions = new PartDefinition[layout.Count];
+        for (int i = 0; i < layout.Count; i++)
+        {
+            CraftPart entry = layout[i];
+            PartDefinition definition = PartCatalog.Require(entry.PartId);
+            definitions[i] = definition;
+            minBottom = Math.Min(minBottom, entry.Y - (definition.Length * 0.5));
+        }
+
+        var assembly = new VesselAssembly(name);
+        for (int i = 0; i < layout.Count; i++)
+        {
+            CraftPart entry = layout[i];
+            PartDefinition definition = definitions[i];
+            var position = new Double3(entry.X, entry.Y - minBottom, entry.Z);
+            assembly._parts.Add(new PartInstance(definition, entry.Parent, entry.Attach, position));
+            assembly._modules.AddRange(definition.Modules);
+        }
+
+        assembly.Accumulate();
+        return assembly;
+    }
+
+    /// <summary>从下往上堆叠零件（经典单链快捷构造；根 = 第一个零件）。</summary>
     public static VesselAssembly Stack(string name, params PartDefinition[] parts)
     {
         ArgumentNullException.ThrowIfNull(parts);
         if (parts.Length == 0) throw new ArgumentException("装配体至少要有一个零件。", nameof(parts));
 
-        var assembly = new VesselAssembly(name);
-        double height = 0.0;
-
-        foreach (PartDefinition part in parts)
+        var layout = new List<CraftPart>(parts.Length);
+        double centerY = 0.0;
+        for (int i = 0; i < parts.Length; i++)
         {
-            ArgumentNullException.ThrowIfNull(part);
-
-            assembly._parts.Add(new PartInstance(part, height));
-            assembly._modules.AddRange(part.Modules);
-            height += part.Length;
+            PartDefinition part = parts[i] ?? throw new ArgumentNullException(nameof(parts));
+            if (i == 0)
+            {
+                layout.Add(new CraftPart(part.Id, -1, PartAttachKind.Root, 0.0, 0.0, 0.0));
+                centerY = 0.0;
+            }
+            else
+            {
+                PartDefinition previous = parts[i - 1];
+                centerY += (previous.Length * 0.5) + (part.Length * 0.5);
+                layout.Add(new CraftPart(part.Id, i - 1, PartAttachKind.StackTop, 0.0, centerY, 0.0));
+            }
         }
 
-        assembly.Accumulate();
-        return assembly;
+        return FromLayout(name, layout);
     }
 
     /// <summary>目录里的四个零件按"发动机 → 贮箱 → 控制模块 → 头锥"叠一艘标准船。</summary>
@@ -172,39 +316,80 @@ public sealed class VesselAssembly
         GimbalResponse = stats.GimbalResponse;
 
         double moment = 0.0;
-        foreach (PartInstance instance in _parts)
-            moment += instance.Definition.DryMass * instance.CenterOffset;
-
-        CenterOfMassHeight = DryMass > 0.0 ? moment / DryMass : 0.0;
-
-        // 矢量力臂：取第一个带发动机的零件（单链堆叠里它总在最底下）
-        GimbalArm = 0.0;
+        double momentX = 0.0;
+        double momentZ = 0.0;
+        double top = 0.0;
         foreach (PartInstance instance in _parts)
         {
-            bool hasEngine = false;
-            foreach (PartModule module in instance.Definition.Modules)
-                if (module is EngineModule) hasEngine = true;
-
-            if (!hasEngine) continue;
-
-            GimbalArm = Math.Abs(instance.CenterOffset - CenterOfMassHeight);
-            break;
+            double m = instance.Definition.DryMass;
+            moment += m * instance.CenterOffset;
+            momentX += m * instance.OffsetX;
+            momentZ += m * instance.OffsetZ;
+            top = Math.Max(top, instance.BaseOffset + instance.Definition.Length);
         }
+
+        Length = top;
+        CenterOfMassHeight = DryMass > 0.0 ? moment / DryMass : 0.0;
+        CenterOfMassPosition = DryMass > 0.0
+            ? new Double3(momentX / DryMass, CenterOfMassHeight, momentZ / DryMass)
+            : Double3.Zero;
+
+        // ── 发动机安装点：逐台发动机记下位置、喷口与性能 ──
+        // 多发动机（侧挂助推器）时每台各自产生推力和绕质心的力矩（r × F），
+        // 不能用"第一台发动机 + 轴向力臂"代表全船。
+        _engines.Clear();
+        for (int i = 0; i < _parts.Count; i++)
+        {
+            PartInstance instance = _parts[i];
+            PartDefinition definition = instance.Definition;
+
+            GimbalModule? gimbal = null;
+            foreach (PartModule module in definition.Modules)
+                if (module is GimbalModule found)
+                {
+                    gimbal = found;
+                    break;
+                }
+
+            foreach (PartModule module in definition.Modules)
+            {
+                if (module is not EngineModule engine) continue;
+
+                _engines.Add(new EngineMount(
+                    i,
+                    definition.Length,
+                    instance.Position,
+                    new Double3(instance.OffsetX, instance.BaseOffset, instance.OffsetZ),
+                    engine.Thrust,
+                    engine.ExhaustVelocity,
+                    gimbal is not null && gimbal.Range > 0.0,
+                    gimbal?.Range ?? 0.0,
+                    gimbal?.SlewRate ?? 0.0,
+                    gimbal?.Response ?? 0.0,
+                    engine.NozzleExitRadius,
+                    engine.NozzleAreaRatio,
+                    engine.PlumeLength));
+            }
+        }
+
+        // 兼容旧诊断/沙盒的"等效矢量力臂"：gimbaled 发动机推力加权的轴向力臂（相对干质心）。
+        double gimbalThrust = 0.0;
+        double gimbalArmMoment = 0.0;
+        foreach (EngineMount mount in _engines)
+        {
+            if (!mount.HasGimbal) continue;
+            gimbalThrust += mount.Thrust;
+            gimbalArmMoment += mount.Thrust * Math.Abs(mount.Position.Y - CenterOfMassHeight);
+        }
+
+        GimbalArm = gimbalThrust > 0.0 ? gimbalArmMoment / gimbalThrust : 0.0;
     }
 
-    /// <summary>
-    /// 当前装载下的转动惯量。加注量会影响质心，所以满油和空箱转起来完全两样。
-    /// </summary>
+    /// <summary>当前装载下的转动惯量。</summary>
     public InertiaTensor MomentOfInertia(double propellantMass) =>
         InertiaTensor.FromAssembly(this, propellantMass);
 
-    /// <summary>
-    /// 生成整船的网格（相对船体原点 = 最底部，沿 +Y）。
-    /// 渲染层拿到之后只需要平移到飞船位置。
-    ///
-    /// 每个零件独立生成，不做网格合并——零件数很少，合并的收益抵不上
-    /// "想单独高亮某个零件"带来的麻烦（将来点选零件要用）。
-    /// </summary>
+    /// <summary>生成整船的网格（相对船体原点 = 整船最低点，沿 +Y；侧贴件带 X/Z 偏移）。</summary>
     public MeshData[] BuildMeshes(int segments = 24)
     {
         var meshes = new MeshData[_parts.Count];
@@ -224,13 +409,12 @@ public sealed class VesselAssembly
                 segments,
                 part.Color);
 
-            meshes[i] = Translate(mesh, new Float3(0f, (float)instance.BaseOffset, 0f));
+            meshes[i] = Translate(mesh, new Float3((float)instance.OffsetX, (float)instance.BaseOffset, (float)instance.OffsetZ));
         }
 
         return meshes;
     }
 
-    /// <summary>把一个网格整体平移（装配体里零件沿 Y 堆叠，不需要旋转）。</summary>
     private static MeshData Translate(MeshData mesh, Float3 offset)
     {
         var vertices = new MeshVertex[mesh.Vertices.Length];
