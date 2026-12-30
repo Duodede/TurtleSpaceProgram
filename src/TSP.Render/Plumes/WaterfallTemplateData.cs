@@ -322,9 +322,9 @@ internal static class WaterfallTemplateData
                     EndTint = new float3(0.0331047675f, 0.0331047675f, 1.0f),
                     ExpandOffset = 0.200000003f, ExpandLinear = -5.5f, ExpandSquare = 3.5f, ExpandBounded = 3.0f,
                     Falloff = 5.0f, FalloffStart = 0.0f, TintFalloff = 0.272500366f, Brightness = 4.0f,
-                    Fresnel = 2.55777383f, FresnelInvert = 0.0f, Noise = 3.0f, FadeIn = 0.0f,
+                    Fresnel = 2.55777383f, FresnelInvert = 0.0f, Noise = 0.9f, FadeIn = 0.0f,
                     FadeOut = 0.11688935f, Symmetry = 0.0f, SymmetryStrength = 1.0f, SpeedX = 0.0f,
-                    SpeedY = 70.0f, TileX = 1.0f, TileY = 0.200000003f, ClipBrightness = 50.0f,
+                    SpeedY = 10.0f, TileX = 1.0f, TileY = 0.200000003f, ClipBrightness = 50.0f,
                     Seed = -0.670608125f,
                     Modifiers = new WaterfallModifier[]
                     {
@@ -345,9 +345,9 @@ internal static class WaterfallTemplateData
                     EndTint = new float3(0.162029379f, 0.162029379f, 0.351532627f),
                     ExpandOffset = 0.200000003f, ExpandLinear = -5.5f, ExpandSquare = 3.5f, ExpandBounded = 3.0f,
                     Falloff = 5.0f, FalloffStart = 0.0f, TintFalloff = 1.03083253f, Brightness = 4.0f,
-                    Fresnel = 2.3561101f, FresnelInvert = 0.0f, Noise = 1.93833482f, FadeIn = 0.0f,
+                    Fresnel = 2.3561101f, FresnelInvert = 0.0f, Noise = 0.9f, FadeIn = 0.0f,
                     FadeOut = 0.11688935f, Symmetry = 0.0f, SymmetryStrength = 1.0f, SpeedX = 0.0f,
-                    SpeedY = 70.0f, TileX = 1.0f, TileY = 0.200000003f, ClipBrightness = 50.0f,
+                    SpeedY = 10.0f, TileX = 1.0f, TileY = 0.200000003f, ClipBrightness = 50.0f,
                     Seed = -0.385064887f,
                     Modifiers = new WaterfallModifier[]
                     {
@@ -582,9 +582,9 @@ internal static class WaterfallTemplateData
                     EndTint = new float3(0.226965901f, 0.491020874f, 0.79910275f),
                     ExpandOffset = 0.200000003f, ExpandLinear = -5.5f, ExpandSquare = 3.5f, ExpandBounded = 3.0f,
                     Falloff = 5.0f, FalloffStart = 0.0f, TintFalloff = 1.03083253f, Brightness = 4.0f,
-                    Fresnel = 1.79999995f, FresnelInvert = 0.0f, Noise = 3.0f, FadeIn = 0.0f,
+                    Fresnel = 1.79999995f, FresnelInvert = 0.0f, Noise = 0.9f, FadeIn = 0.0f,
                     FadeOut = 0.11688935f, Symmetry = 0.0f, SymmetryStrength = 1.0f, SpeedX = 0.0f,
-                    SpeedY = 70.0f, TileX = 1.0f, TileY = 0.200000003f, ClipBrightness = 50.0f,
+                    SpeedY = 10.0f, TileX = 1.0f, TileY = 0.200000003f, ClipBrightness = 50.0f,
                     Seed = -0.305087931f,
                     Modifiers = new WaterfallModifier[]
                     {
@@ -606,9 +606,9 @@ internal static class WaterfallTemplateData
                     EndTint = new float3(0.0865004674f, 0.361306807f, 0.760524519f),
                     ExpandOffset = 0.200000003f, ExpandLinear = -5.5f, ExpandSquare = 3.5f, ExpandBounded = 3.0f,
                     Falloff = 5.0f, FalloffStart = 0.0f, TintFalloff = 1.03083253f, Brightness = 4.0f,
-                    Fresnel = 2.3561101f, FresnelInvert = 0.0f, Noise = 4.97166348f, FadeIn = 0.0f,
+                    Fresnel = 2.3561101f, FresnelInvert = 0.0f, Noise = 0.9f, FadeIn = 0.0f,
                     FadeOut = 0.11688935f, Symmetry = 0.0f, SymmetryStrength = 1.0f, SpeedX = 0.0f,
-                    SpeedY = 70.0f, TileX = 1.0f, TileY = 0.200000003f, ClipBrightness = 50.0f,
+                    SpeedY = 10.0f, TileX = 1.0f, TileY = 0.200000003f, ClipBrightness = 50.0f,
                     Seed = 0.227928906f,
                     Modifiers = new WaterfallModifier[]
                     {
@@ -619,31 +619,6 @@ internal static class WaterfallTemplateData
                 WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallFloatProperty.FadeIn, ""),
                 WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallFloatProperty.TileY, "0,0.5,0,0;1,1,0,0"),
                 WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Multiply, WaterfallFloatProperty.Brightness, "0,1,0,0;0.5,0.2,0,0;0.7,0,0,0"),
-                    },
-                },
-                new WaterfallEffectDef
-                {
-                    Name = "plume1blue",
-                    Scale = new float3(0.75f, 12.0f, 0.75f),
-                    Position = new float3(0.0f, 0.0f, -0.00999999978f),
-                    StartTint = new float3(0.0159962947f, 0.0998987337f, 0.238397601f),
-                    EndTint = new float3(0.162029379f, 0.38642946f, 0.665387315f),
-                    ExpandOffset = 0.0f, ExpandLinear = 3.13443947f, ExpandSquare = 0.0f, ExpandBounded = 0.0f,
-                    Falloff = 3.13443971f, FalloffStart = 0.0f, TintFalloff = 0.480276883f, Brightness = 1.05277741f,
-                    Fresnel = 0.151666433f, FresnelInvert = 0.0f, Noise = 7.0f, FadeIn = 0.0f,
-                    FadeOut = 0.267944038f, Symmetry = 0.0f, SymmetryStrength = 1.0f, SpeedX = 116.277603f,
-                    SpeedY = 115.255371f, TileX = 4.0f, TileY = 2.0f, ClipBrightness = 50.0f,
-                    Seed = 0.850973932f,
-                    Modifiers = new WaterfallModifier[]
-                    {
-                WaterfallModifier.Float(WaterfallController.Throttle, WaterfallCombine.Replace, WaterfallFloatProperty.Brightness, "0,0,0,0;1,1,0,0"),
-                WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Multiply, WaterfallFloatProperty.Brightness, "0,0.5,0,0;0.5,0.5,0,0;0.7,0,0,0;1,0,0,0"),
-                WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallFloatProperty.ExpandLinear, "0,1,0,0;0.7,1,0,0;1,0,0,0"),
-                WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallFloatProperty.Falloff, "0,15,0,0;0.7,2,0,0;1,2,0,0"),
-                WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallFloatProperty.Noise, "0,4,0,0;1,4,0,0"),
-                WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallFloatProperty.ExpandBounded, "0,15,0,0;0.2,10,0,0;0.5,1,0,0;0.7,0,0,0;1,0,0,0"),
-                WaterfallModifier.Float(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, WaterfallFloatProperty.FresnelInvert, "0,0,0,0;0.2,0,0,0;0.7,0.2,0,0;1,1,0,0"),
-                WaterfallModifier.Scale(WaterfallController.AtmosphereDepth, WaterfallCombine.Replace, "0,1,0,0;1,1,0,0", "0,2,0,0;1,2,0,0", "0,1,0,0;1,1,0,0"),
                     },
                 },
             }

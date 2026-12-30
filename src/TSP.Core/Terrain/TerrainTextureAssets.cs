@@ -54,8 +54,15 @@ public static class TerrainTextureAssets
     public const string SurfaceFileName = "planet-surface.png";
     public const string MetaFileName = "planet.meta";
 
-    /// <summary>Bump when the channel derivation changes so old cached maps are rebuilt.</summary>
-    public const int GeneratorVersion = 23;
+    /// <summary>
+    ///     Bump when the channel derivation changes so old cached maps are rebuilt.
+    ///     v24: ocean water is gone from the terrain maps — underwater texels are grey rock seabed with
+    ///     slope-derived normals; the surface map's B (metallic) channel carries the ocean mask.
+    ///     v25: the ocean mask moves from B (metallic) to R (occlusion, unused by PBR) and metallic is always
+    ///     0 — bilinear sampling along the coast leaked metallic onto land; the grey seabed tint no longer
+    ///     blends onto land texels, so beaches stay sand instead of reading as dark grey rock.
+    /// </summary>
+    public const int GeneratorVersion = 25;
 
     /// <summary>Normal relief exaggeration applied to the height-derived slope.</summary>
     public const double NormalStrength = 7.5;
@@ -281,14 +288,20 @@ public static class TerrainTextureAssets
 
                 (float R, float G, float B) landColor = LandAlbedo(
                     r, g, b, elevationMetres, (float)absLatDeg, mottleLarge, mottleMid, grain, slope);
-                (float R, float G, float B) waterColor = WaterAlbedo(
-                    raw, seaLevel, mottleLarge, mottleMid, u, v, seed, (float)absLatDeg);
+                (float R, float G, float B) seabedColor = SeabedAlbedo(
+                    raw, seaLevel, mottleLarge, mottleMid, grain, u, v, seed);
 
-                r = waterColor.R + ((landColor.R - waterColor.R) * landFraction);
-                g = waterColor.G + ((landColor.G - waterColor.G) * landFraction);
-                b = waterColor.B + ((landColor.B - waterColor.B) * landFraction);
+                // Blend toward the grey seabed on the WATER side only: a land texel keeps its full land
+                // colour (beach sand at the shore). Blending grey into land texels too made every beach read
+                // as dark grey rock up to a few km inland (the blue blur σ ≈ 2 texels spreads ~4 km), which
+                // looked like broken lighting on sunlit coasts. The last land texel + first water texel
+                // still hand over smoothly through the texture's own bilinear filtering.
+                float seabedMix = raw >= seaLevel ? 1.0f : landFraction;
+                r = seabedColor.R + ((landColor.R - seabedColor.R) * seabedMix);
+                g = seabedColor.G + ((landColor.G - seabedColor.G) * seabedMix);
+                b = seabedColor.B + ((landColor.B - seabedColor.B) * seabedMix);
 
-                // Subtle limb-to-limb variation keeps large oceans from reading as one flat colour.
+                // Subtle limb-to-limb variation keeps large regions from reading as one flat colour.
                 float globalTone = 1.0f + 0.05f * (mottleLarge - 0.5f);
                 int o = index * 4;
                 albedoPixels[o] = ToByte(r * globalTone);
@@ -296,26 +309,10 @@ public static class TerrainTextureAssets
                 albedoPixels[o + 2] = ToByte(b * globalTone);
                 albedoPixels[o + 3] = 255;
 
-                // ── Normal map and roughness ─────────────────────────────────────────────────────────
-                if (water || elevationMetres <= 0.0f)
-                {
-                    // Flat water and frozen caps: no height-derived normal, low roughness for specular glint.
-                    float polarIce = SmoothStep(0.915f, 0.98f,
-                        (float)(absLatDeg / 90.0) + (mottleLarge - 0.5f) * 0.05f);
-                    normalPixels[o] = 128;
-                    normalPixels[o + 1] = 128;
-                    normalPixels[o + 2] = 255;
-                    normalPixels[o + 3] = 255;
-
-                    float seaIce = polarIce;
-                    float rough = 0.07f + 0.10f * (float)Math.Clamp((seaLevel - raw) / Math.Max(seaLevel, 1e-6), 0.0, 1.0);
-                    rough += (0.58f - rough) * seaIce;
-                    surfacePixels[o] = 255;
-                    surfacePixels[o + 1] = ToByte(rough);
-                    surfacePixels[o + 2] = 0;
-                    surfacePixels[o + 3] = 255;
-                }
-                else
+                // ── Normal map, roughness and ocean mask ────────────────────────────────────────────
+                // The seabed is real terrain: it gets the same slope-derived normal and rock roughness as
+                // land. Water is no longer "flat and glossy" in the terrain maps — the ocean is drawn by
+                // the renderer as a separate sea-level sphere.
                 {
                     // Fade slope to flat near the poles where the texel footprint degenerates.
                     float poleFade = SmoothStep(84.0f, 90.0f, (float)absLatDeg);
@@ -333,12 +330,17 @@ public static class TerrainTextureAssets
                     normalPixels[o + 3] = 255;
 
                     float rock = SmoothStep(0.18f, 0.85f, slope);
-                    float snow = SmoothStep(0.58f, 0.82f,
-                        (landColor.R + landColor.G + landColor.B) / 3.0f + 0.10f);
+                    float snow = water
+                        ? 0.0f
+                        : SmoothStep(0.58f, 0.82f, (landColor.R + landColor.G + landColor.B) / 3.0f + 0.10f);
                     float rough = 0.86f - 0.14f * rock - 0.30f * snow + 0.04f * (grain - 0.5f);
-                    surfacePixels[o] = 255;
+                    // R (occlusion, unused by the PBR shader) carries the ocean mask the renderer's far-view
+                    // water pass reads: 255 = open water, 0 = land / sea ice. It must NOT live in B (metallic):
+                    // bilinear sampling along the coast would leak >0 metallic onto land and turn beaches into
+                    // dark grey mirrors, and the PBR shader multiplies metallic by packed.b.
+                    surfacePixels[o] = water ? (byte)255 : (byte)0;
                     surfacePixels[o + 1] = ToByte(Math.Clamp(rough, 0.35f, 0.98f));
-                    surfacePixels[o + 2] = 0;
+                    surfacePixels[o + 2] = 0; // metallic: always 0 (terrain is dielectric; the sea is a separate pass)
                     surfacePixels[o + 3] = 255;
                 }
             }
@@ -427,24 +429,26 @@ public static class TerrainTextureAssets
         return Math.Clamp(0.5f + (centered * 4.0f), 0.0f, 1.0f);
     }
 
-    /// <summary>Open-water albedo: depth-graded turquoise shelves, navy basins and polar sea ice.</summary>
-    private static (float R, float G, float B) WaterAlbedo(
+    /// <summary>
+    ///     Seabed albedo: neutral grey rock graded by depth — pale silt/gravel on shallow shelves, mid-grey rock at
+    ///     shelf break, dark basalt in the deep basins. No blue or turquoise here: the ocean colour comes from the
+    ///     renderer's separate sea-level water surface, and the terrain map only describes the sea floor itself.
+    /// </summary>
+    private static (float R, float G, float B) SeabedAlbedo(
         float raw,
         double seaLevel,
         float mottleLarge,
         float mottleMid,
+        float grain,
         float u,
         float v,
-        int seed,
-        float absLatDeg)
+        int seed)
     {
-        // Author the water palette by depth instead of keeping the colour map's saturated teal:
-        // shallow shelves are muted turquoise only near the coast, open ocean goes deep navy.
         double depth = Math.Clamp((seaLevel - raw) / Math.Max(seaLevel, 1e-6), 0.0, 1.0);
         float d = (float)depth;
-        var shallow = (0.08f, 0.30f, 0.42f);
-        var mid = (0.035f, 0.14f, 0.27f);
-        var deep = (0.012f, 0.050f, 0.15f);
+        var shallow = (0.42f, 0.41f, 0.39f);
+        var mid = (0.29f, 0.28f, 0.27f);
+        var deep = (0.15f, 0.15f, 0.16f);
 
         float t1 = SmoothStep(0.03f, 0.45f, d);
         float t2 = SmoothStep(0.35f, 0.95f, d);
@@ -452,23 +456,17 @@ public static class TerrainTextureAssets
         float g = Lerp3(Lerp3(shallow.Item2, mid.Item2, t1), deep.Item2, t2);
         float b = Lerp3(Lerp3(shallow.Item3, mid.Item3, t1), deep.Item3, t2);
 
-        // Subtle current/chlorophyll variation keeps large basins from reading as a flat fill.
-        float basin = mottleLarge - 0.5f;
-        g *= 1.0f + (0.16f * basin);
-        b *= 1.0f + (0.08f * (mottleMid - 0.5f));
-        float ripple = (MottleFine(u, v, seed + 131) - 0.5f) * 0.018f;
-        r += ripple;
-        g += ripple;
-        b += ripple;
+        // Rock/silt mottling: a single neutral brightness tone keeps the seabed reading as grey stone.
+        float tone = 1.0f
+            + (0.16f * (mottleLarge - 0.5f))
+            + (0.10f * (mottleMid - 0.5f))
+            + (0.06f * (grain - 0.5f));
+        r *= tone;
+        g *= tone;
+        b *= tone;
 
-        // Polar sea ice also covers water near the caps.
-        float polarIce = SmoothStep(0.915f, 0.98f,
-            (absLatDeg / 90.0f) + ((mottleLarge - 0.5f) * 0.05f));
-        r = r + ((0.86f - r) * polarIce);
-        g = g + ((0.91f - g) * polarIce);
-        b = b + ((0.95f - b) * polarIce);
-
-        return (r, g, b);
+        float speckle = (MottleFine(u, v, seed + 131) - 0.5f) * 0.018f;
+        return (r + speckle, g + speckle, b + speckle);
     }
 
     /// <summary>Land albedo: graded biome palette, exposed rock on steep ground, soil grain and snow/ice.</summary>

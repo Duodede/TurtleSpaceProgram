@@ -60,7 +60,7 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 | 文件 | 内容 |
 | --- | --- |
 | `VulkanRenderer.cs` | instance/device/queue/VMA、交换链与 image view、管线创建、`DrawFrame` 录制顺序、resize 入口、`Summary` |
-| `VulkanRenderer.Passes.cs` | 各 pass 的录制：阴影、点光阴影、场景、粒子、透明、SSR、合成、平面反射、探针、bloom |
+| `VulkanRenderer.Passes.cs` | 各 pass 的录制：阴影、点光阴影、场景、气溶胶/大气、海面、粒子、透明、SSR、合成、平面反射、探针、bloom |
 | `VulkanRenderer.Resources.cs` | 交换链尺寸的资源、纹理/网格上传、`AddMesh/UpdateMesh/RemoveMesh`、`Dispose`、与着色器对齐的 UBO 结构体 |
 | `VulkanRenderer.Ibl.cs` | GPU 端 IBL 烘焙（天空、辐照度、预过滤链） |
 | `VulkanRenderer.PlumeSim.cs` | 求解器路径：compute 管线、乒乓缓冲、每台机的 3D 体积纹理 |
@@ -68,8 +68,8 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 | `VulkanRenderer.Lines.cs` | 屏幕空间线 overlay（星空/轨道/标记） |
 | `VulkanRenderer.Ui.cs` | ImGui 的 legacy `VkRenderPass` overlay（**渲染器里唯一不用动态渲染的地方**） |
 
-着色器源码分四个文件：`ShaderSources.cs`（PBR/天空/粒子/合成/IBL/线）、`ShaderSources.Plume.cs`（求解器体积）、
-`ShaderSources.PlumeSim.cs`（求解器 compute）、`ShaderSources.WaterfallPlume.cs`（分层锥）。
+着色器源码分五个文件：`ShaderSources.cs`（PBR/天空/粒子/合成/IBL/线）、`ShaderSources.Ocean.cs`（海面全屏 pass）、
+`ShaderSources.Plume.cs`（求解器体积）、`ShaderSources.PlumeSim.cs`（求解器 compute）、`ShaderSources.WaterfallPlume.cs`（分层锥）。
 所有 GLSL 以 C# 字符串常量形式内嵌，运行时用 `Brutal.ShaderC` 编译成 SPIR-V。
 
 ### 3.2 场景与材质（host API）
@@ -78,7 +78,8 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
   `Ambient`、`Exposure`（默认 0.7）、bloom 三参数、`Particles` + `ParticleCount`、`Plumes` + `PlumeCount` + `PlumeTime`、
   `Lines` + `LineCount`、`Sky`、`Background`、`EclipseSphere`（行星遮挡球：xyz 渲染空间球心、w 半径，
   ≤0 关闭）、`ShadowCenter` / `ShadowRadius` / `ShadowRadiusFar` / `ShadowCascadeCount` / `ShadowStrength`（太阳阴影级联的中心、
-  近/远半宽、级数（1..4，默认 4，半径几何递增）与强度，默认原点/12 m/0（关闭外圈）/4/1；viewer 把中心设在飞船中点并开启 1 km 级联，见 §3.8），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度。
+  近/远半宽、级数（1..4，默认 4，半径几何递增）与强度，默认原点/12 m/0（关闭外圈）/4/1；viewer 把中心设在飞船中点并开启 1 km 级联，见 §3.8），以及反射/SSR/软粒子/透明折射/地面平面的开关与强度，
+  `WaterSurfaces` + `WaterSurfaceCount` + `WaterTime`（海面：每个有海天体一个海平面球，见 §3.11）。
 - `SceneObject`：`Model`（`float4x4`）+ `Material` + `MeshIndex`（**是 `AddMesh` 返回的 handle，不是数组下标**）
   + `DetailOriginHi` / `DetailOriginLo`（球面细节纹理原点 `anchor / scale` 的 hi/lo 双 float 拆分；地形 patch 填锚点比，
   天体球等模型原点已在球心的网格填 0，见 §3.9 的高精度细节坐标）。
@@ -112,6 +113,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 → 平面反射        RecordReflectionPass      镜像相机，半分辨率，不透明几何 + 天空
 → 场景 pass       RecordScenePass           Opaque/Mask + 天空，HDR + MSAA；结束即 resolve 到 `_hdrResolve`
 → 大气散射        RecordAtmospherePass      全屏单次散射写回工作 HDR；**在加性特效之前**，粒子/尾焰/等离子不被大气冲淡
+→ 海面 pass       RecordOceanPass           全屏解析海面球（Load 工作 HDR + 预乘 coverage 混合；深度/掩码裁海岸、折射/吸收/天空反射/气透视）
 → 粒子 pass       RecordParticlePass        粒子 + 尾焰 + 等离子网格 pass（Reentry：glow/bowshock/trails/wrap）；结束时把工作 HDR resolve/拷回 `_hdrResolve`；随后 RecordLinePass 画线
 → 透明 pass       RecordTransparentPass     独立颜色目标（Load 只读深度），片元做屏幕空间折射，再 resolve
 → SSR             RecordSsReflectionPass    屏幕空间光线步进，按 alpha 掩码命中
@@ -123,6 +125,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 为什么顺序是硬的（全是**不报错**的故障，只能靠这条表排查）：
 
 - 大气散射必须先于粒子/尾焰/等离子：否则合成 pass 的大气透射率会把加性自发光压暗、把等离子洗成背景色；透明与 SSR 在其后，所以透明物体采样到的是已加特效的颜色。
+- 海面 pass 紧跟大气 pass 之后、粒子之前：折射采样的是已带气透视的 `_hdrResolve`，海面自身用同一 `SkyAtmosphereScattering` 沿相机→水面交点距离补一次气透视；尾焰/线/透明/SSR 都在海面之后画，叠在水面之上不受影响。
 - 大气 pass 采样不透明的 `_hdrResolve`（MSAA 时由场景 pass 在结束处 resolve），写回工作 HDR；粒子 pass 再 load 工作 HDR，MSAA 直接 resolve 到 `_hdrResolve`，单采样走 `CopyImage` 拷回。
 - 软粒子要采样场景深度、SSR 要采样"最终且可采样"的颜色、透明要采样场景色——它们都必须排在场景 resolve 之后。
 - 透明物体在**线 overlay 之后**画，所以透过玻璃看到的线是已画好的像素。
@@ -236,7 +239,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 
 地形在 Core 里是 `CubeSphere` + 四叉树 + 高度图采样，**在渲染器里就是一堆普通网格**。
 
-- 高度场生成在 `TerrainAssets`（`GeneratorVersion = 10`，类地 `EvaluateTerrestrial`）：在原来的大陆/海岸、
+- 高度场生成在 `TerrainAssets`（`GeneratorVersion = 11`，类地 `EvaluateTerrestrial`）：在原来的大陆/海岸、
   纬度湿度/副热带沙漠带基础上分出地貌省：**平原**（低省噪声区，细粒起伏仅 ~0.003 raw）、**丘陵**
   （`hillMask` 区的圆润 FBM，42 领域频率、±~0.075 raw）、**山脉**（`relief` 高省区里的 ridged 三尺度
   山系，唯一能到雪线以上的地形）和**沙漠沙丘**（干旱带 + 低地 + 非山 + 沙海噪声的低地沙海；只在
@@ -258,9 +261,15 @@ solver plume ladder（仅 PlumeStyle.Solver）
   - 每像素的 `TerrestrialFields` 同时喂给配色：沙海/砾漠分开、沙丘波峰波谷 ±5% 反照率（`DuneWave` 为
     拼块混合后的值）、平原偏干草原、丘陵偏林、沙漠带沙强度阈值 30–220 m；类地 `Create` 按行
     `Parallel.For`（每像素只依赖方向，确定性）。改高度/调色必须 bump `TerrainAssets.GeneratorVersion` 与
-    `TerrainTextureAssets.GeneratorVersion`（当前 10 / 23），否则旧缓存继续复用。高度图 4.5 km/纹素决定
+    `TerrainTextureAssets.GeneratorVersion`（当前 11 / 24），否则旧缓存继续复用。高度图 4.5 km/纹素决定
     可表达的沙丘波长下限约 15 km；我们取 26–40 km 是为了 4K 高度图和粗 LOD 预滤波都不混叠，更细的
     沙丘不做（沙丘场形态分区/波长常量都在 `TerrainAssets.cs` 顶部）。
+  - **海冰当成陆地**（v11）：极地冰盖由 `PolarIceMask(dir, seed)`（`SmoothStep(0.93, 0.985, |y| + 噪声)`）给出，
+    `EvaluateTerrestrial` 在收尾处把冰盖处的 raw 抬到 `SeaLevel + 0.018..0.032`（雪架，pow(1.8) 后几十米）。
+    高度场、配色、碰撞、远距海陆掩码都从同一个 raw 派生：冰盖自动算陆地（雪白配色、可落船、海面不画在冰上、
+    掩码为 0）。**不要**再把海冰画在海水贴图/海面着色里。
+  - **海底是岩石灰**（v11）：`raw < SeaLevel` 的配色是中性灰岩石（浅水浅灰 → 深海暗玄武岩，见
+    `SampleTerrestrialColor` 与 `TerrainTextureAssets.SeabedAlbedo`），不再有蓝色海水与海冰；海水是渲染层独立海面（§3.11）。
 
 - 每个可见 patch 一个 handle：首次出现 `AddMesh`，LOD 变化 `UpdateMesh`，视线外 `RemoveMesh`。
   **不要**每帧重建全部 patch，也不要每帧 Add/Remove（handle 不复用，会无限增长）。
@@ -306,8 +315,13 @@ solver plume ladder（仅 PlumeStyle.Solver）
   `tools/WaterfallTemplates/extract_templates.py` 从 GitHub 上的 Waterfall（`KSPModStewards/Waterfall`，commit 写在脚本里）
   与 RealismOverhaul 的 `rowaterfall-srm-vac-1.cfg`（固体模板）原样提取：10 个模板（Kero/Hydro/Metha/Hyper/Solid × lower/upper），
   只留 `fx-cylinder` + `Waterfall/Additive (Dynamic)` 效果；每个模板的原始 URL 存在 `SourceUrl`。改数据要重跑脚本并重跑冒烟。
-  额外按名字丢掉 `throttleFX`（节流瞬态闪光：大号暖色空心锥，throttle<0.45 时在喷口旁画出一圈光环，点火瞬态必然扫过该区间）
-  与 `plume1`（贴在喷口平面的短空心反 Fresnel 筒，渲染成绕喷口硬边浮动光环/盘）——见脚本 `DROPPED_EFFECT_NAMES`。
+  额外按名字丢掉 `throttleFX`（节流瞬态闪光：大号暖色空心锥，throttle<0.45 时在喷口旁画出一圈光环，点火瞬态必然扫过该区间）、
+  `plume1`（贴在喷口平面的短空心反 Fresnel 筒，渲染成绕喷口硬边浮动光环/盘）与 `plume1blue`（hydrolox-lower-4 的真空扩散层：
+  SpeedX 116 / TileX 4 高速绕周滚动，真空下 ExpandBounded 跳到 15，在尾焰周围画出一整圈旋转的蓝色扩散带）——
+  见脚本 `DROPPED_EFFECT_NAMES`。
+  液氢真空层（hydrolox-lower-4 / hydrolox-upper-1 的 `plume2`、`plume2-2`，真空下它们是整条尾焰的全部可见层）在生成器里
+  降噪稳焰（`STEADY_VACUUM_*`）：Noise 3.0/4.97 → 0.9、SpeedY 70 → 10（原来 3.5 个纹理周期/秒的轴向滚动 + 噪声直接
+  乘 Fresnel 指数，真空里看起来飘忽闪动；降到 0.9 / 10 保留一点轻微闪动，冒烟锁在 Noise 0.5..1、SpeedY 4..10）。
 - 原理速查（与 Waterfall 源码一致）：控制器只有 atmosphereDepth / throttle / random（random 运行时取 0.5）；
   大气密度轴 `d = pow(clamp(p_atm, 0, 1), 0.5128)`（`WaterfallTemplates.AtmosphereExponent`）；修改器按 cfg 顺序把 base 值
   `REPLACE/ADD/MULTIPLY/SUBTRACT`；求值后亮度低于 `MinimumBrightness = 0.005` 的效果不画；喷管面积比
@@ -318,6 +332,8 @@ solver plume ladder（仅 PlumeStyle.Solver）
   `ExpandOffset + ExpandLinear·arg + ExpandSquare·arg² + ExpandBounded·(1−exp(−3·arg))`、法线解析重建、滚动噪声、
   平面化 Fresnel（rim/rim2）、淡入/淡出/对称肋条、StartTint→EndTint 与 `ClipBrightness` 全部照抄 Waterfall。
   模板颜色按 Unity 线性色彩空间从 sRGB 线性化（生成器里转好）。**不要改回 0.5 半径网格，也不要凭感觉改展开系数**。
+  网格接缝列必须复制顶点（`WaterfallMesh.Create`：每环 `segments+1` 个顶点，u=0 与 u=1 同位置）：共享接缝顶点会让
+  最后一格 u 从 (n−1)/n 插回 0，整段噪声被拉成沿尾焰的一条亮直线（冒烟测试锁每三角 u 跨度 ≤ 1/segments）。
 - push 常量块 `WaterfallPlumeConstants` = **12 个 vec4 = 192 字节**（Head/Dir/Scale/Offset/Cam/Tint0/Tint1/Shape/Optics/
   Fresnel/Fade/Motion；启动时检查 `maxPushConstantsSize`，冒烟测试锁偏移），C# 与 GLSL 必须逐字节一致。时间基准
   `_Time.x = seconds / 20` 写进 `Scale.z`；噪声用共享 `plumeNoise` 的单通道按 `NoiseVariant`（fx-noise-1..4 的实测均值/标准差）
@@ -465,8 +481,11 @@ solver plume ladder（仅 PlumeStyle.Solver）
   （共 8 pass）得到平滑的子纹素 `coastalCoverage`，再用 `ShorelineLandFraction` 以 4× 斜率在 0.5 附近收窄颜色混合带
   （保留约 1–2 纹素过渡同时不把海岸糊成宽带）。水侧纹素在混入陆地色时，`ColorMap` 的水蓝色必须改用上坡邻居的
   陆地调色板（否则混合后半段仍是蓝色，台阶依旧）；配色/法线/ORM 的计算全部保持原有 biome 规则。
-  改动生成公式时 bump `GeneratorVersion`（当前 23）；首次启动重建 8192×4096 三张 PNG（本机约 8 s，之后读盘；
-  三张 RGBA8 + 完整 mip 链约占 536 MiB 显存）。
+  改动生成公式时 bump `GeneratorVersion`（当前 24）；首次启动重建 8192×4096 三张 PNG（本机约 8 s，之后读盘；
+  三张 RGBA8 + 完整 mip 链约占 536 MiB 显存）。v24 水侧（`raw < SeaLevel`）是灰色岩石海底 `SeabedAlbedo`
+  （按水深浅灰→暗灰、中性亮度扰动），水下与陆地一样按坡度求法线、岩石粗糙度（旧的"水下平坦法线 + 粗糙度 0.07"已删）；
+  **`surface` 图 B 通道（metallic，材质 `Metallic = 0` 所以不影响 PBR）存海洋掩码**：`raw < SeaLevel` → 255，陆地/海冰 → 0，
+  供远距/地图视图的海面 pass 裁海陆（不占新纹理槽）。
 - `Material.SphericalMapping`（push `materialFlags` bit 5）让 PBR 片元逐像素解析球面映射：宏观球面 uv、导数与
   `sphereTangent` 仍用 `vLocalPosition`（`textureGrad` 避免经线接缝取到巨大导数糊一 mip；宏观图 8192²、2.2 km/纹素，
   float32 精度足够），不用改核心 `MeshVertex` 或复制接缝顶点。地形 patch 与球体共用它。
@@ -528,6 +547,15 @@ solver plume ladder（仅 PlumeStyle.Solver）
   旧的 `TerrainDetailAssets` 512² 灰度图集生成器保留为早期工具/测试，但渲染路径不再上传它。
 - 地形 patch 的顶点色在带贴图的天体上置白（避免贴图×顶点色双重着色）。顶点属性 `Position` 是**减锚点后的半径比小量**
   （`(v-anchor)/scale`，供模型矩阵与 `vLocalOffset`），`LocalPosition` 才是未减锚点的半径比（~1.0，仅供宏观球面 uv）。
+- **地形 patch 顶点相对块锚点写入**（`TerrainPatchMesh.WriteVertices(..., Double3? anchorOverride)` + `AnchorFor(surface, quad)`）：
+  行星半径 2.9e6 m 的绝对坐标塞进 float32 只有 0.25 m 分辨率，贴地时每个顶点带 ±0.125 m 径向噪点（0.7 m 高海滩被抬出/埋进海面）。
+  Viewer 每帧用 `AnchorFor` 算 double 锚点（块 (U0,V0) 角点方向×裸半径，只取决于块本身，缓存命中/重建一致）传给 `WriteVertices`
+  和 `RenderExtract.AddTerrainPatch(..., anchor)`；顶点流里的 `MeshVertex.Position` 是**相对该锚点的米**（毫米级），
+  提取层再缩成半径比，`LocalPosition` 用 `anchor + rel` 在 double 里相加后缩。`anchorOverride = null`（Core 测试等）仍写绝对坐标不变。
+  地形 surface 贴图 R 通道是海洋掩码（occlusion，PBR 不读），B(metallic) 必须恒 0——`TerrainTextureAssets.GeneratorVersion` 当前 25。
+- **近地 LOD 深度 `MaxDepth = 14`（Program.cs `terrainLodSettings`，KSP PQS 式贴近观察者细分）**：原先 9 级（8.9 km 块、559 m 顶点间距）在俯视/贴地时把双线性高度场的海岸等值线切成折线多边形（岸边全是"尖尖的锐角"）；
+  14 级顶点间距约 17.5 m，海岸线/浅滩剖面由等值线直接切成细曲线（贴地 leaves≈978、verts≈35 万、prep≈9 ms、select≈19 ms；1200 m 俯视 leaves≈990、prep≈10 ms、select≈21 ms；16 级 select 30–41 ms 太慢，别超过 14）。高处的三角面数仍由 `SplitRatio = 0.35` 控制，不会全屏打满。
+  海面近距深度偏向 `depthBias = clamp(tHit * 0.0008, 0.8, 1.6)`（贴地保留 ~0.8 m 浅滩、远处封顶 1.6 m 不再随视距增大，否则远处的浅水带会被整段切掉、远处海岸没泡沫），岸线贴边只剩 1 px 级的深度缓冲锯齿（无 MSAA 全屏 pass 的固有极限）。
 - **默认选独显、不要取第一个 Vulkan 设备**（`VulkanRenderer` 构造）：混合显卡笔记本上 Vulkan 枚举通常是
   `#0 Intel 核显`、`#1 NVIDIA 独显`，按枚举顺序取首个会直接跑在核显上（症状：8K 贴图上传/IBL 启动
   十几秒，4×MSAA + 27 张细节贴图只有个位数帧率、严重卡顿）。现在按 `VkPhysicalDeviceType` 评分
@@ -654,6 +682,53 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
   （`RenderExtract.cs` 的 `ProxyStations/ProxySegments`）、
   粒子撒布 16000 粒/kg + 480 粒/s 热表面下限（`RenderExtract.cs` 顶部常量）、
   `EmissionGain 26` / `CoolingConstant 3.0e-11`（`ReentryParticles.cs`）——亮度已按截图定稿，别随手调高。
+
+### 3.11 海面水系统（`docs/water/0001-ocean-system-plan.md`）
+
+海面不是贴图、也不是网格，而是渲染层一个**全屏解析球 pass**（`RecordOceanPass`，紧跟 `RecordAtmospherePass`、先于粒子 pass，
+`ShaderSources.Ocean.cs`）。参数由提取层每帧写进 `Scene.WaterSurfaces`（≤ `MaxWaterSurfaces` = 2，`WaterSurfaceCount`、
+`WaterTime` 波面时间＝墙钟 `now`）。
+
+- **海面球**：球心 = 天体中心（渲染空间），半径 = `TerrainSurface.MeanRadius`（海拔 0 的海平面，`ElevationFromRaw(raw==SeaLevel)==0`）。
+  `RenderExtract.RegisterBodies` 为 `surface.HasSea` 的天体记下 `WaterBody(Radius, MaskTexture = 行星 surface 贴图槽位)`；
+  `Program` 每帧按 `system.All` 调 `extract.AddWaterSurface(bodyId, bodyCentroid, eye, useMask, time)`（无海天体静默跳过）。
+- **每像素流程**：视线与球解析求交（无网格、无 LOD）→ 裁边 → 波法线 → 吸收/散射 + 折射 → Fresnel 天空反射 + GGX 日光 → 气透视 → 预乘 coverage 写回工作 HDR。
+  - **裁剪（当前：静态高度图，不依赖深度缓冲）**：`Scene.WaterSurface` 多带 `HeightTexture / SeaLevel / MetresPerRaw`（push 块 `terrainParams`），
+    Tulth 的高度图作为第 4 张贴图 `tulth-height`（R = raw 0..1，等距圆柱，占 1 槽）。着色器用与 `TerrainSurface.ToUv` 相同的
+    `u = atan2(z,x)/2π + 0.5`（**+0.5 不能省**，之前掩码少它差 180°）、`v = 0.5 − lat/π` 做**手工双线性**（`texelFetch` 4 个 texel + float 权重，
+    **不能用硬件 bilinear**：8 位纹理的亚纹素权重只有 ~8 bit，raw 步进 1.5e-5 对应 15–20 m 的海岸台阶）；`raw < seaLevel` 是水，
+    水深 = `(seaLevel − raw) * MetresPerRaw`（线性海底剖面，与 `TerrainAssets.ElevationFromRaw` 一致）。岸线 1 px 抗锯齿用
+    `fwidth(raw)`（静态场 → 镜头怎么动都不闪）；水面覆盖率乘 `shoreCoverage`，球缘仍保留 1 px 剪影 AA。
+    这是同一张高度图的静态行星空间场，**不要再退回深度缓冲比较来裁海岸**（地形栅格化深度带量化噪声，镜头一动海岸/泡沫就闪，远处浅水还会被偏置切掉）。
+    **前景遮挡仍要查深度**：沙地/海面裁剪不再依赖深度缓冲后，全屏海面 pass 会盖到挡在海面前的火箭上——所以海面着色器在近距（`!useMask`）还要做一次
+    "更深的前景物体"测试：`sceneDist = tHit * waterRaw / rawDepth`，`sceneDist < tHit - max(1.5, tHit*0.003)` 才 `discard`（容差远大于水线处深度噪声，
+    海岸线仍完全由静态高度图决定、不闪；只挡住比海面近几米以上的实体）。远距/地图不测（膨胀 1.002 底球本来就比海面高）。
+    无高度图时的后备：近距仍按深度缓冲普通深度测试 + `clamp(tHit*0.0008, 0.8, 1.6)` 偏置，远距/地图（`UseMask=1`，膨胀 1.002 底球挡深度）
+    用 surface 贴图 R 通道海洋掩码（255 = 水，B 通道 metallic 必须恒 0）。
+    **不要用 `gap` + `fwidth` 渐变带裁海岸**：在 23 m 海崖上 `fwidth` 被夹到 `pixelWorld*4`，会画出几十像素宽的同心莫尔环。
+  - **波浪**：切平面（east/north，由径向解析构造）上多倍频解析波法线（`OceanWaveSlope`）：每倍频坡度权重 `steepness·w_i`（w 几何衰减 0.62、和≈1）、
+    方向按黄金角扇形散开、波数比 1.56（非谐波，避免规则网格纹）、两个余弦相位扭曲（choppy）、扩散关系 `ω=sqrt(9.81k)·speed`；
+    按像素足迹 `tHit·pixelAngle/cosView` 淡掉高频（`cyclesPerPixel` 0.25→0.65）；浅水（`smoothstep(0,12 m, depth)`）波幅衰减；坡度长度夹 0.75。
+  - **水体**：`waterDepth`（高度图算出的米，静态平滑），`T = exp(-σ·path)`（σ 默认 `(0.34, 0.06, 0.025)/m`：浅滩透出海床→青绿，深海只剩体散射 `DeepColor=(0.012,0.075,0.19)`×日光）；
+    **折射**：`refract(viewDir, normal, 1/1.333)` 把交点沿折射线投到海床深度处、`viewProj` 投影得屏幕 uv，采样 `_hdrResolve`（不含大气），
+    采样点重建深度不在水面之后（船体/陆地在前面）就退回不偏移采样；`absorption.w = scene.TransparentRefraction`（0 关折射）。掩码模式下没有水深，按 1500 m 深海（无折射）。
+  - **反射/高光**：Fresnel Schlick F0=0.02；反射天空用 `SkyAtmosphereScattering(reflectDir, …, skyUp=当地径向, altitude=0, maxDistance=-1)`；
+    太阳高光 GGX（粗糙度 0.06→0.22 随坡度）；`OceanEclipse`（与 PBR `PlanetEclipse` 同式的行星本影）与太阳高度压暗（夜面只剩 `ambient`）；
+    浅水（`waterDepth` 0.5–14 m）压平波浪 `shoal`，浅水反射按 `mix(0.35, 1.0, depth/8)` 削弱 Fresnel（掠射角下浅滩才透得出青绿与海床）；
+    岸线泡沫 `smoothstep(3.0, 0.3, waterDepth) * (0.70 + 0.30·波陡) * (FoamStrength·2.2)`（`FoamStrength` 0.55，可 0 关；来自高度图的静态水深 → 不闪、远近都在）。
+    不要用 8K surface 掩码做泡沫带（2.2 km/texel 太粗）。
+  - **气透视**：末尾以 `SkyAtmosphereScattering(viewDir, …, skyUp=frame.skyParams.yzw, atmParams.x/y/z, maxDistance=tHit)` 给整条像素着色（与大气 pass 同口径）。
+  - 相机在海面球内（水下）直接 `discard`——**水下相机/浮力/落水/水花尚未实现**（本期纯视觉；船仍与地形碰撞，会沉到海底）。
+  - **海面球求交精度**：海面球心离眼睛 ~2.9e6 m，float32 的 `dot(oc,oc)-R²` 会把 8.5e12 相减、丢到 0.25 m 级——`OceanPush.CenterRadiusLo`
+    传球心的双单精度低半部，着色器用 `dsTwoSum/dsTwoProd/dsMul/dsSqrt` 求 `oc/b/c/disc/tHit`（约 48 bit）。push 块 `OceanConstants` = 7 个 vec4 = **112 字节**
+    （CenterRadius / CenterRadiusLo / Wave(x 波长, y 坡度, z 速度, w 时间) / WindMask(xy 风向, z useMask, w 掩码槽位) / DeepColor(rgb, w 泡沫) / Absorption(rgb, w 折射强度) /
+    TerrainParams(x 海平面 raw, y 每 raw 对应水深米数, z 高度图槽位, w 有效标记)），
+    GLSL `OceanPush` 逐字节一致（冒烟锁 112 + `dsMul(ocX,ocX)` + `centerRadiusLo` + `terrainParams` + `texelFetch(...heightIndex...)` + 掩码 `.r`）。
+- **画质档**：`OceanFragment(multisampledDepth, lowQuality)`；High 6 个波浪倍频 + `SKY_VIEW_STEPS 24`，Low 3 倍频 + `SKY_VIEW_STEPS 8`
+  （`SkyPrelude` 的采样步数改成 `#ifndef SKY_VIEW_STEPS #define … 24 #endif`，默认不变）。MSAA 下与大气 pass 一样读 `sampler2DMS sceneDepth`（取 4 样本 `max`）。
+- 提取层当前参数：`WaveScale=85 m`、`WaveAmplitude=0.26`、`WaveSpeed=1`、`WindDirection=(0.82,0.57)`、`DeepColor=(0.012,0.075,0.19)`、
+  `Absorption=(0.34,0.06,0.025)`、`FoamStrength=0.55`（都在 `RenderExtract.AddWaterSurface`，可调；`WaveAmplitude` 是总坡度尺度）。
+- 着色器不 include PBR 前缀，行星本影 `OceanEclipse` 在 `ShaderSources.Ocean.cs` 里按 `frame.eclipseSphere` 自行实现（不要直接调 `PlanetEclipse`，它只在 PBR 头里）。
 
 ## 4. ImGui 与窗口
 
@@ -979,6 +1054,7 @@ scripts\build.cmd
 # 日常启动：不编译、不 restore，直接跑已构建的 exe（秒开）
 scripts\play.cmd
 scripts\play.cmd --map
+scripts\play.cmd --seaside             # 地面起步但落点在向阳海岸（scripts\play-seaside.cmd 同款）
 scripts\play.cmd --size 1920x1080
 scripts\play.cmd shot ground        # 渲染 120 帧到 artifacts\screenshots\ground.png
 
@@ -994,6 +1070,7 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | 开关 | 作用 |
 | --- | --- |
 | （默认） | 地面起步：船放在母星阳面地表，接触由 Bepu 解算；飞行视图 |
+| `--seaside` | 地面起步但落点改为"海边"（`scripts\play-seaside.cmd` 双击入口）：扫高度图纹素找向阳半球里低海拔（≤40 m）、1 纹素内是海、沿该方向 6 纹素（≈27 km）都是开阔海的岸边，再沿海方向二分挪到海拔约 0.05 m 的滩上（离水线约 500 m）；开场相机默认 `pitch 0.42 / distance 85` 并自动对准"背海看海"的 yaw（`--yaw/--pitch/--distance` 显式给出时不覆盖） |
 | `--orbit` | 轨道起步（合并前的主分支行为） |
 | `--map` | 地图视图（星系全景、轨道规划）；飞行视图是默认，没有 `--flight` 解析器 |
 | `--no-bepu` | 地面接触退回自研弹簧-阻尼 |

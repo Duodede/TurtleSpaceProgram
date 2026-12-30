@@ -60,7 +60,21 @@ TEMPLATES = [
 #   * throttleFX - spool-up flash, draws a huge hollow warm cone/ring around the nozzle while throttle < 0.45.
 #   * plume1     - a short, hollow inverted-Fresnel cylinder sitting at the nozzle plane (the "exit collar"):
 #                  with FresnelInvert it renders as a hard-edged floating ring/disc around the bell.
-DROPPED_EFFECT_NAMES = {"throttleFX", "plume1"}
+#   * plume1blue - hydrolox-lower-4's vacuum expansion haze: a fast circumferentially scrolling (SpeedX 116,
+#                  TileX 4) blue layer whose ExpandBounded jumps to 15 in vacuum, so it draws a broad spinning
+#                  blue band all around the plume.
+DROPPED_EFFECT_NAMES = {"throttleFX", "plume1", "plume1blue"}
+
+# Hydrolox vacuum layers (hydrolox-lower-4 / hydrolox-upper-1 `plume2`, `plume2-2`): in vacuum the brightness
+# curves of the atmosphere layers go to zero and these two layers ARE the whole visible plume. Waterfall scrolls
+# their tile noise along the plume axis at _SpeedY = 70 (Unity _Time.x = t / 20 -> 3.5 texture periods per second)
+# with a strong contrast (Noise 3.0 / 4.97) that also drives the Fresnel exponent, so the plume flickers and
+# wanders frame to frame. Tone it down to a gentle shimmer (it should still read as a running engine, just steady):
+# Noise 0.9 keeps a visible texture modulation, SpeedY 10 is ~0.25 texture periods per second. Geometry, tints and
+# the modifier curves are left untouched.
+STEADY_VACUUM_EFFECTS = {"plume2", "plume2-2"}
+STEADY_VACUUM_NOISE = 0.9
+STEADY_VACUUM_SPEED_Y = 10.0
 
 FLOAT_PROPERTIES = {
     "_ExpandOffset": "ExpandOffset",
@@ -294,6 +308,10 @@ def emit_template(root, fuel, stage, repo, rel_path, reference_scale):
             floats[prop] = float(c.get("value"))
         for prop, default in FLOAT_DEFAULTS.items():
             floats.setdefault(prop, default)
+
+        if fuel == "Hydrolox" and name in STEADY_VACUUM_EFFECTS:
+            floats["Noise"] = STEADY_VACUUM_NOISE
+            floats["SpeedY"] = STEADY_VACUUM_SPEED_Y
 
         colors = {"StartTint": [1.0, 1.0, 1.0], "EndTint": [1.0, 1.0, 1.0]}
         for c in mat.subs("COLOR"):

@@ -174,6 +174,10 @@ internal sealed class RenderExtract
     // 每个载具（按 Vessel.Id）各持一份上传好的零件网格、LOD 状态与羽流状态。
     // 多船同场时同时存在多份；尺寸随各自部件数增长，不设固定上限。
     private readonly Dictionary<string, VesselVisual> _vessels = new(StringComparer.Ordinal);
+    /// <summary>Sea-level sphere radius and ocean-mask texture index per body that has a sea (from RegisterBodies).</summary>
+    private readonly Dictionary<string, WaterBody> _waterBodies = new(StringComparer.Ordinal);
+    /// <summary>Water surfaces queued this frame (written into Scene.WaterSurfaces by AddWaterSurface).</summary>
+    private int _waterSurfaceCount;
 
     private const int ProxyStations = 24;
     private const int ProxySegments = 32;
@@ -353,6 +357,26 @@ internal sealed class RenderExtract
 
             // The sphere is a unit mesh; the radius (and the seam-covering inflation) lives in the model matrix.
             _bodyMeshes[body.Id] = new BodyMesh(handle, (float)(body.Radius * BodyInflation));
+
+            // A body with a sea also gets a water surface at sea level (elevation zero on the terrain map):
+            // the same radius the terrain shell is built around, plus the ocean mask channel of its texture set.
+            if (surface.HasSea)
+            {
+                int maskTexture = -1;
+                int heightTexture = -1;
+                if (_bodyTextures is not null && _bodyTextures.TryGetValue(body.Id, out BodyTextureIndices indices))
+                {
+                    maskTexture = indices.Surface;
+                    heightTexture = indices.Height;
+                }
+                float metresPerRaw = surface.SeaLevel > 1e-6 ? (float)(surface.SeaDepth / surface.SeaLevel) : 0f;
+                _waterBodies[body.Id] = new WaterBody(
+                    (float)surface.MeanRadius,
+                    maskTexture,
+                    heightTexture,
+                    (float)surface.SeaLevel,
+                    metresPerRaw);
+            }
         }
     }
 
@@ -710,6 +734,9 @@ internal sealed class RenderExtract
         _scene.PlumeCount = 0;
         _scene.ParticleCount = 0;
         _scene.PlasmaCount = 0;
+        _scene.WaterSurfaceCount = 0;
+        _scene.WaterTime = 0.0f;
+        _waterSurfaceCount = 0;
     }
 
     // ── VAB（载具装配车间） ─────────────────────────────────────────────────
@@ -806,6 +833,9 @@ internal sealed class RenderExtract
         _scene.PlumeCount = 0;
         _scene.ParticleCount = 0;
         _scene.PlasmaCount = 0;
+        _scene.WaterSurfaceCount = 0;
+        _scene.WaterTime = 0.0f;
+        _waterSurfaceCount = 0;
     }
 
     /// <summary>排队 VAB 房间（96×72×135 m 无贴图盒子）并设置室内点光；坐标相对相机。</summary>
@@ -1089,6 +1119,73 @@ internal sealed class RenderExtract
     }
 
     /// <summary>
+    ///     Queues the sea surface of one celestial body: a sphere at sea level (<see cref="WaterBody.Radius" />,
+    ///     the terrain's mean radius). Bodies without a sea are ignored.
+    ///     <paramref name="useMask" /> selects how the water is trimmed: the depth buffer (near flight view, where
+    ///     the terrain shell draws the sea floor) or the terrain ocean mask (far / map view, where the inflated
+    ///     body sphere hides the sea sphere from the depth test).
+    /// </summary>
+    public void AddWaterSurface(string bodyId, Double3 worldCenter, Double3 eye, bool useMask, float timeSeconds)
+    {
+        if (!_waterBodies.TryGetValue(bodyId, out WaterBody water))
+            return;
+        if (_waterSurfaceCount >= Scene.MaxWaterSurfaces || _waterSurfaceCount >= _scene.WaterSurfaces.Length)
+            return;
+
+        _scene.WaterTime = timeSeconds;
+        // Split the eye→centre offset in double before narrowing: the centre is ~2.9e6 m away, so a plain
+        // float3 would quantise the sea level to 0.25 m and wreck the near-view waterline test. Use the same
+        // rotated camera-relative frame as every other render-space position (terrain / vessels).
+        var centerRelative = CameraRelative.ToLocalDouble(
+            new double3(worldCenter.X, worldCenter.Y, worldCenter.Z),
+            new double3(eye.X, eye.Y, eye.Z),
+            _frameRotation);
+        var centerHi = new float3((float)centerRelative.X, (float)centerRelative.Y, (float)centerRelative.Z);
+        var centerLo = new float3(
+            (float)(centerRelative.X - (double)centerHi.X),
+            (float)(centerRelative.Y - (double)centerHi.Y),
+            (float)(centerRelative.Z - (double)centerHi.Z));
+        Double3 radialWorld = (eye - worldCenter).Normalized;
+        Double3 seaPoint = worldCenter + (radialWorld * water.Radius);
+        double3 anchorRelative = CameraRelative.ToLocalDouble(
+            new double3(seaPoint.X, seaPoint.Y, seaPoint.Z),
+            new double3(eye.X, eye.Y, eye.Z),
+            _frameRotation);
+        // Body-fixed planet-centred position of the same sea point: anchorRelative - centerRelative (double),
+        // split into float hi + lo so the ocean mesh can evaluate waves in world-fixed coordinates.
+        double gx = anchorRelative.X - centerRelative.X;
+        double gy = anchorRelative.Y - centerRelative.Y;
+        double gz = anchorRelative.Z - centerRelative.Z;
+        float ghx = (float)gx, ghy = (float)gy, ghz = (float)gz;
+        _scene.WaterSurfaces[_waterSurfaceCount++] = new WaterSurface
+        {
+            Center = centerHi,
+            CenterLo = centerLo,
+            Anchor = new float3((float)anchorRelative.X, (float)anchorRelative.Y, (float)anchorRelative.Z),
+            GroundHi = new float3(ghx, ghy, ghz),
+            GroundLo = new float3((float)(gx - ghx), (float)(gy - ghy), (float)(gz - ghz)),
+            Radius = water.Radius,
+            // Deep-water dispersion: an ~85 m swell with ~0.16 total slope (calm-to-moderate sea), smaller
+            // octaves follow in the shader.
+            WaveScale = 85.0f,
+            WaveAmplitude = 0.26f,
+            WaveSpeed = 1.0f,
+            WindDirection = new float2(0.82f, 0.57f),
+            // Water body scatter colour (linear): deep navy-teal, lit by the live sun in the shader.
+            DeepColor = new float3(0.012f, 0.075f, 0.19f),
+            // Per-metre absorption: red goes first (~30 m), then green (~110 m), blue lingers (~400 m), so
+            // shallow shelves read turquoise over the grey sea floor and deep basins settle to navy.
+            Absorption = new float3(0.34f, 0.06f, 0.025f),
+            MaskTexture = water.MaskTexture,
+            HeightTexture = water.HeightTexture,
+            SeaLevel = water.SeaLevel,
+            MetresPerRaw = water.MetresPerRaw,
+            UseMask = useMask ? 1.0f : 0.0f,
+            FoamStrength = 0.55f,
+        };
+    }
+
+    /// <summary>
     ///     Queues one vessel (keyed by <paramref name="vesselId" />). <paramref name="shipAxis" /> is the
     ///     body +Y (thrust axis) and <paramref name="rollAxis" /> the body +Z, both in world space.
     ///     Only the <paramref name="primary" /> (controlled) vessel drives the shadow cascades.
@@ -1262,6 +1359,8 @@ internal sealed class RenderExtract
     ///     Queues one visible terrain patch and keeps the renderer's mesh for it up to date.
     ///     <paramref name="rebuild" /> is the patch cache verdict: false means the cached vertices are unchanged, so
     ///     the handle already holds the right geometry and only the draw entry has to be appended.
+    ///     <paramref name="anchor" /> is the patch anchor in planet-centred double metres (TerrainPatchMesh.AnchorFor);
+    ///     <paramref name="vertices" /> carry positions relative to that anchor (metres, float32).
     /// </summary>
     public void AddTerrainPatch(
         string bodyId,
@@ -1271,7 +1370,8 @@ internal sealed class RenderExtract
         Double3 eye,
         ReadOnlySpan<CoreVertex> vertices,
         bool rebuild,
-        double rotationAngle = 0.0)
+        double rotationAngle,
+        Double3 anchor)
     {
         ArgumentNullException.ThrowIfNull(surface);
 
@@ -1285,23 +1385,19 @@ internal sealed class RenderExtract
         bool textured = _terrainMaterials.ContainsKey(bodyId);
 
         int handle;
-        Double3 anchor;
 
         if (_patches.TryGetValue(id, out PatchSlot slot))
         {
             handle = slot.Handle;
-            anchor = slot.Anchor;
 
             if (rebuild)
             {
-                anchor = TerrainAnchor(vertices);
                 ConvertTerrainVertices(vertices, anchor, scale, textured);
                 _renderer.UpdateMesh(handle, _patchMesh);
             }
         }
         else
         {
-            anchor = TerrainAnchor(vertices);
             ConvertTerrainVertices(vertices, anchor, scale, textured);
             handle = _renderer.AddMesh(_patchMesh);
         }
@@ -1335,13 +1431,6 @@ internal sealed class RenderExtract
         var originHi = new float3(hx, hy, hz);
         var originLo = new float3((float)(rx - hx), (float)(ry - hy), (float)(rz - hz));
         AddObject(handle, material, SpunModelMatrix(translation, scale, modelRotation), originHi, originLo);
-    }
-
-    private static Double3 TerrainAnchor(ReadOnlySpan<CoreVertex> vertices)
-    {
-        if (vertices.Length == 0) return Double3.Zero;
-        CoreVertex v = vertices[0];
-        return new Double3(v.Position.X, v.Position.Y, v.Position.Z);
     }
 
     private static Double3 RotateY(in Double3 v, double angle)
@@ -1800,6 +1889,7 @@ internal sealed class RenderExtract
     {
         _scene.ObjectCount = _objectCount;
         _scene.LineCount = _lines.Count;
+        _scene.WaterSurfaceCount = _waterSurfaceCount;
 
         RetireUnusedPatches();
         _frame++;
@@ -1952,22 +2042,23 @@ internal sealed class RenderExtract
                 ? new float3(1.0f, 1.0f, 1.0f)
                 : new float3(v.Color.X, v.Color.Y, v.Color.Z);
 
-            // 顶点位置在 double 里减去锚点，只保留 patch 内部的相对精度（避免半径比空间相消）。
-            // 球面映射（宏观经纬 + 细节三平面）需要的是**以行星中心为原点**的方向，
-            // 所以另外把未减锚点的半径比坐标塞进 LocalPosition（shader 的位置 5）。
+            // 顶点位置来自 Core 时已经是以锚点为原点的相对米（float32，毫米级精度；绝对米会量化到 0.25 m），
+            // 这里只把它缩成半径比给模型矩阵 scale 乘回去。
+            // 球面映射（宏观经纬 + 细节三平面）需要的是**以行星中心为原点**的方向：锚点（double）+ 相对量
+            // 在 double 里相加后再缩成半径比塞进 LocalPosition（shader 的位置 5）。
             _patchVertices[i] = new RenderVertex(
                 new float3(
-                    (float)(((double)v.Position.X - anchor.X) * inverse),
-                    (float)(((double)v.Position.Y - anchor.Y) * inverse),
-                    (float)(((double)v.Position.Z - anchor.Z) * inverse)),
+                    (float)((double)v.Position.X * inverse),
+                    (float)((double)v.Position.Y * inverse),
+                    (float)((double)v.Position.Z * inverse)),
                 new float3(v.Normal.X, v.Normal.Y, v.Normal.Z),
                 default,
                 RenderVertex.DefaultTangent,
                 tint,
                 new float3(
-                    (float)(v.Position.X * inverse),
-                    (float)(v.Position.Y * inverse),
-                    (float)(v.Position.Z * inverse))
+                    (float)((anchor.X + v.Position.X) * inverse),
+                    (float)((anchor.Y + v.Position.Y) * inverse),
+                    (float)((anchor.Z + v.Position.Z) * inverse))
             );
         }
     }
@@ -2003,6 +2094,20 @@ internal sealed class RenderExtract
         public readonly float Scale = scale;
     }
 
+    /// <summary>Sea-level radius and ocean mask / raw height map texture indices of a body that has a sea.</summary>
+    private readonly struct WaterBody(float radius, int maskTexture, int heightTexture, float seaLevel, float metresPerRaw)
+    {
+        public readonly float Radius = radius;
+
+        public readonly int MaskTexture = maskTexture;
+
+        public readonly int HeightTexture = heightTexture;
+
+        public readonly float SeaLevel = seaLevel;
+
+        public readonly float MetresPerRaw = metresPerRaw;
+    }
+
     /// <summary>Patch identity: the body id has to be part of it, the cache key alone is ambiguous across bodies.</summary>
     private readonly record struct PatchId(string Body, TerrainPatchCache.Key Key);
 
@@ -2025,6 +2130,7 @@ internal readonly record struct BodyTextureIndices(
     int Albedo,
     int Normal,
     int Surface,
+    int Height,
     int DetailAlbedo,
     int DetailNormal,
     int DetailAlbedoLevel1,

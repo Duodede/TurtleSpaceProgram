@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using TSP.Core.Numerics;
 using TSP.Core.Terrain;
 using Xunit;
 
@@ -19,7 +20,7 @@ public sealed class TerrainTextureAssetsTests
         Style: TerrainStyle.Terrestrial);
 
     [Fact]
-    public void CreateProducesMatchingRgbaMapsWithFlatWaterAndUprightNormals()
+    public void CreateProducesGreySeabedRockNormalsAndAnOceanMask()
     {
         TerrainSettings settings = SmallSettings();
         TerrainSurface surface = TerrainAssets.Create(settings);
@@ -32,6 +33,7 @@ public sealed class TerrainTextureAssetsTests
 
         int waterTexels = 0;
         int landTexels = 0;
+        int deepSeabedTexels = 0;
 
         for (int i = 0; i < set.Albedo.Width * set.Albedo.Height; i++)
         {
@@ -50,29 +52,80 @@ public sealed class TerrainTextureAssetsTests
             if (directionU >= 1.0) directionU -= 1.0;
             float raw = surface.HeightMap.SampleGray((float)directionU, v);
 
-            // Texels within one grey level of the shoreline may fall on either side after bilinear sampling,
-            // so only assert the water/land rules away from the coast.
-            if (raw < surface.SeaLevel - 0.03f)
+            // The surface map's R channel carries the ocean mask: 255 on water, 0 on land / sea ice.
+            // B (metallic) must stay 0 everywhere: the PBR shader multiplies metallic by it, and bilinear
+            // sampling along the coast would otherwise leak metallic onto beaches.
+            if (raw < surface.SeaLevel - 0.01f)
             {
                 waterTexels++;
-                // Water is flat; away from the polar caps it is also glossy.
-                Assert.Equal(128, set.Normal.Rgba[o]);
-                Assert.Equal(128, set.Normal.Rgba[o + 1]);
-                double latitudeDegrees = Math.Abs((0.5 - v) * 180.0);
-                if (latitudeDegrees < 60.0)
-                    Assert.True(set.Surface.Rgba[o + 1] < 110, $"water roughness byte {set.Surface.Rgba[o + 1]}");
+                Assert.Equal(255, set.Surface.Rgba[o]);
+                // Seabed is real rock terrain: not the old flat glossy "water" surface.
+                Assert.True(set.Surface.Rgba[o + 1] > 120, $"seabed roughness byte {set.Surface.Rgba[o + 1]}");
             }
-            else if (raw > surface.SeaLevel + 0.03f)
+            else if (raw > surface.SeaLevel + 0.01f)
             {
                 landTexels++;
+                Assert.Equal(0, set.Surface.Rgba[o]);
                 Assert.True(set.Surface.Rgba[o + 1] > 70);
             }
 
-            Assert.Equal(255, set.Surface.Rgba[o]);
+            // Away from the shoreline blend band the seabed albedo is neutral grey rock (no blue water tint).
+            if (raw < surface.SeaLevel - 0.06f && v > 0.2f && v < 0.8f)
+            {
+                deepSeabedTexels++;
+                int r = set.Albedo.Rgba[o];
+                int g = set.Albedo.Rgba[o + 1];
+                int b = set.Albedo.Rgba[o + 2];
+                Assert.True(Math.Abs(r - g) <= 24, $"seabed tinted: r={r} g={g} b={b}");
+                Assert.True(Math.Abs(g - b) <= 24, $"seabed tinted: r={r} g={g} b={b}");
+            }
+
             Assert.Equal(0, set.Surface.Rgba[o + 2]);
         }
 
         Assert.True(waterTexels > 0 && landTexels > 0, "the test terrain should contain both sea and land");
+        Assert.True(deepSeabedTexels > 0, "the test terrain should contain deep seabed texels");
+    }
+
+    [Fact]
+    public void PolarIceCapIsLandAboveSeaLevelAndMaskedOutOfTheOcean()
+    {
+        TerrainSettings settings = SmallSettings();
+        TerrainSurface surface = TerrainAssets.Create(settings);
+
+        // Near the poles the ice cap is lifted above sea level: it is land (collision, mask, snow palette).
+        Double3[] polarDirections =
+        [
+            new Double3(0.10, 0.99, -0.05).Normalized,
+            new Double3(-0.08, -0.99, 0.10).Normalized,
+        ];
+
+        foreach (Double3 direction in polarDirections)
+        {
+            double raw = surface.RawHeightAt(direction);
+            Assert.True(raw > surface.SeaLevel, $"polar ice should be above sea level: raw={raw:F4} sea={surface.SeaLevel}");
+            Assert.True(surface.ElevationFromHeight(raw) > 0.0, "polar ice elevation should be positive");
+        }
+
+        TerrainTextureSet set = TerrainTextureAssets.Create(settings, surface);
+        int polarTexels = 0;
+        for (int y = 0; y < set.Surface.Height; y++)
+        {
+            float v = (y + 0.5f) / set.Surface.Height;
+            if (Math.Abs(0.5 - v) * 2.0 < 0.90) continue; // |lat| < ~81°: outside the cap
+            for (int x = 0; x < set.Surface.Width; x++)
+            {
+                int o = ((y * set.Surface.Width) + x) * 4;
+                polarTexels++;
+                Assert.Equal(0, set.Surface.Rgba[o]);
+                Assert.Equal(0, set.Surface.Rgba[o + 2]);
+                // Snow-white ice, not grey seabed.
+                Assert.True(set.Albedo.Rgba[o] > 150 && set.Albedo.Rgba[o + 1] > 150 && set.Albedo.Rgba[o + 2] > 150,
+                    $"ice cap texel should be snow white: {set.Albedo.Rgba[o]},{set.Albedo.Rgba[o + 1]},{set.Albedo.Rgba[o + 2]}");
+            }
+        }
+
+        Assert.True(polarTexels > 0);
     }
 
     [Fact]

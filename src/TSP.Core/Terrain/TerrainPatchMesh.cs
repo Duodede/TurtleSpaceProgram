@@ -55,11 +55,20 @@ public static class TerrainPatchMesh
         int resolution,
         double skirtFraction,
         Span<MeshVertex> destination,
-        IReadOnlyList<TerrainQuad>? leaves = null)
+        IReadOnlyList<TerrainQuad>? leaves = null,
+        Double3? anchorOverride = null)
     {
         ArgumentNullException.ThrowIfNull(surface);
 
         int res = Math.Max(1, resolution);
+
+        // 渲染用（anchorOverride 给出时）顶点位置写成相对锚点的米：行星半径 2.9e6 m 的绝对坐标塞进 float32
+        // 只有 0.25 m 的分辨率，贴地时每个顶点都带 ±0.125 m 的径向噪点——0.7 m 高的平坦海滩会被抬出/埋进海面，
+        // 海面按深度裁海岸线就会在沙地上画出一圈圈同心圆、镜头一动 LOD 顶点一换又闪。相对锚点（patch 弧长
+        // 最多几十 km）float32 精度是毫米级；调用方用 AnchorFor 得到同一个 double 锚点做平移。
+        Double3 anchor = anchorOverride ?? default;
+        bool relative = anchorOverride.HasValue;
+        Float3 ToMeshPosition(in Double3 p) => relative ? (Float3)(p - anchor) : (Float3)p;
 
         if (destination.Length < VertexCount(res))
             throw new ArgumentException($"顶点缓冲不足：需要 {VertexCount(res)}，实际 {destination.Length}。", nameof(destination));
@@ -162,7 +171,7 @@ public static class TerrainPatchMesh
                 float slopeTint = (float)(1.0 - Math.Clamp(steepness * 2.2, 0.0, 0.32));
 
                 destination[i] = new MeshVertex(
-                    (Float3)positions[i],
+                    ToMeshPosition(positions[i]),
                     (Float3)normal,
                     new Float3(colors[i].X * slopeTint, colors[i].Y * slopeTint, colors[i].Z * slopeTint));
             }
@@ -172,7 +181,7 @@ public static class TerrainPatchMesh
         // 细侧边界顶点吸附到粗侧边的折线上，位置/颜色/法线全部按粗侧插值。
         // 这样相邻 LOD 的公共边是**同一组线段**，不再有 T 形缝，也没有色带。
         if (leaves is not null)
-            SnapBoundaryToCoarserNeighbors(surface, quad, res, positions, colors, destination, leaves);
+            SnapBoundaryToCoarserNeighbors(surface, quad, res, positions, colors, destination, leaves, anchor, relative);
 
         // ── 四条裙边 ──
         // 复用它所在边界上的位置 / 法线 / 颜色，只把点沿径向拉低。
@@ -198,7 +207,7 @@ public static class TerrainPatchMesh
                 // 沿径向（位置方向）拉低，而不是沿法线——法线在陡坡上是斜的，
                 // 沿法线拉低会让裙边横着钻进地形。
                 destination[cursor++] = new MeshVertex(
-                    (Float3)(position * (1.0 - drop / position.Length)),
+                    ToMeshPosition(position * (1.0 - drop / position.Length)),
                     (Float3)MakeSkirtNormal(destination, r * stride + c, stride, res),
                     colors[boundary]);
             }
@@ -280,6 +289,19 @@ public static class TerrainPatchMesh
     /// 两侧公共边因此是**同一组线段、同一组颜色**，没有 T 形缝，也没有色带。
     /// 粗侧不需要改，细侧被拉过去——视觉上只损失公共边一条极窄的细节带。
     /// </summary>
+    /// <summary>
+    ///     块锚点（双精度、米、行星中心为原点）：用块的 (U0, V0) 角点方向乘裸半径 <see cref="TerrainSurface.RadiusAt" />。
+    ///     只取决于块本身，与顶点网格是否重建无关，缓存命中与重建两帧拿到同一个值。
+    ///     传给 <see cref="WriteVertices" /> 的 <c>anchorOverride</c> 让顶点位置以它为原点写进 float32。
+    /// </summary>
+    public static Double3 AnchorFor(TerrainSurface surface, in TerrainQuad quad)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+
+        Double3 direction = CubeSphere.ToDirection(quad.Face, quad.U0, quad.V0);
+        return direction * surface.RadiusAt(direction);
+    }
+
     private static void SnapBoundaryToCoarserNeighbors(
         TerrainSurface surface,
         in TerrainQuad quad,
@@ -287,7 +309,9 @@ public static class TerrainPatchMesh
         Double3[] positions,
         Float3[] colors,
         Span<MeshVertex> destination,
-        IReadOnlyList<TerrainQuad> leaves)
+        IReadOnlyList<TerrainQuad> leaves,
+        in Double3 anchor,
+        bool relative)
     {
         var edgeIds = new int[4];
         var depths = new int[4];
@@ -367,7 +391,7 @@ public static class TerrainPatchMesh
                 positions[index] = snappedPosition;
                 colors[index] = snappedColor;
                 destination[index] = new MeshVertex(
-                    (Float3)snappedPosition,
+                    relative ? (Float3)(snappedPosition - anchor) : (Float3)snappedPosition,
                     (Float3)snappedNormal,
                     snappedColor);
             }

@@ -62,8 +62,9 @@ public static class TerrainAssets
     /// <summary>
     /// 生成算法版本。改了高度场/配色逻辑就 +1，否则旧素材会继续被复用
     /// （只比对半径与尺寸时踩过：调色板提亮了，画面还是旧的暗色）。
+    /// v11：海冰当成陆地（极地冰盖在高度场上抬到海平面以上）+ 海底改为中性灰岩石配色。
     /// </summary>
-    public const int GeneratorVersion = 10;
+    public const int GeneratorVersion = 11;
 
     private static string DescribeSettings(TerrainSettings settings) =>
         string.Create(CultureInfo.InvariantCulture,
@@ -278,6 +279,16 @@ public static class TerrainAssets
     private static double DuneProfile(double phase, double skew) =>
         (Math.Sin(phase) + (0.34 * Math.Sin((2.0 * phase) + skew))) / 1.34;
 
+    /// <summary>
+    /// 极地冰盖（海冰）掩码，0..1。阈值与配色共用一个函数：|y| 从 0.93 到 0.985 渐入，
+    /// 加一点低频扰动让冰缘不是一条纬线。
+    /// </summary>
+    private static double PolarIceMask(Double3 direction, int seed)
+    {
+        double edge = SphericalNoise.Fbm(direction * 12.0, octaves: 2, lacunarity: 2.0, gain: 0.5, seed + 707);
+        return SmoothStep(0.93, 0.985, Math.Abs(direction.Y) + (edge * 0.025));
+    }
+
     private readonly struct TerrestrialFields
     {
         public readonly double Raw;
@@ -455,6 +466,23 @@ public static class TerrainAssets
         }
 
         double raw = Math.Clamp(preDune + (duneWave * 0.030 * duneCoverage), 0.0, 1.0);
+
+        // 海冰当成陆地：极地冰盖处把高度抬到海平面以上（带一点几米到几十米量级的雪架起伏）。
+        // 高度场、配色、碰撞、远距海陆掩码都从这一个 raw 派生，所以冰盖自动是"陆地"：
+        // 海面不会画在冰上，船可以落在冰上，远距掩码按 raw >= SeaLevel 判定也是陆地。
+        // raw 到海拔有 pow(1.8) 压缩，0.02 左右的余量对应几十米；这里留 0.018..0.032 的雪架。
+        if (settings.SeaLevel > 1.0e-6)
+        {
+            double ice = PolarIceMask(direction, seed);
+            if (ice > 0.0)
+            {
+                double shelfNoise = SphericalNoise.Fbm(direction * 26.0, octaves: 2, lacunarity: 2.05, gain: 0.5, seed + 709);
+                double shelf = settings.SeaLevel + 0.018 + (0.007 * (shelfNoise + 1.0));
+                double lifted = Math.Max(raw, shelf);
+                raw = raw + ((lifted - raw) * ice);
+            }
+        }
+
         return new TerrestrialFields(
             raw,
             desert,
@@ -487,18 +515,14 @@ public static class TerrainAssets
 
         if (raw < seaLevel)
         {
-            // 海：浅海偏青，深海偏深蓝。用 smoothstep 而不是线性，
-            // 大陆架（浅水）才会形成一条清楚的亮边。
+            // 海底：中性灰岩石，按水深从浅灰砂砾（浅水陆架）渐变到暗玄武岩（深海盆）。
+            // 海水颜色不画在这里——海面由渲染层的独立海面球负责，地表贴图只描述海底本身。
             double depth = Math.Clamp((seaLevel - raw) / seaLevel, 0.0, 1.0);
-            var shallow = new Double3(0.12, 0.42, 0.64);
-            var deep = new Double3(0.03, 0.10, 0.24);
-            Double3 water = Lerp3(shallow, deep, SmoothStep(0.05, 0.72, depth));
-
-            // 极地海冰：只在 |y| > 0.93 之后出现，否则温带海洋也会被涂白。
-            double seaIce = SmoothStep(0.93, 0.985, Math.Abs(direction.Y));
-            water = Lerp3(water, new Double3(0.84, 0.89, 0.94), seaIce * 0.9);
-
-            return Pack(Jitter(water, speckle * 0.012));
+            var shallow = new Double3(0.40, 0.39, 0.37);
+            var mid = new Double3(0.27, 0.26, 0.25);
+            var deep = new Double3(0.14, 0.14, 0.15);
+            Double3 seabed = Lerp3(Lerp3(shallow, mid, SmoothStep(0.03, 0.45, depth)), deep, SmoothStep(0.35, 0.95, depth));
+            return Pack(Jitter(seabed, speckle * 0.02));
         }
 
         double elevation = ElevationFromRaw(raw, settings.SeaLevel, settings.MaxElevation, settings.SeaDepth, settings.SeaLevel > 0);
@@ -541,8 +565,8 @@ public static class TerrainAssets
         double snowLine = 9000.0 - (4000.0 * SmoothStep(35.0, 75.0, latitude));
         color = Lerp3(color, snow, SmoothStep(snowLine - 260.0, snowLine + 260.0, t));
 
-        // 极地冰盖：阈值收到 0.93，温带不会被误涂白。
-        double polarSnow = SmoothStep(0.93, 0.985, Math.Abs(direction.Y));
+        // 极地冰盖：与高度场同一掩码（冰盖已抬到海平面以上，归为陆地雪面）。
+        double polarSnow = PolarIceMask(direction, settings.Seed);
         color = Lerp3(color, snow, polarSnow * 0.95);
 
         return Pack(Jitter(color, speckle * 0.02));

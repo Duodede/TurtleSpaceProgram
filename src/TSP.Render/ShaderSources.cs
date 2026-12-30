@@ -2029,7 +2029,12 @@ internal static partial class ShaderSources
         // Samples per ray, split between the two sides of the closest-approach point. Cubic-warped around that
         // point (see SkyAtmosphereScattering): 24 points keep the dense lower atmosphere resolved on limb rays
         // whose chord is a thousand kilometres long, which 16 uniform steps did not (the halo shimmered with view).
-        const int SkyViewSteps = 24;
+        // A pass may lower the budget for itself (the ocean's reflection and view rays redefine it before the
+        // prelude on the low quality tier).
+        #ifndef SKY_VIEW_STEPS
+        #define SKY_VIEW_STEPS 24
+        #endif
+        const int SkyViewSteps = SKY_VIEW_STEPS;
 
         // USSA76 air density ratio (1 = sea level) and local density scale height (metres) at geometric altitude.
         // Layer base values are precomputed from the same table Constants used by Core/SkyModel.

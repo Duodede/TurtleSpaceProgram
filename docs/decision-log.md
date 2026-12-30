@@ -3704,3 +3704,99 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
 **验证**：`dotnet test tests/TSP.Core.Tests -c Release`（排除 2 条既有失败）**381/381**；
 `--collision-test --frames 240` 与 `--collision-test-side --frames 300` 仍 PASS；`--fleet-close 20` 静止编队
 不误触发（`[collision] begin` 0 次）；28 件复杂载具 `--collision-test` PASS；Viewer 构建 `-o artifacts/chkPerPart` 0 错误。
+## 53. 星球水系统：海底化 + 独立海面球（全屏解析海面 pass）（2026-12-30）
+
+**背景**：此前海洋只是画在星球贴图上的蓝色（`WaterAlbedo`），没有独立水面，也就没有波浪、海面反射、散射与折射。
+用户要求把地表还给"地形 + 海底"（岩石灰海底），海面做成独立球面，并把海冰当陆地、浮力以后再做。
+方案参考 KSP/Scatterer/SpaceEngine/Crest/CESCG-2019 行星渲染（详见 `docs/water/0001-ocean-system-plan.md` §2）：独立海面层 + 深度/掩码裁海岸
++ 屏幕空间折射 + 按深度吸收 + 天空反射。
+
+**数据（`TSP.Core`）**
+
+- `TerrainAssets.GeneratorVersion 10 → 11`：类地高度场在收尾处把极地冰盖（`PolarIceMask(dir, seed) = SmoothStep(0.93, 0.985, |y| + 噪声)`）
+  的 raw 抬到 `SeaLevel + 0.018..0.032`（雪架）。高度/配色/碰撞/掩码全部由同一 raw 派生 → 海冰自动是陆地（雪白、可落船、不画海面）。
+  海底配色改为中性灰岩石（浅灰砂砾→暗玄武岩），不再有蓝色与海冰。
+- `TerrainTextureAssets.GeneratorVersion 23 → 24`：`WaterAlbedo` → `SeabedAlbedo`（岩灰、按深度调明暗、中性亮度扰动）；
+  删除"水下平坦法线 + 粗糙度 0.07"特例（水下按坡度出法线、岩石粗糙度）；**`surface` 图 B（metallic）通道存海洋掩码**（`raw<SeaLevel`→255，否则 0；材质 Metallic=0 不影响 PBR，不占新槽）。
+  `TerrainSurface.ColorAt` 兜底海色也改灰。8K 贴图缓存版本变化后自动重建（本机约 10 s）。
+
+**渲染（`TSP.Render`）**
+
+- 新增 `RecordOceanPass`（`VulkanRenderer.Passes.cs`，`DrawFrame` 排在 `RecordAtmospherePass` 后、`RecordParticlePass` 前）+ `ShaderSources.Ocean.cs`。
+  每像素：视线 × 海平面球（半径 = `MeanRadius`）解析求交 → 裁边 → 波法线 → 吸收/折射/天空反射/GGX 高光 → `SkyAtmosphereScattering` 气透视 →
+  预乘 coverage 混合写回工作 HDR（Load，`_hdrColorImage.View`，与大气 pass 同 MSAA 状态；内部先做与粒子 pass 相同的颜色附件写→读写 barrier）。
+- 裁边两模式：近距用深度（`gap = tScene − tHit`，岸线与球缘 1 px `smoothstep`），远距（>1.5R）与地图视图画的是膨胀 1.002 底球（比海平面高 5.8 km，深度恒挡海面），
+  改用 surface 贴图 B 通道掩码（等距圆柱 uv 与 PBR 球面映射同口径，按像素足迹取 mip）。
+- 波法线 `OceanWaveSlope`：黄金角扇形方向 + 非谐波波数比 1.56 + 双余弦相位扭曲 + 扩散关系 ω=√(9.81k)·speed，按像素足迹淡出高频（第一版等比倍频/交替偏向导致规则"点阵涟漪"，已改）。
+- 吸收 `exp(-σ·path)`（σ=(0.34,0.06,0.025)/m）+ 体散射 `DeepColor=(0.012,0.075,0.19)`×日光；折射 `refract(…, 1/1.333)` 投影采样 `_hdrResolve`，采样点深度不在水面之后就退回直采；
+  掩码模式按 1500 m 深海（无折射）。夜面/本影用 `OceanEclipse`（PBR `PlanetEclipse` 同式，着色器不 include PBR 头）+ 太阳高度压暗；浅水岸线泡沫 `FoamStrength=0.55`（可 0）。
+- `Scene.WaterSurfaces`（≤2）+ `WaterSurfaceCount` + `WaterTime`；`OceanConstants` push 块 80 字节（5 vec4）；`SkyPrelude` 采样步数改为 `#ifndef SKY_VIEW_STEPS 24`，
+  `OceanFragment(multisampledDepth, lowQuality)`：High 6 倍频 / 24 步，Low 3 倍频 / 8 步。
+- 提取层：`RenderExtract.RegisterBodies` 为 `HasSea` 天体记 `WaterBody(MeanRadius, MaskTexture)`，`AddWaterSurface(...)` 每帧写一条；
+  `Program` 按 `system.All` 注册，`useMask = !(flightView && body==terrainBody && !terrainFarNow)`。`Skirt`/地形 LOD/碰撞/岸线搜索未改。
+- **未做**：水下相机、浮力/落水/水花（以后做）；几何位移波浪。
+
+**验证**：`dotnet build TSP.slnx -c Release` 0 错误；Core 单测（`TerrainTextureAssetsTests` 更新为灰海底 + 海洋掩码 + 极地冰盖测试，其余全过；`SurfaceContactTests.RestingVessel_ShouldNotSinkOrDrift` 在本机仍偏出 ±0.10 一点，未触及该路）；
+`TSP.Render.Smoke` 新增海面 pass 检查通过（唯一失败仍是既有 USSA76 12 km 检查）；Viewer 截图：轨道俯视蓝海、200 km 侧视含大气青白、低空 3 km 海浪/岸线青绿浅滩（`--ma 263 --orbit --alt 3 --pitch 0.42`）、
+地图 `--inspect tulth` 掩码海陆、夜面全黑、`--quality low` 正常；`artifacts/screenshots/ocean-*.png`。
+
+**海边开场（--seaside + scripts\play-seaside.cmd）**
+
+- 新增 scripts\play-seaside.cmd（双击启动）：call play.cmd --seaside %*，窗口标题/说明仿 play-reentry.cmd；--yaw/--pitch/--distance 可由用户参数透传覆盖。
+- Program.cs 新增 --seaside：地面起步落点改用 FindSeasideLandingSpot(TerrainSurface, towardSunBody, out seaTangent)。**不能**沿用"方向螺旋采样"：
+  这颗星在 4.5 km/纹素的高度图上海陆边界是 1 个纹素宽的窄带（贴海的陆地纹素几乎都是 raw≈0.50、海拔 <1 m；海拔 2 m 以上的陆地离海已有几十公里），
+  螺旋采样几乎采不到岸线（实测 0 命中）。改为直接扫高度图纹素：落点 raw 在 (SeaLevel, ≤40 m] 的滨海低地、向阳（dot(sun)≥0.55）、
+  1 纹素邻域有海（1..7 个）、沿该方向 2..6 纹素仍是海（开阔海面，不是水塘；海冰被极地冰盖抬成陆地不算海），
+  16 方位（4.4 km 与 11.7 km 处都是海）累加出海方向并要求方向集中（coherence≥0.35，排除孤岛）；按向阳度/开阔度/海方向数/海拔打分取最高（当前选到正午点旁 texel(2886,1000)）。
+- 选中后沿海方向二分挪到海拔约 0.05 m 的滩上（纹素中心离水线约 1.9 km → 挪后约 500 m），否则 13 m 高的火箭贴地机位里海面只剩地平线下一条缝；
+  开场默认相机 lightPitch=0.42 / flightDistance=85 并自动算 lightYaw 让相机站在海对侧（--yaw/--pitch/--distance 显式给出时不覆盖）。
+- 无 --seaside 时默认阳面落点行为不变。验证：dotnet build TSP.slnx -c Release 0 错误；scripts\play-seaside.cmd --shot artifacts\screenshots\seaside-start.png --shot-frame 60
+  日志 [ground] 海边选点：texel=(2886,1000) elev=0.05 m sunDot=1.00 ... 离水线≈500 m，画面：火箭站在沙滩上、背后是带碎浪与青绿浅滩的海面与地平线；默认地面起步截图不变（AGENTS.md §5 开关表已补 --seaside）。
+**海边场景 bug 修复（2026-12-30 晚）**
+
+用户报海边开场（`--seaside`）俯视地面有大量同心圆、镜头移动时闪动、太阳直射下地面发暗。根因链与修复：
+
+1. **发暗**：`TerrainTextureAssets` 把海洋掩码写进 surface 贴图 **B（metallic）通道**，8K 双线性采样把海岸陆地 metallic 污染到 0.3–1.0（天空反射灰、无漫反射）；
+   且 `ShorelineLandFraction` 把海底灰色混到陆地。修：掩码改存 **R（occlusion，PBR 不读）**、metallic 恒 0、混色 `seabedMix = raw >= SeaLevel ? 1 : landFraction`（只在水侧混灰）、
+   `GeneratorVersion 24 → 25`（本机删旧缓存重建）；`--seaside` 选点加大陆海岸约束（2 纹素环 ≥4/8、4 纹素环 ≥5/8 陆地），落点从 (2886,1000) 换到 texel(2839,983)（elev 0.05 m、离水线 500 m、yaw −2.27）。
+2. **海面球求交 float32 精度**：2.9e6 m 量级 `dot(oc,oc)−R²` 相减误差 ~0.25 m。修：`WaterSurface.CenterLo` + `OceanPush.CenterRadiusLo`（push 80→96 字节），
+   着色器 `dsTwoSum/dsTwoProd/dsMul/dsSqrt` 双单精度求 `oc/b/c/disc/tHit` 与球缘剪影；`Scene.cs` 注释与掩码采样改 `.r`。
+3. **地形 patch 顶点 float32 绝对米量化**：±0.125 m 径向噪点。修：`TerrainPatchMesh.WriteVertices(..., anchorOverride)` 写相对块锚点（`AnchorFor` = (U0,V0) 方向×裸半径，double），
+   `AddTerrainPatch` 接收 `Double3 anchor` 不再从顶点推导（`TerrainAnchor` 删）；`ConvertTerrainVertices` 用 `rel` 与 `anchor+rel`。Core 测试路径（anchor=null）行为不变。
+4. **海岸线裁边写法错了（同心圆/闪动主因）**：之前近距裁边算 `gap = tScene − tHit` 再用 `clamp(fwidth(gap), 0.002, pixelWorld*4)` 做渐宽带——
+   在 23 m 高、559 m 宽的高度图海崖上 `fwidth` 顶到 `pixelWorld*4`≈4.8 m，过渡带变成 ±2.4 m 垂直高度 ≈ 沿岸几十像素宽的同心莫尔环，且 `fwidth` 本身逐像素噪声。
+   改回游戏常规做法（KSP/Space Graphics Toolkit：海面是独立、受深度测试遮挡的表面，岸线由深度缓冲二元裁剪；深度只用于颜色/泡沫的宽渐变）：
+   用与地形相同的 `frame.viewProj` 投影海面交点得 `waterRaw`，`rawDepth` 取 `sceneDepth`，`sceneDistance = tHit*waterRaw/rawDepth`，`waterDepth = sceneDistance − tHit`，
+   低于 **1.0 m** `discard`（深度偏置吸收地形深度 ~0.5 m 量化噪声，避免浅滩点状泡沫闪斑）；泡沫带改 `smoothstep(2.6, 0.8, waterDepth)` 保持贴岸有泡沫。
+   `--distance 1200 --pitch 1.45` 俯视：沙地内部完全干净，仅岸线贴边极窄浅水带；海边开场图正常。
+
+**补充（海岸"尖尖的锐角"）**：俯视时海岸线呈锯齿折线不是海面问题，而是地形 LOD 上限 `MaxDepth = 9`——8.9 km 的块、559 m 顶点间距把高度图双线性等值线切成直边三角形。把 `terrainLodSettings.MaxDepth` 提到 12（顶点间距 ~70 m）后海岸恢复光滑曲线
+（1200 m 俯视 leaves=795 verts=28.3 万 deepest=12 prep≈7 ms select≈8–12 ms cache 100%，在 MaxLeaves=2048 / 缓存 3072 内）；海面深度偏置改为随视距缩放 `depthBias = max(1.0, tHit*0.0025)`，泡沫带 `smoothstep(3.2, 1.0, waterDepth)`，
+俯视水线只剩 1 px 级深度缓冲锯齿。默认海边开场截图同步刷新（海岸线圆滑、岸边白沫带仍在）。
+
+**补充（岸边浅水与白色泡沫带）**：LOD 提到 12 后岸线变圆滑，但近地掠射角下纯 Fresnel 把浅滩全反射成天空色、泡沫又被浅水压平的波浪系数削到几乎看不见，海岸像直接切进深蓝海水。调法：
+深度偏置改为 `max(0.6, tHit*0.0012)`；浅水 `shoal = smoothstep(0.5, 14, waterDepth)` 压平波浪；Fresnel 乘 `mix(0.35, 1.0, depth/8)`（<8 m 削弱镜面，透出青绿浅滩）；
+泡沫 `smoothstep(5.0, 0.4, waterDepth) * (0.75 + 0.25*波陡) * FoamStrength*2.2`（岸线混合度≈1 的白色水线）。默认海边开场截图可见贴岸白沫带与浅水青绿渐变。
+
+**再补充（地形 LOD 提到 14 级，KSP PQS 式）**：12 级的 70 m 顶点间距仍偏粗，按用户要求把 `terrainLodSettings.MaxDepth` 提到 14（顶点间距 ~17.5 m）；实测贴地 leaves≈978、verts≈35 万、prep≈9 ms、select≈19 ms，1200 m 俯视 leaves≈990、prep≈10 ms、select≈21 ms（16 级会到 30–41 ms，太慢未采用）。俯视下海岸成为细曲线、贴岸白沫带与青色浅滩宽度自然；浅水/泡沫仍是按 `waterDepth` 的标准深度带公式，不是平面贴片。
+
+**补充（泡沫带随镜头闪动 + 远处无泡沫）**：原因一，深度偏置 `max(0.6, tHit*0.0012)` 随视距线性增大——5 km 处偏向 6 m，把整个 0–6 m 浅水带都 discard 了，所以远处海岸没有泡沫；改为 `clamp(tHit*0.0008, 0.8, 1.6)`（封顶）。原因二，泡沫带原为 `smoothstep(5,0.4)` 贴水线，对深度量化噪声太敏感；改为 `smoothstep(6.0, 1.0, waterDepth)` 且与偏置衔接，更宽更缓。试过用 surface 贴图 R 通道掩码做泡沫带，但 8K 掩码 2.2 km/texel 远比 14 级地形海岸线粗、也对不上，已撤回。
+
+**补充（海岸线仍抖 → 改用静态高度图裁岸线）**：深度缓冲裁岸线的根本问题是栅格化地形深度在 1200 m 视距带 ~0.1–0.5 m 量化噪声，随镜头变化 → 水线/泡沫永远会抖，偏置/加宽只是压制。最终改法：
+把 Tulth 原始高度图（R=raw 0..1，`tulth-height` 槽）上传到纹理表，`Scene.WaterSurface` 增 `HeightTexture/SeaLevel/MetresPerRaw`（`OceanConstants.TerrainParams`，push 96→112 字节，冒烟同步）；
+海面着色器用与 `TerrainSurface.ToUv` 一致的等距圆柱 uv（`u=atan2/2π+0.5`，修正了掩码少 +0.5 的 180° 错位）做**手工双线性**（4 次 `texelFetch` + float 权重；硬件 bilinear 只有 ~8 bit 亚纹素权重，raw 步进 1.5e-5 ≈ 15–20 m 海岸台阶），
+`raw<seaLevel` 是水、`waterDepth=(seaLevel-raw)*MetresPerRaw` 是静态水深，岸线 AA 用 `fwidth(raw)`（静态场），泡沫 `smoothstep(3.0,0.3,waterDepth)`、浅水色全部来自这个静态水深 → 镜头怎么动都不闪，远近都有泡沫；俯视海岸为光滑曲线，白沫带+青绿浅滩自然。远距/地图同样走高地图（`UseMask` 只决定不折射/不加泡沫的远距着色）；无高度图时才回退到深度缓冲/掩码旧路径。
+
+**修正（海面盖到火箭上）**：改用静态高度图裁海岸后，海面 pass 不再读深度缓冲做裁剪，全屏海面会画到挡在海面前的火箭上。补一道前景遮挡测试（仅近距）：用 viewProj 投影海面交点得 waterRaw，`sceneDist = tHit*waterRaw/rawDepth`，`sceneDist < tHit - max(1.5, tHit*0.003)` 就 discard；容差远大于水线深度噪声，海岸线/泡沫仍全由高度图决定不闪，只挡明显更近的实体。低角度对照截图 `artifacts/screenshots/seaside-low.png` 火箭顶部压在海平线上、未被海面染蓝。
+
+**新增（近距网格海面：Gerstner + 噪声顶点位移、0.5 m 泡沫、远景抗闪）**：
+1. 泡沫带改为按“离岸水平距离”定义的 0.5 m 白边：`shoreDistance = waterDepth / (fwidth(waterDepth)/pixelWorld)`，`foam = 1 - smoothstep(0.05, 0.5, shoreDistance)`，不再含波陡因子（静态）。
+2. 远景闪动：高度图采样按像素足迹选 mip 级（`OceanHeightRaw` 里 `texelFetch(..., lod)`，lod 由 pixelWorld/texelWorld 决定，封顶 7），远处海岸线不再逐像素跳变；岸线 AA 仍来自静态 `fwidth(raw)`。
+3. 近距海面从全屏解析球改为**真实网格**（`VulkanRenderer.Ocean.cs`：72 环 × 144 段极坐标网格，顶点 `(t, angle)`；新管线 `_oceanMeshPipeline`，顶点/片元 `ShaderSources.OceanMesh.cs`）：
+   - 顶点着色器：以相机下方海平面点为原点（`WaterSurface.Anchor`，CPU double 算好，push 块加 `Anchor` 115→128 字节），按大圆弧把极坐标铺到海球面，叠加 4 个 Gerstner 波（黄金角扇散、1.58 波数步进、相位被噪声扭曲、含水平 choppy 位移）+ 噪声 chop 作径向位移；近岸按高度图水深衰减幅度（顶点阶段采样高度图，descriptor binding2 的 StageFlags 加 VertexBit）。
+   - 片元着色器：同一波函数有限差分求法线；静态高度图裁海岸 + 水深/青绿/吸收/折射/反射/GGX/气透视与旧一致；仅半球内可见（`dot(radial,up) >= R/|cam-center|`）；前景遮挡仍按深度容差 `max(1.5, tHit*0.003)` 丢弃。
+   - 远距/地图视图（`UseMask=1`）仍走原全屏解析球管线。
+
+**修正（波浪随相机相对静止）**：网格海面的 Gerstner/噪声相位原来用相对相机的极坐标平面 `planar`，相机一动波场跟着平移。改为世界固定坐标：由 `RenderExtract.AddWaterSurface` 用 double 算“相机下方海平面点的行星中心体固连坐标”（= seaRelative − centerRelative），拆成 `GroundHi/GroundLo` 传入 push（160 字节，冒烟同步），顶点着色器吧顶点体固连绝对位置投到当地 east/north 得到 `qWorld` 作为波相位与 `vCoord`（片元法线有限差分用同一坐标）→ 波浪固定在世界里，相机移动时不再相对静止。
+
+**调整（仅玩家附近有浪 + 波形更不规整）**：`OceanWaveDisp` 从 4 个等权黄金角波改成 6 个不规则 Gerstner 波：风偏角用固定非均匀表 `fanAngles` 再加 hash 抖动、波长/速度/权重/初相逐波不同（取消等比 1.58 与几何权重）、采样坐标加低频 2D domain warp（±14 m）+ 更强相位噪声扭曲；顶点/片元新增 `vWaveFade = 1 − smoothstep(2500, 7000, 距相机平面距离)`，同时乘到顶点位移、choppy 和片元法线波陡 → 2.5–7 km 之外海面为平静水面、不渲染波浪几何。冒烟、构建 0 错误。

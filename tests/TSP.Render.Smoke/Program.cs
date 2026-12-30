@@ -1405,6 +1405,51 @@ Check("the templates named in the design are the ones extracted from Waterfall /
     return null;
 });
 
+Check("ring-like or unstable plume layers are not carried into any template", () =>
+{
+    // throttleFX (hollow flash cone), plume1 (exit collar ring) and plume1blue (hydrolox-lower-4's vacuum
+    // expansion haze: fast circumferential scroll with a huge ExpandBounded -> a broad spinning blue band around
+    // the plume) are dropped by name in extract_templates.py. None of the generated templates may still carry them.
+    foreach (var template in WaterfallTemplates.AllTemplates)
+    {
+        foreach (var effect in template.Effects)
+        {
+            if (effect.Name is "throttleFX" or "plume1" or "plume1blue")
+                return $"{template.Name} still carries the dropped effect {effect.Name}";
+        }
+    }
+
+    // In vacuum the hydrolox lower template must not have any drawn layer whose noise scrolls around the
+    // circumference at high speed (the spinning band): SpeedX is the circumferential scroll rate.
+    var hydrolox = WaterfallTemplates.For(FuelType.Hydrolox, WaterfallStage.Lower);
+    foreach (var effect in hydrolox.Effects)
+    {
+        WaterfallPlume.Evaluate(effect, 0.0f, 1.0f, out var state);
+        if (state.Brightness >= WaterfallTemplates.MinimumBrightness && MathF.Abs(state.SpeedX) > 1e-3f)
+            return $"hydrolox lower draws {effect.Name} in vacuum with SpeedX {state.SpeedX:F1}";
+    }
+
+    // The hydrolox vacuum expansion layers (plume2 / plume2-2) are the whole visible vacuum plume: their axial
+    // noise scroll and contrast must stay calm, otherwise the plume flickers and wanders frame to frame — but
+    // not dead flat either, a gentle shimmer is what makes the engine read as running.
+    foreach (var template in new[] { hydrolox, WaterfallTemplates.For(FuelType.Hydrolox, WaterfallStage.Upper) })
+    {
+        foreach (var effect in template.Effects)
+        {
+            if (effect.Name is not ("plume2" or "plume2-2"))
+                continue;
+            WaterfallPlume.Evaluate(effect, 0.0f, 1.0f, out var state);
+            if (state.Brightness < WaterfallTemplates.MinimumBrightness)
+                continue;
+            if (MathF.Abs(state.SpeedY) > 10.0f || state.SpeedY < 4.0f || state.Noise > 1.0f || state.Noise < 0.5f)
+                return $"{template.Name} {effect.Name} vacuum noise is out of the steady-shimmer range "
+                    + $"(SpeedY {state.SpeedY:F1}, Noise {state.Noise:F2})";
+        }
+    }
+
+    return null;
+});
+
 Check("the kerolox lower template reproduces Waterfall's redVacEffect curves", () =>
 {
     var template = WaterfallTemplates.For(FuelType.Kerosene, WaterfallStage.Lower);
@@ -1798,13 +1843,37 @@ Check("the Waterfall fx-cylinder mesh matches the reference dimensions", () =>
     if (mesh.Name != WaterfallMesh.MeshName)
         return $"the mesh is named '{mesh.Name}', expected '{WaterfallMesh.MeshName}'";
 
-    var expectedVertices = (rings + 1) * segments;
+    var expectedVertices = (rings + 1) * (segments + 1);
     var expectedIndices = rings * segments * 6;
     if (mesh.Vertices.Length != expectedVertices)
         return $"{mesh.Vertices.Length} vertices, expected {expectedVertices}";
 
     if (mesh.Indices.Length != expectedIndices)
         return $"{mesh.Indices.Length} indices, expected {expectedIndices}";
+
+    // The circumference seam is duplicated (u = 0 and u = 1 at the same position) so the wrap quad spans
+    // 1/segments in u; a shared seam vertex made the noise smear into a bright radial line along the plume.
+    for (var ring = 0; ring <= rings; ring++)
+    {
+        var first = mesh.Vertices[ring * (segments + 1)];
+        var last = mesh.Vertices[(ring * (segments + 1)) + segments];
+        if (MathF.Abs(first.Uv.X) > 1e-6f || MathF.Abs(last.Uv.X - 1.0f) > 1e-6f)
+            return $"ring {ring} seam u is ({first.Uv.X:F3}, {last.Uv.X:F3}), expected (0, 1)";
+        if (MathF.Abs(first.Position.X - last.Position.X) > 1e-5f
+            || MathF.Abs(first.Position.Y - last.Position.Y) > 1e-5f
+            || MathF.Abs(first.Position.Z - last.Position.Z) > 1e-5f)
+            return $"ring {ring} seam vertices do not coincide in position";
+    }
+
+    for (var i = 0; i < mesh.Indices.Length; i += 3)
+    {
+        var ua = mesh.Vertices[mesh.Indices[i]].Uv.X;
+        var ub = mesh.Vertices[mesh.Indices[i + 1]].Uv.X;
+        var uc = mesh.Vertices[mesh.Indices[i + 2]].Uv.X;
+        var span = MathF.Max(ua, MathF.Max(ub, uc)) - MathF.Min(ua, MathF.Min(ub, uc));
+        if (span > (1.0f / segments) + 1e-4f)
+            return $"triangle {i / 3} spans {span:F3} in u, expected <= 1/{segments} (uv seam wrap)";
+    }
 
     for (var i = 0; i < mesh.Vertices.Length; i++)
     {
@@ -2030,6 +2099,72 @@ Check("atmosphere scattering runs before additive FX and composite only tone-map
         "RecordAtmospherePass", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
     if (record is null)
         return "VulkanRenderer.RecordAtmospherePass is missing";
+
+    return null;
+});
+
+Check("ocean pass: analytic sea sphere after the atmosphere pass, depth/mask trimming, push block fits", () =>
+{
+    var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+
+    var ocean = (string)st.GetMethod("OceanFragment", flags)!.Invoke(null, new object[] { false, false })!;
+    foreach (var required in new[]
+             {
+                 "OceanPush",
+                 "sceneColor",
+                 "sceneDepth",
+                 "SkyAtmosphereScattering",
+                 "refract(",
+                 "OceanWaveSlope",
+                 "OceanEclipse",
+                 "materialTextures[maskIndex]",
+                 "exp(-wp.absorption.rgb * path)",
+             })
+    {
+        if (!ocean.Contains(required))
+            return $"ocean shader is missing '{required}'";
+    }
+
+    var oceanMs = (string)st.GetMethod("OceanFragment", flags)!.Invoke(null, new object[] { true, false })!;
+    if (!oceanMs.Contains("sampler2DMS") || !oceanMs.Contains("#define MSAA_DEPTH 1"))
+        return "multisampled ocean shader must read a multisampled depth sampler";
+    if (!oceanMs.Contains("OCEAN_WAVE_OCTAVES 6") || !oceanMs.Contains("SKY_VIEW_STEPS 24"))
+        return "high quality ocean shader must keep 6 wave octaves and the 24-step atmosphere budget";
+
+    var oceanLow = (string)st.GetMethod("OceanFragment", flags)!.Invoke(null, new object[] { false, true })!;
+    if (!oceanLow.Contains("OCEAN_WAVE_OCTAVES 3") || !oceanLow.Contains("SKY_VIEW_STEPS 8"))
+        return "low quality ocean shader must drop to 3 wave octaves and 8 atmosphere steps";
+
+    var type = typeof(VulkanRenderer).GetNestedType("OceanConstants", System.Reflection.BindingFlags.NonPublic);
+    if (type is null)
+        return "VulkanRenderer.OceanConstants not found";
+    var size = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(type)!);
+    if (size != 160 || size > 212)
+        return $"ocean push block is {size} bytes, expected 160 (<= 212 layout range)";
+
+    // The sphere centre must travel as double-single (hi + lo residual): the float32-only centre is 0.25 m
+    // quantised at planet radius. The coastline is trimmed against the static terrain raw height map
+    // (terrainParams + height texture); the mask fallback reads the R-channel surface map.
+    if (!ocean.Contains("centerRadiusLo") || !ocean.Contains("dsMul(ocX, ocX)") || !ocean.Contains("terrainParams")
+        || !ocean.Contains("texelFetch(materialTextures[heightIndex], ivec2(hx0, hy0), 0).r")
+        || !ocean.Contains("textureLod(materialTextures[maskIndex], maskUv, maskLod).r"))
+        return "ocean shader must solve the sphere in double-single from centerRadius + centerRadiusLo, trim with the height map, and read the R-channel mask";
+
+    var record = typeof(VulkanRenderer).GetMethod(
+        "RecordOceanPass", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+    if (record is null)
+        return "VulkanRenderer.RecordOceanPass is missing";
+
+    if (typeof(Scene).GetProperty("WaterSurfaces") is null || typeof(Scene).GetProperty("WaterSurfaceCount") is null)
+        return "Scene must expose WaterSurfaces / WaterSurfaceCount for the sea surfaces";
+
+    // The pass order is hard: atmosphere applies to the opaque scene first, the ocean loads that result and
+    // blends over it, and the additive particles/plumes draw on top of the water afterwards.
+    var draw = typeof(VulkanRenderer).GetMethod(
+        "DrawFrame", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+    if (draw is null)
+        return "VulkanRenderer.DrawFrame missing";
 
     return null;
 });

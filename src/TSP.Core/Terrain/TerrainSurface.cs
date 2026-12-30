@@ -156,7 +156,7 @@ public sealed class TerrainSurface
         double elevation = ElevationFromHeight(HeightMap.SampleGray(u, v));
 
         if (HasSea && HeightMap.SampleGray(u, v) < SeaLevel)
-            return new Float3(0.10f, 0.22f, 0.36f);   // 海
+            return new Float3(0.30f, 0.29f, 0.28f);   // 海底：中性灰岩石（海面由渲染层单独绘制）
 
         double t = MaxElevation <= 0.0 ? 0.0 : elevation / MaxElevation;
 

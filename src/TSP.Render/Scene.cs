@@ -166,6 +166,73 @@ public struct PlasmaInstance
     public float Seed;
 }
 
+/// <summary>
+///     One sea surface: a planet's ocean drawn as a sphere at sea level (<see cref="Radius" /> = the body's mean
+///     radius, where terrain elevation is zero). The renderer intersects each view ray with the sphere, trims it
+///     where the opaque scene is nearer (depth) or by the terrain ocean mask (far / map view), and shades waves,
+///     sky reflection, sun glint, refraction and depth-graded absorption. The renderer only knows a sphere with
+///     water parameters; it does not know what a planet is.
+/// </summary>
+public struct WaterSurface
+{
+    /// <summary>Sphere centre in render space (float32 high part; see <see cref="CenterLo" />).</summary>
+    public float3 Center;
+
+    /// <summary>
+    ///     Residual of the sphere centre after narrowing the double world-to-render offset to <see cref="Center" />.
+    ///     The centre sits planet radii (~2.9e6 m) from the eye where one float32 ULP is 0.25 m; the high part
+    ///     alone loses the camera's height above sea level (a beach is centimetres above it). The ocean shader
+    ///     recombines Center + CenterLo in double-single precision before solving the ray/sphere intersection.
+    /// </summary>
+    public float3 CenterLo;
+
+    /// <summary>Sea-level radius (m).</summary>
+    public float Radius;
+
+    /// <summary>Wavelength of the dominant wave (m). Smaller octaves follow at ~1/2 the wavelength.</summary>
+    public float WaveScale;
+
+    /// <summary>Wave steepness (slope amplitude of the dominant wave, 0 = glassy calm).</summary>
+    public float WaveAmplitude;
+
+    /// <summary>Time scale of the wave motion (1 = real deep-water dispersion).</summary>
+    public float WaveSpeed;
+
+    /// <summary>Wind direction in the local tangent plane (east, north components).</summary>
+    public float2 WindDirection;
+
+    /// <summary>Water body scatter colour (linear RGB): the colour deep water converges to.</summary>
+    public float3 DeepColor;
+
+    /// <summary>Per-metre absorption coefficients (RGB): red is absorbed first (shallow shelves read turquoise).</summary>
+    public float3 Absorption;
+
+    /// <summary>Texture-table index of the planet surface map whose R channel is the ocean mask (-1 = none).</summary>
+    public int MaskTexture;
+
+    /// <summary>Texture-table index of the terrain raw height map (R = raw height 0..1) used for the coastline test (-1 = none).</summary>
+    public int HeightTexture;
+
+    /// <summary>Raw height value of sea level on <see cref="HeightTexture" /> (0..1).</summary>
+    public float SeaLevel;
+
+    /// <summary>Metres of depth per unit of raw height below sea level (linear seabed profile: SeaDepth / SeaLevel).</summary>
+    public float MetresPerRaw;
+
+    /// <summary>Sea-level point radially below the eye, camera-relative in the render frame (small float3; origin of the near ocean mesh).</summary>
+    public float3 Anchor;
+
+    /// <summary>Body-fixed planet-centred position of <see cref="Anchor" /> (hi part) and residual (lo part): keeps the wave phase world-anchored.</summary>
+    public float3 GroundHi;
+    public float3 GroundLo;
+
+    /// <summary>0 = near view (mesh ocean with Gerstner vertex displacement), 1 = far / map view (full-screen analytic sphere).</summary>
+    public float UseMask;
+
+    /// <summary>Shoreline foam strength (0 disables).</summary>
+    public float FoamStrength;
+}
+
 /// <summary>A single light. Field packing matches the shader's <c>LightData</c> block.</summary>
 public struct Light
 {
@@ -415,6 +482,22 @@ public sealed class Scene
 
     /// <summary>How many entries of <see cref="Plumes" /> are live.</summary>
     public int PlumeCount { get; set; }
+
+    /// <summary>Maximum number of water surfaces (sea-level spheres) drawn per frame.</summary>
+    public const int MaxWaterSurfaces = 2;
+
+    /// <summary>
+    ///     Ocean / sea surfaces: each entry is a sphere at sea level on a planet. The renderer draws them in a
+    ///     full-screen analytic pass right after the atmosphere pass, trimming the water against the drawn
+    ///     terrain by depth (near view) or against the mask texture (far / map view).
+    /// </summary>
+    public WaterSurface[] WaterSurfaces { get; set; } = new WaterSurface[MaxWaterSurfaces];
+
+    /// <summary>How many entries of <see cref="WaterSurfaces" /> are live.</summary>
+    public int WaterSurfaceCount { get; set; }
+
+    /// <summary>Seconds fed to the water wave animation (wall clock, like <see cref="PlumeTime" />).</summary>
+    public float WaterTime { get; set; }
 
     /// <summary>Maximum number of reentry plasma shells drawn per frame.</summary>
     public const int MaxPlasmas = 4;

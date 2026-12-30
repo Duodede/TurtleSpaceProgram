@@ -6,6 +6,7 @@ rem ---------------------------------------------------------------------------
 rem  Fast path: launch the already-built viewer. NO build, NO restore.
 rem
 rem    play.cmd                    ground start, flight view
+rem    play.cmd --seaside          ground start on a sunlit beach facing the sea (see play-seaside.cmd)
 rem    play.cmd --orbit            start in orbit
 rem    play.cmd --map              star-system map view
 rem    play.cmd --burn 30          sustained burn so the plume shows

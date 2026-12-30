@@ -77,15 +77,25 @@ GitHub permalink（`SourceUrl`）：
   `fade *= max(0, saturate(viewdot) − max(0, (FadeOut+plumePos−1)/FadeOut))`、周向对称肋条；
   `Emission = clamp(gradient · pow(rim, (1−noise+0.5·Noise)·Fresnel) · pow(rim2, clamp((1−noise+0.5·Noise)·FresnelInvert, 0.001, 10)) · fade · noise · Brightness, 0, ClipBrightness)`。
   混合 `One/One`、不开剔除（`Cull OFF`）、深度 `GreaterOrEqual` 对 reversed-Z 场景深度、不写深度。
+- 网格（`Plumes/WaterfallMesh.cs`）：开放圆柱 r=1、长 1；圆周接缝列**复制顶点**（每环 `segments+1` 个，u=0 与 u=1
+  同位置）。共享接缝顶点时最后一格 u 从 (n−1)/n 插回 0，噪声贴图会被拉成从喷口斜出的一条亮直线（已修，冒烟锁
+  每三角 u 跨度 ≤ 1/segments）。
 - 唯一新增：对不透明场景深度的 5 cm 软淡出（防止尾焰硬切地面/船体），其余与参考逐行对应。
 
 ## 4. 校准与限制
 
 - 模板 `_Brightness` 是给 KSP 的 HDR 相机调的；本渲染器在 exposure 0.7 + ACES 的白天很亮。`PlumeInstance.EmissionScale`
   作为全局增益注入 `Brightness`（Viewer 传 24，`BuildDraws` 夹到 0..64）。
-- 生成器按名字丢掉两类效果（`DROPPED_EFFECT_NAMES`）：`throttleFX`（节流瞬态闪光，大号暖色空心锥，throttle<0.45 时出现，
-  点火瞬态会扫过该区间）；`plume1`（贴在喷口平面的短空心反 Fresnel 筒，渲染成绕喷口硬边浮动光环/盘）。
-  去掉后喷口附近不再出现围绕喷管的环形物，其余层原样保留。
+- 生成器按名字丢掉三类效果（`DROPPED_EFFECT_NAMES`）：`throttleFX`（节流瞬态闪光，大号暖色空心锥，throttle<0.45 时出现，
+  点火瞬态会扫过该区间）；`plume1`（贴在喷口平面的短空心反 Fresnel 筒，渲染成绕喷口硬边浮动光环/盘）；`plume1blue`
+  （hydrolox-lower-4 的真空扩散层：SpeedX 116 / TileX 4 高速绕周滚动，真空下 ExpandBounded=15 把半径撑到十几米，
+  在尾焰周围形成一圈旋转的蓝色扩散带——不符合物理的盘状光带）。去掉后喷口附近不再出现围绕喷管的环形物，
+  真空只剩 `plume2` / `plume2-2` 的蓝色膨胀锥（SpeedX=0，不旋转），其余层原样保留。
+- 真空尾焰稳定性（`STEADY_VACUUM_*`）：真空下 atmosphere 层的亮度曲线归零，`plume2` / `plume2-2` 就是整条尾焰；
+  它们原本以 `_SpeedY = 70`（Unity `_Time.x = t/20` → 3.5 个纹理周期/秒）沿轴向滚噪声，且 `Noise` 3.0 / 4.97 的强对比
+  直接进 Fresnel 指数和亮度，逐帧看起来飘忽闪动。生成器把液氢模板这两层的 `Noise` 改成 0.9、`SpeedY` 改成 10
+  （几何/颜色/修改器曲线不动）——保留轻微的闪动让发动机看着确实在工作，但不再整体飘忽；
+  冒烟测试锁住这两层在真空下 `SpeedY ∈ [4, 10]`、`Noise ∈ [0.5, 1]`。
 - Viewer 删除了旧的喷口两枚加色 billboard 粒子（模板自带喷口亮层）；**保留**喷管内壁自发光内钟罩
   （`BuildEngineGlowMesh`，`EngineGlowColor=(1.35,1.75,2.35)` × `EngineGlowIntensity=2.4`，用户验收过的亮度）。
 - 未做：模板的粒子/点光/畸变锥、`useRandomness` 抖动、KSP 调制器/水汽交互。

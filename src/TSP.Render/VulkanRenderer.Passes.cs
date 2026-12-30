@@ -731,6 +731,115 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
+    ///     Draws the sea surfaces (see <see cref="Scene.WaterSurfaces" />): one full-screen analytic sphere per
+    ///     entry, drawn over the working HDR target right after the atmosphere pass and before the additive
+    ///     particle / plume passes. The target is loaded (not cleared) and the pass blends premultiplied
+    ///     coverage, so pixels without water keep the atmosphere pass's result and the analytic silhouette /
+    ///     waterline fade over one pixel. Pixels that are sea sample the already resolved opaque scene
+    ///     (<c>_hdrResolve</c>, pre-atmosphere) for refraction and apply their own aerial perspective.
+    /// </summary>
+    private unsafe void RecordOceanPass(Scene scene)
+    {
+        int count = Math.Min(
+            scene.WaterSurfaceCount,
+            Math.Min(scene.WaterSurfaces.Length, Scene.MaxWaterSurfaces)
+        );
+        if (count <= 0)
+            return;
+
+        // The atmosphere pass wrote this colour target as an attachment; make those writes visible to the
+        // load/blend this pass performs on the same layout (same sync the particle pass does).
+        _commandBuffer.PipelineBarrier(
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkPipelineStageFlags.ColorAttachmentOutputBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.ColorAttachmentReadBit | VkAccessFlags.ColorAttachmentWriteBit,
+                    OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                    NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _hdrColorImage.VkImage,
+                    SubresourceRange = _colorRange,
+                },
+            ]
+        );
+
+        var colorAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _hdrColorView.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Load,
+            StoreOp = VkAttachmentStoreOp.Store,
+        };
+
+        _commandBuffer.BeginRendering(
+            new VkRenderingInfo
+            {
+                RenderArea = new VkRect2D(_extent),
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment,
+            }
+        );
+
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+
+        for (var i = 0; i < count; i++)
+        {
+            WaterSurface water = scene.WaterSurfaces[i];
+            if (water.Radius <= 0.0f)
+                continue;
+
+            var push = new OceanConstants
+            {
+                CenterRadius = new float4(water.Center, water.Radius),
+                CenterRadiusLo = new float4(water.CenterLo, 0f),
+                Wave = new float4(water.WaveScale, water.WaveAmplitude, water.WaveSpeed, scene.WaterTime),
+                WindMask = new float4(water.WindDirection.X, water.WindDirection.Y, water.UseMask, water.MaskTexture),
+                DeepColor = new float4(water.DeepColor, water.FoamStrength),
+                Absorption = new float4(water.Absorption, scene.TransparentRefraction),
+                TerrainParams = new float4(water.SeaLevel, water.MetresPerRaw, water.HeightTexture, water.HeightTexture >= 0 ? 1f : 0f),
+                Anchor = new float4(water.Anchor, 0f),
+                GroundHi = new float4(water.GroundHi, 0f),
+                GroundLo = new float4(water.GroundLo, 0f),
+            };
+
+            _commandBuffer.PushConstants(
+                _pipelineLayout,
+                VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+                new ByteSize(0),
+                push
+            );
+
+            // Near view: mesh ocean (polar grid around the camera, Gerstner + noise vertex displacement).
+            // Far / map view: the old full-screen analytic sphere (the inflated body sphere hides the sea there).
+            if (water.UseMask < 0.5f && _oceanGridIndexCount > 0)
+            {
+                _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _oceanMeshPipeline);
+                _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+                _commandBuffer.BindVertexBuffers(0, [_oceanGridViewBuffer], [new ByteSize64(0)]);
+                _commandBuffer.BindIndexBuffer(_oceanGridIndexBuffer, new ByteSize64(0), VkIndexType.UInt32);
+                _commandBuffer.DrawIndexed(_oceanGridIndexCount, 1, 0, 0, 0);
+            }
+            else
+            {
+                _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _oceanPipeline);
+                _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+                _commandBuffer.Draw(3, 1, 0, 0);
+            }
+        }
+
+        _commandBuffer.EndRendering();
+    }
+
+    /// <summary>
     ///     Draws the additive particles and resolves the scene colour. This is a second dynamic-rendering pass
     ///     over the same multisampled colour target (loaded, not cleared) because the particle shader samples
     ///     the depth buffer, and a depth image cannot be read while it is a writable attachment. The depth is

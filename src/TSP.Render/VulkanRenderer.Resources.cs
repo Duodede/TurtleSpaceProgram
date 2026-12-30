@@ -1121,6 +1121,11 @@ public sealed partial class VulkanRenderer
         _airstreamStages.Dispose();
         _device.DestroyPipeline(_atmospherePipeline, null);
         _atmosphereStages.Dispose();
+        _device.DestroyPipeline(_oceanPipeline, null);
+        _oceanStages.Dispose();
+        _device.DestroyPipeline(_oceanMeshPipeline, null);
+        _oceanMeshStages.Dispose();
+        DestroyOceanGrid();
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
         _device.DestroyPipeline(_bloomDownPipeline, null);
@@ -1253,6 +1258,21 @@ public sealed partial class VulkanRenderer
     private struct AirstreamConstants
     {
         public float4x4 Model;
+    }
+
+    /// <summary>Push block of the ocean pass; matches the <c>OceanPush</c> block in the ocean shader byte for byte.</summary>
+    private struct OceanConstants
+    {
+        public float4 CenterRadius;  // xyz: sea-level sphere centre (render space, float32 high part), w: radius (m)
+        public float4 CenterRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: unused
+        public float4 Wave;          // x: dominant wavelength (m), y: steepness, z: speed scale, w: time (s)
+        public float4 WindMask;      // xy: wind direction (east, north), z: 1 = mask trim, w: mask texture index
+        public float4 DeepColor;     // rgb: water body scatter colour, w: foam strength
+        public float4 Absorption;    // rgb: per-metre absorption, w: refraction strength
+        public float4 TerrainParams; // x: sea level raw (0..1), y: metres per raw below sea level, z: height texture index, w: 1 when valid
+        public float4 Anchor;        // xyz: sea-level point radially below the eye (camera-relative render space), w: unused
+        public float4 GroundHi;      // xyz: body-fixed planet-centred position of the same sea point (hi part), w: unused
+        public float4 GroundLo;      // xyz: residual of GroundHi (lo part), w: unused
     }
 
     private struct ObjectConstants

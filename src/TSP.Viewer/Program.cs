@@ -331,6 +331,14 @@ static unsafe void Run()
                 "tulth-surface", set.Surface.Width, set.Surface.Height, set.Surface.Rgba,
                 TSP.Render.TextureSampler.Equirectangular, srgb: false));
 
+            // Raw height map (R = raw 0..1) for the ocean pass: the coastline test samples the same bilinear
+            // height field the terrain mesh is built from, so water/land and the shallow depth are a static
+            // planet-space field — no depth-buffer compare, no shimmering waterline as the camera moves.
+            int heightIndex = textureSources.Count;
+            textureSources.Add(new TSP.Render.TextureSource(
+                "tulth-height", loaded.HeightMap.Width, loaded.HeightMap.Height, loaded.HeightMap.Rgba,
+                TSP.Render.TextureSampler.Equirectangular, srgb: false));
+
             // 近地面真实 PBR 细节：四套 CC0 实拍材质（草/岩/沙/雪），每套 1024² albedo + normal+roughness。
             // 远处用单张连续的大区域 PBR 贴图替代成片小瓦片：L1 512² 覆盖 16×16 个近景瓦片区域（~310 m
             // 周期）、L2 512² 覆盖 64×64（~1.24 km 周期），由 TerrainDetailLodAssets 按各 biome 实测统计
@@ -381,7 +389,7 @@ static unsafe void Run()
                      $"纹理槽 {detailAlbedoBases[0]}..{textureSources.Count - 1}/{TSP.Render.VulkanRenderer.MaxTextures}");
 
             bodyTextureIndices[body.Id] = new BodyTextureIndices(
-                albedoIndex, normalIndex, surfaceIndex,
+                albedoIndex, normalIndex, surfaceIndex, heightIndex,
                 detailAlbedoBases[0], detailNormalBases[0],
                 detailAlbedoBases[1], detailNormalBases[1],
                 detailAlbedoBases[2], detailNormalBases[2]);
@@ -545,6 +553,9 @@ static unsafe void Run()
     bool reentryMode = Environment.GetCommandLineArgs().Contains("--reentry");
     bool startOnGround = !Environment.GetCommandLineArgs().Contains("--orbit") && !reentryMode
         && !collisionTest && fleetCloseDistance is null;
+    // --seaside：地面开场的落点改为"海边"（向阳、低海拔平缓陆地、旁边就是开阔海面），
+    // 配合 scripts\play-seaside.cmd 让新海面系统一进游戏就在眼前。
+    bool seasideStart = Environment.GetCommandLineArgs().Contains("--seaside");
 
     // 地面模式的接触求解器。
     // 不只在 --ground 时创建：飞船从空中撞地时也必须挂上，否则走的是旧弹簧模型
@@ -561,6 +572,7 @@ static unsafe void Run()
     double flightDistance = 24.0;
 
     // --distance <米>：目检用的相机视距。飞行视图里覆盖环绕半径；--inspect 里覆盖到天体的距离。
+    bool distanceOverridden = false;
     {
         string[] argv = Environment.GetCommandLineArgs();
         int distanceIndex = Array.IndexOf(argv, "--distance");
@@ -568,6 +580,7 @@ static unsafe void Run()
             double.TryParse(argv[distanceIndex + 1], CultureInfo.InvariantCulture, out double parsedDistance))
         {
             flightDistance = parsedDistance;
+            distanceOverridden = true;
         }
     }
 
@@ -587,17 +600,25 @@ static unsafe void Run()
     double flightSpinStartTime = -1.0;
 
     // --pitch <弧度>：把相机压向地面，目检地形起伏用。
+    bool pitchOverridden = false;
     {
         int pitchIndex = Array.IndexOf(Environment.GetCommandLineArgs(), "--pitch");
         if (pitchIndex >= 0 && pitchIndex + 1 < Environment.GetCommandLineArgs().Length)
+        {
             flightPitch = double.Parse(Environment.GetCommandLineArgs()[pitchIndex + 1], CultureInfo.InvariantCulture);
+            pitchOverridden = true;
+        }
     }
 
     // --yaw <弧度>：绕当地垂线转相机，目检沿箭体轴（尾焰正前/正后）的视角用。
+    bool yawOverridden = false;
     {
         int yawIndex = Array.IndexOf(Environment.GetCommandLineArgs(), "--yaw");
         if (yawIndex >= 0 && yawIndex + 1 < Environment.GetCommandLineArgs().Length)
+        {
             flightYaw = double.Parse(Environment.GetCommandLineArgs()[yawIndex + 1], CultureInfo.InvariantCulture);
+            yawOverridden = true;
+        }
     }
 
     double simTime = 0.0;
@@ -1395,8 +1416,41 @@ static unsafe void Run()
         Double3 towardSun = (system.Root.AbsolutePositionAt(simTime) - terrainBody.AbsolutePositionAt(simTime)).Normalized;
         // 地形在体固连系里：把太阳方向转进去找"体固连地表上的阳面陆地"，再转回世界方向放置。
         Double3 towardSunBody = terrainBody.DirectionToBody(towardSun, simTime);
-        Double3 landingDirection = terrainBody.DirectionToWorld(
-            FindSunlitLandingSpot(terrainSurface, towardSunBody), simTime);
+        Double3 seaTangentBody = default;
+        Double3 landingSpotBody = seasideStart
+            ? FindSeasideLandingSpot(terrainSurface, towardSunBody, out seaTangentBody)
+            : FindSunlitLandingSpot(terrainSurface, towardSunBody);
+        Double3 landingDirection = terrainBody.DirectionToWorld(landingSpotBody, simTime);
+
+        if (seasideStart && !yawOverridden)
+        {
+            // 开场机位：相机站到海的对侧（陆地上），朝火箭看过去，海在船后面——一进游戏就看到海岸线。
+            // 与飞行视图的 yaw 约定一致（自由环绕：reference = +Z 投影到水平面，side = up × reference，
+            // 相机偏移方向 = reference·cos(yaw) + side·sin(yaw)）。
+            Double3 seaWorld = terrainBody.DirectionToWorld(seaTangentBody, simTime);
+            Double3 upAxis = landingDirection.Normalized;
+            Double3 reference = Double3.UnitZ - upAxis * Double3.Dot(Double3.UnitZ, upAxis);
+            if (reference.LengthSquared < 1e-12)
+                reference = Double3.UnitX - upAxis * Double3.Dot(Double3.UnitX, upAxis);
+            reference = reference.Normalized;
+            Double3 side = Double3.Cross(upAxis, reference).Normalized;
+            Double3 awayFromSea = -seaWorld;
+            awayFromSea = awayFromSea - upAxis * Double3.Dot(awayFromSea, upAxis);
+            if (awayFromSea.LengthSquared > 1e-12)
+            {
+                awayFromSea = awayFromSea.Normalized;
+                // 略偏一点：海岸线斜着穿过画面，海在船的一侧而不是正对镜头一条横线。
+                flightYaw = Math.Atan2(Double3.Dot(awayFromSea, side), Double3.Dot(awayFromSea, reference)) + 0.45;
+                // 火箭只有 13 m 高、沙滩离海面不到 1 m：默认 24 m / 0.18 的贴地机位里海面只在地平线附近占很窄。
+                // 把机位抬高拉远一点，海面/海岸线才进得了画面（--pitch / --distance 仍可覆盖）。
+                if (!pitchOverridden)
+                    flightPitch = 0.42;
+                if (!distanceOverridden)
+                    flightDistance = 85.0;
+                Log.Info($"[ground] 海边落点：elev={terrainSurface.ElevationFromHeight(terrainSurface.RawHeightAt(landingSpotBody)):F1} m " +
+                         $"yaw={flightYaw:F2} pitch={flightPitch:F2} distance={flightDistance:F0} m");
+            }
+        }
 
         vessel.PlaceOnSurface(terrainSurface, landingDirection, simTime);
 
@@ -1410,7 +1464,7 @@ static unsafe void Run()
             vessel.SetSurfaceVelocity(tangent.Normalized * sideVelocity);
         }
 
-        Log.Info($"[ground] 已放置（阳面）：alt={vessel.SurfaceAltitude:F2} m " +
+        Log.Info($"[ground] 已放置（{(seasideStart ? "海边" : "阳面")}）：alt={vessel.SurfaceAltitude:F2} m " +
                  $"body={vessel.Body.Id} landed={vessel.IsOnSurface} " +
                  $"sunAngle={Math.Acos(Math.Clamp(Double3.Dot(landingDirection, towardSun), -1.0, 1.0)) * 180.0 / Math.PI:F1}°");
 
@@ -1437,7 +1491,10 @@ static unsafe void Run()
 
     var terrainLodSettings = new TerrainLodSettings
     {
-        MaxDepth = 9,
+        // 14：向 KSP PQS 看齐——贴近观察者的地形细分得更密。9 级（8.9 km 块、559 m 顶点间距）时俯视海岸是折线尖角；
+        // 12 级（1.1 km 块、70 m）圆滑但仍粗；14 级顶点间距 ~17.5 m，海岸线、浅滩剖面直接由高度图双线性等值线切成细曲线。
+        // 高处仍由 SplitRatio=0.35 控制，只有相机附近 1–2 圈细分到 13–14 级（贴地 leaves≈978 / 35 万顶点，select≈19 ms；16 级会到 30–40 ms）。
+        MaxDepth = 14,
         // 0.35：低轨 200 km 时细分到约 2 km 的三角形。
         // 1.5 是"轨道视角够用"，但贴地看是一块平板。
         SplitRatio = 0.35,
@@ -3463,6 +3520,17 @@ static unsafe void Run()
                     body.RotationAngleAt(simTime));
             }
 
+            // ── 海面（独立球面，半径 = 海平面 = 地形 MeanRadius）──
+            // 近距飞行视图：地形壳已经画出海床并写深度，海面按深度裁出海岸线；
+            // 远距简化 / 地图视图画的是膨胀 1.002 的贴图底球（比海平面高约 5.8 km），深度比较挡不住海面，
+            // 改用贴图 B 通道的海洋掩码裁剪陆地与海冰。波面动画用墙钟时间（与尾焰同一个 now）。
+            foreach (CelestialBody body in system.All)
+            {
+                bool waterUseMask = !(flightView && ReferenceEquals(body, terrainBody) && !terrainFarNow);
+                extract.AddWaterSurface(
+                    body.Id, body.AbsolutePositionAt(simTime), camera.Eye, waterUseMask, (float)now);
+            }
+
             if (flightView)
             {
                 // ── 地形 patch ──
@@ -3503,6 +3571,9 @@ static unsafe void Run()
 
                         // 命中就直接用缓存里的顶点；未命中才真正采样地形并重建。
                         // 失效条件由 cache 自己判定（方块换了，或四条边的粗邻居深度变了）。
+                        // 顶点位置以块锚点（double）为原点写成 float32 相对米：绝对米在 2.9e6 量级只有
+                        // 0.25 m 分辨率，贴地时顶点会带 ±0.125 m 噪点（海滩被抬出/埋进海面 → 海面裁岸线出同心圆）。
+                        Double3 terrainPatchAnchor = TerrainPatchMesh.AnchorFor(terrainSurface, leaf);
                         bool rebuild = !terrainCacheEnabled ||
                             !terrainPatchCache.TryCopy(terrainSurface, leaf, terrainLeaves, terrainScratch);
 
@@ -3514,7 +3585,8 @@ static unsafe void Run()
                                 terrainLodSettings.PatchResolution,
                                 terrainLodSettings.SkirtFraction,
                                 terrainScratch,
-                                terrainLeaves);
+                                terrainLeaves,
+                                terrainPatchAnchor);
 
                             if (terrainCacheEnabled)
                                 terrainPatchCache.Store(terrainSurface, leaf, terrainLeaves, terrainScratch);
@@ -3531,7 +3603,8 @@ static unsafe void Run()
                             camera.Eye,
                             terrainScratch,
                             rebuild,
-                            terrainRotation);
+                            terrainRotation,
+                            terrainPatchAnchor);
 
                         terrainVertexCount += terrainScratch.Length;
                         terrainPatchCount++;
@@ -4467,6 +4540,209 @@ static Double3 FindSunlitLandingSpot(TerrainSurface surface, Double3 towardSun)
     }
 
     return direction;
+}
+
+/// <summary>
+/// 在向阳半球里找一个"海边"落点（用于 `--seaside` / scripts\play-seaside.cmd）。
+///
+/// 直接扫高度图纹素（一个纹素 ≈ 4.5 km）而不是在方向上螺旋采样：这颗星的海陆边界在高度图上是一条
+/// 1 个纹素宽的窄带——贴着海的陆地纹素几乎都是 raw≈0.50（滩，海拔不到 1 m），而海拔 2 m 以上的陆地
+/// 离海已经有几十公里。方向螺旋采样几乎采不到岸线；扫纹素就能准确落在滩上。
+/// 条件：落点本身是低海拔陆地（≤40 m）、1 纹素内有海、沿该方向连续 6 纹素（≈27 km）都是海
+/// （开阔海面，不是水塘；海冰已被高度场抬成陆地，不算海）。按向阳程度（太阳高度）、开阔程度、
+/// 海方向是否集中打分，取最高分。
+/// `seaTangent` 返回从落点累加出来的切向单位向量（指向开阔海面，体固连系）。
+/// </summary>
+static Double3 FindSeasideLandingSpot(TerrainSurface surface, Double3 towardSun, out Double3 seaTangent)
+{
+    Double3 sun = towardSun.Normalized;
+    seaTangent = default;
+
+    if (!surface.HasSea || surface.HeightMap is not { } heightMap)
+        return FindSunlitLandingSpot(surface, towardSun);
+
+    int width = heightMap.Width;
+    int height = heightMap.Height;
+    byte[] rgba = heightMap.Rgba;
+    double seaLevel = surface.SeaLevel;
+
+    // 滨海低地的高度上限：40 m。raw → m 是 pow(...,1.8)·MaxElevation，反推 raw 上限。
+    double maxNormalized = Math.Pow(Math.Min(40.0, surface.MaxElevation * 0.25) / surface.MaxElevation, 1.0 / 1.8);
+    double maxRaw = seaLevel + maxNormalized * (1.0 - seaLevel);
+
+    double Texel(int x, int y)
+    {
+        y = Math.Clamp(y, 0, height - 1);
+        x = ((x % width) + width) % width;
+        return rgba[(y * width + x) * 4] / 255.0;
+    }
+
+    int[] dirX = { 1, 1, 0, -1, -1, -1, 0, 1 };
+    int[] dirY = { 0, 1, 1, 1, 0, -1, -1, -1 };
+
+    Double3 best = default;
+    Double3 bestSea = default;
+    double bestScore = double.NegativeInfinity;
+    double bestElevation = 0.0;
+    double bestSunDot = 0.0;
+    int bestX = 0, bestY = 0;
+
+    for (int y = 0; y < height; y++)
+    {
+        double v = (y + 0.5) / height;
+
+        for (int x = 0; x < width; x++)
+        {
+            double raw = rgba[(y * width + x) * 4] / 255.0;
+            if (raw <= seaLevel || raw > maxRaw)
+                continue;
+
+            Double3 candidate = TerrainSurface.FromUv((x + 0.5) / width, v);
+            double sunDot = Double3.Dot(candidate, sun);
+            if (sunDot < 0.55)
+                continue;
+
+            int seaNeighbors = 0;
+            for (int k = 0; k < 8; k++)
+            {
+                if (Texel(x + dirX[k], y + dirY[k]) < seaLevel)
+                    seaNeighbors++;
+            }
+
+            if (seaNeighbors == 0 || seaNeighbors >= 8)
+                continue;
+
+            // 必须是"大陆海岸"而不是量化小岛：高度图是 8-bit，海陆阈值正好落在 127/128 两个灰度之间，
+            // 海上常出现 2×2 纹素的 128 小凸起（四周 127 其实是 -23 m 深海），落在那儿四周都是海蚀灰底、
+            // 海岸覆盖率≈0（贴图整片灰海底 + 岸线全是悬崖），看着又灰又暗。要求 2 纹素环至少一半是陆地、
+            // 4 纹素环至少 5/8 是陆地，落点才在真正的陆地海岸上。
+            int landRing2 = 0;
+            int landRing4 = 0;
+            for (int k = 0; k < 8; k++)
+            {
+                if (Texel(x + dirX[k] * 2, y + dirY[k] * 2) >= seaLevel)
+                    landRing2++;
+                if (Texel(x + dirX[k] * 4, y + dirY[k] * 4) >= seaLevel)
+                    landRing4++;
+            }
+
+            if (landRing2 < 4 || landRing4 < 5)
+                continue;
+
+            // 开阔海：沿 1 纹素是海的方向，2..6 纹素都还是海。
+            int openRun = 0;
+            for (int k = 0; k < 8; k++)
+            {
+                if (Texel(x + dirX[k], y + dirY[k]) >= seaLevel)
+                    continue;
+
+                bool run = true;
+                for (int r = 2; r <= 6 && run; r++)
+                {
+                    if (Texel(x + dirX[k] * r, y + dirY[k] * r) >= seaLevel)
+                        run = false;
+                }
+
+                if (run)
+                    openRun++;
+            }
+
+            if (openRun == 0)
+                continue;
+
+            // 16 个方位里 4.4 km 与 11.7 km 外都是海的方向累加出海方向；方向要集中（孤岛四周都是海不算）。
+            (Double3 east, Double3 north) = TerrainSurface.TangentBasis(candidate);
+            Double3 seaSum = default;
+            int seaBearings = 0;
+            for (int k = 0; k < 16; k++)
+            {
+                double bearing = k * Math.PI / 8.0;
+                Double3 radial = ((east * Math.Cos(bearing)) + (north * Math.Sin(bearing))).Normalized;
+                if (surface.RawHeightAt((candidate + radial * 0.0015).Normalized) < seaLevel &&
+                    surface.RawHeightAt((candidate + radial * 0.0040).Normalized) < seaLevel)
+                {
+                    seaSum += radial;
+                    seaBearings++;
+                }
+            }
+
+            if (seaBearings == 0)
+                continue;
+
+            double coherence = seaSum.Length / seaBearings;
+            if (coherence < 0.35)
+                continue;
+
+            double elevation = surface.ElevationFromHeight(raw);
+            double score = sunDot * 3.0 + openRun * 0.4 + seaBearings * 0.12 + coherence * 0.5
+                           - (raw - seaLevel) / (maxRaw - seaLevel) * 1.2 - Math.Abs(seaNeighbors - 4) * 0.08;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = candidate;
+                bestSea = seaSum;
+                bestElevation = elevation;
+                bestSunDot = sunDot;
+                bestX = x;
+                bestY = y;
+            }
+        }
+    }
+
+    if (bestScore == double.NegativeInfinity)
+    {
+        Log.Info("[ground] 海边选点失败（向阳半球里没找到开阔海岸低地），回退阳面陆地");
+        return FindSunlitLandingSpot(surface, towardSun);
+    }
+
+    Double3 tangent = bestSea - best * Double3.Dot(bestSea, best);
+    if (tangent.LengthSquared > 1e-12)
+        seaTangent = tangent.Normalized;
+
+    // 往海边挪到几乎贴着水线的沙滩：一个纹素 4.5 km，滩的坡度只有万分之几——纹素中心离水线还有约 1.9 km，
+    // 站在那儿海面在画面里只剩地平线下一条缝。沿朝海方向二分到海拔约 0.05 m 的位置（水线再过去几百米），
+    // 开场镜头里海面才占得住画面。
+    double beachElevation = Math.Min(0.05, surface.MaxElevation * 0.02);
+    double beachDelta = (1.0 - seaLevel) * Math.Pow(beachElevation / surface.MaxElevation, 1.0 / 1.8);
+    double shoreline = 0.0;
+    if (seaTangent.LengthSquared > 0.5)
+    {
+        double seawardLimit = 0.0;
+        for (double a = 0.000005; a < 0.004; a += 0.000005)
+        {
+            if (surface.RawHeightAt((best + seaTangent * a).Normalized) < seaLevel)
+            {
+                seawardLimit = a;
+                break;
+            }
+        }
+
+        if (seawardLimit > 0.0)
+        {
+            double lo = 0.0, hi = seawardLimit;
+            for (int i = 0; i < 24; i++)
+            {
+                double mid = (lo + hi) * 0.5;
+                if (surface.RawHeightAt((best + seaTangent * mid).Normalized) > seaLevel + beachDelta)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+
+            best = (best + seaTangent * lo).Normalized;
+            tangent = bestSea - best * Double3.Dot(bestSea, best);
+            if (tangent.LengthSquared > 1e-12)
+                seaTangent = tangent.Normalized;
+
+            shoreline = (seawardLimit - lo) * surface.MeanRadius;
+            bestElevation = surface.ElevationFromHeight(surface.RawHeightAt(best));
+        }
+    }
+
+    Log.Info($"[ground] 海边选点：texel=({bestX},{bestY}) elev={bestElevation:F2} m sunDot={bestSunDot:F2} " +
+             $"score={bestScore:F2} 离水线={shoreline:F0} m");
+    return best;
 }
 
 static bool IsMouseInside(in float2 min, in float2 max)

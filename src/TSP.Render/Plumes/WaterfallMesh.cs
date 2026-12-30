@@ -32,9 +32,12 @@ public static class WaterfallMesh
     public const float Length = 1.0f;
 
     /// <summary>
-    ///     Builds the unit cylinder. With the defaults (32 segments, 12 rings) this is 416 vertices and 768
-    ///     triangles: <c>segments * (rings + 1)</c> vertices because the circumference wraps onto itself, and
-    ///     <c>segments * rings * 2</c> triangles.
+    ///     Builds the unit cylinder. With the defaults (32 segments, 12 rings) this is 429 vertices and 768
+    ///     triangles: <c>(segments + 1) * (rings + 1)</c> vertices because the circumference wraps onto itself
+    ///     with a duplicated seam column (uv.x = 0 on the first, 1 on the last), and
+    ///     <c>segments * rings * 2</c> triangles. The duplicate is what keeps the seam quad's u span at 1/segments
+    ///     instead of interpolating from (segments - 1)/segments back to 0 — a shared seam vertex smeared the whole
+    ///     noise texture into a bright radial streak along one generator of the plume.
     /// </summary>
     public static MeshData Create(int segments = 32, int rings = 12)
     {
@@ -44,9 +47,9 @@ public static class WaterfallMesh
         if (rings < 1)
             throw new ArgumentOutOfRangeException(nameof(rings), rings, "At least one ring is needed to span the axis.");
 
-        // The seam vertex is shared: segment `segments` is the same vertex as segment 0, so each ring stores
-        // `segments` unique vertices and the index buffer wraps with modulo.
-        var vertices = new MeshVertex[(rings + 1) * segments];
+        // Each ring stores `segments + 1` vertices: segment `segments` repeats segment 0's position / normal /
+        // tangent with uv.x = 1, so every quad interpolates u over 1/segments (see the type comment).
+        var vertices = new MeshVertex[(rings + 1) * (segments + 1)];
         var indices = new uint[rings * segments * 6];
 
         for (var ring = 0; ring <= rings; ring++)
@@ -55,7 +58,7 @@ public static class WaterfallMesh
             var y = -along * Length;                     // local -Y is downstream
             var v = 1.0f - along;                        // uv.y = 1 at the nozzle
 
-            for (var segment = 0; segment < segments; segment++)
+            for (var segment = 0; segment <= segments; segment++)
             {
                 var u = segment / (float)segments;
                 var angle = u * MathF.Tau;
@@ -63,7 +66,7 @@ public static class WaterfallMesh
                 var cos = MathF.Cos(angle);
                 var radial = new float3(cos, 0.0f, sin);
 
-                vertices[(ring * segments) + segment] = new MeshVertex(
+                vertices[(ring * (segments + 1)) + segment] = new MeshVertex(
                     new float3(cos * Radius, y, sin * Radius),
                     radial,
                     new float2(u, v),
@@ -77,12 +80,12 @@ public static class WaterfallMesh
         var index = 0;
         for (var ring = 0; ring < rings; ring++)
         {
-            var near = ring * segments;
-            var far = (ring + 1) * segments;
+            var near = ring * (segments + 1);
+            var far = (ring + 1) * (segments + 1);
 
             for (var segment = 0; segment < segments; segment++)
             {
-                var next = (segment + 1) % segments;
+                var next = segment + 1;
                 var a = (uint)(near + segment);
                 var b = (uint)(near + next);
                 var c = (uint)(far + segment);

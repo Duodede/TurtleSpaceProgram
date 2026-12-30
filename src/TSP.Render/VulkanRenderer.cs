@@ -164,6 +164,10 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly RenderQuality _quality;
     private readonly VkPipeline _atmospherePipeline;
     private readonly ShaderStages _atmosphereStages;
+    private readonly VkPipeline _oceanPipeline;
+    private readonly ShaderStages _oceanStages;
+    private readonly VkPipeline _oceanMeshPipeline;
+    private readonly ShaderStages _oceanMeshStages;
     private readonly VkPipeline _compositePipeline;
     private readonly VkPipeline _bloomPrefilterPipeline;
     private readonly VkPipeline _bloomDownPipeline;
@@ -705,7 +709,8 @@ public sealed partial class VulkanRenderer : IDisposable
             Binding = 2,
             DescriptorType = VkDescriptorType.CombinedImageSampler,
             DescriptorCount = MaxTextures,
-            StageFlags = VkShaderStageFlags.FragmentBit,
+            // VertexBit: the mesh ocean vertex shader samples the terrain height map to damp waves near shore.
+            StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
         };
 
         for (var i = 3; i < 9; i++)
@@ -1473,6 +1478,8 @@ public sealed partial class VulkanRenderer : IDisposable
         var airstreamPipeline = VkPipeline.NullHandle;
         var compositePipeline = VkPipeline.NullHandle;
         var atmospherePipeline = VkPipeline.NullHandle;
+        var oceanPipeline = VkPipeline.NullHandle;
+        var oceanMeshPipeline = VkPipeline.NullHandle;
         var bloomPrefilterPipeline = VkPipeline.NullHandle;
         var bloomDownPipeline = VkPipeline.NullHandle;
         var bloomUpPipeline = VkPipeline.NullHandle;
@@ -1720,6 +1727,34 @@ public sealed partial class VulkanRenderer : IDisposable
                 Presets.ShaderStage.Fragment(
                     Compile(
                         ShaderSources.CompositeFragment(_sampleCount != VkSampleCountFlags._1Bit),
+                        ShaderKind.FragmentShader
+                    )
+                ),
+            ],
+            null
+        );
+
+        _oceanStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(
+                        ShaderSources.OceanFragment(multisampledDepth, quality == RenderQuality.Low),
+                        ShaderKind.FragmentShader
+                    )
+                ),
+            ],
+            null
+        );
+
+        _oceanMeshStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.OceanMeshVertex(), ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(
+                        ShaderSources.OceanMeshFragment(multisampledDepth, quality == RenderQuality.Low),
                         ShaderKind.FragmentShader
                     )
                 ),
@@ -2147,6 +2182,43 @@ public sealed partial class VulkanRenderer : IDisposable
         atmospherePipelineInfo.MultisampleState = &multisampleState;
         atmospherePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, atmospherePipelineInfo, null);
 
+        // Ocean pass: fullscreen analytic sea surface drawn after the atmosphere pass into the working HDR
+        // target. Premultiplied coverage blend so the analytic sphere silhouette and the waterline fade over
+        // one pixel; single-sample state matches the atmosphere pass (it writes the same target).
+        var oceanBlendAttachment = new VkPipelineColorBlendAttachmentState
+        {
+            BlendEnable = true,
+            SrcColorBlendFactor = VkBlendFactor.One,
+            DstColorBlendFactor = VkBlendFactor.OneMinusSrcAlpha,
+            ColorBlendOp = VkBlendOp.Add,
+            SrcAlphaBlendFactor = VkBlendFactor.One,
+            DstAlphaBlendFactor = VkBlendFactor.OneMinusSrcAlpha,
+            AlphaBlendOp = VkBlendOp.Add,
+            ColorWriteMask =
+                VkColorComponentFlags.RBit
+                | VkColorComponentFlags.GBit
+                | VkColorComponentFlags.BBit
+                | VkColorComponentFlags.ABit,
+        };
+        var oceanBlend = new VkPipelineColorBlendStateCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &oceanBlendAttachment,
+        };
+        var oceanPipelineInfo = atmospherePipelineInfo;
+        oceanPipelineInfo.StageCount = _oceanStages.Count;
+        oceanPipelineInfo.Stages = _oceanStages;
+        oceanPipelineInfo.ColorBlendState = &oceanBlend;
+        oceanPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, oceanPipelineInfo, null);
+
+        // Mesh ocean pipeline: same blend/pass state, but draws the polar grid with a 2-float vertex input.
+        var oceanMeshVertexInput = new VertexInput(1, 2).AddBindingWithAttributes<OceanGridVertex>(0, 0, VkVertexInputRate.Vertex);
+        var oceanMeshPipelineInfo = oceanPipelineInfo;
+        oceanMeshPipelineInfo.StageCount = _oceanMeshStages.Count;
+        oceanMeshPipelineInfo.Stages = _oceanMeshStages;
+        oceanMeshPipelineInfo.VertexInputState = oceanMeshVertexInput;
+        oceanMeshPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, oceanMeshPipelineInfo, null);
+
         // Bloom chain: prefilter and downsample overwrite their target, upsample adds into the level below.
         var bloomRendering = new VkPipelineRenderingCreateInfo
         {
@@ -2236,6 +2308,9 @@ public sealed partial class VulkanRenderer : IDisposable
         _plasmaStreakPipeline = plasmaStreakPipeline;
         _airstreamPipeline = airstreamPipeline;
         _atmospherePipeline = atmospherePipeline;
+        _oceanPipeline = oceanPipeline;
+        _oceanMeshPipeline = oceanMeshPipeline;
+        CreateOceanGrid();
         _compositePipeline = compositePipeline;
         _bloomPrefilterPipeline = bloomPrefilterPipeline;
         _bloomDownPipeline = bloomDownPipeline;
@@ -3014,6 +3089,7 @@ public sealed partial class VulkanRenderer : IDisposable
                 RecordReflectionPass(scene);
             RecordScenePass(scene, imageIndex);
             RecordAtmospherePass(scene);
+            RecordOceanPass(scene);
             RecordParticlePass(scene, particleCount);
             RecordLinePass();
             RecordTransparentPass(scene);
