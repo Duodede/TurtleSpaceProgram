@@ -79,6 +79,11 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--vab-side-demo` | 调试用：整船再侧贴一个贮箱到主贮箱侧面，目检侧贴 |
 | `--vab-launch-test` | 调试用：堆好整船 → 保存 craft → 走 LAUNCH 流程切到飞行（配 `--frames 90`，日志有 `[vab-launch]`） |
 | `--vab-test` | 调试用：VAB 自检（首件悬浮 / 节点吸附 / 拿起改接 / 取消还原 / 镜头，配 `--frames 100`，日志应有 `[vab-test] PASS`） |
+| `--fleet-close <米>` | 调试用：把 Tunar Relay 放到 Tulsat-1 径向偏开指定距离的同轨道上（两船同屏可见；场景自动按轨道起步） |
+| `--collision-test` | 调试用：按真实船体轴向长度留 8 m 间隙、以 6 m/s 轴向接近（逐零件复合碰撞体），日志 `[collision] begin/impact/release` 与 `[collision-test] impact PASS` / `after PASS`（配 `--frames 240`；配 `--craft <文件>` 时 Tunar Relay 复用同一装配体） |
+| `--collision-test-side` | 调试用：两船沿船体侧向（侧挂助推器方向）错开到外侧零件刚好接触、芯级留空，以 3 m/s 横向靠拢，验证侧挂零件各自碰撞箱（配 `--craft` + `--frames 300`） |
+| `--multi-test` | 调试用：多航天器自检（两船初始化 / Tunar 轨道探针 / 地图标记命中 / Control 切换 / 往返切回，配 `--frames 120`，日志应有 `[multi-test] ... PASS`） |
+| `--fleet-craft <文件>` | 把场景里**两艘船**（Tulsat-1 与 Tunar Relay）的初始载具都换成该 craft 存档；同时给 `--craft` 时主船用 `--craft`、Tunar Relay 用 `--fleet-craft` |
 | `--craft <文件>` | 启动时加载 craft 文件（VAB `SAVE` 生成的 `saves/*.craft`）作为飞行载具；与 `--vab` / `--vab-launch-test` 同用时会先把该 craft 载入 VAB（用来复现多部件保存→发射） |
 | `--time <秒>` | 调试用：初始游戏时刻（如 `21600` = 6 小时后，目检自转相位/落点） |
 | `--speed-orbit` | 调试用：速度读数启动即 ORBIT 口径（默认 SURFACE，点击可切） |
@@ -90,7 +95,7 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 高度/速度与导航球在地图视图也显示。
 
 VAB（`ESC → ENTER VAB`）：车间是 96 m × 72 m × 135 m 的无贴图空间，左侧竖栏列出 `data/parts/*.cfg` 定义的全部零件
-（当前发动机 / 贮箱 / 控制舱 / 头锥 4 个）。载具是一棵以**首件为根**的树：
+（当前 9 个，随 `data/parts/*.cfg` 自动增加）。载具是一棵以**首件为根**的树：
 - 空场景点竖栏部件 → 根部件悬浮在车间半空；再点竖栏部件进入携带，鼠标指向已放部件：
   - 指向**顶/底端**（端帽或上下两端）→ 吸附到堆叠节点（顶部/底部，被占用自动改试另一节点）；
   - 指向**中段侧壁** → 侧贴到该部件侧面（径向偏开、保持竖直）。
@@ -99,6 +104,14 @@ VAB（`ESC → ENTER VAB`）：车间是 96 m × 72 m × 135 m 的无贴图空�
 - 右上角 `LOAD` / `SAVE` / `LAUNCH` / `EXIT VAB`：`SAVE` 写入 `saves/tulsat-1.craft`，`LOAD` 读回，
   `LAUNCH` 保存后把当前装配直接投入飞行（母星阳面地面开局）。也可以用 `--craft <文件>` 在启动时加载 craft。
 - 拖动空白处绕中心竖轴旋转、滚轮上下移动、`Shift+滚轮` 缩放。竖栏图标直接用零件 3D 模型渲染。
+
+多航天器：场景默认同时存在两艘——母星轨道的 `Tulsat-1` 与 Tunar 120 km 圆轨道的 `Tunar Relay`。
+同一时刻只有一艘受控（键盘、油门、SAS、时间加速只作用于当前受控船；其余船按同一游戏时间推进解析轨道）。
+地图视图中每艘船都有标签与标记，左键点击标记在鼠标旁弹出菜单，菜单内 `Control` 切换受控船；点击空白处或 `Close` 关闭。
+
+船与船之间有碰撞：**每个零件各自有碰撞体**（圆柱/扁圆柱/截锥凸包，与地面 Bepu 接触共用 `PartCompoundShape`，不做整船胶囊/包围盒近似）。
+两船接近时由逐零件包围球宽相触发 `VesselCollisionWorld`（Bepu 刚体），两船暂停解析轨道、由刚体求解器逐 tick 演化，
+接触结束后再按最终状态重新拟合解析轨道；进入碰撞域期间时间加速压到 1x。只处理解析滑行阶段的船；地面接触仍走 Bepu。
 
 部件数据驱动：几何/质量与每个功能（`engine`/`gimbal`/`tank`/`command`/`reaction-wheel`/`rcs`/`thermal`）
 都写在 `data/parts/*.cfg` 的 `PART { ... MODULE { ... } }` 里；测试发动机比冲为 **1630 s**。

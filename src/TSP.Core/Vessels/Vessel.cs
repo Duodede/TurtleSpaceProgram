@@ -1214,6 +1214,88 @@ public sealed class Vessel
         ResetThermal();
     }
 
+    /// <summary>
+    /// 测试/调试用：把船直接放到某天体的一条新轨道上（同一坐标系，不消耗推进剂）。
+    /// 用于"两艘船接近/碰撞"这类需要先摆好相对位置的场景。
+    /// </summary>
+    public void SetOrbitStateForTest(CelestialBody body, double time, Double3 position, Double3 velocity)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+
+        Body = body;
+        Orbit = Orbit.FromStateVectors(position, velocity, body.GravitationalParameter, time);
+        _position = position;
+        _velocity = velocity;
+        _clock = time;
+        _stateAuthoritative = false;
+        _localFlightMode = false;
+        _onSurface = false;
+        _airborneSteps = 0;
+        _hasPreviousState = false;
+        _surface = null;
+        _surfaceBody = null;
+        Node = null;
+        _activeBurn = default;
+        _manualBurn = false;
+        BurnPhase = BurnPhase.Idle;
+        ResetThermal();
+    }
+
+    /// <summary>
+    /// 是否由船-船碰撞世界（<see cref="TSP.Core.Physics.VesselCollisionWorld" />）托管物理状态。
+    /// 为 true 时 <see cref="SyncTo" /> 直接返回，位置/速度/姿态由碰撞世界的逐零件刚体求解器每 tick 写回；
+    /// 离开碰撞域时 <see cref="ExitCollisionPhysics" /> 按当前状态重新拟合解析轨道。
+    /// </summary>
+    public bool CollisionPhysicsActive { get; private set; }
+
+    /// <summary>进入碰撞物理域（只应由 VesselCollisionWorld 在捕获本船时调用）。</summary>
+    public void EnterCollisionPhysics()
+    {
+        CollisionPhysicsActive = true;
+        _localFlightMode = false;
+        _onSurface = false;
+        _stateAuthoritative = true;
+        _hasPreviousState = false;
+    }
+
+    /// <summary>碰撞求解器每一步写回刚体状态（位置/速度相对当前天体中心，姿态四元数、体坐标角速度）。</summary>
+    public void SetCollisionPhysicsState(
+        double time,
+        Double3 position,
+        Double3 velocity,
+        Quat orientation,
+        Double3 angularVelocityBody)
+    {
+        _position = position;
+        _velocity = velocity;
+        _clock = time;
+        Attitude = new AttitudeState
+        {
+            Orientation = orientation.Normalized,
+            AngularVelocity = angularVelocityBody,
+        };
+        _stateAuthoritative = true;
+        _syncTime = time;
+    }
+
+    /// <summary>离开碰撞物理域：以当前物理状态重新拟合解析轨道，之后交回常规 SyncTo。</summary>
+    public void ExitCollisionPhysics(double time)
+    {
+        if (!CollisionPhysicsActive)
+            return;
+
+        OrbitState state = StateAt(time);
+        _position = state.Position;
+        _velocity = state.Velocity;
+        _clock = time;
+        _stateAuthoritative = false;
+        CollisionPhysicsActive = false;
+        _hasPreviousState = false;
+        _localFlightMode = false;
+        _onSurface = false;
+        RefitOrbit();
+    }
+
     /// <summary>测试用：把船重新标成"在地面上"，不改变位置与姿态。</summary>
     public void ReenterSurfaceForTest()
     {
@@ -1468,6 +1550,10 @@ public sealed class Vessel
 
         // 方向类 SAS（Prograde/Normal/Radial…）与导航球都用"此刻"的轨道状态。
         _syncTime = time;
+
+        // 船-船碰撞求解器托管期间：位置/速度/姿态由 VesselCollisionWorld 推进，这里不覆盖轨道。
+        if (CollisionPhysicsActive)
+            return;
 
         // 解析轨道（OnRails）不跑物理 tick：离域期间的热量按模拟时间差做被动辐射冷却，
         // 免得上次再入的余热在轨道上一直冻着；进入局部模拟域后由 tick 接管，时钟重新起算。

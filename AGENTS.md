@@ -862,6 +862,37 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       `--vab` 启动即进 VAB；`--vab-demo` 按节点堆好整船（发动机→贮箱→控制舱→头锥）悬浮目检；`--vab-side-demo`
       额外侧贴一个贮箱；`--vab-menu` 启动即开 VAB 菜单；`--vab-test` 自检（配 `--frames 100`，日志 `[vab-test] PASS`）；
       `--vab-launch-test` 堆船 → 保存 → LAUNCH 切飞行（配 `--frames 90`，日志 `[vab-launch]`）。
+  - **多航天器 / 舰队（2026-12-30）**：
+    - Viewer 侧 `FleetMember` 列表（`fleet`，`activeMember` 指向唯一受控船）；`vessel` / `assembly` 仍是"当前受控船"的
+      局部变量，切换时由 `ActivateVessel(target)` 一起重绑：停用旧船的 `ContactSolver` / `bepuWorld`、清零油门、清输入、
+      切换地形 `terrainBody/terrainSurface/LodState/Cache`、`AttachSurface`、`focus=Body`、重置 `lastGroundState`/`ui.Plan`。
+      非受控船每帧 `SyncTo(system, simTime)` 走解析轨道（贴地或挂求解器的冻结不推）；输入/节点/姿态只作用于 `vessel`。
+    - 开局第二艘 `tunar-1`（`Tunar Relay`）= `VesselAssembly.Default()`（`--fleet-craft <文件>` 时改为该存档，且主船也一起换；`--craft` 仍只改主船），Tunar 120 km 圆轨（a=914.7 km、i≈0.25 rad）；
+      VAB `LAUNCH` 替换 `fleet` 中 `tulsat-1` 条目并切为受控（保留探针）。
+    - `RenderExtract` 按 `vesselId` 维护 `VesselVisual` 字典（零件网格/偏移/LOD 记忆/外形采样/proxy/点火计时）；
+      `RegisterVessel(id, assembly, models)`、`AddVessel(id, ..., primary)`（只有 primary 写阴影中心）、`SetVesselPlume`
+      按船追加尾焰（≤`MaxPlumes`）、`SetReentryPlasma` 按船追加（≤`MaxPlasmas`）；飞行视图提取遍历全舰队。
+    - 地图：所有船都画标记/轨道（非受控船浅蓝、keyPrefix=8+4*index）；`vesselMapMarkers` 记录屏幕坐标+遮挡；
+      `FindVesselMarker` 命中检测；左键点标记弹 `##vessel_menu`（`Control` / `Close`），`Control` 设 `pendingVesselSwitch`，
+      主循环在帧首 `PollEvents` 后调用 `ActivateVessel`。`--multi-test` 自检（配 `--frames 120`，日志 `[multi-test] ... PASS`）。
+    - **船-船碰撞（2026-12-30，逐零件，已废除胶囊近似）**：`TSP.Core.Physics.PartCompoundShape` 从
+      `BepuContactWorld.BuildCompoundShape` 抽出的逐零件复合碰撞体（每零件一个 Cylinder/FlatCylinder/ConvexHull，
+      相对湿质心；**和地面接触同一套几何**）。`VesselCollisionWorld` 用 Bepu `Simulation` 建多个刚体（各自复合形状、
+      真实质量/惯量、碰撞/摩擦/子步），无地面；船进域时 `Vessel.EnterCollisionPhysics()` 置 `CollisionPhysicsActive`
+      并让 `SyncTo` 直接返回，`AdvanceTo(simTime)` 按 1/120 tick 步进并 `SetCollisionPhysicsState` 写回；
+      离域时 `Vessel.ExitCollisionPhysics(time)` 用当前状态重拟合 `Orbit.FromStateVectors`。⚠️ `VesselCollisionWorld`
+      构造时必须传**当前 `simTime`** 作初始 `_time`（漏传会让首帧 `AdvanceTo` 一次补走几百 tick，错过接触日志）。
+      ⚠️ Bepu 的 `LastContactCount` 只反映最近 tick；Viewer 用累计 `ContactFrames` 增大判断"这一帧发生过接触"。
+      宽相 `VesselCollisionProximity.PartGap` = **逐零件包围球**最小间隙（只决定压 warp）；启动精确求解用
+      `HasApproachingParts`：间隙 ≤ margin 且某对零件的接近速度 > `ApproachSpeedThreshold=0.01 m/s`，
+      **接近速度按零件接触点算** `v + ω×r`（含两船姿态角速度）——只看质心线速度会漏掉"两船无平动、只是姿态转到
+      侧挂件扫到对方"。候选对必须同中心天体、解析滑行（`CanCollide`）；`ActivateMargin=2.5 m`、`ReleaseMargin=12 m`（迟滞）、
+      `WarpClampGap=120 m`。Viewer：接触结束后 0.25 s 无接触才 `ReleaseVessels` 交回解析轨道（防接触流形闪断导致来回切换）；
+      非受控船也 `StepAttitude` 并跳过碰撞域内船的姿态积分；`--fleet-close <米>` 目检同屏，`--collision-test`（轴向 6 m/s，
+      按装配体真实长度留 8 m 间隙）与 `--collision-test-side`（侧向 3 m/s，外侧侧挂件先碰、芯级留空；配 `--craft <文件>`
+      让 Tunar Relay 复用同一复杂装配体）。回归 `VesselCollisionTests` 5 项：轴向对撞停止/防穿透+离域拟合、四侧挂复杂船
+      侧撞停在 ~9 m（芯级不接触）、头锥旁放置小零件不误报（旧整船包络会误报）、纯自转扫掠的宽相触发与求解器接触/冲量。仍限制：只处理解析滑行阶段
+      （点火/地面/大气局部飞行不走这个求解器）；跨天体 SOI 边界的碰撞不处理。
   - **Patched conic 轨迹**（`TSP.Core/Orbital/PatchedConicTrajectory.cs`）：`Predict(system, body, orbit, startTime,
     maxSegments, segmentsPerPatch)` 每段找"离开当前 SOI / 进入子天体 SOI"最早事件，在边界用
     `SoiTransition.ToParentFrame/ToChildFrame` 切参考系并接下一段。段数就是总段数（含当前段，默认 4）。

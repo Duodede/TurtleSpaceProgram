@@ -171,31 +171,12 @@ internal sealed class RenderExtract
     /// <summary>Mesh handle and model scale per body id, resolved once at start-up.</summary>
     private readonly Dictionary<string, BodyMesh> _bodyMeshes = new(StringComparer.Ordinal);
 
-    // 尺寸随当前载具部件数增长（RegisterVessel 里按需扩容），不设固定上限：VAB 里搭的载具部件数不受限。
-    private int[] _partMeshes = [];
+    // 每个载具（按 Vessel.Id）各持一份上传好的零件网格、LOD 状态与羽流状态。
+    // 多船同场时同时存在多份；尺寸随各自部件数增长，不设固定上限。
+    private readonly Dictionary<string, VesselVisual> _vessels = new(StringComparer.Ordinal);
 
-    /// <summary>glTF-backed sub-meshes per LOD level for each part, or null when the part falls back to the procedural cylinder.</summary>
-    private PartLodVisual?[] _partVisuals = [];
-
-    /// <summary>LOD level drawn last frame per vessel part (-1 = not selected yet), feeding hysteresis.</summary>
-    private int[] _partLodLevels = [];
-
-    /// <summary>
-    ///     Coarse revolved proxy of the whole stack (stations × 28 segments, ~1k triangles) — the input of the
-    ///     geometry-shader streak pass. Built from the hull samples so its radius follows the real stack.
-    /// </summary>
-    private int _plasmaProxyHandle = -1;
     private const int ProxyStations = 24;
     private const int ProxySegments = 32;
-
-    /// <summary>Stack offset (metres along +Y) per part, used to place glTF sub-meshes in the vessel frame.</summary>
-    /// <summary>每个零件底面中心在船体坐标里的偏移 (x, baseY, z)：侧贴部件 X/Z 非零。</summary>
-    private float3[] _partOffsets = [];
-
-    /// <summary>Total stack length along +Y, doubles as the vessel's shadow-frustum half-extent centre.</summary>
-    private float _vesselLength;
-
-    private int _partMeshCount;
 
     /// <summary>Renderer handle of the emissive inner-nozzle cone drawn while the engine burns.</summary>
     private int _engineGlowHandle = -1;
@@ -203,9 +184,6 @@ internal sealed class RenderExtract
     // Hull surface samples (stack-local points, collected once at start-up from the procedural stack meshes).
     // They are what the low-poly streak proxy's radius profile is measured from, so the proxy follows the hull.
     private const int MaxHullSamples = 4096;
-
-    private float3[] _hullSamples = [];
-    private float _hullRadius = 1f;
 
     /// <summary>Per-frame additive particle buffer: two nozzle-exit glow sprites plus the ablation embers.</summary>
     private readonly ParticleInstance[] _particles;
@@ -224,11 +202,6 @@ internal sealed class RenderExtract
 
     private float _reentrySpawnCredit;
     private uint _reentryRandom = 0x51F15EEDu;
-
-    /// <summary>Wall-clock time (plumeTime seconds) the current burn started, or negative when idle.</summary>
-    private float _burnStartTime = -1.0f;
-
-    private bool _wasBurning;
 
     /// <summary>
     ///     Terrain patch handles keyed by body and patch key. The body has to be in the key: the same
@@ -416,15 +389,18 @@ internal sealed class RenderExtract
     }
 
     /// <summary>
-    ///     Uploads the vessel's part geometry once. Parts with a loaded glTF model (keyed by
+    ///     Uploads a vessel's part geometry once, keyed by <paramref name="vesselId" /> so several
+    ///     vessels can share the scene. Parts with a loaded glTF model (keyed by
     ///     <see cref="PartDefinition.Id" />) draw the model's sub-meshes and materials; the rest keep the
     ///     procedural cylinder authored around the stack origin (bottom, +Y up).
     /// </summary>
     public void RegisterVessel(
+        string vesselId,
         VesselAssembly assembly,
         IReadOnlyDictionary<string, PartModel>? partModels = null
     )
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(vesselId);
         ArgumentNullException.ThrowIfNull(assembly);
 
         CoreMesh[] parts = assembly.BuildMeshes(segments: 28);
@@ -444,16 +420,19 @@ internal sealed class RenderExtract
 
         EnsureObjectCapacity(neededObjects);
 
-        // 重新注册（从 VAB LAUNCH）先把上一艘船的网格还给渲染器，避免每次发射都漏一批句柄。
-        ReleaseVesselMeshes();
-
-        if (_partMeshes.Length < parts.Length)
+        // 同 Id 重注册（从 VAB LAUNCH 替换当前控制的载具）：先回收旧网格，避免每次发射漏一批句柄。
+        if (_vessels.TryGetValue(vesselId, out VesselVisual? existing))
         {
-            _partMeshes = new int[parts.Length];
-            _partVisuals = new PartLodVisual?[parts.Length];
-            _partOffsets = new float3[parts.Length];
-            _partLodLevels = new int[parts.Length];
+            ReleaseVesselMeshes(existing);
+            _vessels.Remove(vesselId);
         }
+
+        var visual = new VesselVisual(vesselId, parts.Length)
+        {
+            PartVisuals = new PartLodVisual?[parts.Length],
+            PartOffsetArray = new float3[parts.Length],
+            PartLodLevels = new int[parts.Length],
+        };
 
         if (_engineGlowHandle < 0)
             _engineGlowHandle = _renderer.AddMesh(BuildEngineGlowMesh());
@@ -461,10 +440,10 @@ internal sealed class RenderExtract
         for (int i = 0; i < parts.Length; i++)
         {
             PartInstance instance = assembly.Parts[i];
-            _partMeshes[i] = -1;
-            _partOffsets[i] = new float3((float)instance.OffsetX, (float)instance.BaseOffset, (float)instance.OffsetZ);
-            _partVisuals[i] = null;
-            _partLodLevels[i] = -1;
+            visual.PartMeshes[i] = -1;
+            visual.PartOffsetArray[i] = new float3((float)instance.OffsetX, (float)instance.BaseOffset, (float)instance.OffsetZ);
+            visual.PartVisuals[i] = null;
+            visual.PartLodLevels[i] = -1;
 
             if (partModels is not null
                 && partModels.TryGetValue(instance.Definition.Id, out PartModel? model)
@@ -486,47 +465,58 @@ internal sealed class RenderExtract
                     levels[level] = submeshes;
                 }
 
-                _partVisuals[i] = new PartLodVisual(levels, model.Center);
+                visual.PartVisuals[i] = new PartLodVisual(levels, model.Center);
                 continue;
             }
 
-            _partMeshes[i] = _renderer.AddMesh(ToRenderMesh($"part:{i}", parts[i]));
+            visual.PartMeshes[i] = _renderer.AddMesh(ToRenderMesh($"part:{vesselId}:{i}", parts[i]));
         }
 
-        _vesselLength = (float)assembly.Length;
-        _partMeshCount = parts.Length;
+        visual.Length = (float)assembly.Length;
+        visual.PartMeshCount = parts.Length;
 
         // Sampled hull points → radius profile → low-poly stack proxy for the geometry-shader streak pass.
-        CollectHullSamples(parts);
-        _plasmaProxyHandle = _renderer.AddMesh(BuildPlasmaProxyMesh());
+        CollectHullSamples(parts, visual);
+        visual.PlasmaProxyHandle = _renderer.AddMesh(BuildPlasmaProxyMesh(visual));
+        _vessels[vesselId] = visual;
     }
 
-    /// <summary>把上一艘载具占用过的网格句柄还给渲染器（真实释放在下一帧边界等过 fence 之后）。</summary>
-    private void ReleaseVesselMeshes()
+    /// <summary>注销一艘载具并归还它的网格句柄。</summary>
+    public void UnregisterVessel(string vesselId)
     {
-        for (int i = 0; i < _partMeshCount; i++)
+        if (!_vessels.TryGetValue(vesselId, out VesselVisual? visual))
+            return;
+
+        ReleaseVesselMeshes(visual);
+        _vessels.Remove(vesselId);
+    }
+
+    /// <summary>把一艘载具占用过的网格句柄还给渲染器（真实释放在下一帧边界等过 fence 之后）。</summary>
+    private void ReleaseVesselMeshes(VesselVisual visual)
+    {
+        for (int i = 0; i < visual.PartMeshCount; i++)
         {
-            if (_partVisuals[i] is { } visual)
+            if (visual.PartVisuals[i] is { } lodVisual)
             {
-                foreach (PartSubmesh[] level in visual.Levels)
+                foreach (PartSubmesh[] level in lodVisual.Levels)
                     foreach (PartSubmesh submesh in level)
                         _renderer.RemoveMesh(submesh.Handle);
-                _partVisuals[i] = null;
+                visual.PartVisuals[i] = null;
             }
-            else if (_partMeshes[i] >= 0)
+            else if (visual.PartMeshes[i] >= 0)
             {
-                _renderer.RemoveMesh(_partMeshes[i]);
-                _partMeshes[i] = -1;
+                _renderer.RemoveMesh(visual.PartMeshes[i]);
+                visual.PartMeshes[i] = -1;
             }
         }
 
-        if (_plasmaProxyHandle >= 0)
+        if (visual.PlasmaProxyHandle >= 0)
         {
-            _renderer.RemoveMesh(_plasmaProxyHandle);
-            _plasmaProxyHandle = -1;
+            _renderer.RemoveMesh(visual.PlasmaProxyHandle);
+            visual.PlasmaProxyHandle = -1;
         }
 
-        _partMeshCount = 0;
+        visual.PartMeshCount = 0;
     }
 
     private static int MaxObjectsPerLevel(PartModel model)
@@ -563,13 +553,14 @@ internal sealed class RenderExtract
     ///     station is the hull's max radius there (from the sampled hull points). It mirrors a KSP part's
     ///     triangle budget instead of the ~80k triangles of the glTF stack.
     /// </summary>
-    private RenderMesh BuildPlasmaProxyMesh()
+    private RenderMesh BuildPlasmaProxyMesh(VesselVisual visual)
     {
+        float3[] hullSamples = visual.HullSamples;
         var vertices = new RenderVertex[ProxyStations * ProxySegments];
         var indices = new uint[(ProxyStations - 1) * ProxySegments * 6];
         float yMin = float.PositiveInfinity;
         float yMax = float.NegativeInfinity;
-        foreach (float3 p in _hullSamples)
+        foreach (float3 p in hullSamples)
         {
             if (p.Y < yMin) yMin = p.Y;
             if (p.Y > yMax) yMax = p.Y;
@@ -578,7 +569,7 @@ internal sealed class RenderExtract
         if (!float.IsFinite(yMin) || yMax - yMin < 0.1f)
         {
             yMin = 0f;
-            yMax = _vesselLength;
+            yMax = visual.Length;
         }
 
         // Max radius per station (window = one station spacing); smooth between neighbours.
@@ -588,7 +579,7 @@ internal sealed class RenderExtract
         {
             float y = yMin + (s * spacing);
             float best = 0.02f;
-            foreach (float3 p in _hullSamples)
+            foreach (float3 p in hullSamples)
             {
                 if (MathF.Abs(p.Y - y) > spacing * 0.75f)
                     continue;
@@ -647,7 +638,7 @@ internal sealed class RenderExtract
     }
 
     /// <summary>Decimates the procedural stack meshes into a few thousand hull surface samples (stack-local).</summary>
-    private void CollectHullSamples(CoreMesh[] parts)
+    private static void CollectHullSamples(CoreMesh[] parts, VesselVisual visual)
     {
         var samples = new List<float3>(MaxHullSamples);
         float maxRadiusSq = 0.01f;
@@ -666,8 +657,8 @@ internal sealed class RenderExtract
             }
         }
 
-        _hullSamples = samples.ToArray();
-        _hullRadius = MathF.Max(MathF.Sqrt(maxRadiusSq), 0.1f);
+        visual.HullSamples = samples.ToArray();
+        visual.HullRadius = MathF.Max(MathF.Sqrt(maxRadiusSq), 0.1f);
     }
 
     /// <summary>
@@ -1098,42 +1089,49 @@ internal sealed class RenderExtract
     }
 
     /// <summary>
-    ///     Queues the whole vessel. <paramref name="shipAxis" /> is the body +Y (thrust axis) and
-    ///     <paramref name="rollAxis" /> the body +Z, both in world space.
+    ///     Queues one vessel (keyed by <paramref name="vesselId" />). <paramref name="shipAxis" /> is the
+    ///     body +Y (thrust axis) and <paramref name="rollAxis" /> the body +Z, both in world space.
+    ///     Only the <paramref name="primary" /> (controlled) vessel drives the shadow cascades.
     /// </summary>
-    public void AddVessel(Double3 baseWorld, Double3 eye, Double3 shipAxis, Double3 rollAxis,
-        ReadOnlySpan<double> partTemperatures = default)
+    public void AddVessel(string vesselId, Double3 baseWorld, Double3 eye, Double3 shipAxis, Double3 rollAxis,
+        ReadOnlySpan<double> partTemperatures = default, bool primary = true)
     {
+        if (!_vessels.TryGetValue(vesselId, out VesselVisual? vessel))
+            return;
+
         float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1.0f, ToLocalDir(shipAxis), ToLocalDir(rollAxis));
 
         // Shadow cascades follow the rocket, not the eye: baseWorld is the stack bottom and the ship's midpoint
         // sits half its length up the thrust axis. Everything in the vessel is opaque and casts.
-        Double3 shadowWorld = baseWorld + (shipAxis * (_vesselLength * 0.5));
-        _scene.ShadowCenter = ToLocal(shadowWorld, eye);
-        _scene.ShadowRadiusFar = ShadowRadiusFar;
-
-        for (int i = 0; i < _partMeshCount; i++)
+        if (primary)
         {
-            if (_partVisuals[i] is { } visual)
+            Double3 shadowWorld = baseWorld + (shipAxis * (vessel.Length * 0.5));
+            _scene.ShadowCenter = ToLocal(shadowWorld, eye);
+            _scene.ShadowRadiusFar = ShadowRadiusFar;
+        }
+
+        for (int i = 0; i < vessel.PartMeshCount; i++)
+        {
+            if (vessel.PartVisuals[i] is { } lod)
             {
-                float4x4 placement = float4x4.CreateTranslation(_partOffsets[i].X, _partOffsets[i].Y, _partOffsets[i].Z) * model;
+                float4x4 placement = float4x4.CreateTranslation(vessel.PartOffsetArray[i].X, vessel.PartOffsetArray[i].Y, vessel.PartOffsetArray[i].Z) * model;
                 float partHeat = i < partTemperatures.Length ? (float)partTemperatures[i] : 0f;
 
                 // 相机在渲染空间原点；零件中心跟着 placement 变换得到相机相对位置，按距离选 LOD 档位。
-                float3 center = TransformPoint(placement, visual.Center);
+                float3 center = TransformPoint(placement, lod.Center);
                 float distance = MathF.Sqrt((center.X * center.X) + (center.Y * center.Y) + (center.Z * center.Z));
-                int previousLevel = _partLodLevels[i];
-                int level = PartLodPolicy.Select(previousLevel, distance, visual.Levels.Length);
-                _partLodLevels[i] = level;
+                int previousLevel = vessel.PartLodLevels[i];
+                int level = PartLodPolicy.Select(previousLevel, distance, lod.Levels.Length);
+                vessel.PartLodLevels[i] = level;
                 if (level != previousLevel)
                 {
                     Log.Info(
-                        $"[lod] part[{i}] {_partOffsets[i].Y:F1} m: " +
+                        $"[lod] {vesselId} part[{i}] {vessel.PartOffsetArray[i].Y:F1} m: " +
                         $"{(previousLevel < 0 ? "初始" : $"LOD{previousLevel}")} → LOD{level}（距离 {distance:F1} m）"
                     );
                 }
 
-                foreach (PartSubmesh submesh in visual.Levels[level])
+                foreach (PartSubmesh submesh in lod.Levels[level])
                 {
                     if (_objectCount >= _objects.Length)
                         return;
@@ -1142,18 +1140,17 @@ internal sealed class RenderExtract
                         plasmaGroup: 1);
                 }
             }
-            else if (_partMeshes[i] >= 0 && _objectCount < _objects.Length)
+            else if (vessel.PartMeshes[i] >= 0 && _objectCount < _objects.Length)
             {
-                AddObject(_partMeshes[i], _partMaterial, model,
+                AddObject(vessel.PartMeshes[i], _partMaterial, model,
                     surfaceTemperatureK: i < partTemperatures.Length ? (float)partTemperatures[i] : 0f,
                     plasmaGroup: 1);
             }
-
-            }
+        }
 
         // Coarse stack proxy for the geometry-shader streak pass (see SceneObject.PlasmaProxy).
-        if (_plasmaProxyHandle >= 0 && _objectCount < _objects.Length)
-            AddObject(_plasmaProxyHandle, _partMaterial, model, plasmaGroup: 1, plasmaProxy: true);
+        if (vessel.PlasmaProxyHandle >= 0 && _objectCount < _objects.Length)
+            AddObject(vessel.PlasmaProxyHandle, _partMaterial, model, plasmaGroup: 1, plasmaProxy: true);
     }
 
     /// <summary>
@@ -1174,8 +1171,6 @@ internal sealed class RenderExtract
     /// </summary>
     public void SetReentryPlasma(Vessel vessel, Double3 baseWorld, Double3 shipAxis, Double3 eye)
     {
-        _scene.PlasmaCount = 0;
-
         ReentryThermalState thermal = vessel.Thermal;
         if (thermal.EntryStrength < 0.004)
             return;
@@ -1185,18 +1180,22 @@ internal sealed class RenderExtract
         if (!air.Valid || speed < 1.0)
             return;
 
-        Double3 center = baseWorld + (shipAxis * (_vesselLength * 0.5));
+        if (_scene.PlasmaCount >= Scene.MaxPlasmas)
+            return;
+
+        float vesselLength = _vessels.TryGetValue(vessel.Id, out VesselVisual? vesselVisual) ? vesselVisual.Length : 1f;
+        Double3 center = baseWorld + (shipAxis * (vesselLength * 0.5));
         VehicleGeometry geometry = vessel.VehicleGeometry;
         float3 centerLocal = ToLocal(center, eye);
         float3 windRender = ToLocalDir(air.RelativeAirVelocity / speed);
 
-        _scene.Plasmas[0] = new PlasmaInstance
+        _scene.Plasmas[_scene.PlasmaCount++] = new PlasmaInstance
         {
             Position = centerLocal,
             Wind = windRender,
             ShipAxis = ToLocalDir(shipAxis.Normalized),
             ShipRadius = MathF.Max((float)geometry.MaxRadius, 0.1f),
-            ShipHalfLength = MathF.Max(_vesselLength * 0.5f, 0.1f),
+            ShipHalfLength = MathF.Max(vesselLength * 0.5f, 0.1f),
             EntryStrength = (float)thermal.EntryStrength,
             FxState = (float)thermal.FxState,
             ShockTemperatureK = (float)thermal.ShockTemperatureK,
@@ -1205,7 +1204,6 @@ internal sealed class RenderExtract
             AngleOfAttackDeg = (float)thermal.AngleOfAttackDeg,
             Seed = 0.37f,
         };
-        _scene.PlasmaCount = 1;
     }
 
     /// <summary>One glTF-backed VAB part/icon: the sub-mesh handles, materials and node transforms uploaded once.</summary>
@@ -1220,6 +1218,34 @@ internal sealed class RenderExtract
         public PartSubmesh[][] Levels { get; } = levels;
 
         public float3 Center { get; } = center;
+    }
+
+    /// <summary>一艘船的渲染侧状态：上传的零件网格/偏移、LOD 记忆、等离子 proxy 与发动机点火计时。</summary>
+    private sealed class VesselVisual
+    {
+        public VesselVisual(string id, int partCount)
+        {
+            Id = id;
+            PartMeshes = new int[partCount];
+            PartVisuals = new PartLodVisual?[partCount];
+            PartOffsetArray = new float3[partCount];
+            PartLodLevels = new int[partCount];
+        }
+
+        public string Id { get; }
+        public int[] PartMeshes { get; }
+        public PartLodVisual?[] PartVisuals { get; set; }
+        public float3[] PartOffsetArray { get; set; }
+        public int[] PartLodLevels { get; set; }
+        public int PartMeshCount;
+        public int PlasmaProxyHandle = -1;
+        public float Length;
+        public float3[] HullSamples = [];
+        public float HullRadius = 1f;
+
+        /// <summary>Wall-clock time (plumeTime seconds) the current burn started, or negative when idle.</summary>
+        public float BurnStartTime = -1.0f;
+        public bool WasBurning;
     }
 
     private readonly record struct PartSubmesh(int Handle, Material Material, float4x4 Transform);
@@ -1372,6 +1398,11 @@ internal sealed class RenderExtract
 
         _scene.PlumeTime = plumeTime;
 
+        VesselVisual? vesselVisual = null;
+        _vessels.TryGetValue(vessel.Id, out vesselVisual);
+        if (vesselVisual is null)
+            return;
+
         // 实际油门：手动点火看 Control.Throttle，节点点火恒为满推力（与 Vessel 物理同一口径）。
         float throttle = (float)Math.Clamp(vessel.EffectiveThrottle, 0.0, 1.0);
 
@@ -1381,17 +1412,17 @@ internal sealed class RenderExtract
         bool burning = throttle > 1.0e-4f;
         if (burning)
         {
-            if (!_wasBurning || _burnStartTime < 0.0f)
-                _burnStartTime = plumeTime;
+            if (!vesselVisual.WasBurning || vesselVisual.BurnStartTime < 0.0f)
+                vesselVisual.BurnStartTime = plumeTime;
         }
         else
         {
-            _burnStartTime = -1.0f;
+            vesselVisual.BurnStartTime = -1.0f;
         }
 
-        _wasBurning = burning;
+        vesselVisual.WasBurning = burning;
         EngineIgnitionState ignition = burning
-            ? EngineIgnition.Evaluate(plumeTime - _burnStartTime)
+            ? EngineIgnition.Evaluate(plumeTime - vesselVisual.BurnStartTime)
             : new EngineIgnitionState(0.0f, 0.0f, 0.0f, 0.0f);
 
         // The rocket physics wants the ambient pressure, which is the density exponential above the reference
@@ -1406,16 +1437,19 @@ internal sealed class RenderExtract
         Double3 baseWorld = vesselWorld - orientation.Rotate(vessel.CenterOfMassLocal);
 
         float lit = Math.Clamp(throttle, 0.0f, 1.0f) * MathF.Max(ignition.Combustion, 0.0f);
-        int plumeCount = 0;
+        int plumeCount = _scene.PlumeCount;
 
         if (assembly.Engines.Count == 0)
         {
             // 没有发动机的装配体（调试/测试）：保留旧的单羽流占位，方向沿 -shipAxis。
-            PlumeInstance legacy = BuildPlume(
-                baseWorld, -shipAxis, throttle, VesselPlumeLength, VesselPlumeExitRadius,
-                VesselNozzleAreaRatio, ambientPressure, ignition, eye);
-            _scene.Plumes[0] = legacy;
-            plumeCount = 1;
+            if (plumeCount < Scene.MaxPlumes)
+            {
+                PlumeInstance legacy = BuildPlume(
+                    baseWorld, -shipAxis, throttle, VesselPlumeLength, VesselPlumeExitRadius,
+                    VesselNozzleAreaRatio, ambientPressure, ignition, eye);
+                _scene.Plumes[plumeCount++] = legacy;
+            }
+
             AddEngineGlow(baseWorld, shipAxis, lit, 1.0f, eye);
         }
         else
