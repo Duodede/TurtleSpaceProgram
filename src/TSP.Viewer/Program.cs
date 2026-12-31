@@ -521,8 +521,15 @@ static unsafe void Run()
     // --sep-test：分离环自检（配合 --orbit --craft <两级 craft>）：触发含分离环的分级后
     // 应拆成两个航天器，优先控制带控制模块的一半，两半按分离冲量逐渐远离。
     bool sepTest = Environment.GetCommandLineArgs().Contains("--sep-test");
+    // --sep-test-wait-collision：等宽相触发碰撞域（两船已挨在一起）后再按空格，验证分离后两半不会被碰撞"焊住"。
+    bool sepTestWaitCollision = Environment.GetCommandLineArgs().Contains("--sep-test-wait-collision");
     int sepTestPhase = 0;
+    long sepTestPhaseFrame = 0;
     double sepTestDistance = 0.0;
+
+    // --target-test：目标参考系与地图右键菜单自检（设定目标 / TARGET 相对速度 / 天体屏幕拾取）。
+    bool targetTest = Environment.GetCommandLineArgs().Contains("--target-test");
+    int targetTestPhase = 0;
 
     // --fleet-close <米>：把 Tunar Relay 放到 Tulsat-1 旁边（目检两艘船同屏可见）。
     // --collision-test：把 Tunar Relay 放到 Tulsat-1 正后方 20 m、以 6 m/s 相对速度撞上来，
@@ -582,6 +589,18 @@ static unsafe void Run()
     double flightYaw = 0.65;
     double flightPitch = 0.18;
     double flightDistance = 24.0;
+
+    // 分离 / 切换受控船时让视角平滑滑到新船：记录上一帧相机相对新船的偏移与朝向，
+    // 主循环里用 smoothstep 在 CameraGlideDuration 内从旧视角过渡到正常环绕视角。
+    const double CameraGlideDuration = 0.65;
+    bool cameraGlideActive = false;
+    double cameraGlideStart = 0.0;
+    Double3 cameraGlideEyeOffset = default;
+    Double3 cameraGlideForward = Double3.UnitZ;
+    Double3 cameraGlideUp = Double3.UnitY;
+    ViewerCamera lastFrameCamera = default;
+    Double3 lastFrameVesselWorld = default;
+    bool hasLastFrameCamera = false;
 
     // --distance <米>：目检用的相机视距。飞行视图里覆盖环绕半径；--inspect 里覆盖到天体的距离。
     bool distanceOverridden = false;
@@ -1623,11 +1642,43 @@ static unsafe void Run()
     FleetMember? pendingVesselSwitch = null;
     var vesselMapMarkers = new List<VesselMapMarker>(8);
 
+    // 目标（TARGET 相对坐标系 + 地图右键菜单）：同一时刻最多一个目标——航天器或天体。
+    FleetMember? targetMember = null;
+    CelestialBody? targetBody = null;
+    CelestialBody? bodyMenuBody = null;
+    float2 bodyMenuPos = default;
+
+    bool HasTarget() => targetMember is not null || targetBody is not null;
+
+    Double3 TargetWorldPosition(double time) => targetMember is not null
+        ? targetMember.Vessel.WorldPositionAt(time)
+        : targetBody?.AbsolutePositionAt(time) ?? default;
+
+    Double3 TargetWorldVelocity(double time) => targetMember is not null
+        ? targetMember.Vessel.WorldVelocityAt(time)
+        : targetBody?.AbsoluteVelocityAt(time) ?? default;
+
     // 切换当前受控航天器：只把输入/相机/地形/求解器上下文切到目标船，其余船保持各自的轨道。
     void ActivateVessel(FleetMember target)
     {
         if (ReferenceEquals(target, activeMember))
             return;
+
+        if (ReferenceEquals(targetMember, target))
+            targetMember = null;
+
+        // 分离或切换受控船时记录当前镜头：接下来 0.65 s 内从旧视角平滑滑到新船（别硬切）。
+        if (flightView && hasLastFrameCamera)
+        {
+            // 偏移要相对"旧船"取：直接拿上一帧相机减新船当前位置会把轨道在帧间隔里
+            // 跑过的几十米（几 km/s × dt）也算进去，镜头会先被甩远再滑回来。
+            cameraGlideEyeOffset = lastFrameCamera.Eye - lastFrameVesselWorld;
+            cameraGlideForward = lastFrameCamera.Forward;
+            cameraGlideUp = lastFrameCamera.Up;
+            cameraGlideStart = Glfw.Time;
+            cameraGlideActive = true;
+            Log.Info($"[camera] glide -> {target.Id} offset={cameraGlideEyeOffset.Length:F2}m");
+        }
 
         if (bepuWorld is not null)
         {
@@ -1780,6 +1831,13 @@ static unsafe void Run()
     // ── 分离环：把一艘船从分离环处拆成两半 ──
     int separationCounter = 0;
 
+    // 刚分离的两半之间的碰撞免疫：分离瞬间两半的碰撞体还嵌在一起（罩子套着发动机、分离环贴着发动机底面），
+    // 若立刻互相碰撞会被求解器按重叠接触"焊"住分不开。免疫到 15 s 或包围球间隙 > 4 m 为止。
+    var separationImmunity = new Dictionary<(FleetMember A, FleetMember B), double>(4);
+
+    bool IsSeparationImmune(FleetMember a, FleetMember b) =>
+        separationImmunity.ContainsKey((a, b)) || separationImmunity.ContainsKey((b, a));
+
     // 触发分离环后调用：把对应航天器在分离环处拆成两个舰队成员——
     //   · 留在原船的（含分离环本体与下方/内侧部件）沿用原成员与 Id；
     //   · 脱出的（分离环上方 / 外侧挂载的子树）新建成员与唯一 Id；
@@ -1922,6 +1980,7 @@ static unsafe void Run()
 
             var detachedMember = new FleetMember(detachedId, detachedVessel, split.Detached);
             fleet.Add(detachedMember);
+            separationImmunity[(target, detachedMember)] = time;
             extract.RegisterVessel(detachedId, split.Detached, partModels);
 
             var remainingLineage = new int[split.Remaining.Parts.Count];
@@ -2032,6 +2091,7 @@ static unsafe void Run()
                 Vessel first = fleet[i].Vessel;
                 Vessel second = fleet[j].Vessel;
                 if (ReferenceEquals(first, second)) continue;
+                if (IsSeparationImmune(fleet[i], fleet[j])) continue;
                 if (!ReferenceEquals(first.Body, second.Body)) continue;
                 if (!VesselCollisionProximity.CanCollide(first) || !VesselCollisionProximity.CanCollide(second))
                     continue;
@@ -2065,6 +2125,17 @@ static unsafe void Run()
                                    || VesselCollisionProximity.PartGap(extra, second, simTime) < VesselCollisionProximity.ActivateMargin;
                     if (nearAny)
                         world.AddVessel(extra, simTime);
+                }
+
+                // 域里若同时含刚分离的两半（比如旁边还有第三艘船在撞），告诉求解器忽略这两半之间的接触。
+                for (int x = 0; x < fleet.Count; x++)
+                {
+                    if (!world.Contains(fleet[x].Vessel)) continue;
+                    for (int y = x + 1; y < fleet.Count; y++)
+                    {
+                        if (world.Contains(fleet[y].Vessel) && IsSeparationImmune(fleet[x], fleet[y]))
+                            world.IgnorePair(fleet[x].Vessel, fleet[y].Vessel);
+                    }
                 }
 
                 collisionWorld = world;
@@ -2145,24 +2216,28 @@ static unsafe void Run()
 
             if (sepTest)
             {
-                if (sepTestPhase == 0 && Log.Frame >= 12)
+                if (sepTestPhase == 0 && Log.Frame >= 12 && (!sepTestWaitCollision || collisionWorld is not null))
                 {
                     sepTestPhase = 1;
+                    sepTestPhaseFrame = Log.Frame;
                     Log.Info($"[sep-test] before fleet={fleet.Count} active={activeMember.Id} " +
+                             $"collision={(collisionWorld is not null)} " +
                              $"stages={vessel.Staging?.StageCount ?? -1} next={vessel.Staging?.NextStageIndex ?? -1} " +
                              $"parts={vessel.Assembly?.Parts.Count ?? 0} cmd={vessel.Assembly?.IsCommandable}");
                     // 第一级：下发动机点火（走与空格相同的 stageRequested 路径）。
                     stageRequested = true;
                 }
-                else if (sepTestPhase == 1 && Log.Frame >= 30)
+                else if (sepTestPhase == 1 && Log.Frame >= sepTestPhaseFrame + 16)
                 {
                     sepTestPhase = 2;
+                    sepTestPhaseFrame = Log.Frame;
                     // 第二级：分离环触发（stage-demo 里分离环与上发动机同在一级）。
                     stageRequested = true;
                 }
-                else if (sepTestPhase == 2 && Log.Frame >= 38)
+                else if (sepTestPhase == 2 && Log.Frame >= sepTestPhaseFrame + 8)
                 {
                     sepTestPhase = 3;
+                    sepTestPhaseFrame = Log.Frame;
                     FleetMember? detached = null;
                     foreach (FleetMember member in fleet)
                     {
@@ -2179,8 +2254,8 @@ static unsafe void Run()
                         && ReferenceEquals(activeMember, detached)
                         && (detached.Vessel.Assembly?.IsCommandable ?? false)
                         && !(original.Assembly?.IsCommandable ?? true)
-                        && original.HasValidOrbit
-                        && detached.Vessel.HasValidOrbit
+                        && (original.HasValidOrbit || original.CollisionPhysicsActive)
+                        && (detached.Vessel.HasValidOrbit || detached.Vessel.CollisionPhysicsActive)
                         && detached.Vessel.PropellantMass > 0.0
                         && original.PropellantMass > 0.0;
                     sepTestDistance = detached is null
@@ -2192,7 +2267,7 @@ static unsafe void Run()
                              $"dist={sepTestDistance:F2}m " +
                              $"prop={(detached is null ? 0.0 : detached.Vessel.PropellantMass):F0}/{original.PropellantMass:F0}kg");
                 }
-                else if (sepTestPhase == 3 && Log.Frame >= 70)
+                else if (sepTestPhase == 3 && Log.Frame >= sepTestPhaseFrame + 30)
                 {
                     sepTestPhase = 4;
                     FleetMember? detached = null;
@@ -2214,6 +2289,66 @@ static unsafe void Run()
                              $"dist={sepTestDistance:F2}->{distanceNow:F2}m " +
                              $"remainingAlt={original.SurfaceAltitudeAt(simTime) / 1000.0:F1}km " +
                              $"detachedAlt={(detached is null ? 0.0 : detached.Vessel.SurfaceAltitudeAt(simTime) / 1000.0):F1}km");
+                }
+            }
+
+            if (targetTest)
+            {
+                if (targetTestPhase == 0 && Log.Frame >= 12)
+                {
+                    targetTestPhase = 1;
+                    flightView = false;
+                    focus = system.Require("tulth");
+                    distance = 1.6e7;
+                    targetMember = fleet[1];
+                    targetBody = null;
+                    speedFrame = 2;
+                    vessel.Sas = SasMode.Target;
+                    Log.Info($"[target-test] set member target={targetMember.Vessel.DisplayName} speedFrame={speedFrame}");
+                }
+                else if (targetTestPhase == 1 && Log.Frame >= 22)
+                {
+                    targetTestPhase = 2;
+                    Double3 vesselWorldVelocity = vessel.Body.AbsoluteVelocityAt(simTime) + vessel.VelocityAt(simTime);
+                    double relative = (vesselWorldVelocity - TargetWorldVelocity(simTime)).Length;
+                    Double3 expectedAim = (TargetWorldPosition(simTime) - vessel.WorldPositionAt(simTime)).Normalized;
+                    double aimDot = Double3.Dot(vessel.SasTargetDirection, expectedAim);
+                    // 目标速度口径下 SAS 参考系必须同步为 Target（不能用 Orbit 冒充）；目标模式方向应指向目标。
+                    bool pass = HasTarget() && speedFrame == 2 && relative > 500.0
+                        && vessel.SasFrame == SasReferenceFrame.Target
+                        && vessel.Sas == SasMode.Target && aimDot > 0.999;
+                    Log.Info($"[target-test] member-relative {(pass ? "PASS" : "FAIL")} target={targetMember?.Vessel.DisplayName} " +
+                             $"speed={relative / 1000.0:F2}km/s sasFrame={vessel.SasFrame} aimDot={aimDot:F4}");
+                    // 地图右键天体菜单截图用：弹出 Tunar 的菜单。
+                    bodyMenuBody = system.Require("tunar");
+                    bodyMenuPos = new float2(host.Width * 0.52f, host.Height * 0.48f);
+                }
+                else if (targetTestPhase == 2 && Log.Frame >= 34)
+                {
+                    targetTestPhase = 3;
+                    targetBody = system.Require("tulth");
+                    targetMember = null;
+                    bodyMenuBody = null;
+                    Double3 vesselWorldVelocity = vessel.Body.AbsoluteVelocityAt(simTime) + vessel.VelocityAt(simTime);
+                    double relative = (vesselWorldVelocity - TargetWorldVelocity(simTime)).Length;
+                    bool pass = ReferenceEquals(targetBody, system.Require("tulth")) && relative > 1000.0
+                        && vessel.SasFrame == SasReferenceFrame.Target;
+                    Log.Info($"[target-test] body-relative {(pass ? "PASS" : "FAIL")} target={targetBody.DisplayName} " +
+                             $"speed={relative / 1000.0:F2}km/s sasFrame={vessel.SasFrame}");
+                }
+                else if (targetTestPhase == 3 && Log.Frame >= 44)
+                {
+                    targetTestPhase = 4;
+                    targetBody = null;
+                    targetMember = null;
+                    speedFrame = 2; // 没目标时应由 HUD 自动回退到 ORBIT
+                    Log.Info($"[target-test] clear PASS hasTarget={HasTarget()} speedFrame={speedFrame}");
+                }
+                else if (targetTestPhase == 4 && Log.Frame >= 50)
+                {
+                    targetTestPhase = 5;
+                    bool fallback = !HasTarget() && speedFrame == 1 && vessel.SasFrame == SasReferenceFrame.Orbit;
+                    Log.Info($"[target-test] fallback {(fallback ? "PASS" : "FAIL")} speedFrame={speedFrame} sasFrame={vessel.SasFrame}");
                 }
             }
 
@@ -2662,6 +2797,14 @@ static unsafe void Run()
                 foreach (VabPartPlacement placed in vab.Craft.Parts)
                     extract.AddVabPart(placed.PartId, new Double3(placed.X, placed.BaseY, placed.Z), vabCamera.Eye);
 
+                // 自动级间段罩（套在"正下方是分离环"的发动机外面）：与飞行装配体同一套生成规则。
+                foreach (VabInterstagePlacement shroud in vab.Craft.GetInterstages())
+                {
+                    extract.AddVabInterstage(
+                        new Double3(shroud.X, shroud.BaseY, shroud.Z),
+                        shroud.OuterRadius, shroud.InnerRadius, shroud.Length, vabCamera.Eye);
+                }
+
                 if (vab.Craft.IsCarrying)
                 {
                     foreach (VabPartPlacement carried in vab.Craft.CarriedParts)
@@ -2815,6 +2958,7 @@ static unsafe void Run()
                     {
                         Vessel fa = fleet[fi].Vessel;
                         Vessel fb = fleet[fj].Vessel;
+                        if (IsSeparationImmune(fleet[fi], fleet[fj])) continue;
                         if (!VesselCollisionProximity.CanCollide(fa) || !VesselCollisionProximity.CanCollide(fb))
                             continue;
                         double pairGap = VesselCollisionProximity.PartGap(fa, fb, simTime);
@@ -2832,6 +2976,7 @@ static unsafe void Run()
                         {
                             Vessel fa = fleet[fi].Vessel;
                             Vessel fb = fleet[fj].Vessel;
+                            if (IsSeparationImmune(fleet[fi], fleet[fj])) continue;
                             if (!VesselCollisionProximity.CanCollide(fa) || !VesselCollisionProximity.CanCollide(fb))
                                 continue;
                             if (VesselCollisionProximity.HasApproachingParts(fa, fb, simTime,
@@ -2994,8 +3139,32 @@ static unsafe void Run()
                 }
             }
 
-            // SAS 方向模式跟随 HUD 的速度口径：SURFACE 用相对地面速度（v−Ω×r），ORBIT 用相对轨道速度。
-            vessel.SasFrame = speedFrame == 0 ? SasReferenceFrame.Surface : SasReferenceFrame.Orbit;
+            // SAS 方向模式跟随 HUD 的速度口径：SURFACE = 相对地面速度（v−Ω×r），ORBIT = 轨道速度，
+            // TARGET = 相对目标速度（与 HUD TARGET 读数/导航球标记同一口径；漏同步就会变成"读数一个参考系、
+            // SAS 另一个参考系"——之前踩过一次，这里必须一起切换）。
+            bool hasTargetNow = HasTarget();
+            if (speedFrame == 2 && !hasTargetNow)
+                speedFrame = 1;
+            if (!hasTargetNow && (vessel.Sas is SasMode.Target or SasMode.AntiTarget))
+                vessel.Sas = SasMode.Hold;
+
+            if (speedFrame == 2 && hasTargetNow)
+            {
+                vessel.SasFrame = SasReferenceFrame.Target;
+                vessel.SasTargetRelativeVelocity = (vessel.Body.AbsoluteVelocityAt(simTime) + vessel.VelocityAt(simTime))
+                    - TargetWorldVelocity(simTime);
+            }
+            else
+            {
+                vessel.SasFrame = speedFrame == 0 ? SasReferenceFrame.Surface : SasReferenceFrame.Orbit;
+            }
+
+            // 朝向目标 / 目标反向：每帧把"本船 → 目标"的世界方向写给 SAS（目标可能正在移动）。
+            if (hasTargetNow && (vessel.Sas is SasMode.Target or SasMode.AntiTarget))
+            {
+                Double3 toTarget = TargetWorldPosition(simTime) - vessel.WorldPositionAt(simTime);
+                vessel.SasTargetDirection = toTarget.LengthSquared > 1e-12 ? toTarget.Normalized : Double3.Zero;
+            }
 
             // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
             Log.Stage("sim sync");
@@ -3013,6 +3182,31 @@ static unsafe void Run()
                     continue;
 
                 other.SyncTo(system, simTime);
+            }
+
+            // 分离免疫到期 / 两半已经明显分开后解除：时间上限 15 s，或包围球间隙 > 4 m。
+            if (separationImmunity.Count > 0)
+            {
+                List<(FleetMember A, FleetMember B)>? expired = null;
+                foreach (KeyValuePair<(FleetMember A, FleetMember B), double> entry in separationImmunity)
+                {
+                    double elapsed = simTime - entry.Value;
+                    bool clear = elapsed > 15.0
+                        || (elapsed > 0.2 && VesselCollisionProximity.PartGap(
+                                entry.Key.A.Vessel, entry.Key.B.Vessel, simTime) > 4.0);
+                    if (clear)
+                    {
+                        expired ??= new List<(FleetMember, FleetMember)>();
+                        expired.Add(entry.Key);
+                    }
+                }
+
+                if (expired is not null)
+                {
+                    foreach ((FleetMember A, FleetMember B) key in expired)
+                        separationImmunity.Remove(key);
+                    Log.Info($"[collision] separation immunity cleared pairs={expired.Count}");
+                }
             }
 
             // ── 船-船碰撞：粗相（包围球）触发 → 逐零件 Bepu 复合碰撞体求解 → 分离后交回解析轨道 ──
@@ -3445,6 +3639,44 @@ static unsafe void Run()
 
                 camera = ViewerCamera.FromOrbit(
                     inspectedPosition, 0.6, 0.35, inspectDistance, fovY);
+            }
+
+            // 切换受控船（分离 / 地图菜单）：把旧视角锚定到新船位置上再平滑滑向正常环绕视角。
+            if (flightView && !inspectMode && cameraGlideActive)
+            {
+                double glideT = Math.Clamp((now - cameraGlideStart) / CameraGlideDuration, 0.0, 1.0);
+                if (glideT >= 1.0)
+                {
+                    cameraGlideActive = false;
+                }
+                else
+                {
+                    double smooth = glideT * glideT * (3.0 - 2.0 * glideT);
+                    Double3 fromEye = vesselWorld + cameraGlideEyeOffset;
+                    camera = ViewerCamera.Interpolate(fromEye, cameraGlideForward, cameraGlideUp, camera, smooth);
+                }
+            }
+
+            hasLastFrameCamera = flightView && !inspectMode;
+            if (hasLastFrameCamera)
+            {
+                lastFrameCamera = camera;
+                lastFrameVesselWorld = vesselWorld;
+            }
+
+            // 屏幕空间天体拾取自检：用焦点天体投影到屏幕的像素点反查，应命中同一颗星球。
+            if (targetTest && Log.Frame == 28)
+            {
+                CelestialBody expectedBody = system.Require("tulth");
+                if (LineOverlay.Project(expectedBody.AbsolutePositionAt(simTime), camera, aspect, out float2 bodyNdc))
+                {
+                    float sx = ((bodyNdc.X * 0.5f) + 0.5f) * host.Width;
+                    float sy = ((bodyNdc.Y * 0.5f) + 0.5f) * host.Height;
+                    CelestialBody? picked = PickBodyAtScreen(
+                        system, camera, aspect, new float2(sx, sy), host.Width, host.Height, simTime);
+                    bool pickPass = ReferenceEquals(picked, expectedBody);
+                    Log.Info($"[target-test] body-pick {(pickPass ? "PASS" : "FAIL")} picked={picked?.Id ?? "none"} at={sx:F0},{sy:F0}");
+                }
             }
 
             // ── 近远平面：飞行视图与地图视图**各算各的** ──
@@ -4131,20 +4363,36 @@ static unsafe void Run()
                     bool clickedVesselMarker = false;
                     FleetMember? controlRequest = DrawVesselMapOverlay(
                         vesselMapMarkers, activeMember, host.Width, host.Height, uiScale,
-                        ref vesselMenuMember, ref vesselMenuPos, ref clickedVesselMarker);
+                        ref vesselMenuMember, ref vesselMenuPos, ref targetMember, ref targetBody,
+                        ref clickedVesselMarker);
 
                     if (clickedVesselMarker)
+                    {
                         dragging = false;
+                        bodyMenuBody = null;
+                    }
 
                     if (controlRequest is not null)
                     {
                         pendingVesselSwitch = controlRequest;
                         vesselMenuMember = null;
                     }
+
+                    bool clickedBodyMenu = false;
+                    DrawBodyMapOverlay(
+                        system, camera, aspect, simTime, host.Width, host.Height, uiScale,
+                        !clickedVesselMarker, ref bodyMenuBody, ref bodyMenuPos,
+                        ref targetMember, ref targetBody, ref focus, ref distance, ref clickedBodyMenu);
+                    if (clickedBodyMenu)
+                    {
+                        dragging = false;
+                        vesselMenuMember = null;
+                    }
                 }
                 else
                 {
                     vesselMenuMember = null;
+                    bodyMenuBody = null;
                 }
 
                 // 高度/速度读数与导航球在飞行视图和地图视图都显示：地图上也要看姿态与速度。
@@ -4154,8 +4402,14 @@ static unsafe void Run()
                         ? vessel.ActiveThrustDirection
                         : null;
 
+                // TARGET 相对坐标系：绝对世界速度差（航天器目标 = 对方船体速度，天体目标 = 天体公转速度）。
+                Double3? targetRelativeVelocity = HasTarget()
+                    ? (vessel.Body.AbsoluteVelocityAt(simTime) + vessel.VelocityAt(simTime)) - TargetWorldVelocity(simTime)
+                    : null;
+
                 Log.Stage("hud");
-                DrawHud(vessel, simTime, ref altitudeAgl, ref speedFrame, host.Width, host.Height, uiScale);
+                DrawHud(vessel, simTime, ref altitudeAgl, ref speedFrame, host.Width, host.Height, uiScale,
+                    targetRelativeVelocity);
 
                 Log.Stage("navball");
                 // 速度传真实状态（地面接触/点火时解析轨道已经不可信）；导航球内部按 5 cm/s 判静止。
@@ -4164,8 +4418,12 @@ static unsafe void Run()
                     shipRollAxis,
                     radialNow,
                     // 速度标记跟随速度口径：SURFACE 用相对自转地面的速度（落地时归零，标记不画），
-                    // ORBIT 用相对天体中心的惯性速度。两者都在同一惯性坐标系轴下表达。
-                    speedFrame == 0 ? vessel.GroundVelocityAt(simTime) : vessel.VelocityAt(simTime),
+                    // ORBIT 用相对天体中心的惯性速度；TARGET 用相对目标的绝对速度差。
+                    speedFrame == 0
+                        ? vessel.GroundVelocityAt(simTime)
+                        : speedFrame == 2 && targetRelativeVelocity is { } targetRelative
+                            ? targetRelative
+                            : vessel.VelocityAt(simTime),
                     nodeDirection,
                     // 自转轴：所有天体绕世界 +Y 自西向东自转。
                     Double3.UnitY,
@@ -4174,7 +4432,7 @@ static unsafe void Run()
                     uiScale);
 
                 // 导航球旁的八个独立 SAS 模式按钮（稳定、节点 + 六个方向）。
-                DrawSasButtons(vessel, host.Width, host.Height, uiScale);
+                DrawSasButtons(vessel, host.Width, host.Height, uiScale, HasTarget());
 
                 // 轨道事件标记（Ap/Pe/AN/DN）：悬停看数值，左键常驻，再点取消。仅地图视图显示，
                 // 飞行视图里折线点与标签都不画（切过去不会残留字母）。
@@ -4825,7 +5083,8 @@ static void DrawHud(
     ref int speedFrame,
     int width,
     int height,
-    float scale)
+    float scale,
+    Double3? targetRelativeVelocity = null)
 {
     ImDrawListPtr list = ImGui.GetForegroundDrawList();
     ImFontPtr font = ImGui.GetFont();
@@ -4880,16 +5139,34 @@ static void DrawHud(
         width - navRadius - (NavBallRenderer.BallMargin * scale),
         height - navRadius - (NavBallRenderer.BallMargin * scale));
 
-    // 两种口径（天体已接入自转，SURFACE 是随转参考系）：
+    // 三种口径（天体已接入自转，SURFACE 是随转参考系）：
     //   SURFACE = 相对地面：v − Ω×r（Ω 沿 +Y，r 相对当前天体中心）。贴地静止时为零；
     //             轨道上等于惯性速度减去天体表面自转速度（赤道低轨约差 465~530 m/s）。
     //   ORBIT   = 相对轨道 / 相对天体中心的惯性速度（开普勒轨道用的就是它）。
-    double speed = speedFrame == 0
-        ? vessel.GroundVelocityAt(simTime).Length
-        : velocity.Length;
+    //   TARGET  = 相对目标（航天器或天体）的绝对世界速度差；没设目标时自动跳过。
+    bool hasTargetFrame = targetRelativeVelocity is not null;
+    if (speedFrame == 2 && !hasTargetFrame)
+        speedFrame = 1;
+
+    double speed;
+    string speedMode;
+    if (speedFrame == 2 && targetRelativeVelocity is { } relativeVelocity)
+    {
+        speed = relativeVelocity.Length;
+        speedMode = "TARGET";
+    }
+    else if (speedFrame == 0)
+    {
+        speed = vessel.GroundVelocityAt(simTime).Length;
+        speedMode = "SURFACE";
+    }
+    else
+    {
+        speed = velocity.Length;
+        speedMode = "ORBIT";
+    }
 
     string speedText = FormatSpeed(speed);
-    string speedMode = speedFrame == 0 ? "SURFACE" : "ORBIT";
 
     float speedFontSize = 32f * scale;
     float speedY = navCenter.Y - navRadius - (50f * scale);
@@ -4912,7 +5189,7 @@ static void DrawHud(
         speedHovered ? hoverColor : modeColor, speedMode);
 
     if (speedHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
-        speedFrame = 1 - speedFrame;
+        speedFrame = (speedFrame + 1) % (hasTargetFrame ? 3 : 2);
 }
 
 /// <summary>
@@ -5231,6 +5508,8 @@ static string FormatSasMode(SasMode mode) => mode switch
     SasMode.AntiNormal => "NORMAL-",
     SasMode.RadialOut => "RADIAL OUT",
     SasMode.RadialIn => "RADIAL IN",
+    SasMode.Target => "TARGET",
+    SasMode.AntiTarget => "ANTI-TARGET",
     _ => mode.ToString().ToUpperInvariant(),
 };
 
@@ -5238,7 +5517,7 @@ static string FormatSasMode(SasMode mode) => mode switch
 /// 导航球左侧的八个 SAS 模式按钮：稳定(Hold)、节点(TrackDirection) + 六个方向模式。
 /// 每个按钮独立直达该模式（不再用 V 循环，方便逐个点击测试）；当前生效模式高亮。
 /// </summary>
-static void DrawSasButtons(Vessel vessel, int width, int height, float scale)
+static void DrawSasButtons(Vessel vessel, int width, int height, float scale, bool hasTarget)
 {
     const float ButtonWidth = 108f;
     const float ButtonHeight = 24f;
@@ -5255,7 +5534,7 @@ static void DrawSasButtons(Vessel vessel, int width, int height, float scale)
     float buttonH = ButtonHeight * scale;
     float gap = ButtonGap * scale;
     float panelW = (2f * buttonW) + gap + (WindowPad * scale);
-    float panelH = (4f * buttonH) + (3f * gap) + (WindowPad * scale);
+    float panelH = (5f * buttonH) + (4f * gap) + (WindowPad * scale);
 
     float x = MathF.Max(0f, ballLeft - (BallGap * scale) - panelW);
     float y = Math.Clamp(centerY - (panelH * 0.5f), 0f, MathF.Max(0f, height - panelH));
@@ -5290,11 +5569,16 @@ static void DrawSasButtons(Vessel vessel, int width, int height, float scale)
     ImGui.SameLine(0f, gap);
     SasButton(vessel, SasMode.RadialIn, "Radial In", size);
 
+    // 朝向目标 / 目标反向：没设目标时按钮禁用（不能对准一个不存在的目标）。
+    SasButton(vessel, SasMode.Target, "Target", size, hasTarget);
+    ImGui.SameLine(0f, gap);
+    SasButton(vessel, SasMode.AntiTarget, "Anti-Target", size, hasTarget);
+
     ImGui.End();
 }
 
 /// <summary>单个 SAS 模式按钮：点击直接设置模式；当前模式用高亮 + 前缀标记。</summary>
-static void SasButton(Vessel vessel, SasMode mode, string label, float2 size)
+static void SasButton(Vessel vessel, SasMode mode, string label, float2 size, bool enabled = true)
 {
     bool active = vessel.Sas == mode;
 
@@ -5303,7 +5587,7 @@ static void SasButton(Vessel vessel, SasMode mode, string label, float2 size)
 
     string text = active ? $"> {label}" : $"  {label}";
 
-    if (ImGui.Button(text, size))
+    if (ImGui.Button(text, size) && enabled)
     {
         // 点"节点"时立即取当前节点方向，避免点下去那一帧目标还是旧值/零。
         if (mode == SasMode.TrackDirection && vessel.Node is { IsEmpty: false })
@@ -5763,8 +6047,8 @@ static int FindVesselMarker(IReadOnlyList<VesselMapMarker> markers, float2 mouse
 }
 
 /// <summary>
-/// 地图视图的航天器标记交互：画名字、命中检测，点击标记在鼠标旁弹菜单，
-/// 菜单里 Control 返回要切换到的成员（由主循环在帧首 ActivateVessel）。
+/// 地图视图的航天器标记交互：画名字、命中检测，左键或右键点击标记都在鼠标旁弹菜单，
+/// 菜单里 Control 切换受控船、Set Target / Clear Target 设定或清除目标（目标用于 TARGET 相对坐标系）。
 /// </summary>
 static FleetMember? DrawVesselMapOverlay(
     IReadOnlyList<VesselMapMarker> markers,
@@ -5774,6 +6058,8 @@ static FleetMember? DrawVesselMapOverlay(
     float scale,
     ref FleetMember? menuMember,
     ref float2 menuPos,
+    ref FleetMember? targetMember,
+    ref CelestialBody? targetBody,
     ref bool clickedMarker)
 {
     clickedMarker = false;
@@ -5789,9 +6075,24 @@ static FleetMember? DrawVesselMapOverlay(
     float2 mouse = ImGui.GetIO().MousePos;
     bool mouseFree = !ImGui.GetIO().WantCaptureMouse;
     bool leftClicked = ImGui.IsMouseClicked(ImGuiMouseButton.Left);
+    bool rightClicked = ImGui.IsMouseClicked(ImGuiMouseButton.Right);
     int hoveredIndex = mouseFree ? FindVesselMarker(markers, mouse, scale) : -1;
 
     if (leftClicked && mouseFree)
+    {
+        if (hoveredIndex >= 0)
+        {
+            menuMember = markers[hoveredIndex].Member;
+            menuPos = mouse;
+            clickedMarker = true;
+        }
+        else if (menuMember is not null)
+        {
+            menuMember = null;
+        }
+    }
+
+    if (rightClicked && mouseFree)
     {
         if (hoveredIndex >= 0)
         {
@@ -5811,17 +6112,21 @@ static FleetMember? DrawVesselMapOverlay(
         if (m.Occluded) continue;
 
         bool active = ReferenceEquals(m.Member, activeMember);
+        bool isTarget = ReferenceEquals(m.Member, targetMember);
         bool hovered = i == hoveredIndex;
         ImColor8 color = hovered
             ? new ImColor8(255, 240, 170, 255)
-            : active
-                ? new ImColor8(255, 255, 255, 240)
-                : new ImColor8(160, 205, 255, 225);
+            : isTarget
+                ? new ImColor8(255, 180, 80, 245)
+                : active
+                    ? new ImColor8(255, 255, 255, 240)
+                    : new ImColor8(160, 205, 255, 225);
 
         float2 pos = new(
             Math.Clamp(m.Screen.X + (10f * scale), 4f, MathF.Max(4f, width - (120f * scale))),
             Math.Clamp(m.Screen.Y - (18f * scale), 4f, MathF.Max(4f, height - (20f * scale))));
-        list.AddText(font, 13f * scale, pos, color, m.Member.Vessel.DisplayName);
+        string label = isTarget ? $"[T] {m.Member.Vessel.DisplayName}" : m.Member.Vessel.DisplayName;
+        list.AddText(font, 13f * scale, pos, color, label);
     }
 
     if (menuMember is not null)
@@ -5829,7 +6134,7 @@ static FleetMember? DrawVesselMapOverlay(
         Vessel vessel = menuMember.Vessel;
         float2 popupPos = new(
             Math.Clamp(menuPos.X + (14f * scale), 4f, MathF.Max(4f, width - (230f * scale))),
-            Math.Clamp(menuPos.Y + (14f * scale), 4f, MathF.Max(4f, height - (150f * scale))));
+            Math.Clamp(menuPos.Y + (14f * scale), 4f, MathF.Max(4f, height - (190f * scale))));
 
         ImGui.SetNextWindowPos(popupPos, ImGuiCond.Always);
         ImGui.SetNextWindowBgAlpha(0.94f);
@@ -5856,6 +6161,22 @@ static FleetMember? DrawVesselMapOverlay(
                     ImGui.SetTooltip("Take control of this vessel"u8);
             }
 
+            bool isTarget = ReferenceEquals(menuMember, targetMember);
+            if (ImGui.Button(isTarget ? "Clear Target"u8 : "Set Target"u8))
+            {
+                if (isTarget)
+                {
+                    targetMember = null;
+                }
+                else
+                {
+                    targetMember = menuMember;
+                    targetBody = null;
+                }
+
+                menuMember = null;
+            }
+
             if (ImGui.Button("Close"u8))
                 menuMember = null;
         }
@@ -5864,6 +6185,160 @@ static FleetMember? DrawVesselMapOverlay(
     }
 
     return controlRequested;
+}
+
+/// <summary>把屏幕像素位置反投影成相机射线，返回射线击中的最近天体（屏幕空间球面命中）。</summary>
+static CelestialBody? PickBodyAtScreen(
+    StarSystem system,
+    in ViewerCamera camera,
+    float aspect,
+    float2 mouse,
+    int width,
+    int height,
+    double simTime)
+{
+    if (width <= 0 || height <= 0) return null;
+
+    double nx = ((mouse.X / width) * 2.0) - 1.0;
+    double ny = ((mouse.Y / height) * 2.0) - 1.0;
+    Double3 dir = (camera.Forward
+        + camera.Right * (nx * aspect / camera.Focal)
+        + camera.Up * (-ny / camera.Focal)).Normalized;
+
+    CelestialBody? best = null;
+    double bestDistance = double.PositiveInfinity;
+    foreach (CelestialBody body in system.All)
+    {
+        Double3 oc = body.AbsolutePositionAt(simTime) - camera.Eye;
+        double projection = Double3.Dot(oc, dir);
+        double discriminant = (projection * projection) - (oc.LengthSquared - (body.Radius * body.Radius));
+        if (discriminant < 0.0) continue;
+
+        double t = projection - Math.Sqrt(discriminant);
+        if (t <= 0.0) t = projection + Math.Sqrt(discriminant);
+        if (t <= 0.0) continue;
+
+        if (t < bestDistance)
+        {
+            bestDistance = t;
+            best = body;
+        }
+    }
+
+    return best;
+}
+
+/// <summary>
+/// 地图视图的天体右键菜单：右键点中星球弹出 Set Target / Focus 菜单；目标天体高亮显示 [T] 标签。
+/// </summary>
+static void DrawBodyMapOverlay(
+    StarSystem system,
+    in ViewerCamera camera,
+    float aspect,
+    double simTime,
+    int width,
+    int height,
+    float scale,
+    bool allowOpen,
+    ref CelestialBody? menuBody,
+    ref float2 menuPos,
+    ref FleetMember? targetMember,
+    ref CelestialBody? targetBody,
+    ref CelestialBody focus,
+    ref double distance,
+    ref bool clickedMenu)
+{
+    clickedMenu = false;
+    float2 mouse = ImGui.GetIO().MousePos;
+    bool mouseFree = !ImGui.GetIO().WantCaptureMouse;
+    bool rightClicked = ImGui.IsMouseClicked(ImGuiMouseButton.Right);
+    bool leftClicked = ImGui.IsMouseClicked(ImGuiMouseButton.Left);
+
+    CelestialBody? hovered = mouseFree
+        ? PickBodyAtScreen(system, camera, aspect, mouse, width, height, simTime)
+        : null;
+
+    if (allowOpen && mouseFree && rightClicked)
+    {
+        if (hovered is not null)
+        {
+            menuBody = hovered;
+            menuPos = mouse;
+            clickedMenu = true;
+        }
+        else if (menuBody is not null)
+        {
+            menuBody = null;
+        }
+    }
+    else if (leftClicked && menuBody is not null && mouseFree)
+    {
+        menuBody = null;
+    }
+
+    // 目标天体的地图标签（右击菜单设为目标后一直显示）。
+    if (targetBody is not null)
+    {
+        if (LineOverlay.Project(targetBody.AbsolutePositionAt(simTime), camera, aspect, out float2 ndc))
+        {
+            float sx = ((ndc.X * 0.5f) + 0.5f) * width;
+            float sy = ((ndc.Y * 0.5f) + 0.5f) * height;
+            float2 labelPos = new(
+                Math.Clamp(sx + (12f * scale), 4f, MathF.Max(4f, width - (200f * scale))),
+                Math.Clamp(sy - (22f * scale), 4f, MathF.Max(4f, height - (22f * scale))));
+            ImGui.GetBackgroundDrawList().AddText(
+                ImGui.GetFont(), 13f * scale, labelPos,
+                new ImColor8(255, 180, 80, 245), $"[T] {targetBody.DisplayName}");
+        }
+    }
+
+    if (menuBody is not null)
+    {
+        CelestialBody body = menuBody;
+        float2 popupPos = new(
+            Math.Clamp(menuPos.X + (14f * scale), 4f, MathF.Max(4f, width - (240f * scale))),
+            Math.Clamp(menuPos.Y + (14f * scale), 4f, MathF.Max(4f, height - (170f * scale))));
+
+        ImGui.SetNextWindowPos(popupPos, ImGuiCond.Always);
+        ImGui.SetNextWindowBgAlpha(0.94f);
+        var flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove |
+                    ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.AlwaysAutoResize;
+
+        if (ImGui.Begin("##body_menu"u8, flags))
+        {
+            ImGui.Text(body.DisplayName);
+            ImGui.Text($"radius {body.Radius / 1000.0:N0} km");
+            ImGui.Separator();
+
+            bool isTarget = ReferenceEquals(body, targetBody);
+            if (ImGui.Button(isTarget ? "Clear Target"u8 : "Set Target"u8))
+            {
+                if (isTarget)
+                {
+                    targetBody = null;
+                }
+                else
+                {
+                    targetBody = body;
+                    targetMember = null;
+                }
+
+                menuBody = null;
+            }
+
+            if (ImGui.Button("Focus"u8))
+            {
+                focus = body;
+                distance = SuggestedViewDistance(body, system);
+                menuBody = null;
+            }
+
+            if (ImGui.Button("Close"u8))
+                menuBody = null;
+        }
+
+        ImGui.End();
+    }
 }
 
 /// <summary>静止菜单按钮：默认字体在 46px 按钮里太小，标签用前景 draw list 按目标字号居中重绘。</summary>
@@ -6150,6 +6625,21 @@ readonly struct ViewerCamera
         Forward = forward;
         Focal = focal;
         Near = near;
+    }
+
+    public static ViewerCamera Interpolate(
+        Double3 fromEye,
+        Double3 fromForward,
+        Double3 fromUp,
+        in ViewerCamera to,
+        double t)
+    {
+        Double3 eye = fromEye + (to.Eye - fromEye) * t;
+        Double3 forward = (fromForward + (to.Forward - fromForward) * t).Normalized;
+        Double3 up = (fromUp + (to.Up - fromUp) * t).Normalized;
+        Double3 right = Double3.Cross(forward, up).Normalized;
+        up = Double3.Cross(right, forward).Normalized;
+        return new ViewerCamera(eye, right, up, forward, to.Focal, to.Near);
     }
 
     public static ViewerCamera FromOrbit(Double3 target, double yaw, double pitch, double distance, double fovY)

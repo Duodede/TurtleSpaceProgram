@@ -145,6 +145,9 @@ internal sealed class RenderExtract
     /// <summary>无 glTF 模型（或 --no-models）时 VAB 零件的程序化圆柱网格句柄。</summary>
     private readonly Dictionary<string, int> _vabPartMeshes = new(StringComparer.Ordinal);
 
+    /// <summary>VAB 预览用自动级间段罩（空心圆柱）的网格缓存，按 厘米 尺寸分档。</summary>
+    private readonly Dictionary<(int Outer, int Inner, int Length), int> _vabInterstageMeshes = new();
+
     private const float VabExposure = 0.42f;
     private const float VabAmbient = 0.20f;
 
@@ -875,6 +878,33 @@ internal sealed class RenderExtract
 
         if (_vabPartMeshes.TryGetValue(partId, out int handle) && _objectCount < _objects.Length)
             AddObject(handle, _partMaterial, model);
+    }
+
+    /// <summary>VAB 预览：画自动级间段罩（内部空心的薄壁圆柱，底面中心在 baseWorld）。</summary>
+    public void AddVabInterstage(Double3 baseWorld, double outerRadius, double innerRadius, double length, Double3 eye)
+    {
+        var key = (
+            (int)Math.Round(outerRadius * 100.0),
+            (int)Math.Round(innerRadius * 100.0),
+            (int)Math.Round(length * 100.0));
+        if (key.Item1 <= 0 || key.Item2 <= 0 || key.Item2 >= key.Item1 || key.Item3 <= 0)
+            return;
+
+        if (!_vabInterstageMeshes.TryGetValue(key, out int handle))
+        {
+            CoreMesh mesh = ProceduralMesh.HollowCylinder(
+                key.Item1 / 100f,
+                key.Item2 / 100f,
+                key.Item3 / 100f,
+                28,
+                new Float3(0.34f, 0.36f, 0.40f));
+            handle = _renderer.AddMesh(ToRenderMesh($"vab:interstage:{key.Item1}:{key.Item2}:{key.Item3}", mesh));
+            _vabInterstageMeshes[key] = handle;
+        }
+
+        if (_objectCount >= _objects.Length) return;
+        float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1f, float3.UnitY, float3.UnitZ);
+        AddObject(handle, _partMaterial, model);
     }
 
     /// <summary>一个竖栏图标槽位（屏幕像素：图标框中心与宽高，y 向下）；由 <c>VabUi.ItemIconRect</c> 得来。</summary>

@@ -124,6 +124,116 @@ public static class ProceduralMesh
     }
 
     /// <summary>
+    /// 内部空心的薄壁圆柱（级间段罩）：外壁朝外、内壁朝内，上下各一个圆环端面。
+    /// 外径/内径同轴，沿 +Y，底面在 y = 0。
+    /// </summary>
+    public static MeshData HollowCylinder(
+        float outerRadius,
+        float innerRadius,
+        float length,
+        int segments,
+        Float3 color)
+    {
+        if (segments < 3) throw new ArgumentOutOfRangeException(nameof(segments));
+        if (length <= 0f) throw new ArgumentOutOfRangeException(nameof(length));
+        if (outerRadius <= 0f) throw new ArgumentOutOfRangeException(nameof(outerRadius));
+        if (innerRadius <= 1e-5f)
+            return Cylinder(outerRadius, outerRadius, length, segments, color);
+        if (innerRadius >= outerRadius)
+            throw new ArgumentOutOfRangeException(nameof(innerRadius));
+
+        var vertices = new List<MeshVertex>();
+        var indices = new List<int>();
+
+        // 外壁：法线朝外（与 Cylinder 的侧面同绕序）。
+        int outerStart = vertices.Count;
+        for (int i = 0; i <= segments; i++)
+        {
+            float angle = MathF.Tau * i / segments;
+            float cos = MathF.Cos(angle);
+            float sin = MathF.Sin(angle);
+            var outward = new Float3(cos, 0f, sin);
+            vertices.Add(new MeshVertex(new Float3(cos * outerRadius, 0f, sin * outerRadius), outward, color));
+            vertices.Add(new MeshVertex(new Float3(cos * outerRadius, length, sin * outerRadius), outward, color));
+        }
+
+        for (int i = 0; i < segments; i++)
+        {
+            int b0 = outerStart + (i * 2);
+            int t0 = b0 + 1;
+            int b1 = b0 + 2;
+            int t1 = b1 + 1;
+            indices.Add(b0); indices.Add(t0); indices.Add(t1);
+            indices.Add(b0); indices.Add(t1); indices.Add(b1);
+        }
+
+        // 内壁：法线朝内（指向轴线），绕序与外面相反，从罩内看才是正面。
+        int innerStart = vertices.Count;
+        for (int i = 0; i <= segments; i++)
+        {
+            float angle = MathF.Tau * i / segments;
+            float cos = MathF.Cos(angle);
+            float sin = MathF.Sin(angle);
+            var inward = new Float3(-cos, 0f, -sin);
+            vertices.Add(new MeshVertex(new Float3(cos * innerRadius, 0f, sin * innerRadius), inward, color));
+            vertices.Add(new MeshVertex(new Float3(cos * innerRadius, length, sin * innerRadius), inward, color));
+        }
+
+        for (int i = 0; i < segments; i++)
+        {
+            int b0 = innerStart + (i * 2);
+            int t0 = b0 + 1;
+            int b1 = b0 + 2;
+            int t1 = b1 + 1;
+            indices.Add(b0); indices.Add(t1); indices.Add(t0);
+            indices.Add(b0); indices.Add(b1); indices.Add(t1);
+        }
+
+        // 上下圆环端面：每个扇区是两个四边形（内环点 + 外环点）。
+        int bottomOuter = vertices.Count;
+        for (int i = 0; i <= segments; i++)
+        {
+            float angle = MathF.Tau * i / segments;
+            float cos = MathF.Cos(angle);
+            float sin = MathF.Sin(angle);
+            vertices.Add(new MeshVertex(new Float3(cos * outerRadius, 0f, sin * outerRadius), new Float3(0f, -1f, 0f), color));
+            vertices.Add(new MeshVertex(new Float3(cos * innerRadius, 0f, sin * innerRadius), new Float3(0f, -1f, 0f), color));
+        }
+
+        for (int i = 0; i < segments; i++)
+        {
+            int oa = bottomOuter + (i * 2);
+            int ia = oa + 1;
+            int ob = oa + 2;
+            int ib = oa + 3;
+            indices.Add(oa); indices.Add(ib); indices.Add(ia);
+            indices.Add(oa); indices.Add(ob); indices.Add(ib);
+        }
+
+        int topOuter = vertices.Count;
+        for (int i = 0; i <= segments; i++)
+        {
+            float angle = MathF.Tau * i / segments;
+            float cos = MathF.Cos(angle);
+            float sin = MathF.Sin(angle);
+            vertices.Add(new MeshVertex(new Float3(cos * outerRadius, length, sin * outerRadius), new Float3(0f, 1f, 0f), color));
+            vertices.Add(new MeshVertex(new Float3(cos * innerRadius, length, sin * innerRadius), new Float3(0f, 1f, 0f), color));
+        }
+
+        for (int i = 0; i < segments; i++)
+        {
+            int oa = topOuter + (i * 2);
+            int ia = oa + 1;
+            int ob = oa + 2;
+            int ib = oa + 3;
+            indices.Add(oa); indices.Add(ia); indices.Add(ib);
+            indices.Add(oa); indices.Add(ib); indices.Add(ob);
+        }
+
+        return new MeshData(vertices.ToArray(), indices.ToArray());
+    }
+
+    /// <summary>
     /// UV 球。法线就是归一化后的位置，所以顶点可以共享——
     /// 一个 32×64 的球只要 2145 个顶点，独立顶点版本会到一万六千多。
     /// </summary>

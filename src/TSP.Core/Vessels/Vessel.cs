@@ -857,12 +857,22 @@ public sealed class Vessel
     /// <summary>
     /// SAS 六个方向模式（Prograde/Normal/Radial 等）使用的速度参考系，默认
     /// <see cref="SasReferenceFrame.Orbit" />（相对天体中心惯性）。Viewer 让它跟随 HUD 的
-    /// 速度口径（SURFACE/ORBIT），SAS 指向才和屏幕上的速度读数/导航球标记是同一个参考系。
-    /// <see cref="SasMode.TrackDirection" />（机动节点）始终是惯性/轨道系，不受影响。
+    /// 速度口径（SURFACE/ORBIT/TARGET），SAS 指向才和屏幕上的速度读数/导航球标记是同一个参考系。
+    /// <see cref="SasMode.TrackDirection" />（机动节点）与 Target/AntiTarget 始终用各自的世界方向，不受影响。
     /// </summary>
     public SasReferenceFrame SasFrame { get; set; } = SasReferenceFrame.Orbit;
 
-    /// <summary>TrackDirection 模式下要跟踪的世界方向（单位向量）。</summary>
+    /// <summary>
+    /// <see cref="SasReferenceFrame.Target" /> 参考系下六个方向模式使用的相对目标速度（惯性世界轴系矢量）。
+    /// Vessel 自己不持有目标：由 Viewer 每帧按 HUD 的 TARGET 口径写入
+    /// <c>（本船绝对世界速度 − 目标绝对世界速度）</c>。
+    /// </summary>
+    public Double3 SasTargetRelativeVelocity { get; set; }
+
+    /// <summary>
+    /// <see cref="SasMode.TrackDirection" /> 跟随的世界方向，以及 <see cref="SasMode.Target" /> /
+    /// <see cref="SasMode.AntiTarget" /> 指向的目标方向（单位向量，Viewer 每帧写入）。
+    /// </summary>
     public Double3 SasTargetDirection { get; set; }
 
     /// <summary>
@@ -932,6 +942,15 @@ public sealed class Vessel
     /// </summary>
     private Double3 ResolveSasTargetDirection()
     {
+        if (Sas is SasMode.Target or SasMode.AntiTarget)
+        {
+            // 目标方向由 Viewer 每帧写入（从本船指向目标）；没有目标/目标重合时退回当前船头。
+            if (SasTargetDirection.LengthSquared < 1e-12)
+                return Attitude.ThrustAxisWorld;
+            Double3 aim = SasTargetDirection.Normalized;
+            return Sas == SasMode.Target ? aim : -aim;
+        }
+
         switch (Sas)
         {
             case SasMode.TrackDirection:
@@ -951,11 +970,15 @@ public sealed class Vessel
         Double3 fallback = Attitude.ThrustAxisWorld;
 
         // 六个方向模式的速度矢量跟随 SAS 参考系：ORBIT = 相对天体中心惯性速度；
-        // SURFACE = 相对自转表面（v − Ω×r，与 HUD SURFACE 读数、导航球标记同一口径）。
-        // 法向 / 轨道径向都从这一个速度推出，避免出现"顺行用地面速度、法向用轨道速度"的混搭。
-        Double3 referenceVelocity = SasFrame == SasReferenceFrame.Surface
-            ? now.Velocity - Body.SurfaceVelocityAt(now.Position)
-            : now.Velocity;
+        // SURFACE = 相对自转表面（v − Ω×r，与 HUD SURFACE 读数、导航球标记同一口径）；
+        // TARGET = 相对目标的绝对速度差（Viewer 写入 SasTargetRelativeVelocity，与 HUD TARGET 同一口径）。
+        // 法向 / 轨道径向都从这一个速度推出，避免出现"顺行用目标速度、法向用轨道速度"的混搭。
+        Double3 referenceVelocity = SasFrame switch
+        {
+            SasReferenceFrame.Surface => now.Velocity - Body.SurfaceVelocityAt(now.Position),
+            SasReferenceFrame.Target => SasTargetRelativeVelocity,
+            _ => now.Velocity,
+        };
 
         double speed = referenceVelocity.Length;
         if (speed <= SasMinSpeed)

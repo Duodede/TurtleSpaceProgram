@@ -133,9 +133,11 @@ public static class VesselSeparation
         neighbors.AddRange(children[decouplerPartIndex]);
 
         // 1) 优先切"分离环上方"的边：堆叠分离环上面那一级脱出（父在上/子在上两种摆法都成立）。
+        //    级间段罩虽然几何上也在分离环上方，但它归属分离环（跟着分离环留在原船），不参与切边。
         var cutNeighbors = new List<int>();
         foreach (int neighbor in neighbors)
         {
+            if (parts[neighbor].Definition.Shape == PartShape.Interstage) continue;
             if (parts[neighbor].Position.Y > decoupler.Position.Y + 1e-6)
                 cutNeighbors.Add(neighbor);
         }
@@ -144,7 +146,8 @@ public static class VesselSeparation
         if (cutNeighbors.Count == 0)
         {
             foreach (int child in children[decouplerPartIndex])
-                cutNeighbors.Add(child);
+                if (parts[child].Definition.Shape != PartShape.Interstage)
+                    cutNeighbors.Add(child);
         }
 
         if (cutNeighbors.Count == 0)
@@ -182,8 +185,13 @@ public static class VesselSeparation
         for (int i = 0; i < count; i++)
             remainingMask[i] = !detachedMask[i];
 
+        double remainingMinBottom = MinBottomY(assembly, remainingMask);
+        double detachedMinBottom = MinBottomY(assembly, detachedMask);
         VesselAssembly remaining = BuildHalf(assembly, remainingMask, out int[] remainingOldIndices);
         VesselAssembly detached = BuildHalf(assembly, detachedMask, out int[] detachedOldIndices);
+        // 级间段罩跟着分离环走：哪一半含分离环，就把该分离环的罩子原样保留到哪一半。
+        remainingOldIndices = AppendPreservedInterstages(assembly, remainingMask, remaining, remainingOldIndices, remainingMinBottom);
+        detachedOldIndices = AppendPreservedInterstages(assembly, detachedMask, detached, detachedOldIndices, detachedMinBottom);
 
         // 推进剂按贮箱容量比例分配。
         double remainingCapacity = remaining.PropellantCapacity;
@@ -196,9 +204,9 @@ public static class VesselSeparation
 
         // 分离方向：从剩余半湿质心指向脱出半湿质心（旧装配体局部坐标）。
         Double3 remainingComOld = MassProperties.FromAssembly(remaining, remainingPropellant).CenterOfMassLocal
-            + new Double3(0.0, MinBottomY(assembly, remainingMask), 0.0);
+            + new Double3(0.0, remainingMinBottom, 0.0);
         Double3 detachedComOld = MassProperties.FromAssembly(detached, detachedPropellant).CenterOfMassLocal
-            + new Double3(0.0, MinBottomY(assembly, detachedMask), 0.0);
+            + new Double3(0.0, detachedMinBottom, 0.0);
         Double3 axis = detachedComOld - remainingComOld;
         axis = axis.LengthSquared > 1e-12 ? axis.Normalized : new Double3(0.0, 1.0, 0.0);
 
@@ -231,7 +239,7 @@ public static class VesselSeparation
         IReadOnlyList<PartInstance> parts = source.Parts;
         for (int i = 0; i < parts.Count; i++)
         {
-            if (!mask[i]) continue;
+            if (!mask[i] || parts[i].Definition.Shape == PartShape.Interstage) continue;
             minBottom = Math.Min(minBottom, parts[i].Position.Y - (parts[i].Definition.Length * 0.5));
         }
 
@@ -264,19 +272,20 @@ public static class VesselSeparation
         for (int i = count - 1; i >= 0; i--)
         {
             int parent = parts[i].ParentIndex;
-            if (take[i] && (parent < 0 || parent >= count || !take[parent]))
+            if (take[i] && parts[i].Definition.Shape != PartShape.Interstage
+                && (parent < 0 || parent >= count || !take[parent]))
                 stack.Push(i);
         }
 
         while (stack.Count > 0)
         {
             int current = stack.Pop();
-            if (!take[current]) continue;
+            if (!take[current] || parts[current].Definition.Shape == PartShape.Interstage) continue;
             ordered.Add(current);
             for (int c = children[current].Count - 1; c >= 0; c--)
             {
                 int child = children[current][c];
-                if (take[child]) stack.Push(child);
+                if (take[child] && parts[child].Definition.Shape != PartShape.Interstage) stack.Push(child);
             }
         }
 
@@ -303,6 +312,42 @@ public static class VesselSeparation
         }
 
         newToOld = ordered.ToArray();
-        return VesselAssembly.FromLayout(source.Name, layout);
+        // 不在这里重新推导级间段：由 AppendPreservedInterstages 按"罩子跟分离环走"的归属原样搬过去。
+        return VesselAssembly.FromLayoutCore(source.Name, layout, generateInterstages: false);
+    }
+
+    /// <summary>把旧装配体里落在这一半的级间段罩（其父部件 = 分离环）原样搬进新半，位置按新原点平移。</summary>
+    private static int[] AppendPreservedInterstages(
+        VesselAssembly source,
+        bool[] mask,
+        VesselAssembly target,
+        int[] newToOld,
+        double minBottom)
+    {
+        IReadOnlyList<PartInstance> parts = source.Parts;
+        var oldToNew = new int[parts.Count];
+        Array.Fill(oldToNew, -1);
+        for (int i = 0; i < newToOld.Length; i++)
+            oldToNew[newToOld[i]] = i;
+
+        var result = new List<int>(newToOld);
+        for (int i = 0; i < parts.Count; i++)
+        {
+            if (!mask[i] || parts[i].Definition.Shape != PartShape.Interstage) continue;
+
+            PartInstance old = parts[i];
+            int newParent = old.ParentIndex >= 0 && old.ParentIndex < parts.Count
+                ? oldToNew[old.ParentIndex]
+                : -1;
+            target.AppendGeneratedPart(new PartInstance(
+                old.Definition,
+                newParent,
+                PartAttachKind.StackTop,
+                new Double3(old.OffsetX, old.Position.Y - minBottom, old.OffsetZ),
+                stage: -1));
+            result.Add(i);
+        }
+
+        return result.ToArray();
     }
 }

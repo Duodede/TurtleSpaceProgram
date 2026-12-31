@@ -3908,3 +3908,89 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
 - 截图 `artifacts/screenshots/sep_split.png`：两半在轨道上分离后各自完整渲染、无错位；HUD 面板显示受控的
   `Tulsat-1 Stage 1`（3500 kg / 1500 kg）。
 - 回归：`--stage-test` PASS、`--multi-test` 全 PASS。
+
+### 56 分离镜头过渡 / 级间段罩 / 目标坐标系（2026-12-31）
+
+**需求**：① 分离时视角平滑过渡到新位置；② 给下面紧贴分离环的发动机加内部空心的级间段罩，罩住发动机并衔接上级，
+分离时罩子跟分离环走且要有碰撞；③ 增加相对目标的坐标系，地图右键菜单可把航天器或星球设为目标。
+
+**实现**：
+- **镜头过渡**：`ViewerCamera.Interpolate(fromEye, fromForward, fromUp, to, t)`（位置线性、朝向归一化线性、右/上正交化）。
+  `ActivateVessel` 在 `flightView && hasLastFrameCamera` 时记下 `lastFrameCamera.Eye - lastFrameVesselWorld`（相对旧船取偏移，
+  不能用新船当前世界位置——轨道帧间位移几十米会被算成镜头偏移，实测 71 m vs 正确 24 m），主循环在相机算完后用
+  0.65 s smoothstep 混合；`lastFrameCamera/lastFrameVesselWorld` 每帧存。
+- **级间段罩**：`InterstageRules.Compute`（纯逻辑）找"正下方紧贴分离环（中心更低、接触面 ≤0.12 m）的发动机"，生成
+  `InterstageSpec`：内半径 = 发动机最大半径 + 0.02、外半径 = max(发动机+0.10, 上级+0.06)、轴向 = 发动机全长（小缝补到上级底面）。
+  `VesselAssembly.FromLayout` 追加零干质量合成零件 `tsp-interstage-auto`（`PartShape.Interstage`，`InnerDiameter` 新字段，
+  挂在分离环下、`Stage=-1`）；`BuildMeshes` 用 `ProceduralMesh.HollowCylinder`（外壁/内壁/上下环面）；`PartCompoundShape`
+  用 12 块切向薄盒子绕轴拼空心环碰撞体；`VehicleGeometry` 跳过它（不与发动机抢气动柱）；VAB 预览 `VabCraft.GetInterstages()`
+  + `RenderExtract.AddVabInterstage`。分离时 `VesselSeparation` 切边排除罩子，`BuildHalf` 改用
+  `FromLayoutCore(..., generateInterstages:false)`，拆完把属于各分离环的旧罩子用 `AppendGeneratedPart` 原样搬进含该分离环的一半。
+- **目标参考系 / 右键菜单**：`targetMember`/`targetBody` 互斥；`speedFrame` 增 2=TARGET；TARGET 速度 =
+  船绝对世界速度 − 目标绝对世界速度（航天器目标用 `WorldVelocityAt`，天体用 `AbsoluteVelocityAt`），导航球速度标记同步；
+  无目标时 HUD 自动回退 ORBIT 且点击循环跳过 TARGET。`DrawVesselMapOverlay` 左右键都可开 `##vessel_menu`，
+  新增 Set Target / Clear Target；`DrawBodyMapOverlay` + `PickBodyAtScreen`（鼠标反投影射线与各天体球求交取最近）右键弹
+  `##body_menu`（Set Target / Clear Target / Focus / Close）；地图标签目标染橙色并加 `[T]` 前缀。切换受控船时若它是目标则清目标。
+
+**验证**：
+- Core 全量（排除 2 条既有失败）**402/402**；新增 `InterstageTests` 5 项（生成尺寸/无紧贴不生成/分离时罩子跟分离环留在原船半且
+  位置不变/VAB 预览/空心环碰撞体在罩外径处挡停 3.20 m 间隙来船）。Viewer `-o artifacts/chkNew` 0 错误。
+- `--orbit --craft saves/tulsat-1.craft --sep-test --frames 76`：加载 9 件（8 件 + 自动罩）；`[sep] remaining parts=5
+  (含罩) cmd=False | detached parts=4 cmd=True`，`[camera] glide offset=24.00m`，`[sep-test] split PASS`。
+- `--vab --craft saves/tulsat-1.craft` 截图 `artifacts/screenshots/vab_interstage.png`：发动机处可见深灰空心罩段衔接上贮箱；
+  飞行视图截图 `artifacts/screenshots/flight_interstage.png`、分离后 `sep_shroud2.png` 目检罩子随分离环那半。
+- `--orbit --target-test --frames 60`：`member-relative PASS 4.19km/s`、`body-pick PASS picked=tulth`、`body-relative PASS 3.50km/s`、
+  `clear PASS`、`fallback PASS speedFrame=1`；截图 `artifacts/screenshots/target_menu.png`（地图 Tunar 右键菜单
+  Set Target/Focus/Close + HUD 4189 m/s TARGET + 导航球速度标记）。
+- 回归：`--stage-test` PASS、`--multi-test` 全 PASS、`--sep-test`（two-stage craft）split/drift PASS、`--vab-test` PASS。
+
+### 57 级间段齐平 3m + SAS 同步 TARGET / 目标模式（2026-12-31）
+
+**反馈**：① 级间段外径应为 3 m，之前 Ø3.2 凸出不好看；② 速度口径切到 TARGET 时 SAS 必须同步（SURFACE/ORBIT 同款坑）；
+③ SAS 增加"朝向目标"与"目标反向"两个选项。
+
+**实现**：
+- **级间段尺寸**：`InterstageRules` 外半径 = `max(发动机最大半径, 上级半径)`（3 m 件 = 1.50，与贮箱/分离环齐平）；
+  内半径 = 发动机模块 `NozzleExitRadius` + 0.02（3 m 发动机 = 1.22 → 内径 2.44、壁厚 0.28；最小壁厚 0.04 兜底）。
+  渲染/碰撞/VAB 预览自动跟随新尺寸（测试期望同步为 1.50 / 1.22）。
+- **SAS 参考系同步**：`SasReferenceFrame` 增 `Target`；`Vessel.SasTargetRelativeVelocity`（世界轴系矢量）由 Viewer 在 `SyncTo`
+  前写入 `（本船绝对世界速度 − 目标绝对世界速度）`，`ResolveSasTargetDirection` 的 Prograde/Normal/Radial 按 `SasFrame`
+  三选一（Orbit/Surface/Target）。Viewer：`speedFrame==2 && HasTarget` → `SasFrame=Target`，同时写相对速度；
+  其它仍为 Surface/Orbit；无目标自动回退 speedFrame=1。
+- **SAS 目标模式**：`SasMode` 增 `Target` / `AntiTarget`；Viewer 在 SAS 为这两模式且 HasTarget 时每帧写
+  `SasTargetDirection = normalize(targetWorldPos − vesselWorldPos)`；`ResolveSasTargetDirection` 返回该方向或其反向
+  （零向量退回当前船头）。SAS 按钮栏改 5 行 × 2 列，新增 Target / Anti-Target，无目标时禁用点击；目标被清掉时若 SAS 处于
+  目标模式自动回 Hold。`FormatSasMode` 增 `TARGET` / `ANTI-TARGET`。
+
+**验证**：
+- Core 全量 **405/405**（排除 2 条既有失败；`SasModeTests` 新增 Target/AntiTarget 指向测试 + TARGET 参考系 Prograde/Normal
+  由相对目标速度推出；`InterstageTests` 期望改 1.50/1.22）。
+- `--orbit --target-test --frames 60`：`member-relative PASS ... sasFrame=Target aimDot=1.0000`、
+  `body-relative PASS ... sasFrame=Target`、`fallback PASS speedFrame=1 sasFrame=Orbit`。
+- 截图 `artifacts/screenshots/vab_interstage2.png`（VAB 中罩段与 3 m 贮箱齐平不再凸出）、`flight_interstage2.png`
+  （飞行视图齐平深灰罩段 + SAS 按钮栏右下出现 Target / Anti-Target）。
+
+### 58 修复：分离瞬间两半被碰撞求解器粘住（2026-12-31）
+
+**现象**：用户反馈"现在航天器无法分离成两半，之前还可以"；运行日志（`--fleet-close 20 --fleet-craft saves/tulsat-1.craft`）显示
+`[sep]` 拆分确实执行、fleet=3，但下一帧碰撞域又对 3 艘船（含刚拆出的两半）`begin`，随后 `contactFrames` 持续增长、永不 `release`。
+
+**根因**：分离瞬间两半的碰撞体仍深度嵌在一起（级间段罩套着另一½的发动机、分离环贴着发动机底面；分离开关只管拆分不管碰撞）。
+若此刻碰撞域重建（旁边有第三艘船在撞就会重建并顺带纳入两半），Bepu 把两半当作**互相重叠的两条船**求解，
+按穿透接触把它们按住/弹在一起；加上相对分离速度只有 ~0.9 m/s，表现为"分不开"。
+
+**修复**：
+- Core `VesselCollisionWorld.IgnorePair(a, b)` + 共享引用类型 `PairFilter`（`Dictionary<int bodyHandle, Vessel>` + 忽略对集合）：
+  窄相 `AllowContactGeneration` 对指定船对返回 false（其余船对/第三船照常碰撞）。
+- Viewer `separationImmunity`（成员对 → 分离时刻）：`SeparateFiredDecouplers` 记录刚拆开的两半；
+  `TryActivateCollisionWorld` 粗相跳过免疫对，世界建好后对域内免疫成员调用 `IgnorePair`；warp 1x 锁循环也跳过它们。
+  每帧清理：`simTime - start > 15 s` 或 `PartGap > 4 m` 时解除免疫（之后照常碰撞）。
+- `--sep-test` 阶段改为相对帧号；新增 `--sep-test-wait-collision`（等碰撞域出现再按空格）。
+
+**验证**：
+- Core 全量 **406/406**（排除 2 条既有失败；新增 `VesselCollisionTests.IgnorePair_SuppressesContactsBetweenJustSeparatedHalves`：
+  完全重叠的两船只设 IgnorePair 时 0 接触，不设时必然产生接触）。
+- `--orbit --collision-test --craft saves/tulsat-1.craft --sep-test --sep-test-wait-collision --frames 200`：
+  碰撞域激活中触发分离 → `[sep]` 拆成两半 → `[collision] begin vessels=3`（含第三船）→ 仅 2 帧接触后 `release`（旧行为永不 release）→
+  `[sep-test] split PASS`，`[collision-test] after PASS`。
+- 常规 `--sep-test`（two-stage craft 与 saves 9 件）仍 split/drift PASS；默认 `bin/Release` 已重建。

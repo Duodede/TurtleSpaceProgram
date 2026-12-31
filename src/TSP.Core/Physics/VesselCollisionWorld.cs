@@ -39,6 +39,7 @@ public sealed class VesselCollisionWorld : IDisposable
     private readonly Simulation _simulation;
     private readonly GravityState _gravityState = new();
     private readonly ContactState _contactState = new();
+    private readonly PairFilter _pairFilter = new();
     private readonly List<Member> _members = new();
 
     private double _time;
@@ -88,9 +89,21 @@ public sealed class VesselCollisionWorld : IDisposable
 
         _simulation = Simulation.Create(
             _pool,
-            new ContactCallbacks(_contactState),
+            new ContactCallbacks(_contactState, _pairFilter),
             new GravityIntegrator(_gravityState),
             new SolveDescription(velocityIterationCount: 16, substepCount: 2));
+    }
+
+    /// <summary>
+    /// 让 <paramref name="a" /> 与 <paramref name="b" /> 之间不生成接触（其余船照常碰撞）。
+    /// 分离环刚拆开的两半用这个做碰撞免疫：分离瞬间两半的碰撞体还嵌在一起
+    /// （罩子套着发动机、分离环贴着发动机底面），若立刻互相碰撞会被求解器"焊"住不分开。
+    /// </summary>
+    public void IgnorePair(Vessel a, Vessel b)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        _pairFilter.IgnorePair(a, b);
     }
 
     public bool Contains(Vessel vessel)
@@ -155,6 +168,7 @@ public sealed class VesselCollisionWorld : IDisposable
         vessel.EnterCollisionPhysics();
         vessel.SetCollisionPhysicsState(time, state.Position, state.Velocity, orientation, vessel.Attitude.AngularVelocity);
         _members.Add(new Member { Vessel = vessel, Body = body, Mass = (float)massProperties.Mass });
+        _pairFilter.Register(body.Value, vessel);
         return true;
     }
 
@@ -293,11 +307,37 @@ public sealed class VesselCollisionWorld : IDisposable
     private static Quaternion ToQuaternion(Quat rotation)
         => new((float)rotation.X, (float)rotation.Y, (float)rotation.Z, (float)rotation.W);
 
+    /// <summary>
+    /// 碰撞域内的"不接触船对"表（引用类型：Simulation 会复制回调 struct，状态必须共享同一份）。
+    /// </summary>
+    private sealed class PairFilter
+    {
+        private readonly Dictionary<int, Vessel> _byBody = new();
+        private readonly HashSet<(Vessel A, Vessel B)> _ignored = new();
+
+        public void Register(int bodyHandle, Vessel vessel) => _byBody[bodyHandle] = vessel;
+
+        public void IgnorePair(Vessel a, Vessel b) => _ignored.Add((a, b));
+
+        public bool ShouldIgnore(int handleA, int handleB)
+        {
+            if (_ignored.Count == 0) return false;
+            if (!_byBody.TryGetValue(handleA, out Vessel? vesselA) || !_byBody.TryGetValue(handleB, out Vessel? vesselB))
+                return false;
+            return _ignored.Contains((vesselA, vesselB)) || _ignored.Contains((vesselB, vesselA));
+        }
+    }
+
     private struct ContactCallbacks : INarrowPhaseCallbacks
     {
         public ContactState State;
+        public PairFilter Filter;
 
-        public ContactCallbacks(ContactState state) => State = state;
+        public ContactCallbacks(ContactState state, PairFilter filter)
+        {
+            State = state;
+            Filter = filter;
+        }
 
         public void Initialize(Simulation simulation)
         {
@@ -309,6 +349,12 @@ public sealed class VesselCollisionWorld : IDisposable
             CollidableReference b,
             ref float speculativeMargin)
         {
+            if (a.Mobility == CollidableMobility.Dynamic && b.Mobility == CollidableMobility.Dynamic
+                && Filter.ShouldIgnore(a.BodyHandle.Value, b.BodyHandle.Value))
+            {
+                return false;
+            }
+
             speculativeMargin = Math.Clamp(speculativeMargin, 0.02f, 0.25f);
             return true;
         }

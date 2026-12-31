@@ -139,6 +139,9 @@ public sealed class VehicleGeometry
         {
             PartInstance instance = assemblyParts[i];
             PartDefinition d = instance.Definition;
+            // 级间段罩只是包在发动机外面的壳：不计入轴向气动/热几何（否则会和发动机在同一轴向区间重叠，
+            // 破坏"柱"的堆叠假设）；它的碰撞与渲染各自按空心圆柱处理。
+            if (d.Shape == PartShape.Interstage) continue;
             double bottomR = d.Diameter * 0.5;
             double topR = d.TopDiameter * 0.5;
             double rMax = Math.Max(bottomR, topR);

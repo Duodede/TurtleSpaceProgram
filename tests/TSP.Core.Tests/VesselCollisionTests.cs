@@ -289,4 +289,33 @@ public class VesselCollisionTests
         Assert.True(relativeSpeedAfter > 1e-3,
             $"碰撞应给两船相对速度：{relativeSpeedAfter:E3}");
     }
+
+    [Fact]
+    public void IgnorePair_SuppressesContactsBetweenJustSeparatedHalves()
+    {
+        VesselAssembly assembly = VesselAssembly.Default();
+        (Vessel a, Vessel b, OrbitState state, CelestialBody body) = CreatePair(assembly, assembly);
+
+        // 故意完全重叠（等价于分离瞬间两半的碰撞体还嵌在一起）：默认必然产生接触。
+        Place(b, a, state, Double3.Zero, Double3.Zero);
+        using (var world = new VesselCollisionWorld(body, a.PositionAt(0.0), 0.0))
+        {
+            Assert.True(world.AddVessel(a, 0.0));
+            Assert.True(world.AddVessel(b, 0.0));
+            world.IgnorePair(a, b);
+            world.AdvanceTo(0.5);
+            Assert.Equal(0L, world.ContactFrames);
+            Assert.Equal(0, world.LastContactCount);
+            world.ReleaseVessels(world.Time);
+        }
+
+        // 不设免疫时同样重叠必须判定出接触（证明上面的 0 接触来自 IgnorePair 而不是包围球没碰到）。
+        using (var world = new VesselCollisionWorld(body, a.PositionAt(0.0), 0.0))
+        {
+            Assert.True(world.AddVessel(a, 0.0));
+            Assert.True(world.AddVessel(b, 0.0));
+            world.AdvanceTo(0.5);
+            Assert.True(world.ContactFrames > 0, "重叠的两船不设免疫时应产生接触");
+        }
+    }
 }

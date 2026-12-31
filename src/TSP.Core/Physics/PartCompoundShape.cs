@@ -16,6 +16,9 @@ namespace TSP.Core.Physics;
 /// </summary>
 internal static class PartCompoundShape
 {
+    /// <summary>级间段空心罩的碰撞环分成多少块切向盒子。</summary>
+    private const int InterstageSegments = 12;
+
     public static TypedIndex Build(
         BufferPool pool,
         Shapes shapes,
@@ -26,7 +29,12 @@ internal static class PartCompoundShape
         double totalCapacity = Math.Max(assembly.PropellantCapacity, 0.0);
         double prop = totalCapacity > 0.0 ? Math.Clamp(propellantMass, 0.0, totalCapacity) : 0.0;
 
-        var builder = new CompoundBuilder(pool, shapes, assembly.Parts.Count);
+        int initialCapacity = assembly.Parts.Count;
+        foreach (PartInstance instance in assembly.Parts)
+            if (instance.Definition.Shape == PartShape.Interstage)
+                initialCapacity += InterstageSegments;
+
+        var builder = new CompoundBuilder(pool, shapes, initialCapacity);
         try
         {
             foreach (PartInstance instance in assembly.Parts)
@@ -56,7 +64,36 @@ internal static class PartCompoundShape
                     new Vector3(offsetX, centerY, offsetZ),
                     Quaternion.Identity);
 
-                if (part.Shape is PartShape.Cylinder or PartShape.FlatCylinder)
+                if (part.Shape == PartShape.Interstage)
+                {
+                    // 空心薄壁圆柱：一圈切向薄盒子近似圆环，保持内部中空（发动机/别的船能从开口穿过去）。
+                    float outerRadius = MathF.Max(bottomRadius, topRadius);
+                    float innerRadius = (float)(part.InnerDiameter * 0.5);
+                    if (innerRadius <= 0.0f || innerRadius >= outerRadius)
+                    {
+                        var solid = new Cylinder(outerRadius, length);
+                        builder.Add(solid, pose, weight);
+                    }
+                    else
+                    {
+                        float wallThickness = outerRadius - innerRadius;
+                        float midRadius = (outerRadius + innerRadius) * 0.5f;
+                        float tangentialWidth = 2f * midRadius * MathF.Sin(MathF.PI / InterstageSegments) * 1.08f;
+                        float segmentWeight = MathF.Max(weight / InterstageSegments, 1f);
+                        for (int s = 0; s < InterstageSegments; s++)
+                        {
+                            float angle = MathF.Tau * (s + 0.5f) / InterstageSegments;
+                            float cx = MathF.Cos(angle) * midRadius;
+                            float cz = MathF.Sin(angle) * midRadius;
+                            var box = new Box(wallThickness, length, tangentialWidth);
+                            var boxPose = new RigidPose(
+                                new Vector3(offsetX + cx, centerY, offsetZ + cz),
+                                Quaternion.CreateFromAxisAngle(Vector3.UnitY, -angle));
+                            builder.Add(box, boxPose, segmentWeight);
+                        }
+                    }
+                }
+                else if (part.Shape is PartShape.Cylinder or PartShape.FlatCylinder)
                 {
                     float radius = MathF.Max(bottomRadius, topRadius);
                     var cylinder = new Cylinder(radius, length);

@@ -20,6 +20,15 @@ public readonly record struct VabPartPlacement(
     public double CenterY(PartDefinition definition) => BaseY + (definition.Length * 0.5);
 }
 
+/// <summary>VAB 车间里自动级间段罩的摆放预览（房间坐标，底面中心在 BaseY）。</summary>
+public readonly record struct VabInterstagePlacement(
+    double X,
+    double BaseY,
+    double Z,
+    double Length,
+    double OuterRadius,
+    double InnerRadius);
+
 public enum VabHitRegion
 {
     Side,
@@ -577,6 +586,27 @@ public sealed class VabCraft
         }
 
         return found;
+    }
+
+    /// <summary>
+    /// 当前场景会自动生成的级间段罩（"正下方紧贴分离环的发动机"外面套的空心圆柱），
+    /// 给 VAB 渲染预览用；与 <see cref="VesselAssembly.FromLayout" /> 的生成规则同源（<see cref="InterstageRules" />）。
+    /// </summary>
+    public IReadOnlyList<VabInterstagePlacement> GetInterstages()
+    {
+        if (_parts.Count == 0) return Array.Empty<VabInterstagePlacement>();
+
+        var inputs = new List<InterstagePartInput>(_parts.Count);
+        foreach (Node node in _parts)
+            inputs.Add(new InterstagePartInput(RequireDefinition(node.PartId), node.Parent, node.Cx, node.Cy, node.Cz));
+
+        List<InterstageSpec> specs = InterstageRules.Compute(inputs);
+        if (specs.Count == 0) return Array.Empty<VabInterstagePlacement>();
+
+        var result = new List<VabInterstagePlacement>(specs.Count);
+        foreach (InterstageSpec spec in specs)
+            result.Add(new VabInterstagePlacement(spec.OffsetX, spec.BaseY, spec.OffsetZ, spec.Length, spec.OuterRadius, spec.InnerRadius));
+        return result;
     }
 
     /// <summary>把当前场景导出成布局项（相对根部件中心；顺序与 <see cref="Parts" /> 一致）。</summary>

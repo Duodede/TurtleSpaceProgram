@@ -260,4 +260,74 @@ public class SasModeTests
         Assert.True(toSurface > 0.03,
             $"ORBIT 参考系下 Prograde 却指向地面顺行（差 {toSurface * 180.0 / Math.PI:F2}°）");
     }
+
+    [Theory]
+    [InlineData(SasMode.Target)]
+    [InlineData(SasMode.AntiTarget)]
+    public void 目标模式把船头转向目标方向及其反向(SasMode mode)
+    {
+        Vessel vessel = CreateVessel();
+        vessel.AttitudePhysicsEnabled = true;
+        vessel.AlignThrustAxis(new Double3(0.25, 0.35, 0.90).Normalized);
+
+        Double3 toTarget = new Double3(0.60, -0.30, 0.74).Normalized;
+        Double3 expected = mode == SasMode.Target ? toTarget : -toTarget;
+        Assert.True(AngleBetween(vessel.Attitude.ThrustAxisWorld, expected) > 0.3,
+            "初始姿态离目标方向太近，测试无意义");
+
+        vessel.SasTargetDirection = toTarget;
+        vessel.Sas = mode;
+
+        for (int i = 0; i < 2_000; i++)
+            vessel.StepAttitude(0.01);
+
+        double error = AngleBetween(vessel.Attitude.ThrustAxisWorld, expected);
+        Assert.True(error < 0.03,
+            $"{mode} 没有对准目标方向：误差 {error * 180.0 / Math.PI:F2}°");
+        Assert.True(vessel.Attitude.AngularVelocity.Length < 0.03,
+            $"{mode} 对准后角速度没有刹住：{vessel.Attitude.AngularVelocity.Length:F4} rad/s");
+    }
+
+    [Fact]
+    public void SAS目标参考系按相对目标速度定向()
+    {
+        Vessel vessel = CreateInclinedVessel();
+        vessel.AttitudePhysicsEnabled = true;
+        OrbitState at = vessel.Orbit.StateAt(0.0);
+        Double3 orbitPrograde = at.Velocity.Normalized;
+        Double3 surfacePrograde = (at.Velocity - vessel.Body.SurfaceVelocityAt(at.Position)).Normalized;
+
+        // 选一个与轨道顺行/地面顺行都明显不同的相对目标速度方向（模拟追近另一艘船）。
+        Double3 relativeDirection = new Double3(0.30, 0.20, 0.93).Normalized;
+        Assert.True(AngleBetween(relativeDirection, orbitPrograde) > 0.2,
+            "测试方向与轨道顺行太接近，无法区分参考系");
+        Assert.True(AngleBetween(relativeDirection, surfacePrograde) > 0.2,
+            "测试方向与地面顺行太接近，无法区分参考系");
+
+        vessel.SasTargetRelativeVelocity = relativeDirection * 650.0;
+        vessel.SasFrame = SasReferenceFrame.Target;
+        vessel.Sas = SasMode.Prograde;
+        vessel.AlignThrustAxis(new Double3(0.2, 0.9, 0.3).Normalized);
+
+        for (int i = 0; i < 2_000; i++)
+            vessel.StepAttitude(0.01);
+
+        double toTarget = AngleBetween(vessel.Attitude.ThrustAxisWorld, relativeDirection);
+        double toOrbit = AngleBetween(vessel.Attitude.ThrustAxisWorld, orbitPrograde);
+        Assert.True(toTarget < 0.03,
+            $"TARGET 参考系下 Prograde 没有指向相对目标速度：误差 {toTarget * 180.0 / Math.PI:F2}°");
+        Assert.True(toOrbit > 0.03,
+            $"TARGET 参考系下 Prograde 仍指向轨道顺行（差 {toOrbit * 180.0 / Math.PI:F2}°），参考系没有生效");
+
+        // 法向也必须从同一个相对目标速度推出（位置径向 × 相对目标速度）。
+        OrbitBasis basis = OrbitBasis.FromState(at.Position, relativeDirection);
+        Double3 expectedNormal = basis.Normal;
+        vessel.Sas = SasMode.Normal;
+        for (int i = 0; i < 2_000; i++)
+            vessel.StepAttitude(0.01);
+
+        double normalError = AngleBetween(vessel.Attitude.ThrustAxisWorld, expectedNormal);
+        Assert.True(normalError < 0.03,
+            $"TARGET 参考系下 Normal 没有从相对目标速度推出：误差 {normalError * 180.0 / Math.PI:F2}°");
+    }
 }

@@ -949,6 +949,32 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       decouplerFired)` 继承：已生效动作不占未来级。Viewer `SeparateFiredDecouplers` 在空格/`--burn` 触发后调用：
       两半继承湿质心位置/速度/姿态/角速度（`Vessel.SetFlightState`），`extract.RegisterVessel` 重注册网格，
       脱出半加入 `fleet`（Id `原Id-sepN`），必要时 `ActivateVessel`；`--sep-test` 自检（配 `--orbit --craft data/crafts/two-stage.craft`）。
+      ⚠️ **刚分离的两半必须互不碰撞**：分离瞬间两半碰撞体仍嵌在一起（罩子套着发动机、分离环贴着发动机底面），
+      若立即互相碰撞会被 Bepu 按重叠接触"焊"住分不开（日志表现：碰撞域含两半+第三船时永不 release）。Viewer 的
+      `separationImmunity` 记录该成员对，`TryActivateCollisionWorld`/warp 1x 锁跳过它们，建好的域用
+      `VesselCollisionWorld.IgnorePair(a,b)`（窄相 `AllowContactGeneration` 按 body→vessel 过滤，引用类型 `PairFilter` 共享）
+      屏蔽这一对（不影响第三船正常碰撞）；免疫到 15 s 或包围球间隙 > 4 m 解除。`--sep-test-wait-collision` 配
+      `--collision-test` 可回归"碰撞域内分离"。
+    - **级间段罩（`Interstage.cs` / `PartShape.Interstage`）**：`VesselAssembly.FromLayout` 自动给"正下方紧贴分离环（中心低于发动机
+      且接触面 ≤0.12 m）的发动机"加一个零干质量合成零件（`tsp-interstage-auto`，`Stage=-1`，挂在分离环下）：
+      外半径 = max(发动机最大半径, 上级半径)（与 3 m 级齐平不凸出）、内半径 = 发动机模块 `nozzleExitRadius` + 0.02
+      （3 m 发动机 1.22，最小壁厚 0.04），轴向 = 发动机全长（小缝时补到上级底面）。
+      规则唯一来源 `InterstageRules.Compute`；VAB 预览用 `VabCraft.GetInterstages()` + `RenderExtract.AddVabInterstage`。
+      渲染走 `ProceduralMesh.HollowCylinder`（`BuildMeshes` 外壁/内壁/上下环面；无 glTF 模型走程序化网格路径）；
+      碰撞在 `PartCompoundShape` 里用 12 块切向薄盒子绕轴拼空心环（不是实心圆柱）；`VehicleGeometry.FromAssembly` 跳过它
+      （避免与发动机同轴向区间破坏气动柱）；`VesselSeparation` 切边时排除它，拆完按"罩子跟分离环走"用
+      `FromLayoutCore(..., generateInterstages:false)` + `AppendGeneratedPart` 原样搬进含分离环的那一半（两半都可能带罩子）。
+    - **镜头过渡**：`ActivateVessel` 在 `flightView && hasLastFrameCamera` 时记录 `lastFrameCamera.Eye - lastFrameVesselWorld`
+      （必须相对旧船取，直接减新船当前世界位置会把轨道帧间位移算进去）并在主循环用 `ViewerCamera.Interpolate` 做 0.65 s
+      smoothstep；`lastFrameCamera/lastFrameVesselWorld` 每帧在相机算完后存。
+    - **目标参考系 / 地图右键菜单**：`targetMember`/`targetBody` 互斥；`speedFrame` 0=SURFACE 1=ORBIT 2=TARGET
+      （无目标时 DrawHud 自动回退，点击速度读数按 2/3 种循环）；TARGET 相对速度 = 船绝对世界速度 − 目标绝对世界速度，
+      导航球速度标记同步用该向量；**SAS 参考系必须与速度口径同步**：`speedFrame==2 && HasTarget` → `SasFrame=Target` 且
+      Viewer 每帧写 `vessel.SasTargetRelativeVelocity`（与 HUD 同一表达式），Core `ResolveSasTargetDirection` 用该矢量算
+      Prograde/Normal/Radial；`SasMode.Target/AntiTarget` 用 Viewer 每帧写入的 `vessel.SasTargetDirection`
+      （本船→目标，没目标时 Clear 会强制回 Hold；SAS 按钮栏 5 行含 Target/Anti-Target，无目标禁用）。`DrawVesselMapOverlay` 左右键点击标记都弹
+      `##vessel_menu`（Control / Set Target|Clear Target / Close）；`DrawBodyMapOverlay` 右键星球经 `PickBodyAtScreen`
+      （鼠标射线与天体球求交取最近命中）弹 `##body_menu`（Set Target|Clear Target / Focus / Close）；`--target-test` 自检。
     - `StageRules`（`VesselStaging.cs`）：默认级号 = 全船分离环数 − 该部件祖先链上的分离环数，再按数值升序规范化成
       0..k-1（0 最先触发）；只有带 engine/decoupler 模块的部件参与分级，其它 `PartInstance.Stage = -1`。
       显式 `CraftPart.Stage >= 0` 覆盖自动值；craft 文件写 `stage = n`（旧存档缺省 -1 → 自动推导）。

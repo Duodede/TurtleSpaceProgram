@@ -191,7 +191,14 @@ public sealed class VesselAssembly
     /// 从布局项（树 + 中心位置，坐标相对根部件中心）构建装配体并汇总全部统计量。
     /// 这是 VAB 产物、craft 存档与 <see cref="Stack" /> 的统一入口。
     /// </summary>
-    public static VesselAssembly FromLayout(string name, IReadOnlyList<CraftPart> layout)
+    public static VesselAssembly FromLayout(string name, IReadOnlyList<CraftPart> layout) =>
+        FromLayoutCore(name, layout, generateInterstages: true);
+
+    /// <summary>
+    /// 分离拆分用：<paramref name="generateInterstages" /> = false 时不重新推导级间段，
+    /// 由调用方把旧装配体里属于各分离环的级间段原样搬过来（避免重复生成/丢失）。
+    /// </summary>
+    internal static VesselAssembly FromLayoutCore(string name, IReadOnlyList<CraftPart> layout, bool generateInterstages)
     {
         ArgumentNullException.ThrowIfNull(layout);
         if (layout.Count == 0)
@@ -267,8 +274,40 @@ public sealed class VesselAssembly
             assembly._modules.AddRange(definition.Modules);
         }
 
+        if (generateInterstages)
+            assembly.AppendInterstages();
+
         assembly.Accumulate();
         return assembly;
+    }
+
+    /// <summary>
+    /// 给"正下方紧贴分离环的发动机"自动套级间段罩：作为无模块、零干质量的附加零件挂在分离环上，
+    /// 几何/碰撞/分离归属都由 <see cref="PartShape.Interstage" /> 识别。
+    /// </summary>
+    private void AppendInterstages()
+    {
+        var inputs = new List<InterstagePartInput>(_parts.Count);
+        foreach (PartInstance instance in _parts)
+            inputs.Add(new InterstagePartInput(instance.Definition, instance.ParentIndex, instance.OffsetX, instance.CenterOffset, instance.OffsetZ));
+
+        foreach (InterstageSpec spec in InterstageRules.Compute(inputs))
+        {
+            PartDefinition definition = InterstageRules.BuildDefinition(spec);
+            _parts.Add(new PartInstance(
+                definition,
+                spec.DecouplerPartIndex,
+                PartAttachKind.StackTop,
+                new Double3(spec.OffsetX, spec.BaseY + (spec.Length * 0.5), spec.OffsetZ),
+                stage: -1));
+        }
+    }
+
+    /// <summary>把旧装配体里保留下来的附加工件（分离时的级间段罩）挂到重建后的装配体上，并重算汇总。</summary>
+    internal void AppendGeneratedPart(PartInstance instance)
+    {
+        _parts.Add(instance);
+        Accumulate();
     }
 
     /// <summary>从下往上堆叠零件（经典单链快捷构造；根 = 第一个零件）。</summary>
@@ -412,12 +451,26 @@ public sealed class VesselAssembly
             float bottomRadius = (float)(part.Diameter * 0.5);
             float topRadius = (float)(part.TopDiameter * 0.5);
 
-            MeshData mesh = ProceduralMesh.Cylinder(
-                bottomRadius,
-                topRadius,
-                (float)part.Length,
-                segments,
-                part.Color);
+            MeshData mesh;
+            if (part.Shape == PartShape.Interstage)
+            {
+                // 级间段罩：内部空心的薄壁圆柱（外壁 + 内壁 + 上下环形端面），从外面能看到罩内的发动机。
+                mesh = ProceduralMesh.HollowCylinder(
+                    bottomRadius,
+                    (float)(part.InnerDiameter * 0.5),
+                    (float)part.Length,
+                    segments,
+                    part.Color);
+            }
+            else
+            {
+                mesh = ProceduralMesh.Cylinder(
+                    bottomRadius,
+                    topRadius,
+                    (float)part.Length,
+                    segments,
+                    part.Color);
+            }
 
             meshes[i] = Translate(mesh, new Float3((float)instance.OffsetX, (float)instance.BaseOffset, (float)instance.OffsetZ));
         }

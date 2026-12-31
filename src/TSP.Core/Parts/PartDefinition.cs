@@ -18,6 +18,9 @@ public enum PartShape
 
     /// <summary>扁圆柱，控制模块 / 电池这类短粗件用它。</summary>
     FlatCylinder,
+
+    /// <summary>内部空心的薄壁圆柱（级间段罩）：外径 = <see cref="PartDefinition.Diameter" />，内径 = <see cref="PartDefinition.InnerDiameter" />。</summary>
+    Interstage,
 }
 
 /// <summary>
@@ -38,12 +41,15 @@ public sealed class PartDefinition
         double diameter,
         double length,
         double topDiameter = 0.0,
-        PartThermal? thermal = null)
+        PartThermal? thermal = null,
+        double innerDiameter = 0.0)
     {
         if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("零件必须有 Id。", nameof(id));
         if (dryMass < 0.0) throw new ArgumentOutOfRangeException(nameof(dryMass));
         if (diameter <= 0.0) throw new ArgumentOutOfRangeException(nameof(diameter));
         if (length <= 0.0) throw new ArgumentOutOfRangeException(nameof(length));
+        if (innerDiameter < 0.0 || innerDiameter >= diameter)
+            throw new ArgumentOutOfRangeException(nameof(innerDiameter));
 
         Id = id;
         DisplayName = displayName;
@@ -52,6 +58,7 @@ public sealed class PartDefinition
         Diameter = diameter;
         Length = length;
         TopDiameter = topDiameter > 0.0 ? topDiameter : diameter;
+        InnerDiameter = innerDiameter;
         Thermal = thermal ?? PartThermal.Default;
     }
 
@@ -69,6 +76,9 @@ public sealed class PartDefinition
 
     /// <summary>顶部直径（m）。圆锥件与底部不同。</summary>
     public double TopDiameter { get; }
+
+    /// <summary>空心件（<see cref="PartShape.Interstage" />）的内径（m）；非空心件为 0。</summary>
+    public double InnerDiameter { get; }
 
     /// <summary>沿轴向长度（m）。</summary>
     public double Length { get; }
@@ -92,6 +102,7 @@ public sealed class PartDefinition
         PartShape.Cone => new Float3(0.92f, 0.52f, 0.24f),        // 发动机：橙铜
         PartShape.Ogive => new Float3(0.87f, 0.88f, 0.88f),       // 头锥：陶瓷白
         PartShape.FlatCylinder => new Float3(0.72f, 0.78f, 0.86f), // 控制模块：冷灰
+        PartShape.Interstage => new Float3(0.34f, 0.36f, 0.40f),  // 级间段罩：深灰金属
         _ => new Float3(0.86f, 0.87f, 0.89f),                      // 贮箱：浅灰白
     };
 

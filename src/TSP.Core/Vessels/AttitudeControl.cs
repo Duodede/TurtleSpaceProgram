@@ -53,8 +53,10 @@ public struct ControlInput
 ///   AntiNormal     船头对准轨道法向反向
 ///   RadialOut      **轨道径向**向外（Prograde × Normal，不是地面上下）
 ///   RadialIn       **轨道径向**向内（−Prograde × Normal）
+///   Target         船头朝向目标（世界坐标里从本船指向目标的方向）
+///   AntiTarget     船头背向目标（目标方向的反向）
 ///
-/// Hold / 六个方向模式都是让船头（体 +Y）对准目标，差别在目标怎么来：
+/// Hold / 六个方向模式 / Target / AntiTarget 都是让船头（体 +Y）对准目标，差别在目标怎么来：
 ///   · Hold 的目标是进入/松手那一刻的完整姿态，三轴（含滚转）都锁；
 ///   · 方向模式的目标每步按当前状态（位置/速度）重算，所以会跟着轨道转，
 ///     滚转不锁定，只靠 PD 的阻尼项刹住残余角速度。
@@ -70,6 +72,8 @@ public enum SasMode
     AntiNormal,
     RadialOut,
     RadialIn,
+    Target,
+    AntiTarget,
 }
 
 /// <summary>
