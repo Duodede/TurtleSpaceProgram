@@ -30,6 +30,23 @@ public enum VabHitRegion
 /// <summary>射线拾取到的一个部件：命中的部件下标、命中点与命中的表面区域。</summary>
 public readonly record struct VabRayHit(int Index, double X, double Y, double Z, VabHitRegion Region, double Distance);
 
+/// <summary>VAB 分级面板里的一条动作（某个部件的发动机启动 / 分离环启动）。</summary>
+public sealed record VabStageAction(int PartIndex, string PartId, string DisplayName, StageActionKind Kind);
+
+/// <summary>VAB 分级面板里的一级（Index 0 = 第一次按空格触发）。</summary>
+public sealed class VabStageGroup
+{
+    public VabStageGroup(int index)
+    {
+        Index = index;
+    }
+
+    public int Index { get; }
+
+    public List<VabStageAction> Actions { get; } = new();
+}
+
+
 /// <summary>
 /// VAB 的树状部件装配状态（无 UI、无渲染依赖，可 headless 单测）。
 ///
@@ -53,6 +70,10 @@ public sealed class VabCraft
         public double Cx;
         public double Cy;
         public double Cz;
+
+        /// <summary>分级级号（显式值；-1 = 按树自动推导）。</summary>
+        public int Stage = -1;
+
         public double Radius(PartDefinition definition) => Math.Max(definition.Diameter, definition.TopDiameter) * 0.5;
 
         public Node Clone() => new()
@@ -63,6 +84,7 @@ public sealed class VabCraft
             Cx = Cx,
             Cy = Cy,
             Cz = Cz,
+            Stage = Stage,
         };
     }
 
@@ -195,6 +217,7 @@ public sealed class VabCraft
                 Cx = node.Cx - pickupRoot.Cx,
                 Cy = node.Cy - pickupRoot.Cy,
                 Cz = node.Cz - pickupRoot.Cz,
+                Stage = node.Stage,
             });
         }
 
@@ -307,6 +330,7 @@ public sealed class VabCraft
                 Cx = _carryCenterX + carried.Cx,
                 Cy = _carryCenterY + carried.Cy,
                 Cz = _carryCenterZ + carried.Cz,
+                Stage = carried.Stage,
             };
 
             if (k == 0)
@@ -359,6 +383,7 @@ public sealed class VabCraft
             Cz = z,
         };
         _parts.Add(node);
+        InitializeStageForNewNode(node);
         InvalidateViews();
         return ToPlacement(node, _parts.Count - 1);
     }
@@ -385,12 +410,131 @@ public sealed class VabCraft
                 Cz = cz,
             };
             _parts.Add(node);
+            InitializeStageForNewNode(node);
             InvalidateViews();
             return ToPlacement(node, _parts.Count - 1);
         }
 
         throw new InvalidOperationException(
             $"部件 {partId} 无法接到索引 {targetIndex} 的节点上（节点已占用或会超出房间）。");
+    }
+
+    /// <summary>让新放的部件接入当前显式分级（已有手动分级时放进最后一级；否则保持自动推导）。</summary>
+    private void InitializeStageForNewNode(Node node)
+    {
+        PartDefinition definition = RequireDefinition(node.PartId);
+        if (!StageRules.IsStageable(definition)) return;
+
+        int maxStage = -1;
+        foreach (Node other in _parts)
+        {
+            if (ReferenceEquals(other, node)) continue;
+            if (!StageRules.IsStageable(RequireDefinition(other.PartId))) continue;
+            if (other.Stage > maxStage) maxStage = other.Stage;
+        }
+
+        if (maxStage >= 0)
+            node.Stage = maxStage;
+    }
+
+    private StagePartRef[] BuildStageRefs()
+    {
+        var refs = new StagePartRef[_parts.Count];
+        for (int i = 0; i < _parts.Count; i++)
+        {
+            Node node = _parts[i];
+            refs[i] = new StagePartRef(RequireDefinition(node.PartId), node.Parent, node.Stage);
+        }
+
+        return refs;
+    }
+
+    /// <summary>把推导出的级号写进所有部件（首次手动调整前调用一次，之后显式值保持不变）。</summary>
+    private void MaterializeStaging()
+    {
+        int[] stages = StageRules.DeriveStages(BuildStageRefs());
+        for (int i = 0; i < _parts.Count; i++)
+            _parts[i].Stage = stages[i];
+    }
+
+    /// <summary>
+    /// 当前分级视图（按触发顺序 0..k-1；每个级组列出该级里的发动机启动/分离环启动动作）。
+    /// 只读派生，不改写节点的显式分级。
+    /// </summary>
+    public IReadOnlyList<VabStageGroup> GetStageGroups()
+    {
+        var groups = new List<VabStageGroup>();
+        if (_parts.Count == 0) return groups;
+
+        int[] stages = StageRules.DeriveStages(BuildStageRefs());
+        int maxStage = -1;
+        for (int i = 0; i < stages.Length; i++)
+            if (stages[i] > maxStage) maxStage = stages[i];
+
+        for (int s = 0; s <= maxStage; s++)
+            groups.Add(new VabStageGroup(s));
+
+        for (int i = 0; i < _parts.Count; i++)
+        {
+            int stage = stages[i];
+            if (stage < 0) continue;
+            PartDefinition definition = RequireDefinition(_parts[i].PartId);
+            VabStageGroup group = groups[stage];
+            if (StageRules.HasEngine(definition))
+                group.Actions.Add(new VabStageAction(i, _parts[i].PartId, definition.DisplayName, StageActionKind.Engine));
+            if (StageRules.HasDecoupler(definition))
+                group.Actions.Add(new VabStageAction(i, _parts[i].PartId, definition.DisplayName, StageActionKind.Decoupler));
+        }
+
+        return groups;
+    }
+
+    /// <summary>
+    /// 把某个动作部件移到相邻级：<paramref name="direction" /> = +1 推后触发（界面向上），
+    /// -1 提前触发（界面向下）。首次调整会把当前自动分级物化成显式级号；空出来的级自动删除并重排。
+    /// </summary>
+    public bool MovePartStage(int partIndex, int direction)
+    {
+        if (direction != 1 && direction != -1) return false;
+        if (partIndex < 0 || partIndex >= _parts.Count) return false;
+        if (!StageRules.IsStageable(RequireDefinition(_parts[partIndex].PartId))) return false;
+
+        MaterializeStaging();
+
+        int maxStage = -1;
+        for (int i = 0; i < _parts.Count; i++)
+            if (_parts[i].Stage > maxStage) maxStage = _parts[i].Stage;
+        if (maxStage < 0) return false;
+
+        var groups = new List<List<int>>(maxStage + 2);
+        for (int s = 0; s <= maxStage; s++)
+            groups.Add(new List<int>());
+        for (int i = 0; i < _parts.Count; i++)
+        {
+            if (_parts[i].Stage >= 0)
+                groups[_parts[i].Stage].Add(i);
+        }
+
+        int from = _parts[partIndex].Stage;
+        if (from < 0) return false;
+        int to = from + direction;
+        if (to < 0) return false; // 已经是最先触发的级
+
+        if (to >= groups.Count)
+            groups.Add(new List<int>());
+        groups[from].Remove(partIndex);
+        groups[to].Add(partIndex);
+
+        // 空级删除（保持相对顺序），然后把级号重排成连续 0..k-1。
+        groups.RemoveAll(g => g.Count == 0);
+        for (int s = 0; s < groups.Count; s++)
+        {
+            foreach (int index in groups[s])
+                _parts[index].Stage = s;
+        }
+
+        InvalidateViews();
+        return true;
     }
 
     /// <summary>射线拾取已放部件（竖直圆柱近似）；返回最近命中的部件下标与命中点高度（兼容旧接口）。</summary>
@@ -454,7 +598,8 @@ public sealed class VabCraft
                 node.Parent < 0 ? PartAttachKind.Root : node.Attach,
                 node.Cx - root.Cx,
                 node.Cy - root.Cy,
-                node.Cz - root.Cz));
+                node.Cz - root.Cz,
+                node.Stage));
         }
 
         return layout;
@@ -498,6 +643,7 @@ public sealed class VabCraft
                 Cx = rootCx + entry.X,
                 Cy = rootCy + entry.Y,
                 Cz = rootCz + entry.Z,
+                Stage = entry.Stage,
             });
         }
 

@@ -233,6 +233,7 @@ internal static class VabUi
 
         DrawSidebar(background, mouse, width, height, scale, session, parts, font);
         DrawTopButtons(foreground, mouse, width, scale, font);
+        DrawStaging(background, font, mouse, width, scale, session.Craft.GetStageGroups());
         DrawHints(foreground, width, height, scale, font);
     }
 
@@ -393,6 +394,192 @@ internal static class VabUi
             x0 + ((x1 - x0 - size.X) * 0.5f),
             y + (((30f * scale) - size.Y) * 0.5f) - (4f * scale));
         dl.AddText(font, 13f * scale, pos, new ImColor8(188, 204, 226, 255), hint);
+    }
+
+    // ── 分级面板（右侧竖列：最下面的 STAGE 1 最先触发，往上依次推后）──
+
+    private const float StagingWidthBase = 206f;
+    private const float StagingRightMargin = 16f;
+    private const float StagingTopBase = 98f;
+    private const float StagingHeaderHeight = 22f;
+    private const float StagingRowHeight = 23f;
+    private const float StagingCardPadBottom = 7f;
+    private const float StagingCardGap = 7f;
+
+    internal sealed class StagingRowLayout
+    {
+        public required VabStageAction Action;
+        public float2 RowMin, RowMax, UpMin, UpMax, DownMin, DownMax;
+    }
+
+    internal sealed class StagingGroupLayout
+    {
+        public required int StageIndex;
+        public float2 CardMin, CardMax;
+        public readonly List<StagingRowLayout> Rows = new();
+    }
+
+    private static List<StagingGroupLayout> BuildStagingLayout(
+        IReadOnlyList<VabStageGroup> groups, int width, float scale)
+    {
+        var result = new List<StagingGroupLayout>(groups.Count);
+        if (groups.Count == 0) return result;
+
+        float x1 = width - (StagingRightMargin * scale);
+        float x0 = x1 - (StagingWidthBase * scale);
+        float y = StagingTopBase * scale;
+
+        // 屏幕上从高到低：先画最后触发的级（顶部），最先触发的 STAGE 1 落在最下面。
+        for (int gi = groups.Count - 1; gi >= 0; gi--)
+        {
+            VabStageGroup group = groups[gi];
+            float cardH = ((StagingHeaderHeight + (group.Actions.Count * StagingRowHeight) + StagingCardPadBottom) * scale);
+            var layout = new StagingGroupLayout
+            {
+                StageIndex = group.Index,
+                CardMin = new float2(x0, y),
+                CardMax = new float2(x1, y + cardH),
+            };
+
+            float rowTop = y + (StagingHeaderHeight * scale);
+            foreach (VabStageAction action in group.Actions)
+            {
+                float rowY = rowTop + (1f * scale);
+                float rowH = (StagingRowHeight - 3f) * scale;
+                float btnH = 16f * scale;
+                float btnW = 18f * scale;
+                float btnY = rowY + ((rowH - btnH) * 0.5f);
+
+                float downX = x1 - (6f * scale) - btnW;
+                float upX = downX - (2f * scale) - btnW;
+                var row = new StagingRowLayout
+                {
+                    Action = action,
+                    RowMin = new float2(x0 + (5f * scale), rowY),
+                    RowMax = new float2(x1 - (5f * scale), rowY + rowH),
+                    UpMin = new float2(upX, btnY),
+                    UpMax = new float2(upX + btnW, btnY + btnH),
+                    DownMin = new float2(downX, btnY),
+                    DownMax = new float2(downX + btnW, btnY + btnH),
+                };
+                layout.Rows.Add(row);
+                rowTop += StagingRowHeight * scale;
+            }
+
+            result.Add(layout);
+            y += cardH + (StagingCardGap * scale);
+        }
+
+        return result;
+    }
+
+    public static string ShortStageName(string displayName)
+    {
+        string name = displayName.StartsWith("Tulsat ", StringComparison.Ordinal)
+            ? displayName["Tulsat ".Length..]
+            : displayName;
+        const int maxLength = 15;
+        return name.Length > maxLength ? name[..(maxLength - 2)] + ".." : name;
+    }
+
+    private static void DrawStaging(
+        ImDrawListPtr dl,
+        ImFontPtr font,
+        float2 mouse,
+        int width,
+        float scale,
+        IReadOnlyList<VabStageGroup> groups)
+    {
+        if (groups.Count == 0) return;
+
+        List<StagingGroupLayout> layout = BuildStagingLayout(groups, width, scale);
+        // 列标题
+        float titleX = layout[0].CardMin.X;
+        dl.AddText(font, 14f * scale, new float2(titleX, (StagingTopBase - 24f) * scale),
+            new ImColor8(196, 214, 238, 255), "STAGING");
+        dl.AddText(font, 10f * scale, new float2(titleX + (66f * scale), (StagingTopBase - 21f) * scale),
+            new ImColor8(120, 140, 168, 255), "SPACE fires next");
+
+        foreach (StagingGroupLayout group in layout)
+        {
+            dl.AddRectFilled(group.CardMin, group.CardMax, new ImColor8(15, 21, 32, 225));
+            dl.AddRect(group.CardMin, group.CardMax, new ImColor8(56, 76, 104, 230), 4f * scale);
+
+            string header = $"STAGE {group.StageIndex + 1}" + (group.StageIndex == 0 ? "  FIRST" : string.Empty);
+            dl.AddText(font, 13f * scale,
+                new float2(group.CardMin.X + (9f * scale), group.CardMin.Y + (4f * scale)),
+                group.StageIndex == 0 ? new ImColor8(255, 214, 140, 255) : new ImColor8(214, 228, 246, 255),
+                header);
+
+            foreach (StagingRowLayout row in group.Rows)
+            {
+                bool engine = row.Action.Kind == StageActionKind.Engine;
+                ImColor8 tagColor = engine ? new ImColor8(255, 188, 108, 255) : new ImColor8(126, 214, 240, 255);
+                dl.AddRectFilled(row.RowMin, new float2(row.RowMax.X, row.RowMax.Y), new ImColor8(23, 31, 46, 235));
+                string kind = engine ? "ENG" : "SEP";
+                dl.AddText(font, 11f * scale,
+                    new float2(row.RowMin.X + (5f * scale), row.RowMin.Y + (4f * scale)),
+                    tagColor, kind);
+                dl.AddText(font, 11f * scale,
+                    new float2(row.RowMin.X + (32f * scale), row.RowMin.Y + (4f * scale)),
+                    new ImColor8(222, 232, 246, 255), ShortStageName(row.Action.DisplayName));
+
+                DrawStageAdjustButton(dl, font, mouse, scale, row.UpMin, row.UpMax, "^");
+                DrawStageAdjustButton(dl, font, mouse, scale, row.DownMin, row.DownMax, "v");
+            }
+        }
+    }
+
+    private static void DrawStageAdjustButton(
+        ImDrawListPtr dl, ImFontPtr font, float2 mouse, float scale, float2 min, float2 max, string label)
+    {
+        bool hovered = mouse.X >= min.X && mouse.X <= max.X && mouse.Y >= min.Y && mouse.Y <= max.Y;
+        dl.AddRectFilled(min, max, hovered ? new ImColor8(56, 92, 132, 245) : new ImColor8(31, 43, 61, 235));
+        dl.AddRect(min, max, hovered ? new ImColor8(140, 196, 250, 255) : new ImColor8(72, 92, 120, 220), 2f * scale);
+        DrawCenteredText(dl, font, label, 12f * scale, min, max, new ImColor8(230, 238, 250, 255));
+    }
+
+    /// <summary>鼠标是否落在右侧分级面板（含列标题/卡片）上；落在面板里就不做画布拾取/旋转镜头。</summary>
+    public static bool IsOverStaging(float2 mouse, int width, float scale, IReadOnlyList<VabStageGroup> groups)
+    {
+        if (groups.Count == 0) return false;
+        List<StagingGroupLayout> layout = BuildStagingLayout(groups, width, scale);
+        float x0 = layout[0].CardMin.X - (6f * scale);
+        float top = (StagingTopBase - 28f) * scale;
+        float bottom = layout[^1].CardMax.Y + (4f * scale);
+        return mouse.X >= x0 && mouse.Y >= top && mouse.Y <= bottom;
+    }
+
+    /// <summary>命中分级行上的 ^ / v 按钮：返回部件下标与方向（+1 推后触发，-1 提前触发）。</summary>
+    public static bool HitStagingButton(
+        float2 mouse, int width, float scale, IReadOnlyList<VabStageGroup> groups,
+        out int partIndex, out int direction)
+    {
+        partIndex = -1;
+        direction = 0;
+        if (groups.Count == 0) return false;
+
+        foreach (StagingGroupLayout group in BuildStagingLayout(groups, width, scale))
+        {
+            foreach (StagingRowLayout row in group.Rows)
+            {
+                if (mouse.X >= row.UpMin.X && mouse.X <= row.UpMax.X && mouse.Y >= row.UpMin.Y && mouse.Y <= row.UpMax.Y)
+                {
+                    partIndex = row.Action.PartIndex;
+                    direction = 1;
+                    return true;
+                }
+
+                if (mouse.X >= row.DownMin.X && mouse.X <= row.DownMax.X && mouse.Y >= row.DownMin.Y && mouse.Y <= row.DownMax.Y)
+                {
+                    partIndex = row.Action.PartIndex;
+                    direction = -1;
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static void DrawMenu(int width, int height, float scale)

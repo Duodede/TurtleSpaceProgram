@@ -1,0 +1,59 @@
+SHIP
+{
+    name = TwoStageDemo
+    partCount = 6
+    PART
+    {
+        part = tsp-control-3m
+        parent = -1
+        attach = Root
+        x = 0
+        y = 0
+        z = 0
+    }
+    PART
+    {
+        part = tsp-separator-3m
+        parent = 0
+        attach = StackBottom
+        x = 0
+        y = -0.85
+        z = 0
+    }
+    PART
+    {
+        part = tsp-tank-3m
+        parent = 1
+        attach = StackBottom
+        x = 0
+        y = -4.2
+        z = 0
+    }
+    PART
+    {
+        part = tsp-engine-3m
+        parent = 2
+        attach = StackBottom
+        x = 0
+        y = -8.4
+        z = 0
+    }
+    PART
+    {
+        part = tsp-tank-3m
+        parent = 0
+        attach = StackTop
+        x = 0
+        y = 4.2
+        z = 0
+    }
+    PART
+    {
+        part = tsp-engine-3m
+        parent = 4
+        attach = StackTop
+        x = 0
+        y = 8.4
+        z = 0
+    }
+}

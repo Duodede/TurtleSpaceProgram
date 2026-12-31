@@ -512,6 +512,18 @@ static unsafe void Run()
     bool multiTest = Environment.GetCommandLineArgs().Contains("--multi-test");
     int multiTestStage = 0;
 
+    // --stage-test：分级自检（空格触发前无推力；触发后发动机激活并点火耗推进剂）。
+    bool stageTest = Environment.GetCommandLineArgs().Contains("--stage-test");
+    int stageTestPhase = 0;
+    double stageTestInitialProp = 0.0;
+    bool stageTestBeforeActive = false;
+
+    // --sep-test：分离环自检（配合 --orbit --craft <两级 craft>）：触发含分离环的分级后
+    // 应拆成两个航天器，优先控制带控制模块的一半，两半按分离冲量逐渐远离。
+    bool sepTest = Environment.GetCommandLineArgs().Contains("--sep-test");
+    int sepTestPhase = 0;
+    double sepTestDistance = 0.0;
+
     // --fleet-close <米>：把 Tunar Relay 放到 Tulsat-1 旁边（目检两艘船同屏可见）。
     // --collision-test：把 Tunar Relay 放到 Tulsat-1 正后方 20 m、以 6 m/s 相对速度撞上来，
     // 验证碰撞检测/冲量/分离；日志 [collision] 与 [collision-test] PASS。
@@ -739,6 +751,7 @@ static unsafe void Run()
     bool toggleSasRequested = false;
     bool toggleRcsRequested = false;
     bool placeOnGroundRequested = false;
+    bool stageRequested = false;
     bool shiftDown = false;
 
     void ClearHeldInput()
@@ -748,6 +761,7 @@ static unsafe void Run()
         toggleSasRequested = false;
         toggleRcsRequested = false;
         placeOnGroundRequested = false;
+        stageRequested = false;
         shiftDown = false;
     }
 
@@ -951,6 +965,11 @@ static unsafe void Run()
                 // 真正飞行时的着陆不需要这个键——撞地会自动进入接触模式。
                 placeOnGroundRequested = true;
                 break;
+
+            case GlfwKey.Space:
+                // KSP 同款：空格触发下一分级（发动机启动 / 分离环启动）。之前空格没有绑定。
+                stageRequested = true;
+                break;
         }
     }
 
@@ -1130,7 +1149,8 @@ static unsafe void Run()
             new OrbitalElements(homeBody.Radius + orbitAltitude, 0.0, orbitInclination, 0.0, 0.0, orbitMeanAnomaly),
             homeBody.GravitationalParameter),
         assembly: assembly,
-        propellantMass: assembly.PropellantCapacity);
+        propellantMass: assembly.PropellantCapacity,
+        staging: VesselStaging.FromAssembly(assembly));
 
     var ui = new ViewerState();
 
@@ -1171,7 +1191,8 @@ static unsafe void Run()
         body: tunarBody,
         orbit: tunarProbeOrbit,
         assembly: tunarAssembly,
-        propellantMass: tunarAssembly.PropellantCapacity);
+        propellantMass: tunarAssembly.PropellantCapacity,
+        staging: VesselStaging.FromAssembly(tunarAssembly));
     tunarProbe.AttitudePhysicsEnabled = !Environment.GetCommandLineArgs().Contains("--no-attitude");
     tunarProbe.Control.RcsEnabled = true;
     tunarProbe.Aerodynamics = ShapeAerodynamics.Instance;
@@ -1678,7 +1699,8 @@ static unsafe void Run()
                 new OrbitalElements(homeBody.Radius + 200_000.0, 0.0, 0.0, 0.0, 0.0, 0.0),
                 homeBody.GravitationalParameter),
             assembly: launched,
-            propellantMass: launched.PropellantCapacity);
+            propellantMass: launched.PropellantCapacity,
+            staging: VesselStaging.FromAssembly(launched));
 
         launchedVessel.AttitudePhysicsEnabled = !Environment.GetCommandLineArgs().Contains("--no-attitude");
         launchedVessel.Control.RcsEnabled = true;
@@ -1753,6 +1775,184 @@ static unsafe void Run()
         ui.Say("launched from VAB", simTime);
         Log.Info($"[vab-launch] launched parts={launched.Parts.Count} mass={vessel.TotalMass:F0}kg " +
                  $"thrust={launched.Thrust:F0}N length={launched.Length:F1}m landed={vessel.IsOnSurface}");
+    }
+
+    // ── 分离环：把一艘船从分离环处拆成两半 ──
+    int separationCounter = 0;
+
+    // 触发分离环后调用：把对应航天器在分离环处拆成两个舰队成员——
+    //   · 留在原船的（含分离环本体与下方/内侧部件）沿用原成员与 Id；
+    //   · 脱出的（分离环上方 / 外侧挂载的子树）新建成员与唯一 Id；
+    // 两半各自继承分离瞬间的质心位置、速度、姿态、角速度与分级状态（已点火发动机/已触发分离环），
+    // 并沿分离方向获得动量守恒的弹射冲量；控制权优先给带控制模块的那一半。
+    void SeparateFiredDecouplers(IReadOnlyList<StageAction> fired, double time)
+    {
+        if (fired.Count == 0) return;
+
+        // 同一次分级里可能同时触发多个分离环：分离后部件下标会重排，用"当前下标 → 原始下标"
+        // 追踪每一半，保证后续分离环还能定位到正确的成员与部件。
+        var lineage = new Dictionary<FleetMember, int[]>();
+        if (activeMember.Assembly is { } activeAssembly)
+        {
+            int[] identity = new int[activeAssembly.Parts.Count];
+            for (int i = 0; i < identity.Length; i++) identity[i] = i;
+            lineage[activeMember] = identity;
+        }
+
+        foreach (StageAction action in fired)
+        {
+            if (action.Kind != StageActionKind.Decoupler) continue;
+
+            FleetMember? target = null;
+            int currentIndex = -1;
+            int[]? targetLineage = null;
+            foreach (KeyValuePair<FleetMember, int[]> entry in lineage)
+            {
+                int index = Array.IndexOf(entry.Value, action.PartIndex);
+                if (index < 0) continue;
+                target = entry.Key;
+                currentIndex = index;
+                targetLineage = entry.Value;
+                break;
+            }
+
+            if (target is null || targetLineage is null || target.Vessel.Assembly is null)
+                continue;
+
+            Vessel oldVessel = target.Vessel;
+            VesselAssembly oldAssembly = target.Assembly;
+            SeparationResult? split = VesselSeparation.Split(oldAssembly, oldVessel.PropellantMass, currentIndex);
+            if (split is null)
+                continue;
+
+            // 碰撞求解域绑的是旧刚体：先让域内所有船退回解析轨道再拆，下一帧粗相会按新船重建。
+            if (collisionWorld is not null)
+            {
+                collisionWorld.ReleaseVessels(time);
+                collisionWorld.Dispose();
+                collisionWorld = null;
+            }
+
+            // 地面接触求解器同样绑着旧装配体的复合碰撞体：释放后两半按各自位置重新进入自由飞行，
+            // 贴地的一侧由常规落地判定接管。
+            if (ReferenceEquals(oldVessel, vessel) && bepuWorld is not null)
+            {
+                bepuWorld.Dispose();
+                bepuWorld = null;
+                oldVessel.ContactSolver = null;
+            }
+
+            OrbitState state = oldVessel.StateAt(time);
+            AttitudeState attitude = oldVessel.Attitude;
+            Double3 oldCenterOfMass = oldVessel.CenterOfMassLocal;
+            Double3 axisWorld = attitude.Orientation.Rotate(split.SeparationAxisLocal);
+            double dvRemaining = split.RemainingMass > 0.0 ? split.EjectionImpulse / split.RemainingMass : 0.0;
+            double dvDetached = split.DetachedMass > 0.0 ? split.EjectionImpulse / split.DetachedMass : 0.0;
+            Double3 velocityRemaining = state.Velocity - axisWorld * dvRemaining;
+            Double3 velocityDetached = state.Velocity + axisWorld * dvDetached;
+            Double3 positionRemaining = state.Position
+                + attitude.Orientation.Rotate(split.RemainingCenterOfMassOldLocal - oldCenterOfMass);
+            Double3 positionDetached = state.Position
+                + attitude.Orientation.Rotate(split.DetachedCenterOfMassOldLocal - oldCenterOfMass);
+
+            VesselStaging BuildHalfStaging(VesselAssembly half, int[] oldIndices)
+            {
+                var engines = new bool[half.Parts.Count];
+                var decouplers = new bool[half.Parts.Count];
+                for (int i = 0; i < half.Parts.Count; i++)
+                {
+                    engines[i] = oldVessel.IsEngineActive(oldIndices[i]);
+                    decouplers[i] = oldVessel.IsDecouplerFired(oldIndices[i]);
+                }
+
+                return VesselStaging.FromAssembly(half, engines, decouplers);
+            }
+
+            Vessel MakeHalf(
+                string id,
+                string displayName,
+                VesselAssembly halfAssembly,
+                double propellantMass,
+                VesselStaging staging,
+                Double3 position,
+                Double3 velocity)
+            {
+                var halfVessel = new Vessel(
+                    id: id,
+                    displayName: displayName,
+                    body: oldVessel.Body,
+                    orbit: oldVessel.Orbit,
+                    assembly: halfAssembly,
+                    propellantMass: propellantMass,
+                    staging: staging);
+                halfVessel.AttitudePhysicsEnabled = oldVessel.AttitudePhysicsEnabled;
+                halfVessel.Control.RcsEnabled = oldVessel.Control.RcsEnabled;
+                halfVessel.Aerodynamics = oldVessel.Aerodynamics;
+                if (oldVessel.HasTerrainForCurrentBody && oldVessel.Surface is { } surface)
+                    halfVessel.AttachSurface(surface);
+                halfVessel.SetFlightState(time, position, velocity, attitude.Orientation, attitude.AngularVelocity);
+                return halfVessel;
+            }
+
+            Vessel remainingVessel = MakeHalf(
+                target.Id,
+                oldVessel.DisplayName,
+                split.Remaining,
+                split.RemainingPropellantMass,
+                BuildHalfStaging(split.Remaining, split.RemainingOldIndices),
+                positionRemaining,
+                velocityRemaining);
+
+            separationCounter++;
+            string detachedId = $"{target.Id}-sep{separationCounter}";
+            string detachedName = $"{oldVessel.DisplayName} Stage {separationCounter}";
+            Vessel detachedVessel = MakeHalf(
+                detachedId,
+                detachedName,
+                split.Detached,
+                split.DetachedPropellantMass,
+                BuildHalfStaging(split.Detached, split.DetachedOldIndices),
+                positionDetached,
+                velocityDetached);
+
+            // 更新原成员（留在原船的一半）并重新注册两半的渲染网格。
+            target.Vessel = remainingVessel;
+            target.Assembly = split.Remaining;
+            extract.RegisterVessel(target.Id, split.Remaining, partModels);
+
+            var detachedMember = new FleetMember(detachedId, detachedVessel, split.Detached);
+            fleet.Add(detachedMember);
+            extract.RegisterVessel(detachedId, split.Detached, partModels);
+
+            var remainingLineage = new int[split.Remaining.Parts.Count];
+            for (int i = 0; i < remainingLineage.Length; i++)
+                remainingLineage[i] = targetLineage[split.RemainingOldIndices[i]];
+            var detachedLineage = new int[split.Detached.Parts.Count];
+            for (int i = 0; i < detachedLineage.Length; i++)
+                detachedLineage[i] = targetLineage[split.DetachedOldIndices[i]];
+            lineage[target] = remainingLineage;
+            lineage[detachedMember] = detachedLineage;
+
+            bool wasActive = ReferenceEquals(target, activeMember);
+            bool controlDetached = split.PreferDetachedForControl;
+
+            Log.Info($"[sep] decoupler={action.PartId} old={oldVessel.Id} " +
+                     $"remaining={target.Id} parts={split.Remaining.Parts.Count} mass={split.RemainingMass:F0}kg prop={split.RemainingPropellantMass:F0}kg cmd={split.Remaining.IsCommandable} | " +
+                     $"detached={detachedId} parts={split.Detached.Parts.Count} mass={split.DetachedMass:F0}kg prop={split.DetachedPropellantMass:F0}kg cmd={split.Detached.IsCommandable} | " +
+                     $"dv={split.RelativeSpeed:F2}m/s axis=({split.SeparationAxisLocal.X:F2},{split.SeparationAxisLocal.Y:F2},{split.SeparationAxisLocal.Z:F2}) " +
+                     $"control={(controlDetached ? detachedId : target.Id)}");
+
+            if (wasActive)
+            {
+                vessel = remainingVessel;
+                assembly = split.Remaining;
+
+                if (controlDetached)
+                    ActivateVessel(detachedMember);
+                else
+                    remainingVessel.Control.Throttle = throttle;
+            }
+        }
     }
 
     // 带 --craft <file> 进 VAB（含 --vab / --vab-launch-test）时直接把存档载入车间，用来复现/验证
@@ -1914,6 +2114,108 @@ static unsafe void Run()
             double now = Glfw.Time;
             double frameSeconds = Math.Max(0.0, now - lastTime);
             lastTime = now;
+
+            if (stageTest)
+            {
+                if (stageTestPhase == 0 && Log.Frame >= 12)
+                {
+                    stageTestPhase = 1;
+                    stageTestInitialProp = vessel.PropellantMass;
+                    stageTestBeforeActive = vessel.Thrust > 0.0;
+                    int stages = vessel.Staging?.StageCount ?? -1;
+                    int next = vessel.Staging?.NextStageIndex ?? -1;
+                    // 模拟按下空格 + 推满油门：走与真实按键相同的 stageRequested 路径。
+                    stageRequested = true;
+                    throttle = 1.0;
+                    Log.Info($"[stage-test] before stages={stages} next={next} thrust={vessel.Thrust:F0} " +
+                             $"rated={vessel.RatedThrust:F0} active={stageTestBeforeActive}");
+                }
+                else if (stageTestPhase == 1 && Log.Frame >= 55)
+                {
+                    stageTestPhase = 2;
+                    bool pass = !stageTestBeforeActive
+                        && vessel.Thrust > 0.0
+                        && vessel.PropellantMass < stageTestInitialProp - 0.1
+                        && vessel.BurnPhase == BurnPhase.Burning;
+                    Log.Info($"[stage-test] {(pass ? "PASS" : "FAIL")} thrust={vessel.Thrust:F0} " +
+                             $"burn={vessel.BurnPhase} prop={vessel.PropellantMass:F1} " +
+                             $"next={vessel.Staging?.NextStageIndex}/{vessel.Staging?.StageCount}");
+                }
+            }
+
+            if (sepTest)
+            {
+                if (sepTestPhase == 0 && Log.Frame >= 12)
+                {
+                    sepTestPhase = 1;
+                    Log.Info($"[sep-test] before fleet={fleet.Count} active={activeMember.Id} " +
+                             $"stages={vessel.Staging?.StageCount ?? -1} next={vessel.Staging?.NextStageIndex ?? -1} " +
+                             $"parts={vessel.Assembly?.Parts.Count ?? 0} cmd={vessel.Assembly?.IsCommandable}");
+                    // 第一级：下发动机点火（走与空格相同的 stageRequested 路径）。
+                    stageRequested = true;
+                }
+                else if (sepTestPhase == 1 && Log.Frame >= 30)
+                {
+                    sepTestPhase = 2;
+                    // 第二级：分离环触发（stage-demo 里分离环与上发动机同在一级）。
+                    stageRequested = true;
+                }
+                else if (sepTestPhase == 2 && Log.Frame >= 38)
+                {
+                    sepTestPhase = 3;
+                    FleetMember? detached = null;
+                    foreach (FleetMember member in fleet)
+                    {
+                        if (member.Id.Contains("-sep", StringComparison.Ordinal))
+                        {
+                            detached = member;
+                            break;
+                        }
+                    }
+
+                    Vessel original = fleet[0].Vessel;
+                    bool pass = fleet.Count == 3
+                        && detached is not null
+                        && ReferenceEquals(activeMember, detached)
+                        && (detached.Vessel.Assembly?.IsCommandable ?? false)
+                        && !(original.Assembly?.IsCommandable ?? true)
+                        && original.HasValidOrbit
+                        && detached.Vessel.HasValidOrbit
+                        && detached.Vessel.PropellantMass > 0.0
+                        && original.PropellantMass > 0.0;
+                    sepTestDistance = detached is null
+                        ? 0.0
+                        : (detached.Vessel.WorldPositionAt(simTime) - original.WorldPositionAt(simTime)).Length;
+                    Log.Info($"[sep-test] split {(pass ? "PASS" : "FAIL")} fleet={fleet.Count} " +
+                             $"active={activeMember.Id} cmd={vessel.Assembly?.IsCommandable} " +
+                             $"detached={detached?.Id ?? "none"} remaining={original.Id} " +
+                             $"dist={sepTestDistance:F2}m " +
+                             $"prop={(detached is null ? 0.0 : detached.Vessel.PropellantMass):F0}/{original.PropellantMass:F0}kg");
+                }
+                else if (sepTestPhase == 3 && Log.Frame >= 70)
+                {
+                    sepTestPhase = 4;
+                    FleetMember? detached = null;
+                    foreach (FleetMember member in fleet)
+                    {
+                        if (member.Id.Contains("-sep", StringComparison.Ordinal))
+                        {
+                            detached = member;
+                            break;
+                        }
+                    }
+
+                    Vessel original = fleet[0].Vessel;
+                    double distanceNow = detached is null
+                        ? 0.0
+                        : (detached.Vessel.WorldPositionAt(simTime) - original.WorldPositionAt(simTime)).Length;
+                    bool pass = detached is not null && distanceNow > sepTestDistance + 0.05;
+                    Log.Info($"[sep-test] drift {(pass ? "PASS" : "FAIL")} " +
+                             $"dist={sepTestDistance:F2}->{distanceNow:F2}m " +
+                             $"remainingAlt={original.SurfaceAltitudeAt(simTime) / 1000.0:F1}km " +
+                             $"detachedAlt={(detached is null ? 0.0 : detached.Vessel.SurfaceAltitudeAt(simTime) / 1000.0):F1}km");
+                }
+            }
 
             if (multiTest)
             {
@@ -2252,7 +2554,9 @@ static unsafe void Run()
                     bool overSidebar = VabUi.IsOverSidebar(mouse.X, mouse.Y, host.Height, uiScale);
                     bool overButtons = VabUi.IsOverTopButtons(mouse, host.Width, uiScale);
                     bool overExit = VabUi.HitExitButton(mouse, host.Width, uiScale);
-                    bool overCanvas = !overSidebar && !overButtons;
+                    IReadOnlyList<VabStageGroup> vabStageGroups = vab.Craft.GetStageGroups();
+                    bool overStaging = VabUi.IsOverStaging(mouse, host.Width, uiScale, vabStageGroups);
+                    bool overCanvas = !overSidebar && !overButtons && !overStaging;
 
                     if (clicked && overExit)
                     {
@@ -2286,6 +2590,17 @@ static unsafe void Run()
                     else if (clicked && VabUi.HitLaunchButton(mouse, host.Width, uiScale))
                     {
                         if (SaveVabCraft()) launchRequested = true;
+                    }
+                    else if (clicked && overStaging)
+                    {
+                        if (VabUi.HitStagingButton(mouse, host.Width, uiScale, vabStageGroups,
+                                out int stagePart, out int stageDir)
+                            && vab.Craft.MovePartStage(stagePart, stageDir))
+                        {
+                            vab.Status = $"Stage moved (part {stagePart})";
+                            Log.Info($"[vab] stage moved part={stagePart} dir={stageDir} " +
+                                     $"groups={vab.Craft.GetStageGroups().Count}");
+                        }
                     }
                     else if (clicked && overSidebar)
                     {
@@ -2508,8 +2823,26 @@ static unsafe void Run()
                     }
                 }
 
+                // 只有"还在靠近"的船对才锁 1x：刚分离/并行飞行的两半不该因为间距小就把时间加速卡死。
                 if (nearestFleetGap < VesselCollisionProximity.WarpClampGap)
-                    effectiveScale = Math.Min(effectiveScale, 1.0);
+                {
+                    for (int fi = 0; fi < fleet.Count && effectiveScale > 1.0; fi++)
+                    {
+                        for (int fj = fi + 1; fj < fleet.Count; fj++)
+                        {
+                            Vessel fa = fleet[fi].Vessel;
+                            Vessel fb = fleet[fj].Vessel;
+                            if (!VesselCollisionProximity.CanCollide(fa) || !VesselCollisionProximity.CanCollide(fb))
+                                continue;
+                            if (VesselCollisionProximity.HasApproachingParts(fa, fb, simTime,
+                                    VesselCollisionProximity.WarpClampGap, out _, out _))
+                            {
+                                effectiveScale = Math.Min(effectiveScale, 1.0);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
 
             effectiveScaleNow = effectiveScale;
@@ -2581,6 +2914,31 @@ static unsafe void Run()
                 // 姿态控制（KSP 语义，见 AttitudeControl.cs 的体轴约定）：
                 //   W/S 低头/抬头（W = 朝腹部 −Z 转；S = 朝背部 +Z 转），A/D 朝左/右偏航，
                 //   Q/E 从尾部朝前看逆时针/顺时针滚转（E = 绕体 +Y 正向）。
+                if (stageRequested)
+                {
+                    stageRequested = false;
+                    IReadOnlyList<StageAction> fired = vessel.ActivateNextStage();
+                    var stageSummary = new System.Text.StringBuilder();
+                    foreach (StageAction action in fired)
+                    {
+                        if (stageSummary.Length > 0) stageSummary.Append(' ');
+                        stageSummary.Append(action.Kind == StageActionKind.Engine ? "ENG:" : "SEP:").Append(action.PartId);
+                    }
+
+                    if (fired.Count > 0)
+                    {
+                        Log.Info($"[stage] fired stage={vessel.Staging!.NextStageIndex}/{vessel.Staging.StageCount} " +
+                                 $"actions=[{stageSummary}] activeThrust={vessel.Thrust:F0}N");
+                        SeparateFiredDecouplers(fired, simTime);
+                        ui.Say($"stage {stageSummary}", simTime);
+                    }
+                    else
+                    {
+                        ui.Say("no more stages", simTime);
+                        Log.Info("[stage] no more stages");
+                    }
+                }
+
                 vessel.Control.Pitch = (keyPitchUp ? 1.0 : 0.0) - (keyPitchDown ? 1.0 : 0.0);
                 vessel.Control.Yaw = (keyYawLeft ? 1.0 : 0.0) - (keyYawRight ? 1.0 : 0.0);
                 vessel.Control.Roll = (keyRollRight ? 1.0 : 0.0) - (keyRollLeft ? 1.0 : 0.0);
@@ -2624,8 +2982,16 @@ static unsafe void Run()
                 }
 
                 // --burn：无人值守点火。超过燃烧时长后收油门（物理会自然接管）。
+                // 调试参数没有空格按键，自动把分级推到有发动机的级（正式玩法按空格）。
                 if (burnSeconds >= 0.0)
+                {
+                    while (simTime < burnSeconds && vessel.Thrust <= 0.0 && vessel.HasNextStage)
+                    {
+                        IReadOnlyList<StageAction> autoFired = vessel.ActivateNextStage();
+                        SeparateFiredDecouplers(autoFired, simTime);
+                    }
                     vessel.Control.Throttle = simTime < burnSeconds ? 1.0 : 0.0;
+                }
             }
 
             // SAS 方向模式跟随 HUD 的速度口径：SURFACE 用相对地面速度（v−Ω×r），ORBIT 用相对轨道速度。
@@ -3757,6 +4123,7 @@ static unsafe void Run()
             {
                 DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, effectiveScaleNow,
                     paused, warpRates, flightView, chaseCamera, ref trackVessel, uiScale);
+                DrawStagingHud(vessel, host.Height, uiScale);
 
                 // 地图视图：航天器标记的悬停/点击弹出菜单（菜单内 Control 切换受控船）。
                 if (!flightView)
@@ -3888,6 +4255,55 @@ static unsafe void Run()
 /// 左上角面板：时间控制 + 天体列表 + 焦点天体 + 飞船 + 机动节点 + 转移规划。
 /// 文字用英文——ImGui 默认字体只有 ASCII 字形，中文会渲染成方块。
 /// </summary>
+/// <summary>飞行/地图视图左下角的分级 HUD：最下面 = 下一次按空格触发的级（KSP 风格）。</summary>
+static void DrawStagingHud(Vessel vessel, int height, float scale)
+{
+    if (vessel.Staging is not { } staging || staging.StageCount == 0)
+        return;
+
+    // 前景 drawlist：TSP 面板（左侧 404*scale 宽、常占满整列）会盖住背景 drawlist 的底部；
+    // 放到面板右侧、屏幕底部，保证任何 HUD 窗口都不遮住分级条。
+    ImDrawListPtr dl = ImGui.GetForegroundDrawList();
+    ImFontPtr font = ImGui.GetFont();
+    float x0 = 430f * scale;
+    float width = 216f * scale;
+    float y = height - (26f * scale);
+
+    // 只显示尚未触发的级；最下面 = 下一次按空格的级（与 VAB 面板同序）。
+    for (int i = staging.NextStageIndex; i < staging.Stages.Count; i++)
+    {
+        StageGroup group = staging.Stages[i];
+        bool next = i == staging.NextStageIndex;
+        float cardH = (22f + (group.Actions.Count * 17f) + 6f) * scale;
+        y -= cardH;
+
+        ImColor8 bg = next ? new ImColor8(28, 44, 66, 232) : new ImColor8(15, 21, 32, 218);
+        ImColor8 border = next ? new ImColor8(255, 196, 96, 255) : new ImColor8(56, 76, 106, 230);
+        dl.AddRectFilled(new float2(x0, y), new float2(x0 + width, y + cardH), bg);
+        dl.AddRect(new float2(x0, y), new float2(x0 + width, y + cardH), border, 3f * scale);
+
+        string header = $"STAGE {i + 1}" + (next ? "  NEXT [SPACE]" : string.Empty);
+        ImColor8 headerColor = next ? new ImColor8(255, 216, 150, 255) : new ImColor8(220, 232, 248, 255);
+        dl.AddText(font, 12f * scale, new float2(x0 + (9f * scale), y + (4f * scale)), headerColor, header);
+
+        float rowY = y + (22f * scale);
+        foreach (StageAction action in group.Actions)
+        {
+            bool engine = action.Kind == StageActionKind.Engine;
+            ImColor8 tag = engine ? new ImColor8(255, 190, 110, 255) : new ImColor8(126, 214, 240, 255);
+            string line = (engine ? "ENG  " : "SEP  ") + VabUi.ShortStageName(action.DisplayName);
+            dl.AddText(font, 11f * scale, new float2(x0 + (12f * scale), rowY), tag, line);
+            rowY += 17f * scale;
+        }
+
+        y -= 5f * scale;
+    }
+
+    y -= (18f * scale);
+    dl.AddText(font, 12f * scale, new float2(x0 + (2f * scale), y),
+        new ImColor8(190, 206, 230, 235), "STAGING   SPACE: next stage");
+}
+
 static void DrawPanel(
     StarSystem system,
     ref CelestialBody focus,

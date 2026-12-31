@@ -25,8 +25,16 @@ public enum PartAttachKind
 /// <summary>
 /// 一个部件在载具树里的布局项。<see cref="X" />/<see cref="Y" />/<see cref="Z" /> 是部件**几何中心**
 /// 相对根部件中心的偏移（米，船体坐标：+X 右、+Y 推力轴向前/上、+Z 背）。
+/// <see cref="Stage" /> 是分级级号（0 = 最先触发；-1 = 按树自动推导，旧存档缺省）。
 /// </summary>
-public readonly record struct CraftPart(string PartId, int Parent, PartAttachKind Attach, double X, double Y, double Z);
+public readonly record struct CraftPart(
+    string PartId,
+    int Parent,
+    PartAttachKind Attach,
+    double X,
+    double Y,
+    double Z,
+    int Stage = -1);
 
 /// <summary>
 /// 载具 craft 存档（KSP 风格 cfg 文本）：<c>SHIP { name = ... PART { part = ... parent = ... attach = ... x y z } }</c>。
@@ -52,6 +60,8 @@ public static class VesselCraftFile
             node.Set("x", part.X.ToString("0.######", CultureInfo.InvariantCulture));
             node.Set("y", part.Y.ToString("0.######", CultureInfo.InvariantCulture));
             node.Set("z", part.Z.ToString("0.######", CultureInfo.InvariantCulture));
+            if (part.Stage >= 0)
+                node.Set("stage", part.Stage);
             ship.Add(node);
         }
 
@@ -86,7 +96,8 @@ public static class VesselCraftFile
                 attach,
                 node.GetDouble("x", 0.0),
                 node.GetDouble("y", 0.0),
-                node.GetDouble("z", 0.0)));
+                node.GetDouble("z", 0.0),
+                node.GetInt("stage", -1)));
         }
 
         return (name, parts);

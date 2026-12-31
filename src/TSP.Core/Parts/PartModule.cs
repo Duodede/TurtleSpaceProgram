@@ -246,6 +246,26 @@ public sealed class BatteryModule : PartModule
 }
 
 /// <summary>
+/// 分离环 / 分离器（堆叠分离环、热分离环、侧分离器）。现阶段只声明"这是分级动作"，
+/// 供分级系统把它排进某一级、按空格触发（实际分离物理在分离环功能里实现）。
+/// </summary>
+public sealed class DecouplerModule : PartModule
+{
+    public DecouplerModule(double ejectionForce = 0.0)
+    {
+        if (ejectionForce < 0.0) throw new ArgumentOutOfRangeException(nameof(ejectionForce));
+        EjectionForce = ejectionForce;
+    }
+
+    public override string Name => "decoupler";
+
+    /// <summary>分离弹射力（N；分离环功能实现时使用，分级阶段只记录）。</summary>
+    public double EjectionForce { get; }
+
+    public override void Accumulate(ref AssemblyStats stats) { }
+}
+
+/// <summary>
 /// 发动机矢量（万向节）。参数取物理量：最大摆角、最大偏转角速度、响应带宽。
 ///
 /// 特意不学 KSP 的 <c>gimbalResponseSpeed</c>——那是个和物理步长耦合的插值比例，

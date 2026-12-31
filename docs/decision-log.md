@@ -3836,3 +3836,75 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
 - Viewer 构建 `-o artifacts/chkIgnite` 0 错误；`--collision-test-side --burn 3`：`[collision] begin t=0.09s`
   与 `state burn=Burning` 同时出现，`impact PASS t=0.68s vA=3509.19 vB=3500.57`（A 在碰撞域内持续点火加速）；
   不带 `--burn` 的 `--collision-test` / `--collision-test-side` 仍全 PASS；`--multi-test --orbit` 全 PASS。
+
+
+### 54 KSP 风格分级系统（2026-12-31）
+
+**需求**：为分离环功能做前置：KSP 式分级；发动机开启、分离环启动等动作能在分级中调整；空格触发分级
+（并确认空格此前无绑定——代码里确实没有 `GlfwKey.Space`，无需移走任何功能）。
+
+**实现**：
+- **数据/规则**：`PartModule.DecouplerModule`（`ejectionForce`）加到 `separator.cfg`/`hot_separator.cfg`/`side_separator.cfg`；
+  `StageRules.DeriveStages`：默认级号 = 全船分离环数 − 祖先链分离环数，升序规范化成 0..k-1（0 最先触发；
+  两级串联 = 下发动机 stage0、分离环 + 上发动机 stage1；侧挂助推器 = 助推发动机 stage0、侧分离器 + 芯级发动机 stage1）。
+  `CraftPart` 增可选 `Stage = -1`（-1=自动），craft 文件写/读 `stage = n`；`VesselAssembly.FromLayout` 用规则写入
+  `PartInstance.Stage`（非动作部件 -1）。
+- **运行时**：`VesselStaging`（`Stages` / `NextStageIndex` / `HasNextStage` / `IsEngineActive` / `IsDecouplerFired` /
+  `ActivateNextStage`）。`Vessel` 新增可选构造参数 `VesselStaging? staging = null`（null 保持旧行为：发动机默认可用，
+  旧单测不动）；传 staging 时 `Thrust`/`ExhaustVelocity`/`MassFlowRate` 改为**按已激活发动机实时汇总**（`RatedThrust`
+  保留额定值），`AccumulateEngineThrust` 与 `RenderExtract.SetVesselPlume` 跳过未激活发动机；`TryBeginManualThrust`
+  因 `Thrust == 0` 自动不点火 → 触发前压油门无效、触发后正常烧推进剂。碰撞域 `StepCollisionPhysics` 也走同一口径。
+  `ActivateNextStage()` 只把分离环标记 `IsDecouplerFired` 并返回动作列表，**实际分离物理留给下一步"分离环功能"**。
+- **VAB 调整**：`VabCraft.GetStageGroups()` / `MovePartStage(partIndex, ±1)`；首次调整物化当前自动级号，之后显式级号
+  随部件移动保存；空级移除重排。`VabUi.DrawStaging` 右侧竖列（`STAGE 1` 最下 = 最先触发；`FIRST` 标记；每条动作
+  `^`/`v` 按钮调整到相邻更后/更早级；`IsOverStaging`/`HitStagingButton` 与绘制共用 `BuildStagingLayout`）。
+  `ExportLayout`/`FromLayout`/`SaveCraft`/`LoadCraft` 保留手动分级。
+- **飞行**：空格设 `stageRequested`（VAB/暂停/菜单内忽略），输入块消费后 `vessel.ActivateNextStage()`，日志 `[stage]` +
+  提示；`DrawStagingHud` 在左下（TSP 面板右侧 `430*scale`，**前景 drawlist**）：只显示未触发级、最下面高亮 `NEXT [SPACE]`。
+  `--burn` 调试参数在需要时自动激活分级。`--stage-test` 自检；`--craft`/`--fleet-craft`/VAB LAUNCH/Tunar Relay 均带 staging。
+- **测试** `StagingTests` 6 项：两级/侧挂自动推导、未触发不能点火与逐级点火/分离环触发/推力汇总、旧构造无分级兼容、
+  craft stage 读写与旧档自动推导、VAB GetStageGroups/MovePartStage/空级删除/存盘往返。
+
+**验证**：
+- `dotnet test tests/TSP.Core.Tests -c Release`（排除 2 条既有失败）**390/390**。
+- Viewer `-o artifacts/chkStage` 构建 0 错误；`--orbit --stage-test --frames 80`：`before stages=1 next=0 thrust=0
+  rated=60000 active=False` → `[stage] fired stage=1/1 actions=[ENG:tsp-engine-3m] activeThrust=60000N` →
+  `PASS thrust=60000 burn=Burning prop=1498.0 next=1/1`；`--craft artifacts/stage-demo.craft --orbit --stage-test`：
+  两级 craft `stages=2`、触发第一级后 `thrust=60000`（上发动机仍未激活）。
+- `--collision-test --frames 240` 仍 `impact/after PASS`；`--multi-test --orbit` 全 PASS；`--vab-test --frames 120` PASS；
+  `--vab --craft artifacts/stage-demo.craft` 截图 `artifacts/screenshots/vab_stage.png`（STAGE 2 = SEP + ENG，STAGE 1 FIRST = ENG）；
+  `--craft artifacts/stage-demo.craft --orbit --stage-test` 截图 `artifacts/screenshots/flight_stage_fired.png`（触发 stage 1 后显示 STAGE 2 NEXT [SPACE]）。
+- ⚠️ `--vab-launch-test` 会把默认演示船（9 件）写入 `saves/tulsat-1.craft`（覆盖了用户的 28 件存档，已从
+  `artifacts/complex-side.craft` 恢复）；以后跑该调试开关前必须备份。
+
+### 55 分离环实际分离（2026-12-31）
+
+**需求**：分离环触发时从分离环上面拆成两个航天器，优先控制有控制模块的那一半。
+
+**实现**：
+- **拆分（Core `VesselSeparation.Split`）**：以分离环为界，中心高于分离环的相邻部件所在子树脱出
+  （堆叠分离环 = 上方那一级；父在上/子在上两种树摆法都成立）；没有上方邻居时（侧分离器）切挂在分离环上的
+  子部件（外侧助推器）；分离环本体留在原船。两半用 `FromLayout` 按子集重建（各自原点归零到最低点、X/Z 不变、
+  树根改 `Root`、级号沿用旧值子集内规范化），推进剂按各自贮箱容量比例分配。
+- **弹射**：方向 = 脱出半湿质心 − 剩余半湿质心（旧局部坐标）；冲量 = `ejectionForce × PushDuration(0.25 s)`，
+  两半按动量守恒各得 `±J/m`。cfg 弹射力调到 `separator 8000 / hot_separator 12000 / side_separator 5000` N
+  （原 250/350/150 在几吨级船上相对速度仅 0.04 m/s，看不出分离）；两级演示船相对速度约 1.21 m/s。
+- **状态继承**：`Vessel.SetFlightState(time, 湿质心位置, 速度, 姿态, 体坐标角速度)` 摆好状态并拟合轨道
+  （拟合失败保留物理权威）；两半位置按 `湿质心旧坐标 − 旧船湿质心` 旋转平移，质量加权质心位置守恒。
+  `VesselStaging.FromAssembly(assembly, engineActive, decouplerFired)` 继承已点火发动机/已触发分离环，
+  已生效动作不再占未来级；`VesselSeparation.PreferDetachedForControl = !Remaining.IsCommandable && Detached.IsCommandable`。
+- **Viewer**：`SeparateFiredDecouplers(fired, time)` 在空格与 `--burn` 自动分级后调用；同一次分级多个分离环用
+  "当前下标 → 原始下标" 追踪。碰撞域/地面求解器若挂着先释放再拆。留在原船的成员沿用 Id、脱出半新建
+  `Id-sepN` 成员并 `RegisterVessel`；控制权按 `PreferDetachedForControl` 经 `ActivateVessel` 切换。
+  另：舰队碰撞 1x 锁改为只在 `HasApproachingParts`（还在靠近）时锁，刚分离/并行飞行的两半不会卡住时间加速。
+- **测试** `SeparationTests` 7 项（串联/侧挂/子在上切边/无可拆返回 null/容量比例与单侧无贮箱/分级状态继承/
+  状态继承与质心守恒、相对速度）；`--sep-test` 端到端自检 + 样例 `data/crafts/two-stage.craft`。
+
+**验证**：
+- Core 全量（排除 2 条既有失败）**397/397**；Viewer `-o artifacts/chkSep` 0 错误。
+- `--orbit --craft data/crafts/two-stage.craft --sep-test --frames 90`：`[sep] remaining=tulsat-1 parts=3 mass=3130kg
+  prop=1500kg cmd=False | detached=tulsat-1-sep1 parts=3 mass=3500kg prop=1500kg cmd=True | dv=1.21m/s axis=(0.00,1.00,0.00)
+  control=tulsat-1-sep1`；`[sep-test] split PASS fleet=3 ...`、`drift PASS dist=8.64->9.04m`。
+- 截图 `artifacts/screenshots/sep_split.png`：两半在轨道上分离后各自完整渲染、无错位；HUD 面板显示受控的
+  `Tulsat-1 Stage 1`（3500 kg / 1500 kg）。
+- 回归：`--stage-test` PASS、`--multi-test` 全 PASS。

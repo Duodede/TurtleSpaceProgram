@@ -79,6 +79,8 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--vab-side-demo` | 调试用：整船再侧贴一个贮箱到主贮箱侧面，目检侧贴 |
 | `--vab-launch-test` | 调试用：堆好整船 → 保存 craft → 走 LAUNCH 流程切到飞行（配 `--frames 90`，日志有 `[vab-launch]`） |
 | `--vab-test` | 调试用：VAB 自检（首件悬浮 / 节点吸附 / 拿起改接 / 取消还原 / 镜头，配 `--frames 100`，日志应有 `[vab-test] PASS`） |
+| `--stage-test` | 调试用：分级自检（第 12 帧模拟按空格 + 满油门，日志 `[stage-test] before ...` / `[stage] fired ...` / `PASS`，配 `--orbit --frames 80`） |
+| `--sep-test` | 调试用：分离环自检（配 `--orbit --craft data/crafts/two-stage.craft --frames 90`：触发含分离环的级后拆成两艘、优先控制有控制模块的上半级、两半按分离速度远离，日志 `[sep]` 与 `[sep-test] split/drift PASS`） |
 | `--fleet-close <米>` | 调试用：把 Tunar Relay 放到 Tulsat-1 径向偏开指定距离的同轨道上（两船同屏可见；场景自动按轨道起步） |
 | `--collision-test` | 调试用：按真实船体轴向长度留 8 m 间隙、以 6 m/s 轴向接近（逐零件复合碰撞体），日志 `[collision] begin/impact/release` 与 `[collision-test] impact PASS` / `after PASS`（配 `--frames 240`；配 `--craft <文件>` 时 Tunar Relay 复用同一装配体） |
 | `--collision-test-side` | 调试用：两船沿船体侧向（侧挂助推器方向）错开到外侧零件刚好接触、芯级留空，以 3 m/s 横向靠拢，验证侧挂零件各自碰撞箱（配 `--craft` + `--frames 300`） |
@@ -88,7 +90,7 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--time <秒>` | 调试用：初始游戏时刻（如 `21600` = 6 小时后，目检自转相位/落点） |
 | `--speed-orbit` | 调试用：速度读数启动即 ORBIT 口径（默认 SURFACE，点击可切） |
 
-运行中按键：`ESC` 打开暂停菜单（继续 / 设置 / 退出，打开即暂停）；`/` 暂停/恢复时间（不呼出菜单，暂停时冻结姿态、油门、发动机、SAS/RCS 等飞船操纵，仍可切镜头/视图）；地图视图 `F` 切换镜头跟踪航天器；
+运行中按键：`Space` 触发下一分级（启动该级发动机 / 触发该级分离环；此前空格无绑定）；`ESC` 打开暂停菜单（继续 / 设置 / 退出，打开即暂停）；`/` 暂停/恢复时间（不呼出菜单，暂停时冻结姿态、油门、发动机、SAS/RCS 等飞船操纵，仍可切镜头/视图）；地图视图 `F` 切换镜头跟踪航天器；
 轨道上的 Pe / Ap 标记与 SOI 进/出界点（`Enter SOI` / `Exit SOI`）**仅地图视图显示**；`AN / DN` 标记默认关闭，
 可在设置页 `AN / DN markers` 单独打开（Ap/Pe 始终显示）；悬停显示数值（AN/DN 额外显示轨道倾角 `inc`），
 左键常驻（再点取消）；标记的字符会被行星/天体遮挡，也会被左侧信息栏与导航球等 UI 覆盖；
@@ -113,7 +115,21 @@ VAB（`ESC → ENTER VAB`）：车间是 96 m × 72 m × 135 m 的无贴图空�
 两船接近时由逐零件包围球宽相触发 `VesselCollisionWorld`（Bepu 刚体），两船暂停解析轨道、由刚体求解器逐 tick 演化，
 接触结束后再按最终状态重新拟合解析轨道；进入碰撞域期间时间加速压到 1x。只处理解析滑行阶段的船；地面接触仍走 Bepu。
 
-部件数据驱动：几何/质量与每个功能（`engine`/`gimbal`/`tank`/`command`/`reaction-wheel`/`rcs`/`thermal`）
+分级（KSP 风格）：
+- 每个部件可有分级动作：`engine` 模块 → 发动机启动，`decoupler` 模块 → 分离环启动（三个分离环 cfg 已挂 `decoupler`）。
+  默认级号按树自动推导：底部/后面级先触发，分离环与它上面那一级共享一级（如两级串联：stage 1 仅下发动机，
+  stage 2 分离环 + 上发动机；侧挂助推器：stage 1 助推发动机，stage 2 侧分离器 + 芯级发动机）。
+- 分离环触发时真正拆成两个航天器：**分离环上方**（堆叠分离环）或外侧挂载（侧分离器）的部件脱出成为新船，分离环本体与
+  下方/芯级留在原船；两半继承分离瞬间的质心位置、速度、姿态与分级状态（已点火发动机保持点火，已触发分离环不重复），
+  推进剂按各自贮箱容量比例分配，沿分离方向获得等动量冲量（`ejectionForce × 0.25 s`）。控制权**优先给带控制模块的那一半**
+  （两边都有/都没有时留在原船一半）；新船会出现在舰队与地图标记里，可随时切换控制。
+- VAB 右侧 `STAGING` 面板列出各级（`STAGE 1` 在最下面，最先触发；`FIRST` 标记），每条动作旁 `^` / `v` 调整它到相邻
+  更后 / 更早的级；空级自动删除并重排。首次调整会把自动分级物化成显式级号并随 `SAVE` 写入 craft 的 `stage = n`
+  （旧 craft 无该字段则仍自动推导）。
+- 飞行/地图视图左下（面板右侧）显示剩余分级：最下面高亮 `NEXT [SPACE]` 的是下一次按空格触发的级；未激活级的发动机
+  不产生推力/尾流，压油门也不会点火；按空格激活该级后即可用 `Z`/`X`/`Shift`/`Ctrl` 控制油门。
+
+部件数据驱动：几何/质量与每个功能（`engine`/`gimbal`/`tank`/`command`/`reaction-wheel`/`rcs`/`thermal`/`battery`/`decoupler`）
 都写在 `data/parts/*.cfg` 的 `PART { ... MODULE { ... } }` 里；测试发动机比冲为 **1630 s**。
 
 轨道预测按 KSP 的 patched conics 风格绘制：Tulth 转移到 Tunar 时，Tunar 的飞掠双曲线贴在 **Tunar 当前所在位置**，

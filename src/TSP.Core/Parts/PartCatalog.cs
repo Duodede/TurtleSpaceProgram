@@ -195,6 +195,9 @@ public static class PartCatalog
                     node.GetDouble("nozzleAreaRatio", EngineModule.DefaultNozzleAreaRatio),
                     node.GetDouble("plumeLength", EngineModule.DefaultPlumeLength));
 
+            case "decoupler":
+                return new DecouplerModule(node.GetDouble("ejectionForce", 0.0));
+
             case "gimbal":
                 return new GimbalModule(
                     RequireDouble(node, "rangeDegrees", moduleContext),

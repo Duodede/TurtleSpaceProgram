@@ -1548,6 +1548,10 @@ internal sealed class RenderExtract
                 if (plumeCount >= Scene.MaxPlumes)
                     break;
 
+                // 分级门控：还没激活这一级发动机的发动机不喷羽流/不亮喷口内壁。
+                if (!vessel.IsEngineActive(engine.PartIndex))
+                    continue;
+
                 Double3 nozzleWorld = baseWorld + orientation.Rotate(engine.NozzlePosition);
 
                 // 带矢量喷管的发动机按当前偏转方向喷（排气方向 = −推力方向），固定发动机沿船体 −Y。

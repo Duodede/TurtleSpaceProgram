@@ -24,12 +24,16 @@ public readonly struct PartInstance
     /// </summary>
     public readonly Double3 Position;
 
-    public PartInstance(PartDefinition definition, int parentIndex, PartAttachKind attach, Double3 position)
+    /// <summary>分级级号（0 = 最先触发）；非分级动作部件为 -1。由布局/树的默认规则或显式指定决定。</summary>
+    public readonly int Stage;
+
+    public PartInstance(PartDefinition definition, int parentIndex, PartAttachKind attach, Double3 position, int stage = -1)
     {
         Definition = definition;
         ParentIndex = parentIndex;
         Attach = attach;
         Position = position;
+        Stage = stage;
     }
 
     /// <summary>几何中心距装配体原点的高度（m）。</summary>
@@ -247,13 +251,19 @@ public sealed class VesselAssembly
             minBottom = Math.Min(minBottom, entry.Y - (definition.Length * 0.5));
         }
 
+        // 分级级号：旧存档/未指定（Stage<0）时按树自动推导；显式指定则以显式值为准。
+        var stageRefs = new StagePartRef[layout.Count];
+        for (int i = 0; i < layout.Count; i++)
+            stageRefs[i] = new StagePartRef(definitions[i], layout[i].Parent, layout[i].Stage);
+        int[] partStages = StageRules.DeriveStages(stageRefs);
+
         var assembly = new VesselAssembly(name);
         for (int i = 0; i < layout.Count; i++)
         {
             CraftPart entry = layout[i];
             PartDefinition definition = definitions[i];
             var position = new Double3(entry.X, entry.Y - minBottom, entry.Z);
-            assembly._parts.Add(new PartInstance(definition, entry.Parent, entry.Attach, position));
+            assembly._parts.Add(new PartInstance(definition, entry.Parent, entry.Attach, position, partStages[i]));
             assembly._modules.AddRange(definition.Modules);
         }
 

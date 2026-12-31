@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
@@ -82,11 +83,75 @@ public sealed class Vessel
     /// <summary>剩余推进剂质量（kg）。</summary>
     public double PropellantMass { get; private set; }
 
-    /// <summary>真空推力（N）。</summary>
-    public double Thrust { get; }
+    private readonly double _ratedThrust;
+    private readonly double _ratedExhaustVelocity;
 
-    /// <summary>有效排气速度 ve = Isp · g₀（m/s）。</summary>
-    public double ExhaustVelocity { get; }
+    /// <summary>
+    /// 当前可用（已激活级）发动机的真空推力合计（N）。
+    /// 没有分级（旧构造测试船 / 默认旧行为）时等于额定总推力；
+    /// 有分级且还没触发发动机所在级时为 0 —— 所以"没按空格"时压油门不会点着发动机。
+    /// </summary>
+    public double Thrust
+    {
+        get
+        {
+            if (Staging is null || Assembly is null || Assembly.Engines.Count == 0)
+                return _ratedThrust;
+
+            double thrust = 0.0;
+            foreach (EngineMount engine in Assembly.Engines)
+                if (Staging.IsEngineActive(engine.PartIndex))
+                    thrust += engine.Thrust;
+            return thrust;
+        }
+    }
+
+    /// <summary>当前可用发动机的等效排气速度（m/s）；没有可用发动机时返回额定值。</summary>
+    public double ExhaustVelocity
+    {
+        get
+        {
+            if (Staging is null || Assembly is null || Assembly.Engines.Count == 0)
+                return _ratedExhaustVelocity;
+
+            double thrust = 0.0;
+            double flow = 0.0;
+            foreach (EngineMount engine in Assembly.Engines)
+            {
+                if (!Staging.IsEngineActive(engine.PartIndex)) continue;
+                thrust += engine.Thrust;
+                if (engine.ExhaustVelocity > 0.0)
+                    flow += engine.Thrust / engine.ExhaustVelocity;
+            }
+
+            return thrust > 0.0 && flow > 0.0 ? thrust / flow : _ratedExhaustVelocity;
+        }
+    }
+
+    /// <summary>额定总推力（全部发动机，不含分级门控）；VAB/规划器显示用。</summary>
+    public double RatedThrust => _ratedThrust;
+
+    /// <summary>分级状态；null = 未启用分级（旧构造的测试船，所有发动机默认可用）。</summary>
+    public VesselStaging? Staging { get; }
+
+    /// <summary>某部件上的发动机当前是否已激活（未启用分级时恒为 true）。</summary>
+    public bool IsEngineActive(int partIndex) => Staging is null || Staging.IsEngineActive(partIndex);
+
+    /// <summary>某部件上的分离环是否已触发（未启用分级时恒为 false）。</summary>
+    public bool IsDecouplerFired(int partIndex) => Staging is not null && Staging.IsDecouplerFired(partIndex);
+
+    /// <summary>是否还有可触发的分级。</summary>
+    public bool HasNextStage => Staging is { HasNextStage: true };
+
+    /// <summary>
+    /// 触发下一分级（空格键）：激活该级发动机、触发该级分离环，返回本级动作列表。
+    /// 没有分级或已无下一级时返回空列表。
+    /// </summary>
+    public IReadOnlyList<StageAction> ActivateNextStage()
+    {
+        if (Staging is null) return Array.Empty<StageAction>();
+        return Staging.ActivateNextStage();
+    }
 
     /// <summary>发生过多少次 SOI 切换。用于测试与调试。</summary>
     public int SoiChangeCount { get; private set; }
@@ -424,8 +489,21 @@ public sealed class Vessel
     /// </summary>
     public BurnProfile BurnProfile => new(Thrust, ExhaustVelocity, TotalMass);
 
-    /// <summary>质量流量（kg/s）。</summary>
-    public double MassFlowRate => Thrust > 0.0 ? Thrust / ExhaustVelocity : 0.0;
+    /// <summary>当前可用发动机的质量流量（kg/s）。</summary>
+    public double MassFlowRate
+    {
+        get
+        {
+            if (Staging is null || Assembly is null || Assembly.Engines.Count == 0)
+                return _ratedThrust > 0.0 ? _ratedThrust / _ratedExhaustVelocity : 0.0;
+
+            double flow = 0.0;
+            foreach (EngineMount engine in Assembly.Engines)
+                if (Staging.IsEngineActive(engine.PartIndex) && engine.ExhaustVelocity > 0.0)
+                    flow += engine.Thrust / engine.ExhaustVelocity;
+            return flow;
+        }
+    }
 
     /// <summary>当前推重比产生的加速度（m/s²）。</summary>
     public double ThrustAcceleration => TotalMass > 0.0 ? Thrust / TotalMass : 0.0;
@@ -468,7 +546,8 @@ public sealed class Vessel
         CelestialBody body,
         Orbit orbit,
         VesselAssembly assembly,
-        double propellantMass)
+        double propellantMass,
+        VesselStaging? staging = null)
         : this(
             id,
             displayName,
@@ -478,7 +557,8 @@ public sealed class Vessel
             propellantMass,
             assembly.Thrust,
             assembly.ExhaustVelocity,
-            assembly)
+            assembly,
+            staging)
     {
     }
 
@@ -491,7 +571,8 @@ public sealed class Vessel
         double propellantMass,
         double thrust,
         double exhaustVelocity,
-        VesselAssembly? assembly)
+        VesselAssembly? assembly,
+        VesselStaging? staging = null)
     {
         ArgumentNullException.ThrowIfNull(body);
 
@@ -526,8 +607,9 @@ public sealed class Vessel
         Orbit = orbit;
         DryMass = dryMass;
         PropellantMass = propellantMass;
-        Thrust = thrust;
-        ExhaustVelocity = exhaustVelocity;
+        _ratedThrust = thrust;
+        _ratedExhaustVelocity = exhaustVelocity;
+        Staging = staging;
         Assembly = assembly;
         RebuildContactPoints();
 
@@ -1061,6 +1143,7 @@ public sealed class Vessel
                 foreach (EngineMount engine in withEngines.Engines)
                 {
                     if (!engine.HasGimbal) continue;
+                    if (Staging is not null && !Staging.IsEngineActive(engine.PartIndex)) continue;
                     armTorque += engine.Thrust * (com.Y - engine.Position.Y);
                 }
 
@@ -1242,6 +1325,47 @@ public sealed class Vessel
         _manualBurn = false;
         BurnPhase = BurnPhase.Idle;
         ResetThermal();
+    }
+
+    /// <summary>
+    /// 把船摆到给定惯性状态（相对当前天体）：<paramref name="centerOfMassPosition" /> 是湿质心位置，
+    /// 姿态 / 体坐标角速度 / 线速度一并设置，并按状态拟合解析轨道（无法拟合时退化为物理状态权威）。
+    /// 分离环把一艘船拆成两半时，新航天器用它继承分离瞬间的位置、速度与姿态。
+    /// </summary>
+    public void SetFlightState(
+        double time,
+        Double3 centerOfMassPosition,
+        Double3 velocity,
+        Quat orientation,
+        Double3 angularVelocityBody)
+    {
+        _position = centerOfMassPosition;
+        _velocity = velocity;
+        _clock = time;
+        _syncTime = time;
+        Attitude = new AttitudeState
+        {
+            Orientation = orientation.Normalized,
+            AngularVelocity = angularVelocityBody,
+        };
+        _onSurface = false;
+        _localFlightMode = false;
+        CollisionPhysicsActive = false;
+        _airborneSteps = 0;
+        _hasPreviousState = false;
+        Node = null;
+        _activeBurn = default;
+        _manualBurn = false;
+        BurnPhase = BurnPhase.Idle;
+        BurnTotalDeltaV = 0.0;
+        BurnRemainingDeltaV = 0.0;
+        BurnElapsedTime = 0.0;
+        ResetThermal();
+        ProbeSurface(_position, Attitude, out double clearance, out int contacts);
+        _surfaceAltitude = clearance;
+        _surfaceContactCount = contacts;
+        _stateAuthoritative = true;
+        RefitOrbit();
     }
 
     /// <summary>
@@ -1455,6 +1579,10 @@ public sealed class Vessel
 
         foreach (EngineMount engine in assembly.Engines)
         {
+            // 分级门控：还没激活这一级发动机的发动机不产生推力/力矩。
+            if (Staging is not null && !Staging.IsEngineActive(engine.PartIndex))
+                continue;
+
             Double3 direction = engine.HasGimbal ? gimbalDirection : Double3.UnitY;
             Double3 force = direction * (engine.Thrust * throttle);
             Double3 arm = engine.Position - centerOfMass;

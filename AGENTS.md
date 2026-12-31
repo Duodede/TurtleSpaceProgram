@@ -937,6 +937,40 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       `--vab` 启动即进 VAB；`--vab-demo` 按节点堆好整船（发动机→贮箱→控制舱→头锥）悬浮目检；`--vab-side-demo`
       额外侧贴一个贮箱；`--vab-menu` 启动即开 VAB 菜单；`--vab-test` 自检（配 `--frames 100`，日志 `[vab-test] PASS`）；
       `--vab-launch-test` 堆船 → 保存 → LAUNCH 切飞行（配 `--frames 90`，日志 `[vab-launch]`）。
+  - **分级 / 分级编辑（2026-12-31）**：
+    - 模块：`DecouplerModule`（`name = decoupler`，`ejectionForce`）已挂到 `separator.cfg`/`hot_separator.cfg`/`side_separator.cfg`；
+      触发时 `VesselStaging` 记 `IsDecouplerFired(partIndex)`，实际拆分见下一条"分离"。
+    - **分离（`VesselSeparation.Split`）**：以分离环为界，中心高于分离环的相邻部件所在子树脱出（堆叠分离环上方那一级；
+      侧分离器没有上方邻居则切挂在分离环上的子部件 = 外侧助推器）；分离环本体留在原船一半。两半用
+      `VesselAssembly.FromLayout` 按子集重建（局部原点各自归零到最低点，X/Z 保留），推进剂按各自贮箱容量比例分配，
+      方向 = 脱出半湿质心 − 剩余半湿质心，冲量 = `ejectionForce × VesselSeparation.PushDuration(0.25 s)`，
+      相对速度 = 冲量 × (1/m1 + 1/m2)。`SeparationResult.PreferDetachedForControl`：仅当剩余半无控制模块而脱出半有
+      （`VesselAssembly.IsCommandable`）时切到脱出半。分级状态用 `VesselStaging.FromAssembly(assembly, engineActive,
+      decouplerFired)` 继承：已生效动作不占未来级。Viewer `SeparateFiredDecouplers` 在空格/`--burn` 触发后调用：
+      两半继承湿质心位置/速度/姿态/角速度（`Vessel.SetFlightState`），`extract.RegisterVessel` 重注册网格，
+      脱出半加入 `fleet`（Id `原Id-sepN`），必要时 `ActivateVessel`；`--sep-test` 自检（配 `--orbit --craft data/crafts/two-stage.craft`）。
+    - `StageRules`（`VesselStaging.cs`）：默认级号 = 全船分离环数 − 该部件祖先链上的分离环数，再按数值升序规范化成
+      0..k-1（0 最先触发）；只有带 engine/decoupler 模块的部件参与分级，其它 `PartInstance.Stage = -1`。
+      显式 `CraftPart.Stage >= 0` 覆盖自动值；craft 文件写 `stage = n`（旧存档缺省 -1 → 自动推导）。
+    - `VesselStaging`：`FromAssembly(assembly)` 按 `PartInstance.Stage` 建 `StageGroup`；`ActivateNextStage()` 逐级激活
+      发动机（`IsEngineActive`）并触发分离环（`IsDecouplerFired`），返回本级 `StageAction(PartIndex, Kind, PartId, DisplayName)`。
+    - `Vessel` 可选构造参数 `staging`：**不传 = 旧行为**（`Staging == null`，所有发动机默认可用；全部旧单测依赖这个）。
+      Viewer 为每个船传 `VesselStaging.FromAssembly(assembly)`：未触发所在级时 `Thrust == 0`（`Thrust`、`ExhaustVelocity`、
+      `MassFlowRate` 改为按已激活发动机实时汇总，`RatedThrust` 保留额定总推力）；`AccumulateEngineThrust`、
+      `RenderExtract.SetVesselPlume` 跳过未激活发动机；`TryBeginManualThrust` 因 `Thrust == 0` 自动拒绝点火。
+      碰撞域的 `StepCollisionPhysics` 用同一套属性，所以域内也受分级门控。
+    - VAB：`VabCraft.GetStageGroups()` / `MovePartStage(partIndex, direction)`（+1 = 更晚/界面 `^`，-1 = 更早/界面 `v`；
+      首次调整 `MaterializeStaging()` 把自动级号写成显式；空级删除并重排；已有显式分级时新放部件进最后一级）。
+      `VabUi.DrawStaging/IsOverStaging/HitStagingButton` 右侧面板（背景 drawlist、`STAGE 1` 在最下面、按动作给 `^`/`v` 按钮，
+      `BuildStagingLayout` 同时供绘制与命中）；Program 点击命中时 `overCanvas` 要排除 `overStaging`。`ExportLayout`/`FromLayout`
+      透传 `Stage`，`SaveCraft`/`LoadCraft` 因此保留手动分级。
+    - 飞行输入：`Space` 此前未绑定；现设 `stageRequested`（`ClearHeldInput` 要清），仅在 `!paused && !menuOpen` 的输入块消费：
+      `vessel.ActivateNextStage()` → 日志 `[stage] fired stage=...` + `ui.Say`。`--burn` 调试参数会在需要时自动
+      `ActivateNextStage` 直到有发动机可用（免去调试时按空格）。`--stage-test`（`--orbit --frames 80`）验证触发前推力 0、
+      触发后 60000 N + 点火耗推进剂，日志 `[stage-test] PASS`。
+    - HUD：`DrawStagingHud` 用**前景 drawlist**、放在 `x = 430*scale`（TSP 面板宽 404*scale 且常占满整列，用背景 drawlist
+      会被面板整个盖住——踩过）；只画未触发的级，最下面 = 下一次触发的级（与 VAB 同序），触发后剩余级上移。
+    - ⚠️ `--vab-launch-test`/`--vab-test` 会写 `saves/tulsat-1.craft`（默认路径），跑之前先备份用户存档。
   - **多航天器 / 舰队（2026-12-30）**：
     - Viewer 侧 `FleetMember` 列表（`fleet`，`activeMember` 指向唯一受控船）；`vessel` / `assembly` 仍是"当前受控船"的
       局部变量，切换时由 `ActivateVessel(target)` 一起重绑：停用旧船的 `ContactSolver` / `bepuWorld`、清零油门、清输入、
