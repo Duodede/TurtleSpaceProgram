@@ -9,6 +9,7 @@ using TSP.Core.Physics;
 using TSP.Core.Rendering;
 using TSP.Core.Terrain;
 using TSP.Core.Vessels;
+using TSP.Core.Water;
 using TSP.Core.World;
 using CoreMesh = TSP.Core.Rendering.MeshData;
 using CoreVertex = TSP.Core.Rendering.MeshVertex;
@@ -198,6 +199,36 @@ internal sealed class RenderExtract
     /// <summary>CPU ember pool for ablation fragments (swept aft, radiatively cooled, blackbody coloured).</summary>
     private readonly ReentryParticlePool _reentryParticles;
 
+    // ── Splashdown spray and water-surface foam disturbances ──
+    private const int SplashParticleCapacity = 320;
+    private const int MaxFoamRings = 6;
+
+    private struct SplashParticle
+    {
+        public Double3 Position;
+        public Double3 Velocity;
+        public Double3 Gravity;
+        public float Age;
+        public float Life;
+        public float Size;
+    }
+
+    private struct FoamRing
+    {
+        public Double3 Center;
+        public double Radius;
+        public double Growth;
+        public double Strength;
+        public double Age;
+        public double Life;
+        public double Width;
+        public float Seed;
+    }
+
+    private readonly List<SplashParticle> _splashParticles = new();
+    private readonly List<FoamRing> _foamRings = new();
+    private uint _splashRandom = 0x9E3779B9u;
+
     /// <summary>Embers spawned per kilogram of ablated heat-shield mass.</summary>
     private const float EmbersPerKgAblated = 16000f;
 
@@ -243,7 +274,7 @@ internal sealed class RenderExtract
 
         int emberCapacity = lowQuality ? ReentryParticlePool.LowCapacity : ReentryParticlePool.HighCapacity;
         _reentryParticles = new ReentryParticlePool(emberCapacity);
-        _particles = new ParticleInstance[emberCapacity + 2];
+        _particles = new ParticleInstance[emberCapacity + 2 + SplashParticleCapacity];
 
         // Planet-scale geometry must be single-sided: the flight view's depth range spans
         // ship metres to a planet many thousands of km away, so a front-facing triangle and
@@ -738,6 +769,7 @@ internal sealed class RenderExtract
         _scene.ParticleCount = 0;
         _scene.PlasmaCount = 0;
         _scene.WaterSurfaceCount = 0;
+        _scene.WaterDisturbanceCount = 0;
         _scene.WaterTime = 0.0f;
         _waterSurfaceCount = 0;
     }
@@ -1181,24 +1213,32 @@ internal sealed class RenderExtract
             new double3(seaPoint.X, seaPoint.Y, seaPoint.Z),
             new double3(eye.X, eye.Y, eye.Z),
             _frameRotation);
-        // Body-fixed planet-centred position of the same sea point: anchorRelative - centerRelative (double),
-        // split into float hi + lo so the ocean mesh can evaluate waves in world-fixed coordinates.
+        // Body-fixed planet-centred position of the same sea point (double). The ocean wave field lives on the
+        // body's equirectangular chart (metres: R·longitude, R·latitude): it has a fixed, camera-independent
+        // frame, is locally isotropic at the equator and is smooth everywhere away from the poles/antimeridian.
+        // Its anchor coordinates are split into float hi + lo so the shader's noise fields keep millimetre
+        // continuity while the phases themselves are evaluated from CPU-computed base phases.
         double gx = anchorRelative.X - centerRelative.X;
         double gy = anchorRelative.Y - centerRelative.Y;
         double gz = anchorRelative.Z - centerRelative.Z;
-        float ghx = (float)gx, ghy = (float)gy, ghz = (float)gz;
+        double gLength = Math.Sqrt((gx * gx) + (gy * gy) + (gz * gz));
+        double latitude = Math.Asin(Math.Clamp(gy / Math.Max(gLength, 1.0), -1.0, 1.0));
+        double longitude = Math.Atan2(gz, gx);
+        double qAnchorX = water.Radius * longitude;
+        double qAnchorZ = water.Radius * latitude;
+        float qaHiX = (float)qAnchorX, qaHiZ = (float)qAnchorZ;
         _scene.WaterSurfaces[_waterSurfaceCount++] = new WaterSurface
         {
             Center = centerHi,
             CenterLo = centerLo,
             Anchor = new float3((float)anchorRelative.X, (float)anchorRelative.Y, (float)anchorRelative.Z),
-            GroundHi = new float3(ghx, ghy, ghz),
-            GroundLo = new float3((float)(gx - ghx), (float)(gy - ghy), (float)(gz - ghz)),
+            GroundHi = new float3(qaHiX, qaHiZ, 0f),
+            GroundLo = new float3((float)(qAnchorX - qaHiX), (float)(qAnchorZ - qaHiZ), 0f),
             Radius = water.Radius,
-            // Deep-water dispersion: an ~85 m swell with ~0.16 total slope (calm-to-moderate sea), smaller
-            // octaves follow in the shader.
+            // Deep-water dispersion: an ~85 m swell with a coherent dominant wave (moderate choppy sea, crests
+            // ~2-3 m peak); the smaller wave octaves follow in the shader.
             WaveScale = 85.0f,
-            WaveAmplitude = 0.26f,
+            WaveAmplitude = 0.48f,
             WaveSpeed = 1.0f,
             WindDirection = new float2(0.82f, 0.57f),
             // Water body scatter colour (linear): deep navy-teal, lit by the live sun in the shader.
@@ -1790,6 +1830,184 @@ internal sealed class RenderExtract
             ToLocalDir(e1World),
             ToLocalDir(e2World));
         _scene.ParticleCount = baseCount + appended;
+    }
+
+    /// <summary>
+    ///     Spawns the splashdown effects for a vessel hitting the sea: an expanding foam ring on the surface
+    ///     plus a cone of white spray particles. <paramref name="positionWorld" /> is the vessel/entry point in
+    ///     absolute world coordinates; <paramref name="gravity" /> is the local gravity magnitude.
+    /// </summary>
+    public void EmitWaterSplash(
+        Double3 positionBody,
+        Double3 normalBody,
+        Double3 velocityBody,
+        double impactSpeed,
+        double hullRadius,
+        double gravity)
+    {
+        if (impactSpeed < 0.8)
+            return;
+
+        double speedFactor = Math.Clamp((impactSpeed - 0.8) / 16.0, 0.12, 1.2);
+        if (_foamRings.Count >= MaxFoamRings)
+            _foamRings.RemoveAt(0);
+        // A larger, ragged patch of white foam at the impact point; it fades out quickly once the vessel is
+        // in the water (no lingering ring / wake foam).
+        _foamRings.Add(new FoamRing
+        {
+            Center = positionBody,
+            Radius = (hullRadius * (1.85 + (0.75 * speedFactor))) + 0.30,
+            Growth = 0.55 + (speedFactor * 0.85),
+            Strength = Math.Clamp(0.32 + (speedFactor * 0.30), 0.22, 0.62),
+            Age = 0.0,
+            Life = 0.45 + (speedFactor * 0.35),
+            Width = (hullRadius * 0.42) + (speedFactor * 0.35),
+            Seed = NextSplashRandom(),
+        });
+
+        Double3 up = normalBody.Normalized;
+        Double3 reference = Math.Abs(up.Y) < 0.95 ? new Double3(0.0, 1.0, 0.0) : new Double3(1.0, 0.0, 0.0);
+        Double3 e1 = Double3.Cross(up, reference).Normalized;
+        Double3 e2 = Double3.Cross(up, e1).Normalized;
+        Double3 horizontalVelocity = velocityBody - (up * Double3.Dot(velocityBody, up));
+        double drift = Math.Min(horizontalVelocity.Length, 30.0) * 0.18;
+        int count = (int)Math.Clamp(48.0 + (impactSpeed * 10.0), 48.0, 200.0);
+
+        for (int i = 0; i < count && _splashParticles.Count < SplashParticleCapacity; i++)
+        {
+            float angle = MathF.Tau * NextSplashRandom();
+            float radialRand = NextSplashRandom();
+            double radialDir = 0.35 + (0.85 * radialRand);
+            Double3 outward = (e1 * Math.Cos(angle)) + (e2 * Math.Sin(angle));
+            double upSpeed = (3.0 + (impactSpeed * 0.68)) * (0.35 + (0.85 * NextSplashRandom()));
+            double outSpeed = (1.8 + (impactSpeed * 0.42)) * radialDir;
+            Double3 velocity = (up * upSpeed)
+                               + (outward * outSpeed)
+                               + (horizontalVelocity.Normalized * drift * NextSplashRandom());
+            // Start the spray just outside the hull silhouette, otherwise the rocket hides every droplet.
+            Double3 start = positionBody
+                            + (outward * ((hullRadius * (0.85 + (0.55 * radialRand))) + 0.1))
+                            + (up * 0.25);
+            double life = 0.55 + (0.95 * NextSplashRandom());
+            _splashParticles.Add(new SplashParticle
+            {
+                Position = start,
+                Velocity = velocity,
+                Gravity = -up * gravity,
+                Age = 0.0f,
+                Life = (float)life,
+                Size = (float)(0.34 + (0.72 * NextSplashRandom())),
+            });
+        }
+    }
+
+    /// <summary>
+    ///     Advances splash spray / foam rings and publishes this frame's water disturbances and splash particles
+    ///     (plus the vessel's continuous hull wake while it floats).
+    /// </summary>
+    public void StepWaterEffects(
+        float dt,
+        Double3 eye,
+        Double3 bodyCenterWorld)
+    {
+        dt = Math.Clamp(dt, 0.0f, 0.1f);
+
+        for (int i = _splashParticles.Count - 1; i >= 0; i--)
+        {
+            SplashParticle p = _splashParticles[i];
+            p.Age += dt;
+            if (p.Age >= p.Life)
+            {
+                _splashParticles.RemoveAt(i);
+                continue;
+            }
+
+            p.Velocity += p.Gravity * dt;
+            p.Velocity *= Math.Exp(-0.55 * dt);
+            p.Position += p.Velocity * dt;
+            _splashParticles[i] = p;
+        }
+
+        for (int i = _foamRings.Count - 1; i >= 0; i--)
+        {
+            FoamRing ring = _foamRings[i];
+            ring.Age += dt;
+            if (ring.Age >= ring.Life)
+            {
+                _foamRings.RemoveAt(i);
+                continue;
+            }
+
+            ring.Radius += ring.Growth * dt;
+            ring.Growth *= Math.Exp(-0.45 * dt);
+            _foamRings[i] = ring;
+        }
+
+        // Publish foam disturbances in render space.
+        int disturbanceCount = 0;
+        for (int i = 0; i < _foamRings.Count && disturbanceCount < Scene.MaxWaterDisturbances; i++)
+        {
+            FoamRing ring = _foamRings[i];
+            double t = ring.Age / ring.Life;
+            double fadeIn = Math.Min(1.0, ring.Age / 0.12);
+            float strength = (float)(ring.Strength * fadeIn * Math.Pow(1.0 - t, 1.25));
+            if (strength <= 0.002f)
+                continue;
+            _scene.WaterDisturbances[disturbanceCount++] = new WaterDisturbance
+            {
+                Center = BodyFixedToLocal(ring.Center, bodyCenterWorld, eye),
+                Radius = (float)ring.Radius,
+                Strength = strength,
+                Width = (float)(ring.Width + (ring.Age * 0.10)),
+                Fill = 1.0f,
+                Seed = ring.Seed,
+            };
+        }
+
+        _scene.WaterDisturbanceCount = disturbanceCount;
+
+        // Append the spray to the additive particle buffer (after any embers already written this frame).
+        int baseCount = Math.Clamp(_scene.ParticleCount, 0, _particles.Length);
+        for (int i = 0; i < _splashParticles.Count && baseCount < _particles.Length; i++)
+        {
+            SplashParticle p = _splashParticles[i];
+            float t = p.Age / p.Life;
+            float alpha = MathF.Pow(1.0f - t, 1.15f) * 0.92f;
+            _particles[baseCount++] = new ParticleInstance
+            {
+                Position = BodyFixedToLocal(p.Position, bodyCenterWorld, eye),
+                Size = p.Size * (0.70f + (0.85f * t)),
+                Color = new float3(0.84f, 0.92f, 0.98f),
+                Alpha = alpha,
+            };
+        }
+
+        _scene.ParticleCount = baseCount;
+    }
+
+    /// <summary>
+    ///     Body-fixed planet-centred position → camera-relative render space for the current frame. Splash
+    ///     particles and foam rings live in the planet's rotating frame so they stay put on the sea; converting
+    ///     here (in double, before narrowing) keeps them attached to the water while the planet spins.
+    /// </summary>
+    private float3 BodyFixedToLocal(Double3 bodyRelative, Double3 bodyCenterWorld, Double3 eye)
+    {
+        double c = Math.Cos(_frameRotation);
+        double s = Math.Sin(_frameRotation);
+        double wx = bodyCenterWorld.X + (c * bodyRelative.X) + (s * bodyRelative.Z);
+        double wy = bodyCenterWorld.Y + bodyRelative.Y;
+        double wz = bodyCenterWorld.Z - (s * bodyRelative.X) + (c * bodyRelative.Z);
+        return ToLocal(new Double3(wx, wy, wz), eye);
+    }
+
+    private float NextSplashRandom()
+    {
+        uint x = _splashRandom;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        _splashRandom = x;
+        return (x >> 8) * (1.0f / 16777216.0f);
     }
 
     private float NextReentryRandom()

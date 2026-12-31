@@ -222,7 +222,11 @@ public struct WaterSurface
     /// <summary>Sea-level point radially below the eye, camera-relative in the render frame (small float3; origin of the near ocean mesh).</summary>
     public float3 Anchor;
 
-    /// <summary>Body-fixed planet-centred position of <see cref="Anchor" /> (hi part) and residual (lo part): keeps the wave phase world-anchored.</summary>
+    /// <summary>
+    ///     Body-fixed wave-chart anchor (metres: R·longitude, R·latitude of the sea point below the eye) split into
+    ///     float high part and residual (lo). x/y carry the chart x/y; the shader uses them only for slow noise
+    ///     fields (wave phases come from the CPU base phases, see <see cref="OceanWaveField" />).
+    /// </summary>
     public float3 GroundHi;
     public float3 GroundLo;
 
@@ -231,6 +235,31 @@ public struct WaterSurface
 
     /// <summary>Shoreline foam strength (0 disables).</summary>
     public float FoamStrength;
+}
+
+/// <summary>
+///     One water-surface disturbance (splash ring / hull wake) drawn as soft white foam by the mesh ocean
+///     fragment shader. <see cref="Center" /> is camera-relative render space on the sea surface; the shader
+///     measures the tangent distance from each water pixel to it.
+/// </summary>
+public struct WaterDisturbance
+{
+    public float3 Center;
+
+    /// <summary>Ring radius (m). For the wake this is the hull waterline radius.</summary>
+    public float Radius;
+
+    /// <summary>Foam opacity multiplier (0 = empty slot).</summary>
+    public float Strength;
+
+    /// <summary>Half-width of the foam band (m): a ring uses a narrow band, a wake a soft disc edge.</summary>
+    public float Width;
+
+    /// <summary>0 = ring (foam band around <see cref="Radius" />), 1 = filled soft foam patch.</summary>
+    public float Fill;
+
+    /// <summary>Random phase (0..1) selecting the angular outline of a foam patch.</summary>
+    public float Seed;
 }
 
 /// <summary>A single light. Field packing matches the shader's <c>LightData</c> block.</summary>
@@ -498,6 +527,15 @@ public sealed class Scene
 
     /// <summary>Seconds fed to the water wave animation (wall clock, like <see cref="PlumeTime" />).</summary>
     public float WaterTime { get; set; }
+
+    /// <summary>Maximum number of per-frame water-surface disturbances (splash rings and hull wakes).</summary>
+    public const int MaxWaterDisturbances = 12;
+
+    /// <summary>Water foam disturbances for this frame, camera-relative render space.</summary>
+    public WaterDisturbance[] WaterDisturbances { get; set; } = new WaterDisturbance[MaxWaterDisturbances];
+
+    /// <summary>How many entries of <see cref="WaterDisturbances" /> are live.</summary>
+    public int WaterDisturbanceCount { get; set; }
 
     /// <summary>Maximum number of reentry plasma shells drawn per frame.</summary>
     public const int MaxPlasmas = 4;

@@ -3994,3 +3994,49 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
   碰撞域激活中触发分离 → `[sep]` 拆成两半 → `[collision] begin vessels=3`（含第三船）→ 仅 2 帧接触后 `release`（旧行为永不 release）→
   `[sep-test] split PASS`，`[collision-test] after PASS`。
 - 常规 `--sep-test`（two-stage craft 与 saves 9 件）仍 split/drift PASS；默认 `bin/Release` 已重建。
+**海面二次调优（浪更大更 Gerstner / 岸线更柔 / 波纹范围拉近）**
+
+1. **起伏小、Gerstner 不明显**：`OceanWaveDisp` 上一轮把 domain warp 加到 14 m、相位噪声 1.9、波形改成 6 个等散乱波 + `amp` 系数 0.55，浪高 rms 只有 ~0.58 m、坡度 rms 0.056，峰形被噪声搅碎。改回**主涌浪 + 窄扇尾波**：`fanAngles (0.05,0.30,-0.48,0.72,-0.90,1.18)`、`waveScale (1.00,0.70,0.48,0.33,0.22,0.14)`、`waveWeight (0.38,0.26,0.16,0.10,0.06,0.04)`、高度系数 0.75、choppy 上限 1.25（8×steepness×weight）、warp 5 m、相位噪声 0.45；`WaveAmplitude 0.26 → 0.48`。实测 rms≈1.5 m、峰≈±3.2 m、坡度 rms 0.13/p95 0.24、Jacobian 最小 0.69（不折叠）。顶点不再对 `disp` 乘第二遍 `waveFade`（原来几何按 fade² 衰减、法线按 fade，浅浪区两者不一致）。
+2. **波纹范围拉近**：`vWaveFade = 1 − smoothstep(700, 2000, 距相机)`（原 2500–7000）；网格从 72×144 提到 **160×256**（对数径向 0.75 m→地平线，1.6 km 内环距 ~35 m、弧距 ~15 m，足以解析 85 m 涌浪；窗外海面平静）。
+3. **海岸线生硬**：(a) 在 1 px `edgeCoverage` 之外把水覆盖率再乘 `smoothstep(0, max(0.22, 2·depthPerPixel), waterDepth)`，贴岸浅水渐透（湿海床）；(b) 泡沫从 0.05–0.5 m 水平白线改成噪声扰动冲洗带：`shoreDistance = waterDepth × (pixelWorld / cosView) / fwidth(waterDepth)`（**除 cosView**，旧式低估 ~10×，低机位泡沫会铺满整片浅滩），`washWidth = mix(55, 130, noise)` 带移动条纹 + 22 m `swash` 亮边；(c) 新增浪峰白沫 `crest = h0/(steep·2.6)` 阈值 0.92–1.55 且需坡度 >0.14，并乘 `smoothstep(0.06, 0.30, cosView)` 抑制掠射角横条。
+4. **验证**：Release 构建 0 错误；冒烟唯一失败仍是既有 USSA76 12 km；xunit 本机 testhost 启动失败（0xC0000022 环境问题，未改 Core）。截图：`artifacts/screenshots/ocean-ma0b.png`（728 m 低空海面：连片 Gerstner 涌浪 + 白沫）、`ocean-iter-seasided.png`（海边开场：青绿浅滩/噪声浪花带/柔化水线）、`ocean-iter-midd.png`。
+
+**修正（波浪一格一格重复）**：6 波版本的 `waveScale` 近似谐波（0.48≈1/2、0.33≈1/3）且只有两个正弦 domain warp，叠加后仍呈准周期晶格；同时极坐标网格在 0.3–2 km 处径向/环向间距（~17–57 m 径向）不足 4 点/波长，短波顶点位移混叠成规则网格鼓包。修：① 改 8 个互不成谐波波长（1.000/0.743/0.531/0.409/0.286/0.217/0.149/0.111，权重 0.30..0.02）；② `qw` 双尺度平滑值噪声 warp（±17 m / ±1.3 m）+ 每波相位噪声 `bend`(±0.8 rad, 0.0061 频率) + 全场 0.0029 频率漂移波群包络（0.55..1.40）；③ 顶点按 `lambda / max(radial,tangential spacing) < 4` 淡出短波与 `chopNoise`（片元传 0 保留法线全谱）。`OceanWaveDisp` 增第 4 参数 `vertexSpacing`；模拟统计 h rms≈1.28 m、峰±3.5 m、坡度 rms 0.118；俯视/低空截图（`ocean-rep-3b.png`、`ocean-rep-1b.png`）波峰方向/间距/明暗斑块不再成格。白沫阈值同步提到 crest 1.08–1.80、强度 0.28。
+
+**修复（波随相机移动 / 网格割裂直线 / 远距海波与泡沫摩尔纹）**
+
+1. **随相机移动**：旧版波坐标 `qWorld = dot(absPos, east/north)` 里的 `east/north` 是相机当前切平面基（每帧随相机方向变），且 `absPos` 是 ~2.9e6 m 绝对坐标在 float32 下 0.25 m 量化。改为**体固连等距圆柱度量图** `q=(R·lon, R·lat)`：`RenderExtract.AddWaterSurface` 由 double 体固连海点算 lat/lon，锚点图坐标拆 hi/lo 存 `WaterSurface.GroundHi/Lo`（x/y=R·lon/R·lat）；相位大项 `k·(dir·q_anchor)` 在 CPU double 算好（`OceanWaveField.ComputeBasePhases`，经 push `wavePhase0/1`，push 160→192 字节，冒烟同步），shader 只算局部 `k·(dir·(q_local+warp))`，varying `vCoord` 也只传小坐标 `q_local`。shader 局部偏移按图的度量：`q_local=(east·offset/cosLat, north·offset)`，且 `east` 必须是真东向 `cross(up, +Y)`（原 `cross(Y, up)` 是西向、`north` 也跟着反 → 相位变成 2base−k·q 随相机滑移）；顶点横向位移乘回 `cosLat`，片元法线差分 x 步长除 `cosLat`。噪声（warp/bend/group）用 `q_anchor+q_local`（1 m 量化对 40–270 m 噪声胞可忽略）。
+2. **网格割裂直线**：`vCoord` 原来是 ~2.9e6 m 绝对坐标的 float32 varying，邻像素/邻三角形插值量化 0.25 m，而法线有限差分步长只有 0.5 m → 法线沿三角形边跳变出现亮线。改为局部 `q_local` 后消失；同时顶点短波淡出从 `smoothstep(2,4,λ/spacing)` 收紧到 `smoothstep(3,6,λ/spacing)`、网格 160×256→200×320（减少远处三角面片化），并修了 choppy 位移与 `planar` 坐标系不一致（只影响方向，不是割裂主因）。
+3. **远距摩尔纹**：(a) 波法线按像素足迹 `pixelFootprint = pixelWorld / max(cosView, 0.08)` 作为 `sampleSpacing` 淡出 `λ/footprint < 3..6` 的短波（原法线无足迹淡出，远处亚像素波面高频法线混叠）；`eps = max(0.5, 0.5·footprint)`。(b) 岸线泡沫：`foamDetail = 1 − smoothstep(1.5,4,shorePixel)` 把噪声/拍岸条纹淡成平滑带，`washWidth ≥ shorePixel·3`、`swash ≥ shorePixel·2` 保证至少 2–3 px 宽；浪峰白沫乘 `foamDetail` 远处关闭。
+4. 波范围收到 0.6–1.7 km。验证：Render 构建 0 错误，冒烟仅剩既有 USSA76 12 km 失败；截图 `ocean-fix-2c.png`（俯视：波面连贯无割裂亮线）、`ocean-fix-ma0c.png`（低空远景平滑）、`ocean-fix-mid.png`（远岸泡沫为平滑带无摩尔纹）。当前用户正开着旧 viewer 进程锁住主输出目录，验证用同源码另编到 artifacts/tmpviewer 跑的；关闭旧窗口后需重新 scripts\build.cmd。
+
+**再修（波的三角马赛克 / 相机移动感 / 泡沫摩尔纹）**：上一版把 warp/波群/泡沫扰动改成了哈希 value noise（`OceanNoise2`）。实测屏幕上是**按三角网格切的明暗马赛克**（≈40 m 的 value-noise 格点边界 + 有限差分放大了格点不光滑/插值误差），且网格是相机跟随的极坐标网格，看起来就是"一格一格跟着镜头走、不连续"。改：① 删掉 `OceanNoise2`，`OceanWaveDisp` 的所有慢噪声改为 **4 个不可公度平面波的平滑叠加** `OceanNoiseTheta`（`OceanWaveField.NoiseKX/KZ/Drift` 注入 GLSL；低频 2 个 ±17 m warp + 高频 2 个 ±1.25 m fine；`group`/`bend` 用 θ 线性组合；CPU `ComputeNoisePhases` 以 double 算 `k·q_anchor` 经新增 push `waveNoisePhase` 传入，push 192→208 字节，冒烟同步）；C∞ 且无格点，调试法线/坡度图不再有三角块；② 泡沫扰动同样改用 `OceanNoiseTheta` 平滑组合，删掉 `sin(shoreDistance·0.11)` 拍岸条纹（掠射压缩即摩尔纹），保留 `foamDetail` 远距淡出与最小带宽；③ 冒烟新增"固定世界点相位在两套相机锚点下一致（mod 2π）"检查（验证 CPU 基础相位 + 局部坐标重构世界相位）。验证：构建 0 错误；冒烟仅剩既有 USSA76 12 km；截图 `ocean-fix-2c→fix2-orbit.png`（俯视海面无三角马赛克、波面连续）、`fix2-mid.png`（岸线泡沫为平滑带无格纹）。
+
+**修复（海边"泡沫"虚线摩尔纹真正根因 + 泡沫简化 0.5 m 软带 + 时间相位跳变）**
+
+1. **虚线/斜纹真正根因不是泡沫**：截图逐层调试图（bodyColor → skyReflection → radial/reflectDir → 常数色）定位到 `RecordOceanPass` 的**前景遮挡 discard**：
+   `occludeMargin = max(1.5, tHit·0.003)` 在浅水陆架上与海床沿视线距离差仅厘米–米级，深度重建噪声让浅滩成片散点被误判为"前景遮挡"而 discard，露出的海床就是那一排排白色虚线（表面看像泡沫摩尔纹）。改为 `occludeMargin = max(4.0, tHit·0.01)`（仍能挡住近处舰体/陆岬），虚线消失（`dbg-noocc`/`final6-coast` 对比）。
+2. **泡沫简化**（按用户要求）：删掉所有 wash/swash/crest 白沫/平面波扰动，只留一条 ~0.5 m 水平离岸距离的软带 `foam=(1−smoothstep(0,max(0.5, shorePixel·1.5), shoreDistance)) × 0.5/stripWidth`，渐变到透明；远处加宽到 ~1.5 px 按比例减淡防闪。
+3. **时间"重置"**：`ComputeNoisePhases/ComputeBasePhases` 在 CPU 把相位 wrap 到 [0,2π)，但 shader 里 `group/bend/foamPattern` 用了非整数倍相位组合（1.6θx+0.9θy 等），相机/船漂移跨过 wrap 边界时相位跳变 → 波群/摆动/泡沫突变，看起来像海浪函数重置。全部改成**整数系数**（2θx+θy、3θx+θy、2θx+2θy 等），sin/cos 对 2π wrap 不变。
+4. 其他：反射射线仰角下限 0.01→0.08 避开近水平大气积分不稳；FRAGMENT 足迹 `cosView` 下限 0.08→0.02，并把 ~35 m fine warp 与 chopNoise 随 `sampleSpacing` 淡出（`smoothstep(2,4,35/spacing)`）；GGX 粗糙度随足迹放宽到 0.30、nDotV 下限 0.05。
+5. 验证：构建 0 错误；冒烟仅剩既有 USSA76 12 km；截图 `final6-coast.png`（浅水区干净、无虚线）、`final6-shore2.png`（水陆交界平滑无纹路）。
+
+**重写海水反射与高光（去"油感" / 侧面发白）**
+
+1. **侧面一片白**：`fresnel *= mix(0.35, 1.0, depth/8)` 把浅水带的反射权重压到 0.35，露出浅滩沙底（沙色×0.65）整片泛白。删掉这层按水深的假 Fresnel，恢复物理 Schlick（F0=0.02）；近岸透明度交给吸收透射率。吸收/折射的 `path` 从垂直 `waterDepth` 改为沿折射线 `waterDepth/max(-dot(refracted,radial),0.25)`（夹 80 m）。
+2. **像油一样粘稠**：(a) 反射射线仰角下限 0.08（4.6°）把几乎所有掠射波面都钉在同一条亮地平带上 → 海面反射成平滑均匀的镜面；改为只抬起 0.014（0.8°），波浪坡度重新调制反射方向。(b) 轨道/高空视角下 `vWaveFade` 按 0.6–1.7 km 水平距离衰减，而高空可见海面都在几公里外 → 全部变平静镜面；改为随相机离海高度缩放 `waveNear=max(600, camHeight·1.5)`、`waveFar=max(1700, camHeight·4)`（地面视角不变）。(c) 去掉 `skyReflection += ambient×2`，改 `×0.5`。
+3. **高光烧白**：旧式 `min(ggx,300)·fresnel·0.25/max(nDotV,0.05)` 在掠射角最多放大 ~1500×；替换为完整 Cook-Torrance GGX（`roughness` 0.08–0.24、远距到 0.38，Smith G，独立 `F(vDotH)`），并把高光夹到 `2.5×max(sunLit)`。
+4. 验证：Release 构建 0 错误；冒烟仅剩既有 USSA76 12 km 失败；截图 `refl1-side.png`（侧面由白转青绿）、`refl2-orbit.png`（723 m 轨道视角海面有连续波纹与高光，不再平滑镜面）、`refl2-top-crop.png`。
+
+**入水浮力 / 随波摇荡 / 水花泡沫（按计划实施，2026-12-31）**
+
+- **Core 波面查询**：新增 `TSP.Core/Water/OceanWaveSpectrum.cs`（Core 与 Render 共编的 linked source，一份常量两处用）与 `OceanSurface.Sample`（体固连 q=R·lon/lat 上 8 波谱 + 有限差分法线，clamp 坡度 1.0）。`OceanWaveField` 改为包装共享常量。
+- **浮力**：`HullBuoyancy` 由零件体积生成探针（2 层×4 环），总体积按 `wetMass/(ρ·0.55)` 缩放，避免"3.5t 火箭只吃水 2m 像软木塞"。`Vessel.Water.cs`：三线性/角阻尼浮力 + 阻力，经 Bepu `SetThrust/SetControlTorque` 注入；`TryEnterWater` 挂在 OnRails / AdvanceFreeFlight，`IsInWater` 计入 `IsOnGround`/Regime。Viewer：入水挂求解器，**漂浮时不再被 `SurfaceAltitude>2000` 误释放**（修过一版）；水花/泡沫特效时间用 `WaterTimeOffset=now-simTime` 与渲染波同步。
+- **特效（简化为"水面白泡沫 + 喷溅水花"，不改海面几何）**：Scene 增加 `WaterDisturbance[12]`，每帧 mapped SSBO（binding 18，零填），OceanMesh 片元只做颜色混合；落水=小软白斑微扩张 1–2s 淡出，漂浮=水线细泡沫圈（0.08–0.3）；additive 粒子 16–88 颗受重力下落。**特效状态必须存体固连系**（`BodyFixedToLocal`），修过一版存惯性坐标导致 212 m/s 自转把水花甩出画面的 bug。诊断入口 `--splash-test`（日照深海上方 25 m 落默认火箭）。
+- 验证：Release 全解决方案 0 错误；冒烟仅剩既有 USSA76 12 km 失败；`TSP.Core.Tests/OceanBuoyancyTests.cs` 新增（环境 testhost 仍启动失败，逻辑经临时探针验证：单次 splash 事件、吃水 40–60%、随波升沉 ±2m、倾斜至 ~80° 横躺漂浮、无重复入水）；截图 `artifacts/screenshots/fx-92.png`/`fx-95.png`/`fx-100.png`（水面小泡沫 + 喷溅水花，无变形）。
+
+**落水特效再调（泡沫斑更大更随机且入水即消 / 水花更猛 / 关水体折射）**
+- `OceanMesh` 泡沫斑：半径改为 `(hullR·(1.85+0.75·speedFactor))+0.30`，宽度 `hullR·0.42+0.35·speedFactor`，寿命缩到 `0.45+0.35·speedFactor` s 快速淡出；轮廓用 `atan2` 角向 3/5/8 次低次谐波 + 每源 `WaterDisturbance.Seed`（写入 SSBO 第 8 个 float / shader `params.w`）打成不规则白斑；删掉漂浮尾迹泡沫（`StepWaterEffects` 不再发 wake，Program 不再传 wake 参数）→ 入水后白斑消失。
+- 水花：粒子池容量 160→320，发射 48–200 颗，粒径 0.34–1.06 m，上喷速度 `(3.0+0.68·impact)`、外扩 `(1.8+0.42·impact)`，alpha 0.92；保留 additive。
+- 关闭水体折射：`OceanMesh` 删除 `refract()` 屏幕空间偏移与深度校验采样，直接按 `screenUv` 取 `sceneColor`，光程用 `viewDir` 的径向投影 `path=min(waterDepth/max(-dot(viewDir,radial),0.25),80)`。
+- 验证：Release 构建 0 错误；截图 `artifacts/screenshots/fx2-92.png`（大泡沫斑+密集水花）、`fx2-96.png`（水花散开）、`fx2-112.png`（泡沫斑已消失，只剩飘散水珠）。

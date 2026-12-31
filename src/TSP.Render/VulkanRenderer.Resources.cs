@@ -1015,6 +1015,7 @@ public sealed partial class VulkanRenderer
         _allocator.DestroyBuffer(_mirrorUniformBuffer, _mirrorUniformAllocation);
         _allocator.DestroyBuffer(_probeUniformBuffer, _probeUniformAllocation);
         _allocator.DestroyBuffer(_particleBuffer, _particleAllocation);
+        _allocator.DestroyBuffer(_waterDisturbanceBuffer, _waterDisturbanceAllocation);
         for (var i = 0; i < _textureCount; i++)
         {
             _textures[i].View.Dispose();
@@ -1271,8 +1272,11 @@ public sealed partial class VulkanRenderer
         public float4 Absorption;    // rgb: per-metre absorption, w: refraction strength
         public float4 TerrainParams; // x: sea level raw (0..1), y: metres per raw below sea level, z: height texture index, w: 1 when valid
         public float4 Anchor;        // xyz: sea-level point radially below the eye (camera-relative render space), w: unused
-        public float4 GroundHi;      // xyz: body-fixed planet-centred position of the same sea point (hi part), w: unused
-        public float4 GroundLo;      // xyz: residual of GroundHi (lo part), w: unused
+        public float4 GroundHi;      // xy: body-fixed wave anchor x/z (hi part, only feeds slow noise fields), zw: unused
+        public float4 GroundLo;      // xy: residual of GroundHi (lo part), zw: unused
+        public float4 WavePhase0;    // x/y/z/w: absolute base phases of waves 0..3 (rad, computed in double on the CPU)
+        public float4 WavePhase1;    // x/y/z/w: absolute base phases of waves 4..7
+        public float4 WaveNoisePhase; // x/y/z/w: anchored phases of the four smooth noise plane waves
     }
 
     private struct ObjectConstants

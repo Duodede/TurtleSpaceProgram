@@ -11,6 +11,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Shared wave spectrum constants: one source of truth for the GPU shader and the Core buoyancy query. -->
+    <Compile Include="..\TSP.Core\Water\OceanWaveSpectrum.cs" Link="OceanWaveSpectrum.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Ahwoo.Brutal.Core" Version="2026.10.4" />
     <PackageReference Include="Ahwoo.Brutal.Glfw" Version="2026.10.5" />
     <PackageReference Include="Ahwoo.Brutal.Gltf" Version="2026.10.3" />

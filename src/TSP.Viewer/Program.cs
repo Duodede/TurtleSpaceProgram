@@ -16,6 +16,7 @@ using TSP.Core.Physics;
 using TSP.Core.Rendering;
 using TSP.Core.Terrain;
 using TSP.Core.Vessels;
+using TSP.Core.Water;
 using TSP.Core.World;
 using TSP.Viewer;
 
@@ -570,7 +571,8 @@ static unsafe void Run()
     // --reentry：直接从 76 km 高空、5.0 km/s、-8° 航迹角俯冲再入的调试场景。
     // 用来目检再入热模型、红热表面、烧蚀粒子与激波/等离子体层；不落地放置。
     bool reentryMode = Environment.GetCommandLineArgs().Contains("--reentry");
-    bool startOnGround = !Environment.GetCommandLineArgs().Contains("--orbit") && !reentryMode
+    bool splashTest = Environment.GetCommandLineArgs().Contains("--splash-test");
+    bool startOnGround = !Environment.GetCommandLineArgs().Contains("--orbit") && !reentryMode && !splashTest
         && !collisionTest && fleetCloseDistance is null;
     // --seaside：地面开场的落点改为"海边"（向阳、低海拔平缓陆地、旁边就是开阔海面），
     // 配合 scripts\play-seaside.cmd 让新海面系统一进游戏就在眼前。
@@ -740,6 +742,7 @@ static unsafe void Run()
 
     double lastTime = Glfw.Time;
     int lastGroundState = -1;
+    bool solverIsWaterborne = false;
 
     bool dragging = false;
     double lastX = 0.0, lastY = 0.0;
@@ -1529,6 +1532,42 @@ static unsafe void Run()
         }
     }
 
+    if (splashTest)
+    {
+        // Diagnostic drop: start the default rocket 25 m above open ocean, co-rotating with the planet, so
+        // the splashdown / buoyancy path can be inspected with --shot / --shot-frame.
+        Double3 oceanBody = default;
+        double bestRaw = 1.0;
+        Double3 towardSunForTest = (system.Root.AbsolutePositionAt(simTime) - terrainBody.AbsolutePositionAt(simTime)).Normalized;
+        Double3 towardSunBodyForTest = terrainBody.DirectionToBody(towardSunForTest, simTime);
+        for (int iy = 1; iy < 48; iy++)
+        {
+            for (int ix = 1; ix < 96; ix++)
+            {
+                double u = (double)ix / 96.0;
+                double v = (double)iy / 48.0;
+                Double3 d = TerrainSurface.FromUv(u, v);
+                if (Math.Abs(d.Y) > 0.7) continue;
+                if (Double3.Dot(d, towardSunBodyForTest) < 0.35) continue;
+                double raw = terrainSurface.HeightMap.SampleGray((float)u, (float)v);
+                if (raw < bestRaw)
+                {
+                    bestRaw = raw;
+                    oceanBody = d;
+                }
+            }
+        }
+        if (bestRaw < terrainSurface.SeaLevel)
+        {
+            Double3 oceanWorld = terrainBody.DirectionToWorld(oceanBody, simTime);
+            Double3 dropPos = oceanWorld * (terrainSurface.MeanRadius + 25.0);
+            Quat dropOrientation = Quat.FromToRotation(Double3.UnitY, oceanWorld);
+            vessel.AttachSurface(terrainSurface);
+            vessel.SetStateForTest(dropPos, vessel.Body.SurfaceVelocityAt(dropPos), dropOrientation);
+            Log.Info($"[water-test] drop above ocean raw={bestRaw:F3} alt=25m");
+        }
+    }
+
     var terrainLodSettings = new TerrainLodSettings
     {
         // 14：向 KSP PQS 看齐——贴近观察者的地形细分得更密。9 级（8.9 km 块、559 m 顶点间距）时俯视海岸是折线尖角；
@@ -1709,6 +1748,7 @@ static unsafe void Run()
         trackVessel = false;
         trackVesselWasActive = false;
         lastGroundState = -1;
+        solverIsWaterborne = false;
         ui.Plan = null;
         ui.Say($"control {vessel.DisplayName}", simTime);
         Log.Info($"[fleet] control -> {vessel.Id} ({vessel.DisplayName}) body={vessel.Body.Id} " +
@@ -1821,6 +1861,7 @@ static unsafe void Run()
         }
 
         lastGroundState = -1;
+        solverIsWaterborne = false;
         lastTime = Glfw.Time;
         ui.Plan = null;
         ui.Say("launched from VAB", simTime);
@@ -3166,6 +3207,9 @@ static unsafe void Run()
                 vessel.SasTargetDirection = toTarget.LengthSquared > 1e-12 ? toTarget.Normalized : Double3.Zero;
             }
 
+            // Water waves animate on wall time in the renderer; keep buoyancy on the same clock.
+            vessel.WaterTimeOffset = now - simTime;
+
             // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
             Log.Stage("sim sync");
             vessel.SyncTo(system, simTime);
@@ -3181,6 +3225,7 @@ static unsafe void Run()
                 if (other.IsOnSurface || other.ContactSolver is not null)
                     continue;
 
+                other.WaterTimeOffset = now - simTime;
                 other.SyncTo(system, simTime);
             }
 
@@ -3373,6 +3418,27 @@ static unsafe void Run()
                 lastGroundState = groundState;
             }
 
+            // ── 落水时把接触求解器挂上（浮力同样通过 Bepu 刚体积分）──
+            if (useBepu && vessel.ContactSolver is null && vessel.IsInWater && !vessel.IsOnSurface
+                && !vessel.CollisionPhysicsActive)
+            {
+                bepuWorld ??= vessel.Assembly is { } waterAssemblyForSolver
+                    ? new BepuContactWorld(terrainSurface, waterAssemblyForSolver, vessel.PropellantMass)
+                    : new BepuContactWorld(terrainSurface, hullWidth: 2.4,
+                        hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
+
+                Double3 waterUp = vessel.PositionAt(simTime).Normalized;
+                RebuildSolverInBodyFrame(bepuWorld, vessel, waterUp, simTime);
+                vessel.ContactSolver = bepuWorld;
+                solverIsWaterborne = !vessel.IsOnSurface;
+
+                Log.Info($"[water] 落水接管：Bepu 求解器已挂上（吃水 {vessel.WaterImmersion * 100.0:F0}% 船高，水面净空 {vessel.WaterClearance:F2} m）");
+            }
+            else if (vessel.ContactSolver is not null && vessel.IsOnSurface)
+            {
+                solverIsWaterborne = false;
+            }
+
             // ── 飞离地面后释放求解器 ──
             // 物理模式由"有没有求解器"决定（见 Vessel.SyncTo），所以只要还挂着，
             // 弹起、翻滚、再落地都在同一套物理里连续演化——这正是需要的。
@@ -3381,11 +3447,33 @@ static unsafe void Run()
             // 阈值 2000 m：碰撞网格是 6000 m 见方（±3000），2 km 仍在物理气泡内，
             // 也远超任何着陆弹跳（撞 30 m/s 才弹 1 m 量级）。
             // 换句话说：只要还可能碰到地面，就交给 Bepu 算。
-            if (vessel.ContactSolver is not null && !vessel.IsOnSurface && vessel.SurfaceAltitude > 2000.0)
+            if (vessel.ContactSolver is not null && !vessel.IsOnSurface && !vessel.IsInWater
+                && (vessel.SurfaceAltitude > 2000.0
+                    || (solverIsWaterborne && vessel.WaterClearance > 3.0)))
             {
                 vessel.ContactSolver = null;
+                solverIsWaterborne = false;
 
                 Log.Info($"[ground] 已离地 {vessel.SurfaceAltitude / 1000.0:F1} km，交回轨道积分");
+            }
+
+            // ── 落水水花与海面泡沫环 ──
+            if (vessel.ConsumeWaterEntry(out WaterEntryInfo waterEntry))
+            {
+                double waterGravity = vessel.Body.GravitationalParameter
+                                      / Math.Max(vessel.PositionAt(simTime).LengthSquared, 1.0);
+                if (flightView)
+                {
+                    // Effect state lives in the planet's rotating frame so the spray and foam stay with the sea.
+                    Double3 entryBody = vessel.Body.WorldToBody(waterEntry.Position, simTime);
+                    Double3 normalBody = vessel.Body.WorldToBody(waterEntry.Normal, simTime).Normalized;
+                    Double3 relativeVelocity = waterEntry.Velocity - vessel.Body.SurfaceVelocityAt(waterEntry.Position);
+                    Double3 velocityBody = vessel.Body.WorldToBody(relativeVelocity, simTime);
+                    extract.EmitWaterSplash(entryBody, normalBody, velocityBody,
+                        waterEntry.ImpactSpeed, waterEntry.HullRadius, waterGravity);
+                }
+
+                Log.Info($"[water] splashdown impact={waterEntry.ImpactSpeed:F1}m/s hullR={waterEntry.HullRadius:F2}m");
             }
 
             // 状态变化立刻落盘。崩溃前最后一条状态记录就是最有力的线索：
@@ -4319,6 +4407,10 @@ static unsafe void Run()
                     }
                 }
             }
+
+            // Splash spray and impact foam patches (advanced even when the vessel is out of the water so they fade).
+            Double3 splashBodyCenterWorld = vessel.Body.AbsolutePositionAt(simTime);
+            extract.StepWaterEffects((float)Math.Min(frameSeconds, 0.1), camera.Eye, splashBodyCenterWorld);
 
             extract.EndFrame();
 
@@ -6145,7 +6237,7 @@ static FleetMember? DrawVesselMapOverlay(
         {
             ImGui.Text(vessel.DisplayName);
             ImGui.Text($"body {vessel.Body.DisplayName}");
-            string state = vessel.IsOnSurface ? "landed" : vessel.IsBurning ? "burning" : "in orbit";
+            string state = vessel.IsOnSurface ? "landed" : vessel.IsInWater ? "floating" : vessel.IsBurning ? "burning" : "in orbit";
             ImGui.Text(state);
             ImGui.Separator();
 

@@ -40,6 +40,11 @@ public sealed partial class VulkanRenderer : IDisposable
     /// </summary>
     public const int MaxParticles = 4096;
 
+    /// <summary>Water-surface disturbance sources fed to the mesh-ocean fragment shader (splash rings, wakes).</summary>
+    public const int MaxWaterDisturbances = Scene.MaxWaterDisturbances;
+
+    private const int WaterDisturbanceStride = 32;
+
     /// <summary>Bytes per <see cref="ParticleInstance" />: two vec4s, matching the shader's Particle block.</summary>
     private const int ParticleStride = 32;
 
@@ -190,6 +195,8 @@ public sealed partial class VulkanRenderer : IDisposable
     private VkSampler _probeSampler;
     private readonly VmaAllocation _particleAllocation;
     private readonly VkBuffer _particleBuffer;
+    private readonly VkBuffer _waterDisturbanceBuffer;
+    private readonly VmaAllocation _waterDisturbanceAllocation;
 
     // Bloom chain: one sampler-only descriptor set per pass source (prefilter, each downsample, each
     // upsample, and the composite), because a descriptor set is what pins the source texture.
@@ -682,12 +689,30 @@ public sealed partial class VulkanRenderer : IDisposable
         );
         _particleMapped = particleAllocationInfo.PMappedData;
 
+        // Water foam disturbances: two vec4s per source, rewritten every frame and read by the ocean fragment shader.
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo
+            {
+                Size = ByteSize.Of(MaxWaterDisturbances * WaterDisturbanceStride),
+                Usage = VkBufferUsageFlags.StorageBufferBit,
+            },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out _waterDisturbanceBuffer,
+            out _waterDisturbanceAllocation,
+            out var disturbanceAllocationInfo
+        );
+        _waterDisturbanceMapped = disturbanceAllocationInfo.PMappedData;
+
         // Meshes are registered by the frame loop through AddMesh, so the constructor does not need a static list.
 
         // Descriptors: frame uniforms, shadow cascades, material textures, IBL, the resolved HDR colour, the
         // per-frame particle buffer, the scene depth (soft particles), the mirror output, the reflection probe
         // and the screen-space reflection result, plus the Firefly-style airstream occlusion map.
-        var bindings = new VkDescriptorSetLayoutBinding[18];
+        var bindings = new VkDescriptorSetLayoutBinding[19];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -798,6 +823,15 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.VertexBit | VkShaderStageFlags.GeometryBit | VkShaderStageFlags.FragmentBit,
         };
 
+        // Water-surface foam disturbances (ocean mesh fragment shader).
+        bindings[18] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 18,
+            DescriptorType = VkDescriptorType.StorageBuffer,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -809,7 +843,7 @@ public sealed partial class VulkanRenderer : IDisposable
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 3 },
             new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (15 + MaxTextures) },
-            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 3 },
+            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 6 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
             new DescriptorPoolEx.CreateInfo { MaxSets = 3, PoolSizes = poolSizes },
@@ -978,6 +1012,13 @@ public sealed partial class VulkanRenderer : IDisposable
             Range = ByteSize.Of(MaxParticles * ParticleStride),
         };
 
+        var waterDisturbanceInfo = new VkDescriptorBufferInfo
+        {
+            Buffer = _waterDisturbanceBuffer,
+            Offset = new ByteSize64(0),
+            Range = ByteSize.Of(MaxWaterDisturbances * WaterDisturbanceStride),
+        };
+
         Span<VkWriteDescriptorSet> writes =
         [
             new()
@@ -1012,6 +1053,7 @@ public sealed partial class VulkanRenderer : IDisposable
             default, // plume colour table
             default, // plume noise
             default, // airstream occlusion map
+            default, // water disturbances
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -1160,6 +1202,15 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&airstreamInfo,
             };
 
+            writes[18] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 18,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.StorageBuffer,
+                BufferInfo = (VkDescriptorBufferInfo*)&waterDisturbanceInfo,
+            };
+
             _device.UpdateDescriptorSets(writes, []);
         }
 
@@ -1167,7 +1218,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // a different camera without duplicating every binding by hand.
         _mirrorDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var descriptorCopies = new VkCopyDescriptorSet[18];
+        var descriptorCopies = new VkCopyDescriptorSet[19];
         for (var binding = 0; binding < descriptorCopies.Length; binding++)
         {
             descriptorCopies[binding] = new VkCopyDescriptorSet
@@ -1206,7 +1257,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Probe capture set: another copy of the frame set, backed by the probe's own uniform buffer.
         _probeDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var probeCopies = new VkCopyDescriptorSet[18];
+        var probeCopies = new VkCopyDescriptorSet[19];
         for (var binding = 0; binding < probeCopies.Length; binding++)
         {
             probeCopies[binding] = new VkCopyDescriptorSet
@@ -2671,6 +2722,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private unsafe void* _mirrorUniformMapped;
     private unsafe void* _probeUniformMapped;
     private unsafe void* _particleMapped;
+    private unsafe void* _waterDisturbanceMapped;
 
     /// <summary>Set when the surface rejected a frame because the window changed; the app rebuilds on the next tick.</summary>
     public bool SwapchainOutOfDate { get; private set; }
@@ -3059,6 +3111,39 @@ public sealed partial class VulkanRenderer : IDisposable
                 _particleAllocation,
                 ByteSize.Zero,
                 ByteSize.Of(particleCount * ParticleStride)
+            );
+        }
+
+        // Water foam sources: 2 vec4s each (center+radius, strength+width+fill). Unused slots are zeroed so
+        // the shader can test strength > 0 without a separate count.
+        {
+            var disturbanceCount = Math.Clamp(scene.WaterDisturbanceCount, 0, MaxWaterDisturbances);
+            var disturbanceSlots = (float*)_waterDisturbanceMapped;
+            for (var i = 0; i < MaxWaterDisturbances; i++)
+            {
+                int o = i * 8;
+                if (i < disturbanceCount)
+                {
+                    WaterDisturbance d = scene.WaterDisturbances[i];
+                    disturbanceSlots[o + 0] = d.Center.X;
+                    disturbanceSlots[o + 1] = d.Center.Y;
+                    disturbanceSlots[o + 2] = d.Center.Z;
+                    disturbanceSlots[o + 3] = d.Radius;
+                    disturbanceSlots[o + 4] = d.Strength;
+                    disturbanceSlots[o + 5] = d.Width;
+                    disturbanceSlots[o + 6] = d.Fill;
+                    disturbanceSlots[o + 7] = d.Seed;
+                }
+                else
+                {
+                    for (int k = 0; k < 8; k++)
+                        disturbanceSlots[o + k] = 0f;
+                }
+            }
+            _allocator.FlushAllocation(
+                _waterDisturbanceAllocation,
+                ByteSize.Zero,
+                ByteSize.Of(MaxWaterDisturbances * WaterDisturbanceStride)
             );
         }
 
