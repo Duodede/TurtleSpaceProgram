@@ -13,8 +13,8 @@ namespace TSP.Render;
 /// </summary>
 public sealed partial class VulkanRenderer
 {
-    private const int OceanGridRings = 72;
-    private const int OceanGridSegments = 144;
+    private const int OceanGridRings = 200;
+    private const int OceanGridSegments = 320;
 
     private VkBuffer _oceanGridViewBuffer;
     private VmaAllocation _oceanGridViewAllocation;

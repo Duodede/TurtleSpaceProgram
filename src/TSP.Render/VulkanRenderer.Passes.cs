@@ -797,6 +797,20 @@ public sealed partial class VulkanRenderer
             if (water.Radius <= 0.0f)
                 continue;
 
+            Span<float> phases = stackalloc float[OceanWaveField.WaveCount];
+            Span<float> noisePhases = stackalloc float[OceanWaveField.NoiseWaveCount];
+            double anchorX = (double)water.GroundHi.X + water.GroundLo.X;
+            double anchorZ = (double)water.GroundHi.Y + water.GroundLo.Y;
+            OceanWaveField.ComputeBasePhases(
+                anchorX,
+                anchorZ,
+                water.WaveScale,
+                water.WindDirection.X,
+                water.WindDirection.Y,
+                phases
+            );
+            OceanWaveField.ComputeNoisePhases(anchorX, anchorZ, noisePhases);
+
             var push = new OceanConstants
             {
                 CenterRadius = new float4(water.Center, water.Radius),
@@ -809,6 +823,9 @@ public sealed partial class VulkanRenderer
                 Anchor = new float4(water.Anchor, 0f),
                 GroundHi = new float4(water.GroundHi, 0f),
                 GroundLo = new float4(water.GroundLo, 0f),
+                WavePhase0 = new float4(phases[0], phases[1], phases[2], phases[3]),
+                WavePhase1 = new float4(phases[4], phases[5], phases[6], phases[7]),
+                WaveNoisePhase = new float4(noisePhases[0], noisePhases[1], noisePhases[2], noisePhases[3]),
             };
 
             _commandBuffer.PushConstants(

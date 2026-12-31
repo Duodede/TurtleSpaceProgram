@@ -46,7 +46,7 @@ public enum BurnPhase
 /// 通用物理引擎的 float 与自适应步长在这里只会添乱。二体 + 推力是个
 /// 4 阶 RK4 就能做到米级精度的问题，自己写更短、更准、更好测。
 /// </summary>
-public sealed class Vessel
+public sealed partial class Vessel
 {
     /// <summary>物理积分步长（s）：固定 1/120，与 PhysicsConstants.FixedDt 同源。</summary>
     public const double PhysicsStep = PhysicsConstants.FixedDt;
@@ -356,7 +356,7 @@ public sealed class Vessel
     }
 
     /// <summary>当前模拟域。</summary>
-    public PhysicsRegime Regime => (_onSurface || ContactSolver is not null)
+    public PhysicsRegime Regime => (_onSurface || _inWater || ContactSolver is not null)
         ? PhysicsRegime.LocalContact
         : (IsBurning || _stateAuthoritative || _localFlightMode)
             ? PhysicsRegime.LocalFlight
@@ -557,7 +557,7 @@ public sealed class Vessel
     /// 各处自己写 `IsOnSurface || ContactSolver is not null` 早晚漏一处，
     /// 横躺在地面静止时地图视图又冒出航天器轨道线就是这么来的。
     /// </summary>
-    public bool IsOnGround => _onSurface || ContactSolver is not null;
+    public bool IsOnGround => _onSurface || _inWater || ContactSolver is not null;
 
     /// <summary>船体最低接触点相对地表的净空（m）。负值表示已穿透。</summary>
     public double SurfaceAltitude
@@ -1209,6 +1209,7 @@ public sealed class Vessel
             AngularVelocity = angularVelocity ?? Double3.Zero,
         };
         _onSurface = false;
+        _inWater = false;
         _localFlightMode = false;
         _stateAuthoritative = true;
         ResetThermal();
@@ -1230,6 +1231,7 @@ public sealed class Vessel
         _stateAuthoritative = false;
         _localFlightMode = false;
         _onSurface = false;
+        _inWater = false;
         _airborneSteps = 0;
         _hasPreviousState = false;
         _surface = null;
@@ -1254,6 +1256,7 @@ public sealed class Vessel
         CollisionPhysicsActive = true;
         _localFlightMode = false;
         _onSurface = false;
+        _inWater = false;
         _stateAuthoritative = true;
         _hasPreviousState = false;
     }
@@ -1293,6 +1296,7 @@ public sealed class Vessel
         _hasPreviousState = false;
         _localFlightMode = false;
         _onSurface = false;
+        _inWater = false;
         RefitOrbit();
     }
 
@@ -1557,7 +1561,7 @@ public sealed class Vessel
 
         // 解析轨道（OnRails）不跑物理 tick：离域期间的热量按模拟时间差做被动辐射冷却，
         // 免得上次再入的余热在轨道上一直冻着；进入局部模拟域后由 tick 接管，时钟重新起算。
-        if (_localFlightMode || _onSurface || ContactSolver is not null)
+        if (_localFlightMode || _onSurface || _inWater || ContactSolver is not null)
         {
             _hasThermalClock = false;
         }
@@ -1582,7 +1586,7 @@ public sealed class Vessel
         //     用 _onSurface 当开关会留下致命空档——弹起瞬间接触消失、标志变 false，
         //     求解器随即停摆，船在空中翻滚时不再受任何力矩，姿态冻在离地那一帧。
         //   · 没有求解器（--no-bepu）：仍然按老的"贴地"判据走自研弹簧-阻尼路径。
-        if (ContactSolver is not null || _onSurface)
+        if (ContactSolver is not null || _onSurface || _inWater)
         {
             if (!IsBurning)
                 TryBeginManualThrust(time);
@@ -1591,7 +1595,7 @@ public sealed class Vessel
 
             // 没有求解器时：起飞离地后本帧剩余时间若还在点火，交回点火积分
             // （有求解器时物理模式会继续用求解器推进，不需要这一手）。
-            if (ContactSolver is null && !_onSurface && IsBurning)
+            if (ContactSolver is null && !_onSurface && !_inWater && IsBurning)
                 AdvanceBurn(time);
 
             return;
@@ -1607,6 +1611,12 @@ public sealed class Vessel
                 AdvanceBurn(time);
             else
                 AdvanceFreeFlight(time);
+
+            if (_inWater)
+            {
+                AdvanceSurface(time);
+                return;
+            }
 
             if (!_onSurface)
             {
@@ -1677,6 +1687,13 @@ public sealed class Vessel
         if (TryEnterAtmosphere(time))
         {
             AdvanceFreeFlight(time);
+            return;
+        }
+
+        // 落水：解析轨道一步跨过海面时，先交给浮力物理（浅滩沉底后 Bepu 仍会接触海床）。
+        if (TryEnterWater(time))
+        {
+            AdvanceSurface(time);
             return;
         }
 
@@ -2057,7 +2074,7 @@ public sealed class Vessel
         // 弹起瞬间 _onSurface 会变 false，但船仍在物理气泡内，必须继续由求解器推进，
         // 否则空中翻滚的那一段没有力矩，姿态会冻住（见 SyncTo 的注释）。
         // 没有求解器时退回老判据，保证 --no-bepu 路径不受影响。
-        while ((ContactSolver is not null || _onSurface) && _clock + PhysicsStep <= target + 1e-9)
+        while ((ContactSolver is not null || _onSurface || _inWater) && _clock + PhysicsStep <= target + 1e-9)
         {
             // 时间加速下 target 可能跳很远；地面模式在 Viewer 里已被压到 1x，
             // 这里再兜一道，防止异常输入把主循环卡死。
@@ -2077,12 +2094,15 @@ public sealed class Vessel
     {
         int guard = 0;
 
-        while (!_onSurface && _clock + PhysicsStep <= target + 1e-9)
+        while (!_onSurface && !_inWater && _clock + PhysicsStep <= target + 1e-9)
         {
             if (++guard > 20_000) break;
 
             SnapshotTick();
             StepBallistic(PhysicsStep);
+
+            if (TryEnterWater(_clock))
+                return;
 
             if (TryEnterSurface(_clock))
                 return;
@@ -2256,8 +2276,9 @@ public sealed class Vessel
             // 空气随天体自转，所以必须以惯性速度采样（EvaluateAerodynamics 内部处理）。
             EvaluateAerodynamics(dt, out Double3 solverAeroForce, out Double3 solverAeroTorque);
             AdvanceThermal(dt);
-            Double3 totalForceWorld = solverThrust + solverAeroForce;
-            Double3 totalTorqueWorld = Attitude.ToWorld(_solverControlTorque + solverAeroTorque);
+            EvaluateBuoyancy(_position, _velocity, Attitude, _clock, out Double3 buoyancyForce, out Double3 buoyancyTorque);
+            Double3 totalForceWorld = solverThrust + solverAeroForce + buoyancyForce;
+            Double3 totalTorqueWorld = Attitude.ToWorld(_solverControlTorque + solverAeroTorque) + buoyancyTorque;
 
             // ── 撞地反弹 ──
             // 必须在 Step **之前**给：Bepu 的接触只把法向速度消到 0，一旦解算完，
@@ -2334,6 +2355,11 @@ public sealed class Vessel
         AdvanceThermal(dt);
         force += aeroForceWorld;
         torqueWorld += Attitude.ToWorld(aeroTorqueBody);
+
+        // ── 浮力（仅 --no-bepu 旧积分路径；Bepu 路径在上面直接注入求解器）──
+        EvaluateBuoyancy(_position, _velocity, Attitude, _clock, out Double3 waterForce, out Double3 waterTorque);
+        force += waterForce;
+        torqueWorld += waterTorque;
 
         // ── 推力 ──
         if (IsBurning)
@@ -2443,9 +2469,9 @@ public sealed class Vessel
         _position += _velocity * dt;
         RefreshMassDependentState();
 
-        if (contactCount > 0 && inertia.IsPositive)
+        if ((contactCount > 0 || _inWater) && inertia.IsPositive)
         {
-            // 接触力矩是父系（当前天体惯性系）的，转入体坐标系再积分。
+            // 接触/浮力力矩是父系（当前天体惯性系）的，转入体坐标系再积分。
             Double3 torqueBody = Attitude.ToBody(torqueWorld);
             Attitude.Integrate(torqueBody, inertia, dt);
         }

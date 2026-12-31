@@ -685,8 +685,10 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
 
 ### 3.11 海面水系统（`docs/water/0001-ocean-system-plan.md`）
 
-海面不是贴图、也不是网格，而是渲染层一个**全屏解析球 pass**（`RecordOceanPass`，紧跟 `RecordAtmospherePass`、先于粒子 pass，
-`ShaderSources.Ocean.cs`）。参数由提取层每帧写进 `Scene.WaterSurfaces`（≤ `MaxWaterSurfaces` = 2，`WaterSurfaceCount`、
+海面不是贴图，而是渲染层的独立海面层（`RecordOceanPass`，紧跟 `RecordAtmospherePass`、先于粒子 pass）：
+**近距飞行视图**画相机跟随的极坐标海面网格（160 环 × 256 段，`ShaderSources.OceanMesh.cs`，顶点做 Gerstner 位移）；
+**远距 / 地图视图**（`UseMask=1`）仍用全屏解析球（`ShaderSources.Ocean.cs`，`OceanWaveSlope` 法线级波）。
+参数由提取层每帧写进 `Scene.WaterSurfaces`（≤ `MaxWaterSurfaces` = 2，`WaterSurfaceCount`、
 `WaterTime` 波面时间＝墙钟 `now`）。
 
 - **海面球**：球心 = 天体中心（渲染空间），半径 = `TerrainSurface.MeanRadius`（海拔 0 的海平面，`ElevationFromRaw(raw==SeaLevel)==0`）。
@@ -706,29 +708,87 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
     无高度图时的后备：近距仍按深度缓冲普通深度测试 + `clamp(tHit*0.0008, 0.8, 1.6)` 偏置，远距/地图（`UseMask=1`，膨胀 1.002 底球挡深度）
     用 surface 贴图 R 通道海洋掩码（255 = 水，B 通道 metallic 必须恒 0）。
     **不要用 `gap` + `fwidth` 渐变带裁海岸**：在 23 m 海崖上 `fwidth` 被夹到 `pixelWorld*4`，会画出几十像素宽的同心莫尔环。
-  - **波浪**：切平面（east/north，由径向解析构造）上多倍频解析波法线（`OceanWaveSlope`）：每倍频坡度权重 `steepness·w_i`（w 几何衰减 0.62、和≈1）、
+  - **近距网格海面（`ShaderSources.OceanMesh.cs`，`VulkanRenderer.Ocean.cs`，波谱共享在 `OceanWaveField.cs`）**：200×320 极坐标网格（`t` 对数径向
+    0.75 m→地平线×1.2）。顶点 8 个 Gerstner 波（`OceanWaveField.FanAngles/WaveScales/WaveWeights/PhaseOffsets`，shader 常量由它注入）：
+    主涌浪 85 m + 7 个尾波（1.000/0.743/0.531/0.409/0.286/0.217/0.149/0.111 互不成谐波，权重 0.30..0.02，扇形 0.05..1.75 rad，
+    choppy 上限 1.25、高度系数 0.75，`WaveAmplitude=0.48` → 浪高 rms≈1.3 m、峰≈±3.5 m）。去重复四件套：① 波长互不成整数比；
+    ② 双尺度平滑 warp：**4 个不可公度平面波的 `OceanNoiseTheta`**（`OceanWaveField.NoiseKX/NoiseKZ/NoiseDrift` 注入 GLSL，低频 2 个 ±17 m + 高频 2 个 ±1.25 m；相位 `k·q_anchor` CPU double 算好经 push `waveNoisePhase` 传入）；③ 每波相位摆动 `bend`（同一 θ 线性组合，~190 m）+ 波群包络 `group`（θ 组合，0.55..1.40）；
+    ④ 采样器解析不了的短波按 `smoothstep(3,6,lambda/sampleSpacing)` 淡出（顶点按网格间距，片元按像素足迹；`chopNoise` 33 m 同理）。
+    **禁用哈希 value noise（`OceanNoise2`）做 warp/波群/泡沫扰动**：它虽是平滑插值但有格点（~40 m 格），格点边界 + 有限差分把法线打成三角马赛克、随相机网格移动，泡沫里也呈格纹摩尔纹；平面波叠加 C∞ 且无格点。
+    **波的坐标系（踩过三次坑）**：必须用**行星体固连的等距圆柱度量坐标** `q = (R·lon, R·lat)`，锚点是相机正下方海点（`WaterSurface.GroundHi/Lo`
+    存锚点图坐标 hi/lo，x/y 分别 = R·lon / R·lat）。绝不能用相机当前切平面的 east/north 投影绝对位置（旧版：相机动波就跟着动、
+    且绝对坐标 ~2.9e6 m 在 float32 下 0.25 m 量化 → 三角网格边出现大量割裂亮线）。**相位大项 k·(dir·q_anchor) 在 CPU double 里算好**
+    （`OceanWaveField.ComputeBasePhases`，经 push 的 `wavePhase0/1` 传入；噪声相位 `ComputeNoisePhases`→`waveNoisePhase`），
+    shader 只算 `k·(dir·q_local)`（局部小坐标，varying 也只传 q_local）；冒烟有“固定世界点相位与相机锚点无关”回归检查；
+    shader 局部偏移 `q_local = (east·offset/cosLat, north·offset)`，east 必须是**真东向** `cross(up, +Y)`（纬度增加方向为 `cross(east, up)`；
+    用 `cross(Y, up)` 会东西南北全反 → 相位变成 2·base − k·q 随相机滑移）；顶点横向位移回物理米时乘 `cosLat`，片元法线差分步长 x 方向除 `cosLat`。
+    噪声平面波只用 `q_local` + CPU 锚点相位（不要再把 q_anchor 加进噪声坐标，float 量化会成阶梯）。
+    **波只在相机近场**（`vWaveFade = 1 − smoothstep(waveNear, waveFar, 水平距离)`，`waveNear = max(600, camHeight·1.5)`、
+    `waveFar = max(1700, camHeight·4.0)`，`camHeight = |cam−center|−R`；地面视角仍 0.6–1.7 km，轨道高空按高度放大，否则可见海面全在 fade 外
+    变成没有波纹的镜面 →“油一样粘稠”）；顶点位移/choppy/片元法线/白沫共用 `steep`，不要再乘第二遍 fade；
+    网格仍铺到地平线，窗外是平静海面。片元法线是同一 `OceanWaveDisp` 的有限差分，像素足迹 `pixelFootprint = pixelWorld / max(cosView, 0.02)`
+    同时作为短波淡出的 `sampleSpacing`（防远处法线/高光摩尔纹）；`eps = max(0.5, 0.5·pixelFootprint)`；坡度夹 1.0。
+  - **岸线柔化（近距网格）**：静态高度图裁边的 `edgeCoverage`（1 px AA）之外再乘
+    `smoothstep(0, max(0.22 m, 2·depthPerPixel), waterDepth)`，让水覆盖率在贴岸浅水渐变（透出湿海床，而不是一刀切 alpha）；
+    岸线泡沫=**单条 ~0.5 m 水平离岸距离的软带**：`shoreDistance = waterDepth × (pixelWorld / cosView) / fwidth(waterDepth)`
+    （**必须除 `cosView`**），`foam = (1 − smoothstep(0, stripWidth, shoreDistance)) × 0.5/stripWidth`，
+    `stripWidth = max(0.5, shorePixel·1.5)`（远处加宽到 ~1.5 px 并按比例减淡，避免闪烁）。
+    **不要再加任何噪声扰动、拍岸条纹、浪峰白沫**：平滑平面波/哈希噪声/高度阈值白沫在掠射角下都会被压成
+    竖条/虚线摩尔纹（用户明确要求就留一条 0.5 m 渐变到透明的带子）。
+  - **波浪（远距解析路径）**：切平面（east/north，由径向解析构造）上多倍频解析波法线（`OceanWaveSlope`）：每倍频坡度权重 `steepness·w_i`（w 几何衰减 0.62、和≈1）、
     方向按黄金角扇形散开、波数比 1.56（非谐波，避免规则网格纹）、两个余弦相位扭曲（choppy）、扩散关系 `ω=sqrt(9.81k)·speed`；
     按像素足迹 `tHit·pixelAngle/cosView` 淡掉高频（`cyclesPerPixel` 0.25→0.65）；浅水（`smoothstep(0,12 m, depth)`）波幅衰减；坡度长度夹 0.75。
   - **水体**：`waterDepth`（高度图算出的米，静态平滑），`T = exp(-σ·path)`（σ 默认 `(0.34, 0.06, 0.025)/m`：浅滩透出海床→青绿，深海只剩体散射 `DeepColor=(0.012,0.075,0.19)`×日光）；
+    光学路径 `path = min(waterDepth / max(-dot(refracted, radial), 0.25), 80)`（沿折射线走，不是垂直水深；同一 path 用于透射率和折射采样目标偏移）；
     **折射**：`refract(viewDir, normal, 1/1.333)` 把交点沿折射线投到海床深度处、`viewProj` 投影得屏幕 uv，采样 `_hdrResolve`（不含大气），
     采样点重建深度不在水面之后（船体/陆地在前面）就退回不偏移采样；`absorption.w = scene.TransparentRefraction`（0 关折射）。掩码模式下没有水深，按 1500 m 深海（无折射）。
-  - **反射/高光**：Fresnel Schlick F0=0.02；反射天空用 `SkyAtmosphereScattering(reflectDir, …, skyUp=当地径向, altitude=0, maxDistance=-1)`；
-    太阳高光 GGX（粗糙度 0.06→0.22 随坡度）；`OceanEclipse`（与 PBR `PlanetEclipse` 同式的行星本影）与太阳高度压暗（夜面只剩 `ambient`）；
-    浅水（`waterDepth` 0.5–14 m）压平波浪 `shoal`，浅水反射按 `mix(0.35, 1.0, depth/8)` 削弱 Fresnel（掠射角下浅滩才透得出青绿与海床）；
+  - **反射/高光**：Fresnel Schlick F0=0.02 **不再按水深削弱**（浅水透出海床交给透射率；`mix(0.35,1,depth/8)` 会让整条近岸带像隔着玻璃看白沙，
+    侧面发白）；反射天空用 `SkyAtmosphereScattering(reflectDir, …, skyUp=当地径向, altitude=0, maxDistance=-1)`，只对下探到地平线以下的
+    反射射线抬到 0.014（~0.8°，原 0.08/4.6° 把所有掠射反射压到同一条亮地平带 → 像油一样平滑均匀），`ambient × 0.5`（不是 ×2）；
+    太阳高光=完整 Cook-Torrance GGX（`roughness mix(0.08,0.24,slope)` 远距到 0.38、Smith G、独立 Schlick `F(vDotH)`），结果夹到
+    `2.5 × max(sunLit)`（旧式 `min(D,300)·fresnel·0.25/max(nDotV,0.05)` 在掠射角可放大 1500×，把整片近地平海面烧成白）；
+    `OceanEclipse`（与 PBR `PlanetEclipse` 同式的行星本影）与太阳高度压暗（夜面只剩 `ambient`）；
+    浅水（`waterDepth` 0.5–14 m）压平波浪 `shoal`；
+    前景遮挡测试余量：`occludeMargin = max(4.0, tHit·0.01)`（原 1.5–2 m 在浅水陆架上会误裁海面，被丢弃的像素露出海床，
+    在浅滩上形成成片虚线/斜纹摩尔纹）；反射射线仰角下限 0.014 避开贴海平面积分步进不稳。
+    噪声平面波的非线性组合（group/bend/泡沫）一律用**整数**相位系数，CPU wrap 到 [0,2π) 才不引入跳变。
     岸线泡沫 `smoothstep(3.0, 0.3, waterDepth) * (0.70 + 0.30·波陡) * (FoamStrength·2.2)`（`FoamStrength` 0.55，可 0 关；来自高度图的静态水深 → 不闪、远近都在）。
     不要用 8K surface 掩码做泡沫带（2.2 km/texel 太粗）。
   - **气透视**：末尾以 `SkyAtmosphereScattering(viewDir, …, skyUp=frame.skyParams.yzw, atmParams.x/y/z, maxDistance=tHit)` 给整条像素着色（与大气 pass 同口径）。
   - 相机在海面球内（水下）直接 `discard`——**水下相机/浮力/落水/水花尚未实现**（本期纯视觉；船仍与地形碰撞，会沉到海底）。
   - **海面球求交精度**：海面球心离眼睛 ~2.9e6 m，float32 的 `dot(oc,oc)-R²` 会把 8.5e12 相减、丢到 0.25 m 级——`OceanPush.CenterRadiusLo`
-    传球心的双单精度低半部，着色器用 `dsTwoSum/dsTwoProd/dsMul/dsSqrt` 求 `oc/b/c/disc/tHit`（约 48 bit）。push 块 `OceanConstants` = 7 个 vec4 = **112 字节**
-    （CenterRadius / CenterRadiusLo / Wave(x 波长, y 坡度, z 速度, w 时间) / WindMask(xy 风向, z useMask, w 掩码槽位) / DeepColor(rgb, w 泡沫) / Absorption(rgb, w 折射强度) /
-    TerrainParams(x 海平面 raw, y 每 raw 对应水深米数, z 高度图槽位, w 有效标记)），
-    GLSL `OceanPush` 逐字节一致（冒烟锁 112 + `dsMul(ocX,ocX)` + `centerRadiusLo` + `terrainParams` + `texelFetch(...heightIndex...)` + 掩码 `.r`）。
+    传球心的双单精度低半部，着色器用 `dsTwoSum/dsTwoProd/dsMul/dsSqrt` 求 `oc/b/c/disc/tHit`（约 48 bit）。push 块 `OceanConstants` = 13 个 vec4 = **208 字节**
+    （CenterRadius / CenterRadiusLo / Wave(x 波长, y 陡度, z 速度, w 时间) / WindMask(xy 风向, z useMask, w 掩码槽位) / DeepColor(rgb, w 泡沫) / Absorption(rgb, w 折射强度) /
+    TerrainParams(x 海平面 raw, y 每 raw 对应水深米数, z 高度图槽位, w 有效标记) / Anchor / GroundHi(xy 波图坐标锚点 hi) / GroundLo(xy 波图坐标锚点 lo) /
+    WavePhase0(波 0..3 的 CPU 基础相位) / WavePhase1(波 4..7) / WaveNoisePhase(4 个噪声平面波的锚点相位)；
+    `Ocean.cs` 的解析分支只声明前 10 个 vec4 不用后三个），GLSL `OceanPush` 逐字节一致（冒烟锁 208 + `dsMul(ocX,ocX)` +
+    `centerRadiusLo` + `terrainParams` + `texelFetch(...heightIndex...)` + 掩码 `.r` + 固定点相位与锚点无关）。
 - **画质档**：`OceanFragment(multisampledDepth, lowQuality)`；High 6 个波浪倍频 + `SKY_VIEW_STEPS 24`，Low 3 倍频 + `SKY_VIEW_STEPS 8`
   （`SkyPrelude` 的采样步数改成 `#ifndef SKY_VIEW_STEPS #define … 24 #endif`，默认不变）。MSAA 下与大气 pass 一样读 `sampler2DMS sceneDepth`（取 4 样本 `max`）。
-- 提取层当前参数：`WaveScale=85 m`、`WaveAmplitude=0.26`、`WaveSpeed=1`、`WindDirection=(0.82,0.57)`、`DeepColor=(0.012,0.075,0.19)`、
+- 提取层当前参数：`WaveScale=85 m`、`WaveAmplitude=0.48`（总陡度，Gerstner 用；解析路径同字段）、`WaveSpeed=1`、`WindDirection=(0.82,0.57)`、`DeepColor=(0.012,0.075,0.19)`、
   `Absorption=(0.34,0.06,0.025)`、`FoamStrength=0.55`（都在 `RenderExtract.AddWaterSurface`，可调；`WaveAmplitude` 是总坡度尺度）。
 - 着色器不 include PBR 前缀，行星本影 `OceanEclipse` 在 `ShaderSources.Ocean.cs` 里按 `frame.eclipseSphere` 自行实现（不要直接调 `PlanetEclipse`，它只在 PBR 头里）。
+
+### 3.11.1 落水浮力、摇荡与水花（Core + Viewer + Render）
+
+- **波面 CPU 查询（`src/TSP.Core/Water/OceanSurface.cs`）**：`OceanSurface.Sample(terrain, body, worldDirection, time)` 在**体固连**等距圆柱坐标里复用同一 8 波谱
+  （`OceanWaveSpectrum.cs` 是 Core 与 Render 共编的 linked source，`OceanWaveField` 只做包装）→ 返回 `HasWater / SurfaceRadius / Normal / Shoal`。
+  物理时钟 `Vessel.WaterTimeOffset = now - simTime`（Viewer 每帧设），让浮力与渲染的海面动画同拍；体固连系防行星自转把波形扫走。
+  每 tick 只在船中心采 3 次波（以该点切平面近似垂向水线），不要每探针采样。
+- **浮力物理（`Vessel.Water.cs` + `HullBuoyancy.cs`）**：按零件几何体素化出 24 个浮力探针（2 层×4 环），总体积按 `wetMass / (ρ·0.55)` 缩放
+  （`TargetSubmergedFraction = 0.55`，保证任何火箭都浮在可读吃水、不沉不飞）；逐探针算浸没体积 → 浮力 + 线性/二次水阻 + 角阻尼，
+  经 Bepu 现有的 `SetThrust / SetControlTorque` 通道注入（`--no-bepu` 老积分分支同样加了浮力）。`TryEnterWater` 在轨道/自由落体路径拦到水面后
+  `_inWater = true`；Viewer 在 `IsInWater` 时挂 Bepu 求解器，**漂浮期间不因 `SurfaceAltitude > 2000` 释放**（只有 `!_inWater` 才释放）。
+  `RaiseWaterEntry` 产生一次 `WaterEntryInfo`（Viewer `ConsumeWaterEntry` 取走）；`WaterImmersion / WaterClearance / WaterHullRadius` 给 HUD/特效。
+- **视觉（不改变海面几何）**：Scene 新增 `WaterDisturbance[12]`（render space center/radius/strength/width/fill/seed），经 frames-in-flight 的
+  mapped SSBO（binding 18，全部零填）给 `OceanMesh` 片元；扰动**只做颜色混合成白色泡沫**，绝不改顶点位移/法线。落水=较大的不规则白斑
+  （半径 ~(1.85..2.6)·hullR + 0.3，角向 3/5/8 次谐波 + 每源随机 `seed` 成锯齿轮廓；0.45–0.8 s 快速淡出后**必须消失**，不留漂浮尾迹圈）。
+  喷溅水花用现有 additive 粒子池（`RenderExtract` 多留 320 容量；`_splashParticles`），按冲击速度喷 48–200 颗（大粒子 0.34–1.06 m、
+  上喷初速更高）、受重力下落淡出。**所有粒子/泡沫斑存在行星体固连系**（`BodyFixedToLocal` 用 `_frameRotation` 转回 render space），
+  不能存惯性世界坐标：行星赤道 212 m/s 自转会立刻把它留在原地。**水体折射已禁用**：`OceanMesh` 不再做折射偏移/深度校验采样，
+  只按直线视线做吸收衰减 + 体散射（`sceneColor` 直接按屏幕 uv 取）。
+- **验证入口**：`scripts/play.cmd --splash-test --pitch 0.42 --distance 45`（或 `--shot ... --shot-frame 95`）把默认火箭放到日照面深海上方 25 m 落下。
+  相机太低时海面 pass 无 depth-write、水下相机未实现，会看到海床（不是泡沫问题）。
 
 ## 4. ImGui 与窗口
 

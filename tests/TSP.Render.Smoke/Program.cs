@@ -2140,8 +2140,41 @@ Check("ocean pass: analytic sea sphere after the atmosphere pass, depth/mask tri
     if (type is null)
         return "VulkanRenderer.OceanConstants not found";
     var size = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(type)!);
-    if (size != 160 || size > 212)
-        return $"ocean push block is {size} bytes, expected 160 (<= 212 layout range)";
+    if (size != 208 || size > 212)
+        return $"ocean push block is {size} bytes, expected 208 (<= 212 layout range)";
+
+    // The phase at a fixed world point must be independent of the camera anchor: basePhase(anchor) +
+    // k·(dir·(point - anchor)) has to agree (mod 2π) for two different anchors, otherwise the waves slide
+    // as the camera moves.
+    double WavePhaseAt(float[] basePhases, double ax, double az, double px, double pz)
+    {
+        double windLength = Math.Sqrt((0.82 * 0.82) + (0.57 * 0.57));
+        double windX = 0.82 / windLength, windZ = 0.57 / windLength;
+        double total = 0.0;
+        for (int i = 0; i < OceanWaveField.WaveCount; i++)
+        {
+            double fan = OceanWaveField.FanAngles[i];
+            double c = Math.Cos(fan), s = Math.Sin(fan);
+            double dx = (windX * c) - (windZ * s), dz = (windX * s) + (windZ * c);
+            double len = Math.Sqrt((dx * dx) + (dz * dz));
+            dx /= len;
+            dz /= len;
+            double lambda = Math.Max(85.0 * OceanWaveField.WaveScales[i], 2.5);
+            double k = 2.0 * Math.PI / lambda;
+            total += basePhases[i] + (k * ((dx * (px - ax)) + (dz * (pz - az))));
+        }
+        return total;
+    }
+    var phasesA = new float[OceanWaveField.WaveCount];
+    var phasesB = new float[OceanWaveField.WaveCount];
+    OceanWaveField.ComputeBasePhases(1000.0, 2000.0, 85f, 0.82f, 0.57f, phasesA);
+    OceanWaveField.ComputeBasePhases(1034.5, 2045.25, 85f, 0.82f, 0.57f, phasesB);
+    double phaseA = WavePhaseAt(phasesA, 1000.0, 2000.0, 1200.0, 1900.0);
+    double phaseB = WavePhaseAt(phasesB, 1034.5, 2045.25, 1200.0, 1900.0);
+    double phaseDelta = phaseA - phaseB;
+    phaseDelta -= 2.0 * Math.PI * Math.Round(phaseDelta / (2.0 * Math.PI));
+    if (Math.Abs(phaseDelta) > 1.0e-3)
+        return $"wave phase at a fixed point depends on the camera anchor (delta {phaseDelta:F5} rad)";
 
     // The sphere centre must travel as double-single (hi + lo residual): the float32-only centre is 0.25 m
     // quantised at planet radius. The coastline is trimmed against the static terrain raw height map
