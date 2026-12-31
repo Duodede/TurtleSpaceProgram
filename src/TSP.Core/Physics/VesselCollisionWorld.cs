@@ -22,8 +22,11 @@ namespace TSP.Core.Physics;
 /// 相对湿质心定位——与地面接触同一套几何，不做整船胶囊或包围盒近似。
 /// 处于本求解器内的船（<see cref="Vessel.CollisionPhysicsActive" />）暂停解析轨道推进，
 /// 由这里的刚体每固定 tick 演化；离开碰撞域时按最后状态重新拟合解析轨道。
+/// 推进剂消耗、手动点火、姿控力矩（SAS/手动/反作用轮）与推力由
+/// <see cref="Vessel.StepCollisionPhysics" /> 每 tick 计算，再以冲量形式施加到对应刚体
+/// （与地面 Bepu 接触求解器同一套口径，碰撞域的船仍可正常点火、转向）。
 ///
-/// 只用在外层宽相（粗包围球）判定接近后；粗包围球只决定"何时启动精确求解"，不参与碰撞响应。
+/// 宽相触发判据见 <see cref="VesselCollisionProximity" />；它只决定"何时启动精确求解"，不参与碰撞响应。
 /// 坐标：相对公共天体质心的惯性系，再减去局部原点 <see cref="_origin" /> 以保持 float32 精度。
 /// </summary>
 public sealed class VesselCollisionWorld : IDisposable
@@ -44,6 +47,9 @@ public sealed class VesselCollisionWorld : IDisposable
     {
         public required Vessel Vessel { get; init; }
         public required BodyHandle Body { get; init; }
+
+        /// <summary>刚体当前质量（kg）；推进剂消耗后随 Vessel.TotalMass 热更新惯量。</summary>
+        public float Mass;
     }
 
     /// <summary>求解器当前推进到的游戏时刻（固定 tick 边界）。</summary>
@@ -96,8 +102,10 @@ public sealed class VesselCollisionWorld : IDisposable
     }
 
     /// <summary>
-    /// 把一艘解析滑行中的船加入碰撞域：用其装配体逐零件建复合碰撞体，按当前状态建刚体。
-    /// 只接受同一中心天体、未落地、未点火、未挂地面求解器、不在其它碰撞域中的船。
+    /// 把一艘船加入碰撞域：用其装配体逐零件建复合碰撞体，按当前状态建刚体。
+    /// 只接受同一中心天体、未落地、未挂地面求解器、不在其它碰撞域中的船。
+    /// **点火中的船同样可以进入**：推力与推进剂消耗在域内由 <see cref="Vessel.StepCollisionPhysics" />
+    /// 每 tick 施加/结算（旧实现排除点火船，会让"先点火再靠近"的两船互相穿过）。
     /// </summary>
     public bool AddVessel(Vessel vessel, double time)
     {
@@ -106,7 +114,7 @@ public sealed class VesselCollisionWorld : IDisposable
             return false;
         if (vessel.Assembly is null)
             return false;
-        if (vessel.IsOnGround || vessel.ContactSolver is not null || vessel.IsBurning || vessel.CollisionPhysicsActive)
+        if (vessel.IsOnGround || vessel.ContactSolver is not null || vessel.CollisionPhysicsActive)
             return false;
         if (Contains(vessel))
             return false;
@@ -146,7 +154,7 @@ public sealed class VesselCollisionWorld : IDisposable
 
         vessel.EnterCollisionPhysics();
         vessel.SetCollisionPhysicsState(time, state.Position, state.Velocity, orientation, vessel.Attitude.AngularVelocity);
-        _members.Add(new Member { Vessel = vessel, Body = body });
+        _members.Add(new Member { Vessel = vessel, Body = body, Mass = (float)massProperties.Mass });
         return true;
     }
 
@@ -171,6 +179,44 @@ public sealed class VesselCollisionWorld : IDisposable
         while (_time + PhysicsConstants.FixedDt <= targetTime + 1e-9)
         {
             _gravityState.Value = new Vector3((float)gravity.X, (float)gravity.Y, (float)gravity.Z);
+
+            // 每 tick 先结算各船的点火/推进剂/姿控力矩，并以冲量施加到刚体（与地面 Bepu 求解器同口径）。
+            double step = PhysicsConstants.FixedDt;
+            float stepF = (float)step;
+            foreach (Member member in _members)
+            {
+                Vessel vessel = member.Vessel;
+                vessel.StepCollisionPhysics(step, out Double3 thrustWorld, out Double3 torqueWorld);
+
+                BodyReference body = _simulation.Bodies[member.Body];
+                if (thrustWorld.LengthSquared > 0.0 || torqueWorld.LengthSquared > 0.0)
+                {
+                    body.Awake = true;
+                    if (thrustWorld.LengthSquared > 0.0)
+                    {
+                        var force = new Vector3((float)thrustWorld.X, (float)thrustWorld.Y, (float)thrustWorld.Z);
+                        BodyVelocity velocity = body.Velocity;
+                        velocity.Linear += force * (stepF / member.Mass);
+                        body.Velocity = velocity;
+                        vessel.RecordSolverThrust(thrustWorld.Length);
+                    }
+
+                    if (torqueWorld.LengthSquared > 0.0)
+                    {
+                        var torque = new Vector3((float)torqueWorld.X, (float)torqueWorld.Y, (float)torqueWorld.Z);
+                        body.ApplyAngularImpulse(torque * stepF);
+                    }
+                }
+
+                // 推进剂消耗后热更新刚体质量/惯量（不重建求解器）。
+                float massNow = (float)vessel.TotalMass;
+                if (MathF.Abs(massNow - member.Mass) > 1e-4f && vessel.Inertia.IsPositive)
+                {
+                    member.Mass = massNow;
+                    body.SetLocalInertia(BepuContactWorld.ToBodyInertia(massNow, vessel.Inertia));
+                }
+            }
+
             _simulation.Timestep(FixedStep);
             _contactState.EndStep();
             StepCalls++;
@@ -522,11 +568,10 @@ public static class VesselCollisionProximity
         return minGap <= margin && maxApproach > ApproachSpeedThreshold;
     }
 
-    /// <summary>解析滑行中且可与别的船发生碰撞（非地面/非点火/非接触求解器/未在其它碰撞域）。</summary>
+    /// <summary>解析滑行或点火中且可与别的船发生碰撞（非地面/非接触求解器/未在其它碰撞域）。</summary>
     public static bool CanCollide(Vessel vessel) =>
         vessel.Assembly is not null
         && !vessel.IsOnGround
         && vessel.ContactSolver is null
-        && !vessel.IsBurning
         && !vessel.CollisionPhysicsActive;
 }

@@ -963,9 +963,18 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       **接近速度按零件接触点算** `v + ω×r`（含两船姿态角速度）——只看质心线速度会漏掉"两船无平动、只是姿态转到
       侧挂件扫到对方"。候选对必须同中心天体、解析滑行（`CanCollide`）；`ActivateMargin=2.5 m`、`ReleaseMargin=12 m`（迟滞）、
       `WarpClampGap=120 m`。Viewer：接触结束后 0.25 s 无接触才 `ReleaseVessels` 交回解析轨道（防接触流形闪断导致来回切换）；
+      **碰撞域内可正常点火/姿态控制（2026-12-31）**：`SyncTo` 在 `CollisionPhysicsActive` 时直接返回（不再走解析轨道），
+      所以点火/推进剂/姿控改由 `Vessel.StepCollisionPhysics(dt, out thrustWorld, out torqueWorld)` 在
+      `VesselCollisionWorld.AdvanceTo` 每 tick 调：启动手动点火（`TryBeginManualThrust`）、按油门烧推进剂与
+      `BurnRemainingDeltaV`/`BurnElapsedTime`、`RefreshMassDependentState`、`StepAttitude`（`CollisionPhysicsActive`
+      时 `IntegrateAttitude` 只产 `_solverControlTorque` 不自行积分）；碰撞世界把世界推力以 `F·dt/m` 加到刚体线速度、
+      控制力矩以角冲量施加，并在质量变化时 `SetLocalInertia`。`VesselCollisionProximity.CanCollide` 与
+      `AddVessel` 不再排除 `IsBurning`（否则"先点火再靠近"的两船会互相穿过）。Viewer 仍跳过碰撞域内船的
+      `StepAttitude`，由碰撞世界逐 tick 调用。回归 `VesselCollisionTests` 5 项 + 新增 2 项（域内手动点火推力/耗推进剂、
+      域内姿态输入产生力矩）。
       非受控船也 `StepAttitude` 并跳过碰撞域内船的姿态积分；`--fleet-close <米>` 目检同屏，`--collision-test`（轴向 6 m/s，
       按装配体真实长度留 8 m 间隙）与 `--collision-test-side`（侧向 3 m/s，外侧侧挂件先碰、芯级留空；配 `--craft <文件>`
-      让 Tunar Relay 复用同一复杂装配体）。回归 `VesselCollisionTests` 5 项：轴向对撞停止/防穿透+离域拟合、四侧挂复杂船
+      让 Tunar Relay 复用同一复杂装配体）。回归 `VesselCollisionTests` 7 项：轴向对撞停止/防穿透+离域拟合、四侧挂复杂船
       侧撞停在 ~9 m（芯级不接触）、头锥旁放置小零件不误报（旧整船包络会误报）、纯自转扫掠的宽相触发与求解器接触/冲量。仍限制：只处理解析滑行阶段
       （点火/地面/大气局部飞行不走这个求解器）；跨天体 SOI 边界的碰撞不处理。
   - **Patched conic 轨迹**（`TSP.Core/Orbital/PatchedConicTrajectory.cs`）：`Predict(system, body, orbit, startTime,

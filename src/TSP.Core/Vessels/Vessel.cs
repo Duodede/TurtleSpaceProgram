@@ -917,12 +917,14 @@ public sealed class Vessel
     {
         if (!AttitudePhysicsEnabled || dt <= 0.0) return 0.0;
 
-        // 物理模式（挂着接触求解器）：姿态由求解器与接触一起解算，
+        // 物理模式（挂着接触求解器等）：姿态由求解器与接触一起解算，
         // 这里只负责把输入变成力矩注入刚体。
         //
         // 判据是"有没有求解器"而不是"是否贴地"：撞地弹起的瞬间 _onSurface 会变 false，
         // 若此时就停止注入力矩，空中的船会完全失去姿控与接触力矩，姿态冻住。
-        if (ContactSolver is not null)
+        // 船-船碰撞域里的船同理：位置/姿态由 VesselCollisionWorld 的刚体演化，
+        // 这里只产出控制力矩（由碰撞求解器每 tick 施加角冲量）。
+        if (ContactSolver is not null || CollisionPhysicsActive)
             return IntegrateAttitude(dt);
 
         // 没有求解器但贴着地：姿态由自研的接触力矩支配（见 StepSurfacePhysics），
@@ -1095,7 +1097,8 @@ public sealed class Vessel
         //
         // 条件同样用"有没有求解器"：弹起后在空中的那一段仍属于物理模式，
         // 力矩必须继续注入，否则空中姿态完全不受控。
-        if (ContactSolver is not null)
+        // 船-船碰撞域也一样：刚体由 VesselCollisionWorld 推进，这里只保存控制力矩。
+        if (ContactSolver is not null || CollisionPhysicsActive)
         {
             _solverControlTorque = totalTorque;
             return LastAttitudeTorque;
@@ -1312,6 +1315,79 @@ public sealed class Vessel
     internal Double3 SolverControlTorque => _solverControlTorque;
 
     /// <summary>
+    /// 船-船碰撞求解器（<see cref="TSP.Core.Physics.VesselCollisionWorld" />）每 tick 调用：
+    /// 启动手动点火、消耗推进剂并刷新质量/惯量、按当前输入算出姿控力矩与推力。
+    /// 位置/速度/姿态由碰撞域的刚体推进；这里只做与地面求解器同口径的簿记与力计算，
+    /// 不自行积分（否则又会和刚体求解器各积一次）。
+    /// 返回：世界坐标推力（N）与世界坐标控制力矩（N·m），调用方以冲量形式施加到刚体。
+    /// </summary>
+    internal void StepCollisionPhysics(double dt, out Double3 thrustWorld, out Double3 torqueWorld)
+    {
+        thrustWorld = Double3.Zero;
+        torqueWorld = Double3.Zero;
+        if (dt <= 0.0 || !double.IsFinite(dt))
+        {
+            _solverControlTorque = Double3.Zero;
+            return;
+        }
+
+        // 碰撞域里也必须能压油门点火（原先 SyncTo 在域内直接返回，手动点火整段被跳过，
+        // 表现为两船靠近后怎么按油门都没反应）。
+        if (!IsBurning)
+            TryBeginManualThrust(_clock);
+
+        if (IsBurning)
+        {
+            double throttle = _manualBurn ? Math.Clamp(Control.Throttle, 0.0, 1.0) : 1.0;
+
+            if (Thrust <= 0.0 || PropellantMass <= 1e-12 || throttle <= 1e-9)
+            {
+                FinishBurn();
+            }
+            else
+            {
+                // 推力按扣推进剂之前的状态取（与地面求解器同一顺序）。
+                thrustWorld = SolverThrustForce;
+
+                double massBefore = TotalMass;
+                double burned = MassFlowRate * throttle * dt;
+                double dvThisTick = ExhaustVelocity * Math.Log(massBefore / Math.Max(massBefore - burned, 1e-9));
+
+                if (!_manualBurn)
+                {
+                    if (BurnRemainingDeltaV <= 1e-9)
+                    {
+                        FinishBurn();
+                    }
+                    else if (BurnRemainingDeltaV < dvThisTick)
+                    {
+                        burned = massBefore * (1.0 - Math.Exp(-BurnRemainingDeltaV / ExhaustVelocity));
+                        dvThisTick = BurnRemainingDeltaV;
+                    }
+                }
+
+                PropellantMass = Math.Max(0.0, PropellantMass - burned);
+                BurnRemainingDeltaV = Math.Max(0.0, BurnRemainingDeltaV - dvThisTick);
+                BurnElapsedTime += dt;
+
+                if (BurnRemainingDeltaV <= 1e-9 || PropellantMass <= 0.0)
+                    FinishBurn();
+            }
+        }
+
+        RefreshMassDependentState();
+
+        // 姿控力矩：SAS / 手动 / 反作用轮（含点火时发动机安装点偏心产生的力矩）。
+        // StepAttitude 在 CollisionPhysicsActive 下不自行积分，只把合力矩存进 _solverControlTorque。
+        if (AttitudePhysicsEnabled)
+            StepAttitude(dt);
+        else
+            _solverControlTorque = Double3.Zero;
+
+        torqueWorld = Attitude.ToWorld(_solverControlTorque);
+    }
+
+    /// <summary>
     /// 调试/测试用：给已落地的飞船一个**相对地面**的速度（随天体自转的 Ω×r 会自动叠加上）。
     /// 用来复现"贴地滑行/横向加速"这类场景——正常玩法里速度由接触解算产生，不需要手动设。
     /// </summary>
@@ -1320,6 +1396,9 @@ public sealed class Vessel
 
     /// <summary>调试用：最近一次交给求解器的推力大小（N）。</summary>
     public double LastSolverThrust { get; private set; }
+
+    /// <summary>船-船碰撞求解器每 tick 记录实际施加的推力大小（诊断/HUD 用）。</summary>
+    internal void RecordSolverThrust(double magnitude) => LastSolverThrust = magnitude;
 
     public double LowestContactOffset
     {

@@ -157,6 +157,66 @@ public class VesselCollisionTests
         Assert.Equal(0, world.LastContactCount);
     }
 
+    [Fact]
+    public void CollisionWorld_ManualIgnition_BurnsPropellantAndPushesBody()
+    {
+        VesselAssembly assembly = VesselAssembly.Default();
+
+        // 基线：同样放进碰撞域、同样步长，但不给油门。
+        (Vessel off, Vessel _, OrbitState state, CelestialBody body) = CreatePair(assembly, assembly);
+        off.AttitudePhysicsEnabled = true;
+        Double3 axis = off.Attitude.ThrustAxisWorld;
+        Double3 v0Off = off.VelocityAt(0.0);
+        using (var worldOff = new VesselCollisionWorld(body, off.PositionAt(0.0), 0.0))
+        {
+            Assert.True(worldOff.AddVessel(off, 0.0));
+            worldOff.AdvanceTo(1.0);
+        }
+
+        Double3 baselineDelta = off.VelocityAt(1.0) - v0Off;
+
+        // 给油门：进入碰撞域后必须能手动点火、烧推进剂、并且刚体真的获得推力。
+        (Vessel on, Vessel _, OrbitState state2, CelestialBody body2) = CreatePair(assembly, assembly);
+        on.AttitudePhysicsEnabled = true;
+        double propellantBefore = on.PropellantMass;
+        on.Control.Throttle = 1.0;
+        Double3 v0On = on.VelocityAt(0.0);
+        using (var worldOn = new VesselCollisionWorld(body2, on.PositionAt(0.0), 0.0))
+        {
+            Assert.True(worldOn.AddVessel(on, 0.0));
+            worldOn.AdvanceTo(1.0);
+            Assert.True(on.CollisionPhysicsActive);
+        }
+
+        Assert.Equal(BurnPhase.Burning, on.BurnPhase);
+        Assert.True(on.IsManualThrusting, "碰撞域内压油门应开始手动点火");
+        Assert.True(on.LastSolverThrust > 50_000.0, $"碰撞域内应施加推力：{on.LastSolverThrust:F0} N");
+        double burned = propellantBefore - on.PropellantMass;
+        Assert.InRange(burned, 3.0, 4.5);
+
+        Double3 thrustDelta = (on.VelocityAt(1.0) - v0On) - baselineDelta;
+        double alongThrust = Double3.Dot(thrustDelta, axis);
+        Assert.True(alongThrust > 10.0,
+            $"推力应沿船体推进方向加速（扣除重力基线）：Δv={alongThrust:F2} m/s  vector={thrustDelta}");
+    }
+
+    [Fact]
+    public void CollisionWorld_AttitudeInput_ProducesControlTorque()
+    {
+        VesselAssembly assembly = VesselAssembly.Default();
+        (Vessel a, Vessel _, OrbitState _, CelestialBody body) = CreatePair(assembly, assembly);
+        a.AttitudePhysicsEnabled = true;
+        a.Control.Pitch = 1.0;
+
+        using var world = new VesselCollisionWorld(body, a.PositionAt(0.0), 0.0);
+        Assert.True(world.AddVessel(a, 0.0));
+        world.AdvanceTo(0.4);
+
+        Assert.True(a.LastAttitudeTorque > 1_000.0, $"应产生姿控力矩：{a.LastAttitudeTorque:F0} N·m");
+        Assert.True(a.Attitude.AngularVelocity.Length > 0.02,
+            $"碰撞域内姿态输入应让刚体转动：ω={a.Attitude.AngularVelocity}");
+    }
+
     /// <summary>控制舱 + 主贮箱 + 单侧（+X）侧挂贮箱：绕船体轴自转会改变外伸方向，用来测"纯姿态变化扫到对方"。</summary>
     private static VesselAssembly SingleSideAssembly(string name)
     {

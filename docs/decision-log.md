@@ -3800,3 +3800,39 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
 **修正（波浪随相机相对静止）**：网格海面的 Gerstner/噪声相位原来用相对相机的极坐标平面 `planar`，相机一动波场跟着平移。改为世界固定坐标：由 `RenderExtract.AddWaterSurface` 用 double 算“相机下方海平面点的行星中心体固连坐标”（= seaRelative − centerRelative），拆成 `GroundHi/GroundLo` 传入 push（160 字节，冒烟同步），顶点着色器吧顶点体固连绝对位置投到当地 east/north 得到 `qWorld` 作为波相位与 `vCoord`（片元法线有限差分用同一坐标）→ 波浪固定在世界里，相机移动时不再相对静止。
 
 **调整（仅玩家附近有浪 + 波形更不规整）**：`OceanWaveDisp` 从 4 个等权黄金角波改成 6 个不规则 Gerstner 波：风偏角用固定非均匀表 `fanAngles` 再加 hash 抖动、波长/速度/权重/初相逐波不同（取消等比 1.58 与几何权重）、采样坐标加低频 2D domain warp（±14 m）+ 更强相位噪声扭曲；顶点/片元新增 `vWaveFade = 1 − smoothstep(2500, 7000, 距相机平面距离)`，同时乘到顶点位移、choppy 和片元法线波陡 → 2.5–7 km 之外海面为平静水面、不渲染波浪几何。冒烟、构建 0 错误。
+
+
+### 53.3 修复：两船靠近（进入碰撞域）后无法点火（2026-12-31）
+
+**现象**：两艘船靠近、进入 `VesselCollisionWorld` 后，按 Z/Shift 油门没有任何反应；接触期间有时短暂松手
+（碰撞域 0.25s 无接触释放）才能点着 0.6 s 又被重新接管。日志 `logs/viewer-20261231-085350.log`：
+碰撞域从 41.01s 持续到 62.73s，期间 `state burn=Idle`；62.73s 释放后立刻 `Burning`，63.36s 重新 `begin` 后熄灭。
+
+**根因**：碰撞域内的船 `CollisionPhysicsActive=true`，`Vessel.SyncTo` 在入口直接 `return`（位置/速度/姿态由 Bepu 刚体
+推进）；而手动点火 `TryBeginManualThrust`、推进剂消耗与 `AdvanceBurn` 全在 `SyncTo` 的解析轨道分支里，整段被跳过。
+同时 `AttitudePhysicsEnabled` 的 `StepAttitude` 也被 Viewer 的 `!vessel.CollisionPhysicsActive` 门控跳过 → 域内也不能转向/开 SAS。
+另外 `VesselCollisionProximity.CanCollide` / `AddVessel` 排除 `IsBurning`：先点火再靠近的船完全不会碰撞（反方向 bug）。
+
+**修复**：
+- `Vessel.StepCollisionPhysics(dt, out thrustWorld, out torqueWorld)`（internal）：每 tick 调用
+  `TryBeginManualThrust(_clock)`（域内手动点火）、按 `_manualBurn ? Control.Throttle : 1` 消耗推进剂并维护
+  `BurnRemainingDeltaV`/`BurnElapsedTime`/`FinishBurn`（与地面求解器 `StepSurfacePhysics` 同一顺序）、
+  `RefreshMassDependentState`、`StepAttitude(dt)`；返回世界推力与 `Attitude.ToWorld(_solverControlTorque)`。
+- `StepAttitude` / `IntegrateAttitude` 的"求解器托管"判据扩为 `ContactSolver is not null || CollisionPhysicsActive`：
+  域内只把 `totalTorque` 写进 `_solverControlTorque`，不自行积分（否则和刚体求解器各拧一遍）。
+- `VesselCollisionWorld.AdvanceTo` 每 tick 先对所有成员调 `StepCollisionPhysics`：世界推力以 `F·dt/m` 加到刚体线速度
+  （`RecordSolverThrust` 记录推力），控制力矩以 `ApplyAngularImpulse` 施加；`TotalMass` 变化时 `SetLocalInertia`
+  热更新质量/惯量（与 `BepuContactWorld.UpdateMassProperties` 同口径）。
+- `CanCollide` / `AddVessel` 移除 `!IsBurning` 排除：点火中的船也能进入碰撞域，推力在域内继续生效；
+  域内释放回解析轨道后 `SyncTo` 的 `AdvanceBurn` 接着烧。
+- 测试 `VesselCollisionTests` 新增 2 项：
+  - `CollisionWorld_ManualIgnition_BurnsPropellantAndPushesBody`：碰撞域内油门=1，1 s 后 `BurnPhase=Burning`、
+    `LastSolverThrust>50 kN`、耗推进剂 3.0–4.5 kg、相对无油门基线的 Δv 沿推力轴 >10 m/s；
+  - `CollisionWorld_AttitudeInput_ProducesControlTorque`：碰撞域内 `Control.Pitch=1`，0.4 s 后 `LastAttitudeTorque>1 kN·m`、
+    刚体 `AngularVelocity>0.02 rad/s`。
+
+**验证**：
+- `dotnet test tests/TSP.Core.Tests -c Release`（排除 2 条既有失败）**384/384**（含新增 2 项）。
+- Viewer 构建 `-o artifacts/chkIgnite` 0 错误；`--collision-test-side --burn 3`：`[collision] begin t=0.09s`
+  与 `state burn=Burning` 同时出现，`impact PASS t=0.68s vA=3509.19 vB=3500.57`（A 在碰撞域内持续点火加速）；
+  不带 `--burn` 的 `--collision-test` / `--collision-test-side` 仍全 PASS；`--multi-test --orbit` 全 PASS。
