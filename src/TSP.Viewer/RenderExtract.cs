@@ -1227,6 +1227,10 @@ internal sealed class RenderExtract
         double qAnchorX = water.Radius * longitude;
         double qAnchorZ = water.Radius * latitude;
         float qaHiX = (float)qAnchorX, qaHiZ = (float)qAnchorZ;
+        // Far / map view draws the inflated body sphere as the opaque background (AddBody), which sits above
+        // sea level and hides the sea from the depth test. The analytic ocean pass needs that sphere's radius to
+        // tell foreground objects (a vessel over the sea) apart from the planet in the scene depth buffer.
+        float occluderRadius = _bodyMeshes.TryGetValue(bodyId, out BodyMesh bodySphere) ? bodySphere.Scale : 0f;
         _scene.WaterSurfaces[_waterSurfaceCount++] = new WaterSurface
         {
             Center = centerHi,
@@ -1235,6 +1239,7 @@ internal sealed class RenderExtract
             GroundHi = new float3(qaHiX, qaHiZ, 0f),
             GroundLo = new float3((float)(qAnchorX - qaHiX), (float)(qAnchorZ - qaHiZ), 0f),
             Radius = water.Radius,
+            OccluderRadius = occluderRadius,
             // Deep-water dispersion: an ~85 m swell with a coherent dominant wave (moderate choppy sea, crests
             // ~2-3 m peak); the smaller wave octaves follow in the shader.
             WaveScale = 85.0f,

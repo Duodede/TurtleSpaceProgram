@@ -814,7 +814,7 @@ public sealed partial class VulkanRenderer
             var push = new OceanConstants
             {
                 CenterRadius = new float4(water.Center, water.Radius),
-                CenterRadiusLo = new float4(water.CenterLo, 0f),
+                CenterRadiusLo = new float4(water.CenterLo, water.OccluderRadius),
                 Wave = new float4(water.WaveScale, water.WaveAmplitude, water.WaveSpeed, scene.WaterTime),
                 WindMask = new float4(water.WindDirection.X, water.WindDirection.Y, water.UseMask, water.MaskTexture),
                 DeepColor = new float4(water.DeepColor, water.FoamStrength),

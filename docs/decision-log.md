@@ -4040,3 +4040,10 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
 - 水花：粒子池容量 160→320，发射 48–200 颗，粒径 0.34–1.06 m，上喷速度 `(3.0+0.68·impact)`、外扩 `(1.8+0.42·impact)`，alpha 0.92；保留 additive。
 - 关闭水体折射：`OceanMesh` 删除 `refract()` 屏幕空间偏移与深度校验采样，直接按 `screenUv` 取 `sceneColor`，光程用 `viewDir` 的径向投影 `path=min(waterDepth/max(-dot(viewDir,radial),0.25),80)`。
 - 验证：Release 构建 0 错误；截图 `artifacts/screenshots/fx2-92.png`（大泡沫斑+密集水花）、`fx2-96.png`（水花散开）、`fx2-112.png`（泡沫斑已消失，只剩飘散水珠）。
+
+**修复（轨道上飞船经过海面上空时被海面盖住不渲染，2027-01-01）**
+
+- **根因 1（近距飞行视图 / 网格海面，轨道高度仍走此路径）**：`OceanMesh` 片元的前景遮挡用 `rawDepth > 1.0e-6 ? ... : 1e30` 把过小的 reversed-Z 深度当成天空。reversed-Z 的 `rawDepth = range·(far/z − 1)`，轨道上 `near = 0.01·vesselDistance` 很小、`far ≈ 1.5·planetFar`，行星表面在 2000–3000 km 处只有 ~1e-7，于是场景距离恒为 `1e30`、遮挡永远不触发，海面整片盖在飞船像素上。改为 `OceanSceneDistance(fragmentNdc, rawDepth)` 从 reversed-Z 深度直接重建场景距离（0 = 天空，不用任何固定 epsilon 阈值）。
+- **根因 2（远距简化 / 地图视图 `UseMask=1`，全屏解析海面）**：前景遮挡块被 `if (!useMask)` 包住，远距/地图视图完全不测；该视图深度缓冲里不透明背景是膨胀 1.002 的底球（比海平面高 ~5.8 km，所以不能拿 `tHit` 直接比）。新增 `WaterSurface.OccluderRadius`（`RenderExtract.AddWaterSurface` 取 `_bodyMeshes` 的 `body.Radius·BodyInflation`，经 `OceanPush.CenterRadiusLo.w` 传入，push 仍 208 字节），解析片元用同一套 double-single 解出底球交点 `tOcc`，`sceneDist < tOcc − max(4, occluderRadius·0.0015)` 就 `discard`（容差覆盖底球三角网格弦高与深度重建误差）；无底球时退回与 `tHit` 比。备用近距分支里旧的 `rawDepth > 1.0e-6` 同样改为 `OceanSceneDistance`。
+- 冒烟 `ocean pass` 检查新增：解析着色器必须含 `occluderRadius` + `OceanSceneDistance(vNdc, rawDepth)` 且不含 `rawDepth > 1.0e-6` / `waterClipOcc`，网格着色器必须含 `OceanSceneDistance(fragmentNdc, rawDepth)`，`WaterSurface` 必须有 `OccluderRadius` 字段。
+- 验证：Release 全解决方案 0 错误；`TSP.Render.Smoke` ocean 检查通过（其后 `GltfImporterChecks` 在本机因 Temp 目录访问被拒崩溃，属环境中既有问题，与本次改动无关）；Viewer 截图 `artifacts/screenshots/orbit-ocean-fixed.png`（200 km 轨道、海面上空，网格海面路径飞船可见）、`artifacts/screenshots/orbit-farsimp-ocean-fixed3.png`（5000 km 远距简化、解析海面路径，飞船压在海洋圆盘上仍完整渲染）。

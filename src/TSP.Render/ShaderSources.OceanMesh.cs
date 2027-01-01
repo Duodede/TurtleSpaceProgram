@@ -264,7 +264,7 @@ internal static partial class ShaderSources
         layout(push_constant) uniform OceanPush
         {
             vec4 centerRadius;
-            vec4 centerRadiusLo;
+            vec4 centerRadiusLo; // xyz: residual of the sphere centre, w: opaque body-sphere radius (m, 0 = none)
             vec4 wave;
             vec4 windMask;
             vec4 deepColor;
@@ -413,10 +413,12 @@ internal static partial class ShaderSources
             }
 
             // Foreground opaque occlusion (vessel, ...): only objects clearly metres nearer than the sea discard,
-            // so the waterline itself stays governed by the static height field.
-            vec4 waterClip = frame.viewProj * vec4(hit, 1.0);
-            float waterRaw = waterClip.z / waterClip.w;
-            float sceneDist = rawDepth > 1.0e-6 ? tHit * (waterRaw / rawDepth) : 1.0e30;
+            // so the waterline itself stays governed by the static height field. Reconstruct the scene distance
+            // straight from the reversed-Z depth (0 = sky): seen from orbit a planet surface stores ~1e-7 in the
+            // depth buffer, so an epsilon such as `rawDepth > 1e-6` treated every surface as sky and let the sea
+            // paint over the ship whenever it flew above the ocean.
+            vec2 fragmentNdc = ((gl_FragCoord.xy * frame.postParams.yz) * 2.0) - 1.0;
+            float sceneDist = OceanSceneDistance(fragmentNdc, rawDepth);
             // Generous margin: the shallow shelf sits only centimetres-metres below the sea surface along the
             // view ray, and a tight 1.5-2 m margin made the depth test fail in dotted patches there — discarded
             // water pixels showed the seabed through as diagonal dotted rows across the whole shallows. The
@@ -628,7 +630,7 @@ internal static partial class ShaderSources
         layout(push_constant) uniform OceanPush
         {
             vec4 centerRadius;
-            vec4 centerRadiusLo;
+            vec4 centerRadiusLo; // xyz: residual of the sphere centre, w: opaque body-sphere radius (m, 0 = none)
             vec4 wave;
             vec4 windMask;
             vec4 deepColor;

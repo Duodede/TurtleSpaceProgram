@@ -2184,6 +2184,19 @@ Check("ocean pass: analytic sea sphere after the atmosphere pass, depth/mask tri
         || !ocean.Contains("textureLod(materialTextures[maskIndex], maskUv, maskLod).r"))
         return "ocean shader must solve the sphere in double-single from centerRadius + centerRadiusLo, trim with the height map, and read the R-channel mask";
 
+    // Foreground occlusion must run in every view (the full-screen sea pass has no depth attachment): near
+    // view compares the reconstructed scene distance against the sea hit, far / map view against the viewer's
+    // opaque body sphere (centerRadiusLo.w). Reversed-Z depth has no fixed epsilon to spare: from orbit a planet
+    // surface stores ~1e-7, which the old `rawDepth > 1e-6` guard mistook for sky and painted the sea over the ship.
+    if (!ocean.Contains("occluderRadius") || !ocean.Contains("OceanSceneDistance(vNdc, rawDepth)")
+        || ocean.Contains("rawDepth > 1.0e-6") || ocean.Contains("waterClipOcc"))
+        return "analytic ocean shader must occlude foreground objects in every view (body sphere in far/map) from reversed-Z depth";
+    var oceanMesh = (string)st.GetMethod("OceanMeshFragment", flags)!.Invoke(null, new object[] { false, false })!;
+    if (!oceanMesh.Contains("OceanSceneDistance(fragmentNdc, rawDepth)") || oceanMesh.Contains("rawDepth > 1.0e-6"))
+        return "mesh ocean shader must reconstruct the scene distance from reversed-Z depth without a fixed epsilon";
+    if (typeof(WaterSurface).GetField("OccluderRadius") is null)
+        return "WaterSurface must carry OccluderRadius for the far / map foreground occlusion test";
+
     var record = typeof(VulkanRenderer).GetMethod(
         "RecordOceanPass", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
     if (record is null)

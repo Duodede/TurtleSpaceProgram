@@ -1265,7 +1265,7 @@ public sealed partial class VulkanRenderer
     private struct OceanConstants
     {
         public float4 CenterRadius;  // xyz: sea-level sphere centre (render space, float32 high part), w: radius (m)
-        public float4 CenterRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: unused
+        public float4 CenterRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: radius of the viewer's opaque body sphere (m, 0 = none)
         public float4 Wave;          // x: dominant wavelength (m), y: steepness, z: speed scale, w: time (s)
         public float4 WindMask;      // xy: wind direction (east, north), z: 1 = mask trim, w: mask texture index
         public float4 DeepColor;     // rgb: water body scatter colour, w: foam strength

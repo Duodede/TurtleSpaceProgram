@@ -702,9 +702,11 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
     水深 = `(seaLevel − raw) * MetresPerRaw`（线性海底剖面，与 `TerrainAssets.ElevationFromRaw` 一致）。岸线 1 px 抗锯齿用
     `fwidth(raw)`（静态场 → 镜头怎么动都不闪）；水面覆盖率乘 `shoreCoverage`，球缘仍保留 1 px 剪影 AA。
     这是同一张高度图的静态行星空间场，**不要再退回深度缓冲比较来裁海岸**（地形栅格化深度带量化噪声，镜头一动海岸/泡沫就闪，远处浅水还会被偏置切掉）。
-    **前景遮挡仍要查深度**：沙地/海面裁剪不再依赖深度缓冲后，全屏海面 pass 会盖到挡在海面前的火箭上——所以海面着色器在近距（`!useMask`）还要做一次
-    "更深的前景物体"测试：`sceneDist = tHit * waterRaw / rawDepth`，`sceneDist < tHit - max(1.5, tHit*0.003)` 才 `discard`（容差远大于水线处深度噪声，
-    海岸线仍完全由静态高度图决定、不闪；只挡住比海面近几米以上的实体）。远距/地图不测（膨胀 1.002 底球本来就比海面高）。
+    **前景遮挡每个视图都要查深度**：全屏海面 pass 没有深度附件、只写颜色，任何被场景 pass 画在海面前面的实体会被海面盖住——所以海面着色器在**所有视图**都用
+    `OceanSceneDistance(ndc, rawDepth)` 从 reversed-Z 深度重建场景距离（**不要用 `rawDepth > 1e-6` 这类固定阈值**：轨道上行星表面的 rawDepth 只有 ~1e-7，会被当成天空），
+    近距与海面交点 `tHit` 比（网格：`sceneDist < tHit − max(4, tHit·0.01)`；解析：`max(1.5, tHit·0.003)`；容差远大于水线处深度噪声，海岸线仍全由静态高度图决定、不闪），
+    远距 / 地图视图（`useMask=1`）与观察者画的不透明底球半径 `WaterSurface.OccluderRadius`（= `AddBody` 的 `body.Radius·1.002`，经 `OceanPush.CenterRadiusLo.w` 传入）比：
+    `sceneDist < tOcc − max(4, occluderRadius·0.0015)` 就 `discard`（容差覆盖底球三角网格弦高与深度重建误差）。**不能只在近距测**：否则轨道飞船经过海面时会被全屏海面整片盖掉（2027-01-01 修）。
     无高度图时的后备：近距仍按深度缓冲普通深度测试 + `clamp(tHit*0.0008, 0.8, 1.6)` 偏置，远距/地图（`UseMask=1`，膨胀 1.002 底球挡深度）
     用 surface 贴图 R 通道海洋掩码（255 = 水，B 通道 metallic 必须恒 0）。
     **不要用 `gap` + `fwidth` 渐变带裁海岸**：在 23 m 海崖上 `fwidth` 被夹到 `pixelWorld*4`，会画出几十像素宽的同心莫尔环。
@@ -750,7 +752,8 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
     `OceanEclipse`（与 PBR `PlanetEclipse` 同式的行星本影）与太阳高度压暗（夜面只剩 `ambient`）；
     浅水（`waterDepth` 0.5–14 m）压平波浪 `shoal`；
     前景遮挡测试余量：`occludeMargin = max(4.0, tHit·0.01)`（原 1.5–2 m 在浅水陆架上会误裁海面，被丢弃的像素露出海床，
-    在浅滩上形成成片虚线/斜纹摩尔纹）；反射射线仰角下限 0.014 避开贴海平面积分步进不稳。
+    在浅滩上形成成片虚线/斜纹摩尔纹）；场景距离用 `OceanSceneDistance(fragmentNdc, rawDepth)` 重建（同样不能用 `rawDepth > 1e-6` 阈值，轨道 rawDepth ~1e-7 会被误当天空 → 海面盖住轨道飞船）；
+    反射射线仰角下限 0.014 避开贴海平面积分步进不稳。
     噪声平面波的非线性组合（group/bend/泡沫）一律用**整数**相位系数，CPU wrap 到 [0,2π) 才不引入跳变。
     岸线泡沫 `smoothstep(3.0, 0.3, waterDepth) * (0.70 + 0.30·波陡) * (FoamStrength·2.2)`（`FoamStrength` 0.55，可 0 关；来自高度图的静态水深 → 不闪、远近都在）。
     不要用 8K surface 掩码做泡沫带（2.2 km/texel 太粗）。

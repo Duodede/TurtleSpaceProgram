@@ -38,7 +38,7 @@ internal static partial class ShaderSources
         layout(push_constant) uniform OceanPush
         {
             vec4 centerRadius;  // xyz: sea-level sphere centre (float32 high part), w: radius (m)
-            vec4 centerRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: unused
+            vec4 centerRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: opaque body-sphere radius (m, 0 = none)
             vec4 wave;          // x: dominant wavelength (m), y: steepness, z: speed scale, w: time (s)
             vec4 windMask;      // xy: wind direction (east, north), z: 1 = mask trim, w: mask texture index
             vec4 deepColor;     // rgb: water body scatter colour, w: foam strength
@@ -197,6 +197,7 @@ internal static partial class ShaderSources
             vec3 center = wp.centerRadius.xyz;
             vec3 centerLo = wp.centerRadiusLo.xyz;
             float radius = wp.centerRadius.w;
+            float occluderRadius = wp.centerRadiusLo.w;
 
             // oc = cam - center in double-single; b = dot(oc, viewDir); c = |oc|^2 - R^2; disc = b^2 - c.
             vec2 ocX = dsAdd(dsTwoSum(cam.x, -center.x), vec2(-centerLo.x, 0.0));
@@ -297,9 +298,9 @@ internal static partial class ShaderSources
             {
                 // Fallback near trim for bodies without a height texture: plain depth-buffer occlusion, just
                 // what a depth-tested ocean mesh gets from the hardware; with a distance-capped bias.
-                vec4 waterClip = frame.viewProj * vec4(hit, 1.0);
-                float waterRaw = waterClip.z / waterClip.w;
-                float sceneDistance = rawDepth > 1.0e-6 ? tHit * (waterRaw / rawDepth) : 1.0e30;
+                // Reconstruct the scene distance from the reversed-Z depth (0 = sky); no fixed depth epsilon:
+                // a planet seen from orbit stores ~1e-7 in the depth buffer.
+                float sceneDistance = OceanSceneDistance(vNdc, rawDepth);
                 waterDepth = sceneDistance - tHit;
                 float depthBias = clamp(tHit * 0.0008, 0.8, 1.6);
                 if (waterDepth < depthBias)
@@ -310,19 +311,36 @@ internal static partial class ShaderSources
             if (coverage <= 0.001)
                 discard;
 
-            // Occlusion by foreground opaque objects (vessel, ...): the height-map trim above only knows land
-            // from sea; without this the full-screen ocean pass paints over a nearer rocket that sits against
-            // the sea. Test the scene depth with a tolerance much larger than the depth-buffer noise at the
-            // waterline, so the coastline itself stays entirely driven by the static height map (no shimmer) —
-            // only objects clearly in front of the sea (metres nearer) hide it. Far/map view keeps the old
-            // behaviour because the inflated 1.002 body sphere sits above the sea everywhere there.
-            if (!useMask)
+            // Occlusion by foreground opaque objects (vessel, another body, ...): the pass writes colour only (no
+            // depth attachment), so anything the scene pass drew in front of the water must hide the sea by hand.
+            // The depth test runs in every view: near view compares against the sea hit itself (terrain/coastline
+            // stays governed by the static height map), far / map view compares against the viewer's inflated body
+            // sphere, which is the opaque background the depth buffer holds there. Testing only in near view used
+            // to let the full-screen sea paint straight over a ship orbiting above the ocean.
+            if (rawDepth > 0.0)
             {
-                vec4 waterClipOcc = frame.viewProj * vec4(hit, 1.0);
-                float waterRawOcc = waterClipOcc.z / waterClipOcc.w;
-                float sceneDistOcc = rawDepth > 1.0e-6 ? tHit * (waterRawOcc / rawDepth) : 1.0e30;
+                float sceneDistance = OceanSceneDistance(vNdc, rawDepth);
+                float occluderDistance = tHit;
                 float occludeMargin = max(1.5, tHit * 0.003);
-                if (sceneDistOcc < tHit - occludeMargin)
+                if (useMask && occluderRadius > radius)
+                {
+                    // Same double-single ray/sphere solve, now against the larger opaque body sphere: it shares
+                    // the ray's b and closest approach, only c changes (cOcc = |oc|^2 - occluderRadius^2).
+                    vec2 occluderRadius2 = dsMul(vec2(occluderRadius, 0.0), vec2(occluderRadius, 0.0));
+                    vec2 cOcc = dsAdd(ocLen2, vec2(-occluderRadius2.x, -occluderRadius2.y));
+                    vec2 discOcc = dsAdd(dsMul(b, b), vec2(-cOcc.x, -cOcc.y));
+                    if ((discOcc.x + discOcc.y) > 0.0)
+                    {
+                        vec2 sqrtOcc = dsSqrt(discOcc);
+                        vec2 tOccDs = dsAdd(vec2(-b.x, -b.y), vec2(-sqrtOcc.x, -sqrtOcc.y));
+                        occluderDistance = tOccDs.x + tOccDs.y;
+                        // Tolerance: the drawn body sphere is a triangle mesh whose chords lie inside the ideal
+                        // sphere (sagitta ~ radius * 3.4e-5, amplified toward the limb), plus metre-scale depth
+                        // reconstruction error. 0.15% of the radius is well above both and far below any orbit.
+                        occludeMargin = max(4.0, occluderRadius * 0.0015);
+                    }
+                }
+                if (sceneDistance < occluderDistance - occludeMargin)
                     discard;
             }
 

@@ -189,6 +189,15 @@ public struct WaterSurface
     /// <summary>Sea-level radius (m).</summary>
     public float Radius;
 
+    /// <summary>
+    ///     Radius (m) of the opaque body sphere the viewer draws in the far / map view (the body mesh radius with
+    ///     its seam inflation, see <c>RenderExtract</c>), or 0 when no such sphere exists. The ocean pass has no
+    ///     depth attachment, so it reconstructs the scene depth and compares it against this sphere: a pixel
+    ///     clearly nearer than the sphere along the ray is a foreground object (an orbiting vessel over the sea,
+    ///     a moon, ...) and must cut the water away. Without it the full-screen sea paints over a ship in orbit.
+    /// </summary>
+    public float OccluderRadius;
+
     /// <summary>Wavelength of the dominant wave (m). Smaller octaves follow at ~1/2 the wavelength.</summary>
     public float WaveScale;
 
