@@ -126,7 +126,7 @@ public struct ParticleInstance
 /// </summary>
 public struct PlasmaInstance
 {
-    /// <summary>Vessel midpoint in render space.</summary>
+    /// <summary>Vessel bounding-box centre in render space (includes lateral part offsets).</summary>
     public float3 Position;
 
     /// <summary>Unit direction the craft moves relative to the air, render space.</summary>
@@ -138,11 +138,20 @@ public struct PlasmaInstance
     /// </summary>
     public float3 ShipAxis;
 
-    /// <summary>Hull radius (m): trail length and bow-shock standoff scale.</summary>
+    /// <summary>True hull radius (m): max distance of any part from the ship axis, side boosters included.</summary>
     public float ShipRadius;
 
-    /// <summary>Hull half length (m): trail length scale.</summary>
+    /// <summary>Hull half length (m): half the axial span of the assembly bounding box.</summary>
     public float ShipHalfLength;
+
+    /// <summary>
+    ///     Airstream orthographic half-extent (m) for this frame's wind: the bounding box corners projected on the
+    ///     plane perpendicular to <see cref="Wind" />, so wide / offset / broadside craft stay inside the map.
+    /// </summary>
+    public float AirstreamExtent;
+
+    /// <summary>Flow-axis half-depth (m) around <see cref="Position" /> for this frame's wind.</summary>
+    public float AirstreamReach;
 
     /// <summary>Firefly <c>_EntryStrength</c>: master 0..1 intensity, dynamic-pressure driven and smoothed.</summary>
     public float EntryStrength;
@@ -415,6 +424,91 @@ public struct CloudVolume
 }
 
 /// <summary>
+///     One planet's aurora shell for this frame, camera-relative render space. The renderer knows only a
+///     sphere-centred shell (reference radius + camera altitude), the body-fixed geomagnetic basis, the oval and
+///     emission look parameters and the storm / animation state computed by the extractor; "planet" stays in the
+///     extractor. See docs/aurora/0001-aurora-system-plan.md §5.1.
+/// </summary>
+public struct AuroraVolume
+{
+    /// <summary>Unit vector from the camera towards the planet centre (render space).</summary>
+    public float3 CenterDir;
+
+    /// <summary>Unit vector from the planet centre towards the camera (== -CenterDir).</summary>
+    public float3 PlanetUp;
+
+    /// <summary>Reference sphere radius R (the terrain mean radius, m).</summary>
+    public float Radius;
+
+    /// <summary>Camera height above R: |eye - centre| - R (computed in double, m).</summary>
+    public float Altitude;
+
+    /// <summary>Body-fixed geomagnetic basis (unit vectors, from AuroraGeometry.MagneticBasisBody); the shader rotates each sample direction into the body frame with BodyRotation before projecting onto it.</summary>
+    public float3 MagNorth;
+    public float3 MagEast;
+    public float3 MagForward;
+
+    /// <summary>Rotation (rad, around +Y) taking render-frame directions into the body-fixed frame: bodyDir = RotY(-BodyRotation) * renderDir.</summary>
+    public float BodyRotation;
+
+    /// <summary>Bottom of the emitting shell above R (m).</summary>
+    public float BottomAltitude;
+
+    /// <summary>Top of the emitting shell above R (m; already raised by the storm).</summary>
+    public float TopAltitude;
+
+    /// <summary>Slow noise phase in tile units [0, 1).</summary>
+    public float AnimPhase;
+
+    /// <summary>Fast noise phase in tile units [0, 1).</summary>
+    public float FastPhase;
+
+    /// <summary>Main oval centre in normalised magnetic latitude (already shifted equatorward by the storm).</summary>
+    public float OvalLatitude;
+
+    /// <summary>Main oval half width in normalised magnetic latitude (already widened by the storm).</summary>
+    public float OvalHalfWidth;
+
+    /// <summary>Curtain fold amplitude in normalised latitude.</summary>
+    public float FoldStrength;
+
+    /// <summary>Noise / meander seed offset.</summary>
+    public float Seed;
+
+    /// <summary>Storm intensity 0..1 (overridden by --aurora-activity in the viewer when given).</summary>
+    public float Activity;
+
+    /// <summary>HDR emission gain.</summary>
+    public float Brightness;
+
+    /// <summary>0..1 daytime wash-out.</summary>
+    public float DaylightFade;
+
+    /// <summary>Colours along the altitude ramp (linear): low = green, mid = blue-violet, high = pink/red.</summary>
+    public float3 ColorLow;
+    public float3 ColorMid;
+    public float3 ColorHigh;
+
+    /// <summary>0..1 weights of the optional second / third arcs.</summary>
+    public float Arc2Fade;
+    public float Arc3Fade;
+
+    public float WidthVariance;
+    public float TopSpread;
+    public float HeightVariance;
+    public float BottomSoftness;
+    public float EdgeSharpness;
+    public float HighAltitudeBoost;
+    public float RayScale;
+    public float RayThreshold;
+    public float RayGain;
+    public float RayTaper;
+
+    /// <summary>0 = composite before the ocean/cloud passes (camera below the cloud deck: aurora behind clouds); 1 = composite after clouds (camera above: aurora in front of clouds).</summary>
+    public int Layer;
+}
+
+/// <summary>
 ///     Everything the renderer needs for a frame. Flat arrays on purpose: no scene graph, per AGENTS.md.
 /// </summary>
 public sealed class Scene
@@ -674,6 +768,21 @@ public sealed class Scene
 
     /// <summary>How many entries of <see cref="CloudVolumes" /> are live.</summary>
     public int CloudVolumeCount { get; set; }
+
+    /// <summary>Maximum number of aurora shells drawn per frame.</summary>
+    public const int MaxAuroraVolumes = 2;
+
+    /// <summary>
+    ///     Aurora shells (one per aurora-bearing body), drawn by a full-screen analytic shell pass that marches
+    ///     an optically thin emissive field at reduced resolution and adds it onto the working HDR target. The
+    ///     composite runs before the ocean/cloud passes when <see cref="AuroraVolume.Layer" /> is 0 (camera under
+    ///     the cloud deck: clouds attenuate the aurora with their premultiplied alpha) and after the cloud pass
+    ///     when it is 1 (camera in orbit: the aurora sits in front of the clouds).
+    /// </summary>
+    public AuroraVolume[] AuroraVolumes { get; set; } = new AuroraVolume[MaxAuroraVolumes];
+
+    /// <summary>How many entries of <see cref="AuroraVolumes" /> are live.</summary>
+    public int AuroraVolumeCount { get; set; }
 
     /// <summary>Maximum number of reentry plasma shells drawn per frame.</summary>
     public const int MaxPlasmas = 4;

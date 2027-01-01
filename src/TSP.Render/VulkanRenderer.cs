@@ -162,12 +162,14 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly VkPipeline _airstreamPipeline;
     private readonly ShaderStages _airstreamStages;
 
-    // Firefly-style airstream occlusion map: fixed-size R32F flow depth (nearest hull surface along the wind)
-    // plus its own depth attachment for the orthographic flow-aligned pass. Created once, not resize-dependent.
+    // Firefly-style airstream occlusion maps: R32F flow depth (nearest hull surface along the wind), one layer
+    // per plasma instance, plus their own depth attachments for the orthographic flow-aligned pass. Created once,
+    // not resize-dependent.
     private ImageEx _airstreamImage;
     private ImageViewEx _airstreamView;
+    private ImageViewEx[] _airstreamLayerViews = [];
     private ImageEx _airstreamDepthImage;
-    private ImageViewEx _airstreamDepthView;
+    private ImageViewEx[] _airstreamDepthLayerViews = [];
     private VkSampler _airstreamSampler;
     private readonly RenderQuality _quality;
     private readonly AntiAliasingMode _startupAntiAliasing;
@@ -618,6 +620,7 @@ public sealed partial class VulkanRenderer : IDisposable
         CreateProbeResources();
         CreateAirstreamResources();
         CreateCloudResources();
+        CreateAuroraResources();
 
         // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
         _textureCount = Math.Min(Math.Max(textures.Length, 1), MaxTextures);
@@ -720,7 +723,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Descriptors: frame uniforms, shadow cascades, material textures, IBL, the resolved HDR colour, the
         // per-frame particle buffer, the scene depth (soft particles), the mirror output, the reflection probe
         // and the screen-space reflection result, plus the Firefly-style airstream occlusion map.
-        var bindings = new VkDescriptorSetLayoutBinding[23];
+        var bindings = new VkDescriptorSetLayoutBinding[25];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -874,6 +877,24 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
+        // Aurora volume parameters (std430 array of Scene.MaxAuroraVolumes entries, rewritten every frame).
+        bindings[23] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 23,
+            DescriptorType = VkDescriptorType.StorageBuffer,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
+        // Reduced-resolution aurora emission buffer, sampled by the aurora composite pass.
+        bindings[24] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 24,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -884,8 +905,8 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 3 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (18 + MaxTextures) },
-            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 9 },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (19 + MaxTextures) },
+            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 12 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
             new DescriptorPoolEx.CreateInfo { MaxSets = 3, PoolSizes = poolSizes },
@@ -1089,6 +1110,20 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var auroraBufferInfo = new VkDescriptorBufferInfo
+        {
+            Buffer = _auroraBuffer,
+            Offset = new ByteSize64(0),
+            Range = ByteSize.Of<AuroraVolumeGpu>() * Scene.MaxAuroraVolumes,
+        };
+
+        var auroraMapInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = _auroraView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         Span<VkWriteDescriptorSet> writes =
         [
             new()
@@ -1128,6 +1163,8 @@ public sealed partial class VulkanRenderer : IDisposable
             default, // cloud shape noise
             default, // cloud detail noise
             default, // cloud map (half-res march target)
+            default, // aurora volumes
+            default, // aurora map (reduced-res march target)
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -1321,6 +1358,24 @@ public sealed partial class VulkanRenderer : IDisposable
                 ImageInfo = (VkDescriptorImageInfo*)&cloudMapInfo,
             };
 
+            writes[23] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 23,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.StorageBuffer,
+                BufferInfo = (VkDescriptorBufferInfo*)&auroraBufferInfo,
+            };
+
+            writes[24] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 24,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&auroraMapInfo,
+            };
+
             _device.UpdateDescriptorSets(writes, []);
         }
 
@@ -1328,7 +1383,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // a different camera without duplicating every binding by hand.
         _mirrorDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var descriptorCopies = new VkCopyDescriptorSet[23];
+        var descriptorCopies = new VkCopyDescriptorSet[25];
         for (var binding = 0; binding < descriptorCopies.Length; binding++)
         {
             descriptorCopies[binding] = new VkCopyDescriptorSet
@@ -1367,7 +1422,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Probe capture set: another copy of the frame set, backed by the probe's own uniform buffer.
         _probeDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var probeCopies = new VkCopyDescriptorSet[23];
+        var probeCopies = new VkCopyDescriptorSet[25];
         for (var binding = 0; binding < probeCopies.Length; binding++)
         {
             probeCopies[binding] = new VkCopyDescriptorSet
@@ -1990,6 +2045,31 @@ public sealed partial class VulkanRenderer : IDisposable
             null
         );
 
+        _auroraStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(
+                        ShaderSources.AuroraFragment(multisampledDepth, quality == RenderQuality.Low),
+                        ShaderKind.FragmentShader
+                    )
+                ),
+            ],
+            null
+        );
+
+        _auroraCompositeStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(ShaderSources.AuroraCompositeFragment, ShaderKind.FragmentShader)
+                ),
+            ],
+            null
+        );
+
         // Bloom chain stages: threshold, downsample, upsample. They share the full-screen vertex shader.
         _bloomPrefilterStages = new ShaderStages(
             _device,
@@ -2469,6 +2549,45 @@ public sealed partial class VulkanRenderer : IDisposable
         cloudCompositeInfo.Stages = _cloudCompositeStages;
         _cloudCompositePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, cloudCompositeInfo, null);
 
+        // Aurora pass: reduced-resolution march into a single-sample RGBA16F emission target (no blend; empty
+        // pixels stay cleared), then an additive (ONE / ONE) fullscreen composite over the working HDR target
+        // with the same MSAA-matching state as the cloud composite. Alpha is left untouched (RGB write mask).
+        var auroraRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &colorFormat,
+            DepthAttachmentFormat = VkFormat.Undefined,
+        };
+        var auroraPipelineInfo = compositePipelineInfo;
+        auroraPipelineInfo.Next = &auroraRendering;
+        auroraPipelineInfo.StageCount = _auroraStages.Count;
+        auroraPipelineInfo.Stages = _auroraStages;
+        auroraPipelineInfo.MultisampleState = Presets.Multisample.None;
+        auroraPipelineInfo.ColorBlendState = Presets.BlendState.BlendNone;
+        _auroraPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, auroraPipelineInfo, null);
+
+        var auroraBlendAttachment = new VkPipelineColorBlendAttachmentState
+        {
+            BlendEnable = true,
+            SrcColorBlendFactor = VkBlendFactor.One,
+            DstColorBlendFactor = VkBlendFactor.One,
+            ColorBlendOp = VkBlendOp.Add,
+            SrcAlphaBlendFactor = VkBlendFactor.One,
+            DstAlphaBlendFactor = VkBlendFactor.Zero,
+            AlphaBlendOp = VkBlendOp.Add,
+            ColorWriteMask = VkColorComponentFlags.RBit | VkColorComponentFlags.GBit | VkColorComponentFlags.BBit,
+        };
+        var auroraBlend = new VkPipelineColorBlendStateCreateInfo
+        {
+            AttachmentCount = 1,
+            Attachments = &auroraBlendAttachment,
+        };
+        var auroraCompositeInfo = oceanPipelineInfo;
+        auroraCompositeInfo.StageCount = _auroraCompositeStages.Count;
+        auroraCompositeInfo.Stages = _auroraCompositeStages;
+        auroraCompositeInfo.ColorBlendState = &auroraBlend;
+        _auroraCompositePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, auroraCompositeInfo, null);
+
         // Bloom chain: prefilter and downsample overwrite their target, upsample adds into the level below.
         var bloomRendering = new VkPipelineRenderingCreateInfo
         {
@@ -2706,6 +2825,9 @@ public sealed partial class VulkanRenderer : IDisposable
         _cloudView.Dispose();
         _cloudImage.Dispose();
 
+        _auroraView.Dispose();
+        _auroraImage.Dispose();
+
         if (_sampleCount != VkSampleCountFlags._1Bit)
         {
             _transparentColorView.Dispose();
@@ -2793,6 +2915,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var auroraMapInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = _auroraView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         Span<VkWriteDescriptorSet> mainWrites =
         [
             new()
@@ -2842,6 +2971,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorCount = 1,
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&cloudMapInfo,
+            },
+            new()
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 24,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&auroraMapInfo,
             },
         ];
 
@@ -2898,6 +3035,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&cloudMapInfo,
             },
+            new()
+            {
+                DstSet = _mirrorDescriptorSet,
+                DstBinding = 24,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&auroraMapInfo,
+            },
         ];
 
         _device.UpdateDescriptorSets(mirrorWrites, []);
@@ -2952,6 +3097,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorCount = 1,
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&cloudMapInfo,
+            },
+            new()
+            {
+                DstSet = _probeDescriptorSet,
+                DstBinding = 24,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&auroraMapInfo,
             },
         ];
 
@@ -3184,7 +3337,7 @@ public sealed partial class VulkanRenderer : IDisposable
                 for (int pi = 0; pi < plasmaCount; pi++)
                 {
                     PlasmaInstance plasma = scene.Plasmas[pi];
-                    float extent = PlasmaEnvelopeExtent(plasma);
+                    float extent = plasma.AirstreamExtent;
                     int b = pi * 20;
                     plasmaData[b + 0] = plasma.Position.X;
                     plasmaData[b + 1] = plasma.Position.Y;
@@ -3212,8 +3365,8 @@ public sealed partial class VulkanRenderer : IDisposable
             if (airstream)
             {
                 PlasmaInstance first = scene.Plasmas[0];
-                float reach = first.ShipHalfLength + (first.ShipRadius * 2.5f) + 1.0f;
-                uniforms.AirstreamOriginExtent = new float4(first.Position, PlasmaEnvelopeExtent(first));
+                float reach = MathF.Max(first.AirstreamReach, 0.05f);
+                uniforms.AirstreamOriginExtent = new float4(first.Position, first.AirstreamExtent);
                 uniforms.AirstreamRange = new float4(-reach, reach, 1.0f / ShaderSources.AirstreamMapSize, 1f);
             }
             else
@@ -3406,6 +3559,8 @@ public sealed partial class VulkanRenderer : IDisposable
 
         // Cloud decks: fixed-size std430 array, rewritten every frame (unused entries zeroed).
         FillCloudVolumes(scene);
+        // Aurora shells: same fixed-size SSBO scheme (unused entries zeroed).
+        FillAuroraVolumes(scene);
 
         var imageIndex = -1;
 
@@ -3434,8 +3589,13 @@ public sealed partial class VulkanRenderer : IDisposable
                 RecordReflectionPass(scene);
             RecordScenePass(scene, imageIndex);
             RecordAtmospherePass(scene);
+            // Aurora shells whose composite sits under the cloud deck (layer 0: camera below the cloud top) are
+            // added before the sea/cloud passes so clouds attenuate them with their premultiplied coverage.
+            RecordAuroraPass(scene, 0);
             RecordOceanPass(scene);
             RecordCloudPass(scene);
+            // Layer 1 (camera above the clouds / bodies without clouds): the aurora is in front of the deck.
+            RecordAuroraPass(scene, 1);
             RecordParticlePass(scene, particleCount);
             RecordLinePass();
             RecordTransparentPass(scene);

@@ -187,16 +187,23 @@ internal sealed class RenderExtract
     private readonly Dictionary<string, CloudBody> _cloudBodies = new(StringComparer.Ordinal);
     /// <summary>Cloud decks queued this frame (written into Scene.CloudVolumes by AddCloudVolume).</summary>
     private int _cloudVolumeCount;
+
+    /// <summary>Per-body aurora configuration (from RegisterBodies); bodies without a profile are absent.</summary>
+    private readonly Dictionary<string, AuroraBody> _auroraBodies = new(StringComparer.Ordinal);
+    /// <summary>Aurora shells queued this frame (written into Scene.AuroraVolumes by AddAuroraVolume).</summary>
+    private int _auroraVolumeCount;
     private readonly bool _lowQuality;
 
-    private const int ProxyStations = 24;
-    private const int ProxySegments = 32;
+    // Shape-adaptive reentry proxy: one low-poly truncated-cone shell per part (12 radial segments, ring + caps),
+    // placed at the part's real stack offset. Side boosters / parallel columns therefore stay separate islands
+    // that follow the real silhouette instead of one lathe around the main axis.
+    private const int ProxySegments = 12;
 
     /// <summary>Renderer handle of the emissive inner-nozzle cone drawn while the engine burns.</summary>
     private int _engineGlowHandle = -1;
 
-    // Hull surface samples (stack-local points, collected once at start-up from the procedural stack meshes).
-    // They are what the low-poly streak proxy's radius profile is measured from, so the proxy follows the hull.
+    // Hull surface extent (stack-local points) captured from the per-part proxy rings; used per frame to size
+    // the airstream orthographic map from the craft's real bounding shape under the current wind direction.
     private const int MaxHullSamples = 4096;
 
     /// <summary>Per-frame additive particle buffer: two nozzle-exit glow sprites plus the ablation embers.</summary>
@@ -430,6 +437,12 @@ internal sealed class RenderExtract
             {
                 _cloudBodies[body.Id] = new CloudBody((float)surface.MeanRadius, weatherSlot, body.Clouds);
             }
+
+            // Aurora shell for bodies whose AuroraProfile is enabled (airless / unconfigured bodies never register).
+            if (body.Aurora.Enabled)
+            {
+                _auroraBodies[body.Id] = new AuroraBody((float)surface.MeanRadius, body.Aurora, body.Clouds);
+            }
         }
     }
 
@@ -552,9 +565,10 @@ internal sealed class RenderExtract
         visual.Length = (float)assembly.Length;
         visual.PartMeshCount = parts.Length;
 
-        // Sampled hull points → radius profile → low-poly stack proxy for the geometry-shader streak pass.
-        CollectHullSamples(parts, visual);
-        visual.PlasmaProxyHandle = _renderer.AddMesh(BuildPlasmaProxyMesh(visual));
+        // Real assembly envelope (bounding box + true max radial extent incl. side offsets) and the per-part
+        // low-poly plasma proxy built from the parts' own diameters / lengths / stack offsets.
+        ComputeVesselEnvelope(assembly, visual);
+        visual.PlasmaProxyHandle = _renderer.AddMesh(BuildPlasmaProxyMesh(vesselId, assembly, visual));
         _vessels[vesselId] = visual;
     }
 
@@ -625,119 +639,181 @@ internal sealed class RenderExtract
     }
 
     /// <summary>
-    ///     Builds the low-poly stack proxy used by the geometry-shader streak pass: a lathe of
-    ///     <see cref="ProxyStations" /> rings × <see cref="ProxySegments" /> segments whose radius at each
-    ///     station is the hull's max radius there (from the sampled hull points). It mirrors a KSP part's
-    ///     triangle budget instead of the ~80k triangles of the glTF stack.
+    ///     Builds the shape-adaptive plasma proxy: one coarse truncated-cone shell per assembly part, placed at
+    ///     its real stack offset (and lateral X/Z offset). Separate parts stay separate islands, so side boosters
+    ///     and parallel columns keep their own silhouettes and the gaps between them are not bridged by a
+    ///     rotation body. Vertex colour stores the part's radius normalised by the largest part radius, which
+    ///     the plasma shaders use to scale envelope lift / sheath thickness with local hull size.
     /// </summary>
-    private RenderMesh BuildPlasmaProxyMesh(VesselVisual visual)
+    private RenderMesh BuildPlasmaProxyMesh(string vesselId, VesselAssembly assembly, VesselVisual visual)
     {
-        float3[] hullSamples = visual.HullSamples;
-        var vertices = new RenderVertex[ProxyStations * ProxySegments];
-        var indices = new uint[(ProxyStations - 1) * ProxySegments * 6];
-        float yMin = float.PositiveInfinity;
-        float yMax = float.NegativeInfinity;
-        foreach (float3 p in hullSamples)
+        IReadOnlyList<PartInstance> parts = assembly.Parts;
+        float maxPartRadius = 0.05f;
+        for (var i = 0; i < parts.Count; i++)
         {
-            if (p.Y < yMin) yMin = p.Y;
-            if (p.Y > yMax) yMax = p.Y;
+            PartDefinition d = parts[i].Definition;
+            maxPartRadius = MathF.Max(maxPartRadius, (float)Math.Max(d.Diameter, d.TopDiameter) * 0.5f);
         }
 
-        if (!float.IsFinite(yMin) || yMax - yMin < 0.1f)
+        var vertices = new List<RenderVertex>(parts.Count * ((ProxySegments * 2) + ((ProxySegments + 1) * 2)));
+        var indices = new List<uint>(parts.Count * ((ProxySegments * 6) + (ProxySegments * 6)));
+        var points = new List<float3>(parts.Count * (ProxySegments * 2));
+
+        for (var i = 0; i < parts.Count; i++)
         {
-            yMin = 0f;
-            yMax = visual.Length;
-        }
+            PartInstance instance = parts[i];
+            PartDefinition d = instance.Definition;
+            float bottomRadius = MathF.Max((float)d.Diameter * 0.5f, 0.02f);
+            float topRadius = MathF.Max((float)d.TopDiameter * 0.5f, 0.02f);
+            float length = MathF.Max((float)d.Length, 0.05f);
+            float ox = (float)instance.OffsetX;
+            float oy = (float)instance.BaseOffset;
+            float oz = (float)instance.OffsetZ;
+            float weight = Math.Clamp(MathF.Max(bottomRadius, topRadius) / maxPartRadius, 0.15f, 1f);
+            var color = new float3(weight, weight, weight);
+            float slope = (bottomRadius - topRadius) / length;
 
-        // Max radius per station (window = one station spacing); smooth between neighbours.
-        var radius = new float[ProxyStations];
-        float spacing = (yMax - yMin) / (ProxyStations - 1);
-        for (int s = 0; s < ProxyStations; s++)
-        {
-            float y = yMin + (s * spacing);
-            float best = 0.02f;
-            foreach (float3 p in hullSamples)
-            {
-                if (MathF.Abs(p.Y - y) > spacing * 0.75f)
-                    continue;
-                float r = MathF.Sqrt((p.X * p.X) + (p.Z * p.Z));
-                if (r > best) best = r;
-            }
-
-            radius[s] = best;
-        }
-
-        // Rings are packed toward the nose (t = s/(N-1), y = yMin + span·(1 − (1−t)^1.8)): the windward shoulder
-        // and nose are where the airstream sees the silhouette and the streaks are born, so that is where the
-        // proxy needs resolution.
-        for (int pass = 0; pass < 2; pass++)
-            for (int s = 1; s < ProxyStations - 1; s++)
-                radius[s] = (radius[s - 1] + (2f * radius[s]) + radius[s + 1]) * 0.25f;
-
-        for (int s = 0; s < ProxyStations; s++)
-        {
-            float t = (float)s / (ProxyStations - 1);
-            float y = yMin + ((yMax - yMin) * (1f - MathF.Pow(1f - t, 1.8f)));
-            float r = radius[s];
-            for (int k = 0; k < ProxySegments; k++)
+            uint baseIndex = (uint)vertices.Count;
+            // Side wall: bottom ring then top ring, one outward normal per angular segment.
+            for (var k = 0; k < ProxySegments; k++)
             {
                 float theta = (float)k / ProxySegments * MathF.Tau;
                 float ct = MathF.Cos(theta);
                 float st = MathF.Sin(theta);
-                vertices[(s * ProxySegments) + k] = new RenderVertex(
-                    new float3(r * ct, y, r * st),
-                    new float3(ct, 0f, st),
-                    new float2((float)k / ProxySegments, (float)s / (ProxyStations - 1)),
-                    RenderVertex.DefaultTangent
-                );
+                var normal = float3.Normalize(new float3(ct, slope, st));
+                var uv = new float2((float)k / ProxySegments, 0f);
+                var p = new float3(ox + (bottomRadius * ct), oy, oz + (bottomRadius * st));
+                vertices.Add(new RenderVertex(p, normal, uv, RenderVertex.DefaultTangent, color));
+                points.Add(p);
             }
-        }
 
-        int w = 0;
-        for (int s = 0; s < ProxyStations - 1; s++)
-        {
-            for (int k = 0; k < ProxySegments; k++)
+            for (var k = 0; k < ProxySegments; k++)
             {
-                uint a = (uint)((s * ProxySegments) + k);
-                uint b = (uint)((s * ProxySegments) + ((k + 1) % ProxySegments));
-                uint c = a + ProxySegments;
-                uint d = b + ProxySegments;
-                indices[w++] = a;
-                indices[w++] = c;
-                indices[w++] = b;
-                indices[w++] = b;
-                indices[w++] = c;
-                indices[w++] = d;
+                float theta = (float)k / ProxySegments * MathF.Tau;
+                float ct = MathF.Cos(theta);
+                float st = MathF.Sin(theta);
+                var normal = float3.Normalize(new float3(ct, slope, st));
+                var uv = new float2((float)k / ProxySegments, 1f);
+                var p = new float3(ox + (topRadius * ct), oy + length, oz + (topRadius * st));
+                vertices.Add(new RenderVertex(p, normal, uv, RenderVertex.DefaultTangent, color));
+                points.Add(p);
             }
+
+            uint bottomBase = baseIndex;
+            uint topBase = baseIndex + ProxySegments;
+            for (var k = 0; k < ProxySegments; k++)
+            {
+                uint k1 = (uint)((k + 1) % ProxySegments);
+                uint b0 = bottomBase + (uint)k;
+                uint b1 = bottomBase + k1;
+                uint t0 = topBase + (uint)k;
+                uint t1 = topBase + k1;
+                // Outward-facing side quads (viewed from outside, counter-clockwise).
+                indices.Add(b0);
+                indices.Add(b1);
+                indices.Add(t0);
+                indices.Add(b1);
+                indices.Add(t1);
+                indices.Add(t0);
+            }
+
+            // End caps: their rim vertices give the airstream pass a closed silhouette and a windward-facing cap.
+            AddProxyCap(vertices, indices, points, new float3(ox, oy, oz), bottomRadius, -1f, color);
+            AddProxyCap(vertices, indices, points, new float3(ox, oy + length, oz), topRadius, 1f, color);
         }
 
-        return new RenderMesh("plasma:proxy", vertices, indices);
+        visual.ProxyPoints = points.ToArray();
+        return new RenderMesh($"plasma:proxy:{vesselId}", vertices.ToArray(), indices.ToArray());
     }
 
-    /// <summary>Decimates the procedural stack meshes into a few thousand hull surface samples (stack-local).</summary>
-    private static void CollectHullSamples(CoreMesh[] parts, VesselVisual visual)
+    private static void AddProxyCap(
+        List<RenderVertex> vertices,
+        List<uint> indices,
+        List<float3> points,
+        float3 center,
+        float radius,
+        float normalSign,
+        float3 color)
     {
-        var samples = new List<float3>(MaxHullSamples);
-        float maxRadiusSq = 0.01f;
-
-        for (int i = 0; i < parts.Length && samples.Count < MaxHullSamples; i++)
+        var normal = new float3(0f, normalSign, 0f);
+        uint centerIndex = (uint)vertices.Count;
+        vertices.Add(new RenderVertex(center, normal, new float2(0.5f, 0.5f), RenderVertex.DefaultTangent, color));
+        uint rimBase = (uint)vertices.Count;
+        for (var k = 0; k < ProxySegments; k++)
         {
-            CoreVertex[] vertices = parts[i].Vertices;
-            int stride = Math.Max(1, vertices.Length / 600);
-            for (int k = 0; k < vertices.Length && samples.Count < MaxHullSamples; k += stride)
-            {
-                float3 p = new(vertices[k].Position.X, vertices[k].Position.Y, vertices[k].Position.Z);
-                samples.Add(p);
-                float r2 = (p.X * p.X) + (p.Z * p.Z);
-                if (r2 > maxRadiusSq)
-                    maxRadiusSq = r2;
-            }
+            float theta = (float)k / ProxySegments * MathF.Tau;
+            float ct = MathF.Cos(theta);
+            float st = MathF.Sin(theta);
+            var p = new float3(center.X + (radius * ct), center.Y, center.Z + (radius * st));
+            vertices.Add(new RenderVertex(p, normal, new float2((float)k / ProxySegments, 0.5f), RenderVertex.DefaultTangent, color));
+            points.Add(p);
         }
 
-        visual.HullSamples = samples.ToArray();
-        visual.HullRadius = MathF.Max(MathF.Sqrt(maxRadiusSq), 0.1f);
+        for (var k = 0; k < ProxySegments; k++)
+        {
+            uint a = rimBase + (uint)k;
+            uint b = rimBase + (uint)((k + 1) % ProxySegments);
+            if (normalSign < 0f)
+            {
+                indices.Add(centerIndex);
+                indices.Add(b);
+                indices.Add(a);
+            }
+            else
+            {
+                indices.Add(centerIndex);
+                indices.Add(a);
+                indices.Add(b);
+            }
+        }
     }
 
+    /// <summary>
+    ///     Measures the assembly's real local bounding box (lateral part offsets included) and the true maximum
+    ///     distance of any part from the ship axis (part centre offset + its radius). These drive the plasma
+    ///     envelope scale, streak length and airstream-map sizing instead of the single-part MaxRadius.
+    /// </summary>
+    private static void ComputeVesselEnvelope(VesselAssembly assembly, VesselVisual visual)
+    {
+        IReadOnlyList<PartInstance> parts = assembly.Parts;
+        float minX = float.PositiveInfinity;
+        float minY = float.PositiveInfinity;
+        float minZ = float.PositiveInfinity;
+        float maxX = float.NegativeInfinity;
+        float maxY = float.NegativeInfinity;
+        float maxZ = float.NegativeInfinity;
+        float maxRadius = 0.1f;
+
+        for (var i = 0; i < parts.Count; i++)
+        {
+            PartInstance instance = parts[i];
+            PartDefinition d = instance.Definition;
+            float radius = MathF.Max((float)Math.Max(d.Diameter, d.TopDiameter) * 0.5f, 0.05f);
+            float ox = (float)instance.OffsetX;
+            float oy = (float)instance.BaseOffset;
+            float oz = (float)instance.OffsetZ;
+            float top = oy + (float)d.Length;
+            minX = MathF.Min(minX, ox - radius);
+            maxX = MathF.Max(maxX, ox + radius);
+            minZ = MathF.Min(minZ, oz - radius);
+            maxZ = MathF.Max(maxZ, oz + radius);
+            minY = MathF.Min(minY, oy);
+            maxY = MathF.Max(maxY, top);
+            maxRadius = MathF.Max(maxRadius, MathF.Sqrt((ox * ox) + (oz * oz)) + radius);
+        }
+
+        if (!float.IsFinite(minX) || !float.IsFinite(maxX))
+        {
+            minX = minZ = 0f;
+            maxX = maxZ = 0.5f;
+            minY = 0f;
+            maxY = MathF.Max(visual.Length, 0.5f);
+        }
+
+        visual.LocalMin = new float3(minX, minY, minZ);
+        visual.LocalMax = new float3(maxX, maxY, maxZ);
+        visual.HullRadius = maxRadius;
+    }
     /// <summary>
     ///     Starts a frame: camera, view mode and the per-frame counts. Called before anything is emitted, because
     ///     the line overlay resets here and every later call appends to it.
@@ -788,12 +864,16 @@ internal sealed class RenderExtract
         _scene.PlumeCount = 0;
         _scene.ParticleCount = 0;
         _scene.PlasmaCount = 0;
+        foreach (VesselVisual vesselVisual in _vessels.Values)
+            vesselVisual.PlasmaGroup = 0;
         _scene.WaterSurfaceCount = 0;
         _scene.WaterDisturbanceCount = 0;
         _scene.WaterTime = 0.0f;
         _waterSurfaceCount = 0;
         _scene.CloudVolumeCount = 0;
         _cloudVolumeCount = 0;
+        _scene.AuroraVolumeCount = 0;
+        _auroraVolumeCount = 0;
     }
 
     // ── VAB（载具装配车间） ─────────────────────────────────────────────────
@@ -895,6 +975,8 @@ internal sealed class RenderExtract
         _waterSurfaceCount = 0;
         _scene.CloudVolumeCount = 0;
         _cloudVolumeCount = 0;
+        _scene.AuroraVolumeCount = 0;
+        _auroraVolumeCount = 0;
     }
 
     /// <summary>排队 VAB 房间（96×72×135 m 无贴图盒子）并设置室内点光；坐标相对相机。</summary>
@@ -1377,6 +1459,86 @@ internal sealed class RenderExtract
     }
 
     /// <summary>
+    ///     Queues the aurora shell of one celestial body (bodies without an enabled AuroraProfile are ignored
+    ///     silently). The geomagnetic basis is body-fixed; the shader rotates sample directions into the body frame
+    ///     with BodyRotation. Storm intensity comes from the deterministic schedule unless overridden; the phase
+    ///     values are absolute noise-cell phases computed in double from the wall clock (never wrapped, because
+    ///     the shader noise is procedural and not tile-periodic). Layer selects where the composite runs:
+    ///     0 when the camera is under the body's cloud top (aurora behind clouds), 1 otherwise.
+    /// </summary>
+    public void AddAuroraVolume(
+        string bodyId,
+        Double3 worldCenter,
+        Double3 eye,
+        double frameRotation,
+        double bodyRotation,
+        double now,
+        bool flightView,
+        double? activityOverride = null)
+    {
+        if (!_auroraBodies.TryGetValue(bodyId, out AuroraBody aurora))
+            return;
+        if (_auroraVolumeCount >= Scene.MaxAuroraVolumes || _auroraVolumeCount >= _scene.AuroraVolumes.Length)
+            return;
+
+        Double3 toCenter = worldCenter - eye;
+        double distance = toCenter.Length;
+        float3 centerDir = ToLocalDir(toCenter.Normalized);
+        float altitude = (float)Math.Max(distance - aurora.Radius, 0.0);
+        float bodyRotationLocal = (float)(bodyRotation - frameRotation);
+
+        AuroraProfile profile = aurora.Profile;
+        double activity = Math.Clamp(activityOverride ?? AuroraActivity.Evaluate(now, profile), 0.0, 1.0);
+        float top = (float)(profile.TopAltitude + ((profile.StormTopAltitude - profile.TopAltitude) * activity));
+        float ovalLatitude = (float)(profile.OvalLatitude - (profile.StormEquatorwardShift * activity));
+        float ovalHalfWidth = (float)(profile.OvalHalfWidth * (1.0 + (profile.StormWiden * activity)));
+        float arc2Fade = (float)AuroraActivity.ArcFade(profile.Arc2Threshold, activity);
+        float arc3Fade = (float)AuroraActivity.ArcFade(profile.Arc3Threshold, activity);
+
+        // Body-fixed geomagnetic basis (the shader rotates sample directions into the body frame first).
+        (Double3 north, Double3 east, Double3 forward) = AuroraGeometry.MagneticBasisBody(profile);
+
+        int layer = aurora.HasClouds && altitude < aurora.CloudTopAltitude ? 0 : 1;
+
+        _scene.AuroraVolumes[_auroraVolumeCount++] = new AuroraVolume
+        {
+            CenterDir = centerDir,
+            PlanetUp = new float3(-centerDir.X, -centerDir.Y, -centerDir.Z),
+            Radius = aurora.Radius,
+            Altitude = altitude,
+            MagNorth = new float3((float)north.X, (float)north.Y, (float)north.Z),
+            MagEast = new float3((float)east.X, (float)east.Y, (float)east.Z),
+            MagForward = new float3((float)forward.X, (float)forward.Y, (float)forward.Z),
+            BodyRotation = bodyRotationLocal,
+            BottomAltitude = (float)profile.BottomAltitude,
+            TopAltitude = top,
+            AnimPhase = (float)(now * profile.AnimSpeed),
+            FastPhase = (float)(now * profile.FastAnimSpeed),
+            OvalLatitude = ovalLatitude,
+            OvalHalfWidth = ovalHalfWidth,
+            FoldStrength = (float)profile.FoldStrength,
+            Seed = profile.Seed,
+            Activity = (float)activity,
+            Brightness = (float)profile.Brightness,
+            DaylightFade = (float)profile.DaylightFade,
+            ColorLow = new float3(profile.ColorLow.X, profile.ColorLow.Y, profile.ColorLow.Z),
+            ColorMid = new float3(profile.ColorMid.X, profile.ColorMid.Y, profile.ColorMid.Z),
+            ColorHigh = new float3(profile.ColorHigh.X, profile.ColorHigh.Y, profile.ColorHigh.Z),
+            Arc2Fade = arc2Fade,
+            Arc3Fade = arc3Fade,
+            WidthVariance = (float)profile.WidthVariance,
+            TopSpread = (float)profile.TopSpread,
+            HeightVariance = (float)profile.HeightVariance,
+            BottomSoftness = (float)profile.BottomSoftness,
+            RayScale = (float)profile.RayScale,
+            RayThreshold = (float)profile.RayThreshold,
+            RayGain = (float)profile.RayGain,
+            RayTaper = (float)profile.RayTaper,
+            Layer = layer,
+        };
+    }
+
+    /// <summary>
     ///     Queues one vessel (keyed by <paramref name="vesselId" />). <paramref name="shipAxis" /> is the
     ///     body +Y (thrust axis) and <paramref name="rollAxis" /> the body +Z, both in world space.
     ///     Only the <paramref name="primary" /> (controlled) vessel drives the shadow cascades.
@@ -1398,6 +1560,7 @@ internal sealed class RenderExtract
             _scene.ShadowRadiusFar = ShadowRadiusFar;
         }
 
+        int plasmaGroup = vessel.PlasmaGroup;
         for (int i = 0; i < vessel.PartMeshCount; i++)
         {
             if (vessel.PartVisuals[i] is { } lod)
@@ -1425,20 +1588,20 @@ internal sealed class RenderExtract
                         return;
 
                     AddObject(submesh.Handle, submesh.Material, submesh.Transform * placement, surfaceTemperatureK: partHeat,
-                        plasmaGroup: 1);
+                        plasmaGroup: plasmaGroup);
                 }
             }
             else if (vessel.PartMeshes[i] >= 0 && _objectCount < _objects.Length)
             {
                 AddObject(vessel.PartMeshes[i], _partMaterial, model,
                     surfaceTemperatureK: i < partTemperatures.Length ? (float)partTemperatures[i] : 0f,
-                    plasmaGroup: 1);
+                    plasmaGroup: plasmaGroup);
             }
         }
 
         // Coarse stack proxy for the geometry-shader streak pass (see SceneObject.PlasmaProxy).
         if (vessel.PlasmaProxyHandle >= 0 && _objectCount < _objects.Length)
-            AddObject(vessel.PlasmaProxyHandle, _partMaterial, model, plasmaGroup: 1, plasmaProxy: true);
+            AddObject(vessel.PlasmaProxyHandle, _partMaterial, model, plasmaGroup: plasmaGroup, plasmaProxy: true);
     }
 
     /// <summary>
@@ -1453,11 +1616,11 @@ internal sealed class RenderExtract
 
     /// <summary>
     ///     Publishes the vessel's Firefly-style reentry plasma for this frame. None is emitted while the smoothed
-    ///     entry strength is negligible, so the passes (airstream depth map + glow + streak/wrap/fins) cost
-    ///     nothing in vacuum or at rest. The effect is drawn on the vessel's own meshes (tagged PlasmaGroup = 1 in
-    ///     <see cref="AddVessel" />), not on an analytic volume.
+    ///     entry strength is negligible, so the passes (airstream depth map + glow + sheath/streaks) cost nothing
+    ///     in vacuum or at rest. Assigns this vessel a 1-based plasma group so every vessel is drawn only against
+    ///     its own airstream map layer (assigned before <see cref="AddVessel" /> in the frame).
     /// </summary>
-    public void SetReentryPlasma(Vessel vessel, Double3 baseWorld, Double3 shipAxis, Double3 eye)
+    public void SetReentryPlasma(Vessel vessel, Double3 baseWorld, Double3 shipAxis, Double3 rollAxis, Double3 eye)
     {
         ReentryThermalState thermal = vessel.Thermal;
         if (thermal.EntryStrength < 0.004)
@@ -1470,20 +1633,59 @@ internal sealed class RenderExtract
 
         if (_scene.PlasmaCount >= Scene.MaxPlasmas)
             return;
+        if (!_vessels.TryGetValue(vessel.Id, out VesselVisual? vesselVisual))
+            return;
 
-        float vesselLength = _vessels.TryGetValue(vessel.Id, out VesselVisual? vesselVisual) ? vesselVisual.Length : 1f;
-        Double3 center = baseWorld + (shipAxis * (vesselLength * 0.5));
-        VehicleGeometry geometry = vessel.VehicleGeometry;
-        float3 centerLocal = ToLocal(center, eye);
+        double rollLength = rollAxis.Length;
+        if (rollLength < 1.0e-6)
+            rollAxis = Math.Abs(shipAxis.Y) < 0.9 ? Double3.UnitZ : Double3.UnitX;
+        float4x4 model = ModelMatrix(
+            ToLocal(baseWorld, eye),
+            1f,
+            ToLocalDir(shipAxis),
+            ToLocalDir(rollAxis)
+        );
+        float3 localCenter = (vesselVisual.LocalMin + vesselVisual.LocalMax) * 0.5f;
+        float3 centerLocal = TransformPoint(model, localCenter);
         float3 windRender = ToLocalDir(air.RelativeAirVelocity / speed);
 
+        // Project the real proxy hull points on the wind plane / axis (same basis as AirstreamBasis in the
+        // shader): the orthographic map and depth range adapt to the craft's actual silhouette every frame.
+        float3 helper = MathF.Abs(windRender.Y) < 0.98f ? float3.UnitY : float3.UnitX;
+        float3 e1 = float3.Normalize(float3.Cross(windRender, helper));
+        float3 e2 = float3.Cross(windRender, e1);
+        float extent = 0.15f;
+        float reach = 0.15f;
+        float3[] points = vesselVisual.ProxyPoints;
+        if (points.Length == 0)
+        {
+            extent = MathF.Max(vesselVisual.HullRadius, vesselVisual.Length * 0.5f) + 0.5f;
+            reach = extent;
+        }
+        else
+        {
+            foreach (float3 p in points)
+            {
+                float3 wp = TransformPoint(model, p);
+                float3 rel = wp - centerLocal;
+                extent = MathF.Max(extent, MathF.Max(MathF.Abs(float3.Dot(rel, e1)), MathF.Abs(float3.Dot(rel, e2))));
+                reach = MathF.Max(reach, MathF.Abs(float3.Dot(rel, windRender)));
+            }
+
+            extent = (extent * 1.12f) + 0.15f;
+            reach = (reach * 1.06f) + 0.15f;
+        }
+
+        vesselVisual.PlasmaGroup = _scene.PlasmaCount + 1;
         _scene.Plasmas[_scene.PlasmaCount++] = new PlasmaInstance
         {
             Position = centerLocal,
             Wind = windRender,
             ShipAxis = ToLocalDir(shipAxis.Normalized),
-            ShipRadius = MathF.Max((float)geometry.MaxRadius, 0.1f),
-            ShipHalfLength = MathF.Max(vesselLength * 0.5f, 0.1f),
+            ShipRadius = MathF.Max(vesselVisual.HullRadius, 0.1f),
+            ShipHalfLength = MathF.Max((vesselVisual.LocalMax.Y - vesselVisual.LocalMin.Y) * 0.5f, 0.1f),
+            AirstreamExtent = extent,
+            AirstreamReach = reach,
             EntryStrength = (float)thermal.EntryStrength,
             FxState = (float)thermal.FxState,
             ShockTemperatureK = (float)thermal.ShockTemperatureK,
@@ -1527,8 +1729,11 @@ internal sealed class RenderExtract
         public int[] PartLodLevels { get; set; }
         public int PartMeshCount;
         public int PlasmaProxyHandle = -1;
+        public int PlasmaGroup;
         public float Length;
-        public float3[] HullSamples = [];
+        public float3 LocalMin;
+        public float3 LocalMax;
+        public float3[] ProxyPoints = [];
         public float HullRadius = 1f;
 
         /// <summary>Wall-clock time (plumeTime seconds) the current burn started, or negative when idle.</summary>
@@ -2264,6 +2469,7 @@ internal sealed class RenderExtract
         _scene.LineCount = _lines.Count;
         _scene.WaterSurfaceCount = _waterSurfaceCount;
         _scene.CloudVolumeCount = _cloudVolumeCount;
+        _scene.AuroraVolumeCount = _auroraVolumeCount;
 
         RetireUnusedPatches();
         _frame++;
@@ -2529,6 +2735,23 @@ internal sealed class RenderExtract
         public readonly bool EvolutionEnabled;
         public readonly float3 Albedo;
         public readonly float3 AmbientTint;
+    }
+
+    /// <summary>Per-body aurora parameters copied out of the Core AuroraProfile at registration time.</summary>
+    private readonly struct AuroraBody
+    {
+        public AuroraBody(float radius, AuroraProfile profile, CloudProfile clouds)
+        {
+            Radius = radius;
+            Profile = profile;
+            HasClouds = clouds.Enabled;
+            CloudTopAltitude = clouds.Enabled ? (float)clouds.TopAltitude : 0f;
+        }
+
+        public readonly float Radius;
+        public readonly AuroraProfile Profile;
+        public readonly bool HasClouds;
+        public readonly float CloudTopAltitude;
     }
 
     /// <summary>Patch identity: the body id has to be part of it, the cache key alone is ambiguous across bodies.</summary>

@@ -2004,12 +2004,12 @@ Check("firefly-style plasma passes: airstream occlusion, mesh extrusion, palette
     if (type is null)
         return "VulkanRenderer.PlasmaMeshConstants not found";
     var size = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(type)!);
-    if (size != 192 || size > 212)
-        return $"plasma mesh push block is {size} bytes, expected 192 (<= 212 layout range)";
+    if (size != 208 || size > 212)
+        return $"plasma mesh push block is {size} bytes, expected 208 (<= 212 layout range)";
 
     var airstreamType = typeof(VulkanRenderer).GetNestedType("AirstreamConstants", System.Reflection.BindingFlags.NonPublic);
-    if (airstreamType is null || System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(airstreamType)!) != 64)
-        return "VulkanRenderer.AirstreamConstants must be a 64-byte model-only push block";
+    if (airstreamType is null || System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(airstreamType)!) != 96)
+        return "VulkanRenderer.AirstreamConstants must be a 96-byte model + bound/wind push block";
 
     var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
     var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
@@ -2024,9 +2024,12 @@ Check("firefly-style plasma passes: airstream occlusion, mesh extrusion, palette
     var streakGs = (string)st.GetField("PlasmaStreakGeometry", flags)!.GetValue(null)!;
     var streakFs = (string)st.GetField("PlasmaStreakFragment", flags)!.GetValue(null)!;
 
-    if (!vs.Contains("binding = 17") || !vs.Contains("AirstreamVisibility") || !vs.Contains("airstreamRange")
-        || !airstreamVs.Contains("plasmaData[4]") || !airstreamVs.Contains("airstreamOriginExtent"))
-        return "plasma vertex shader must sample the airstream depth map at the base vertex";
+    if (!vs.Contains("binding = 17") || !vs.Contains("AirstreamVisibility") || !vs.Contains("airstreamParams")
+        || !vs.Contains("sampler2DArray")
+        || !airstreamVs.Contains("pc.originExtent") || !airstreamVs.Contains("pc.windReach"))
+        return "plasma vertex shader must sample its per-instance airstream map layer (sampler2DArray) via push params";
+    if (!vs.Contains("modeParams.x > 4.5") || !fs.Contains("modeParams.x > 4.5"))
+        return "plasma mesh pass must carry the shape-conforming sheath mode (mode 5) in addition to the glow";
 
     // Skin heating is a per-fragment additive term in the PBR shader itself (on the part surface, windward
     // weighted, temperature-ramped), not an overlay shell pass. The hand-made bow-shock shell stays gone.
@@ -2520,6 +2523,192 @@ Check("cloud pass: analytic shell after the ocean pass, weather/3D noise/evoluti
         return "CloudNoiseVolume.EqualiseRedMips is missing";
     if (noiseType.GetMethods(flags).All(m => m.Name != "PeriodicGradient"))
         return "CloudNoiseVolume.PeriodicGradient is missing (shape field must use gradient noise, not value noise)";
+
+    return null;
+});
+
+Check("aurora pass: analytic shell + band-restricted march, layout locked, binding 23/24 wired", () =>
+{
+    var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+
+    var aurora = (string)st.GetMethod("AuroraFragment", flags)!.Invoke(null, new object[] { false, false })!;
+    foreach (var required in new[]
+             {
+                 "struct AuroraVolumeGpu",
+                 "binding = 23, std430) readonly buffer AuroraVolumeStore",
+                 "volumes[2]",
+                 "uniform AuroraPush",
+                 "binding = 10) uniform sampler2D sceneDepth",
+                 "AuroraToBody",
+                 // Gradient (Perlin) noise only: value noise thresholded into rectangular blocks (user: too square).
+                 "const vec3 AURORA_GRADS[12] = vec3[12](",
+                 "uint AuroraCellHash(ivec3 c)",
+                 "AURORA_GRADS[AuroraCellHash(c) % 12u]",
+                 "float AuroraPerlin(vec3 x)",
+                 "AuroraNoise3",
+                 "AuroraCircleFbm",
+                 "AuroraCurtainNoise",
+                 // Irregular shapes: domain warp, three-octave fold, torn edges, breakup gaps, independent arcs,
+                 // picketed top, leaned rays, wandering colour transitions.
+                 "float warpSlow = AuroraCircle(",
+                 "float lonW = lon + (warpSlow * 0.55);",
+                 "float shiftMain = meanderA * (0.95 * foldStrength);",
+                 "float foldMain = ((fold1 * 0.95) + foldExtra) * foldStrength;",
+                 "float widthFluc =",
+                 "float edgeTear = mix(0.68, 1.14, edgeN);",
+                 "float gapMain = smoothstep(0.36, 0.43, clump);",
+                 "float center2 = ovalLat - 0.050 + shift2 + (foldA2 * foldStrength * 1.25) + off2;",
+                 "float gap2 = smoothstep(0.40, 0.48, clump2);",
+                 "float center3 = ovalLat + 0.046 + shift3 + (foldA3 * foldStrength * 1.2) + off3;",
+                 "float gap3 = smoothstep(0.44, 0.52, clump3);",
+                 "* mix(0.70, 1.16, smoothstep(0.28, 0.72, colN));",
+                 "float shear = (AuroraCircleFbm(",
+                 "float warpRay = (warpSlow * 0.55) + rayWarp;",
+                 // Ray pattern is columnar along altitude (tiny zScale / shear) and sampled with IGN jitter.
+                 "0.45, shear * 0.6",
+                 "0.16, shear",
+                 "float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));",
+                 "pattern = saturate(0.5 + ((pattern - 0.5) * 2.3));",
+                 "AuroraSceneDistance",
+                 "SkyAtmosphereScattering",
+                 // Analytic shell: factored constants c(h) = (a0 - h)(2R + a0 + h), no radius subtraction.
+                 "float cOuter = (a0 - top) * ((2.0 * R) + a0 + top);",
+                 "float cInner = (a0 - bottom) * ((2.0 * R) + a0 + bottom);",
+                 "if (a0 < bottom)",
+                 "float altitude = num / max(den, 1.0);",
+                 // Wide-relative foreground occlusion, same scheme as clouds.
+                 "sceneDist < tEntry - max(2000.0, tEntry * 0.02)",
+                 // Band-restricted march: 17-point scan brackets the sub-interval where latitude can reach the oval.
+                 "for (int k = 0; k <= 16; k++)",
+                 "float tMarchStart = max(tEntry, scanT0 - scanStep);",
+                 "float tMarchEnd = min(tEnd, scanT1 + scanStep);",
+                 "AURORA_MAX_STEPS 64",
+                 "AURORA_MEANDER_OCT 2",
+                 "AURORA_STEP_SPREAD = 1.7",
+                 "AURORA_LOW 0",
+                 "AURORA_DETAIL 1",
+                 "AURORA_SKY_TRANSMITTANCE 1",
+                 "AURORA_TOP_SOFTNESS = 0.25",
+                 // Three colour segments: green low, blue-violet mid, pink/red high, transitions wander with noise
+                 // and pink prefers tall ray tips.
+                 "smoothstep(0.20 + (0.10 * colorShift), 0.42 + (0.14 * colorShift), e)",
+                 "smoothstep(0.50 + (0.14 * colorShift), 0.74 + (0.14 * colorShift), e) * (0.55 + (0.45 * tip))",
+                 "vec3 col = AuroraColor(vol, e, colorShift, tip);",
+                 // Storm activity scales emission but never hides the base glow at low activity.
+                 "float actMul = 0.45 + (0.55 * activity);",
+                 // Day-side wash-out from the render-frame sun direction.
+                 "dot(dirRender, sunDir)",
+                 // Output is pure additive emission (alpha 0, the composite uses ONE / ONE with an RGB write mask).
+                 "outColor = vec4(L * brightness, 0.0);",
+             })
+    {
+        if (!aurora.Contains(required))
+            return $"aurora shader is missing '{required}'";
+    }
+    if (aurora.Contains("fract(p * 0.1031)") || aurora.Contains("AuroraHash3") || aurora.Contains("AuroraHash2"))
+        return "aurora noise must stay gradient (Perlin) noise: value-noise hash brings back the rectangular lattice blocks";
+    if (aurora.Contains("float shift = meander * ((0.45 * foldStrength) + 0.05);")
+        || aurora.Contains("fold *= foldStrength * 0.7;"))
+        return "aurora fold/meander stayed on the old uniform single-ribbon formulas (too regular / slab-like)";
+
+    var auroraMs = (string)st.GetMethod("AuroraFragment", flags)!.Invoke(null, new object[] { true, false })!;
+    if (!auroraMs.Contains("sampler2DMS") || !auroraMs.Contains("#define MSAA_DEPTH 1"))
+        return "multisampled aurora shader must read a multisampled depth sampler";
+
+    var auroraLow = (string)st.GetMethod("AuroraFragment", flags)!.Invoke(null, new object[] { false, true })!;
+    foreach (var lowRequired in new[]
+             {
+                 "#define AURORA_LOW 1",
+                 "#define AURORA_MAX_STEPS 24",
+                 "#define AURORA_MEANDER_OCT 1",
+                 "#define AURORA_DETAIL 0",
+                 "#define AURORA_SKY_TRANSMITTANCE 0",
+                 "#define SKY_VIEW_STEPS 4",
+             })
+    {
+        if (!auroraLow.Contains(lowRequired))
+            return $"low quality aurora shader is missing '{lowRequired}'";
+    }
+
+    var composite = (string)st.GetField("AuroraCompositeFragment", flags)!.GetValue(null)!;
+    if (!composite.Contains("binding = 24") || !composite.Contains("auroraMap") || !composite.Contains("textureLod"))
+        return "aurora composite shader must upsample the half-resolution auroraMap (binding 24)";
+    if (!composite.Contains("textureSize(auroraMap, 0)") || !composite.Contains("textureLod(auroraMap, uv, 0.0).rgb * 0.40"))
+        return "aurora composite must average a 5-tap tent over the reduced-resolution auroraMap (anti-dither)";
+
+    var pushType = typeof(VulkanRenderer).GetNestedType("AuroraConstants", System.Reflection.BindingFlags.NonPublic);
+    if (pushType is null)
+        return "VulkanRenderer.AuroraConstants not found";
+    int pushSize = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(pushType)!);
+    if (pushSize != 16 || pushSize > 212)
+        return $"aurora push block is {pushSize} bytes, expected 16 (<= 212 layout range)";
+
+    var volumeType = typeof(VulkanRenderer).GetNestedType("AuroraVolumeGpu", System.Reflection.BindingFlags.NonPublic);
+    if (volumeType is null)
+        return "VulkanRenderer.AuroraVolumeGpu not found";
+    int volumeSize = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(volumeType)!);
+    if (volumeSize != 192)
+        return $"AuroraVolumeGpu is {volumeSize} bytes, expected 192 (12 vec4)";
+    foreach (string field in new[]
+             {
+                 "CenterRadius", "UpAltitude", "MagNorthBottom", "MagEastTop", "MagFwdPhase", "OvalSeed",
+                 "ColorLowActivity", "ColorMidBrightness", "ColorHighDaylight", "Arcs", "Rays", "Flow",
+             })
+    {
+        if (volumeType.GetField(field)?.FieldType != typeof(Brutal.Numerics.float4))
+            return $"AuroraVolumeGpu.{field} must be a float4 field (std430 12 vec4)";
+    }
+
+    if (typeof(Scene).GetProperty("AuroraVolumes") is null || typeof(Scene).GetProperty("AuroraVolumeCount") is null)
+        return "Scene must expose AuroraVolumes / AuroraVolumeCount";
+    if (Scene.MaxAuroraVolumes != 2)
+        return "Scene.MaxAuroraVolumes must stay 2 (matches AuroraVolumeGpu volumes[2] in the shader)";
+    foreach (string field in new[]
+             {
+                 "CenterDir", "PlanetUp", "Radius", "Altitude", "MagNorth", "MagEast", "MagForward", "BodyRotation",
+                 "BottomAltitude", "TopAltitude", "AnimPhase", "FastPhase", "OvalLatitude", "OvalHalfWidth",
+                 "FoldStrength", "Seed", "Activity", "Brightness", "DaylightFade", "ColorLow", "ColorMid", "ColorHigh",
+                 "Arc2Fade", "Arc3Fade", "WidthVariance", "TopSpread", "HeightVariance", "BottomSoftness", "RayScale",
+                 "RayThreshold", "RayGain", "RayTaper", "Layer",
+             })
+    {
+        if (typeof(AuroraVolume).GetField(field) is null)
+            return $"AuroraVolume is missing field '{field}'";
+    }
+
+    const System.Reflection.BindingFlags InstanceFlags =
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+    foreach (string method in new[] { "RecordAuroraPass", "FillAuroraVolumes", "CreateAuroraResources", "DisposeAuroraResources" })
+    {
+        if (typeof(VulkanRenderer).GetMethod(method, InstanceFlags) is null)
+            return $"VulkanRenderer.{method} is missing";
+    }
+    foreach (string field in new[] { "_auroraPipeline", "_auroraCompositePipeline", "_auroraStages", "_auroraCompositeStages", "_auroraBuffer", "_auroraMapped", "_auroraImage", "_auroraView" })
+    {
+        if (typeof(VulkanRenderer).GetField(field, InstanceFlags) is null)
+            return $"VulkanRenderer.{field} is missing";
+    }
+    var scaleProp = typeof(VulkanRenderer).GetProperty("AuroraScale", InstanceFlags);
+    if (scaleProp is null || scaleProp.PropertyType != typeof(float))
+        return "VulkanRenderer.AuroraScale (float) is missing";
+
+    // Shell / altitude math agrees with the double reference and stays stable near the planet radius.
+    double R = 2_914_222.0, a0 = 1000.0, topS = 460_000.0, bottomS = 100_000.0, t = 250_000.0;
+    double cFactored = (a0 - topS) * ((2.0 * R) + a0 + topS);
+    double d0 = R + a0;
+    double cDirect = (d0 * d0) - ((R + topS) * (R + topS));
+    if (Math.Abs(cFactored - cDirect) > 1.0e-3)
+        return $"factored aurora shell constant disagrees with d²-(R+h)² ({cFactored} vs {cDirect})";
+    double cInner = (a0 - bottomS) * ((2.0 * R) + a0 + bottomS);
+    if (cInner >= 0.0)
+        return "a camera below the aurora base must have a negative inner-shell constant";
+    double num = (a0 * ((2.0 * R) + a0)) - (2.0 * d0 * 0.0 * t) + (t * t);
+    double den = Math.Sqrt(num + (R * R)) + R;
+    double alt = num / den;
+    double expected = Math.Sqrt((R + a0) * (R + a0) + t * t) - R;
+    if (Math.Abs(alt - expected) > 1.0e-3)
+        return $"stable aurora altitude formula drifted by {Math.Abs(alt - expected):F4} m";
 
     return null;
 });

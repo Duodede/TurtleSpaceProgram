@@ -248,6 +248,22 @@ static unsafe void Run()
         }
     }
 
+    // --audio-render <wav> [--audio-render-seconds <秒>]：离线渲染程序化发动机自检脚本（不开窗、不碰声卡）。
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int renderIndex = Array.IndexOf(argv, "--audio-render");
+        if (renderIndex >= 0 && renderIndex + 1 < argv.Length)
+        {
+            float seconds = 8f;
+            int secIndex = Array.IndexOf(argv, "--audio-render-seconds");
+            if (secIndex >= 0 && secIndex + 1 < argv.Length &&
+                float.TryParse(argv[secIndex + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed))
+                seconds = parsed;
+            GameAudio.RenderOfflineScript(argv[renderIndex + 1], seconds, Log.Info);
+            return;
+        }
+    }
+
     bool shotTaken = false;
 
     // ── 星系与视角状态 ────────────────────────────────────────
@@ -269,6 +285,8 @@ static unsafe void Run()
     var textureSources = new List<TSP.Render.TextureSource>();
     var bodyTextureIndices = new Dictionary<string, BodyTextureIndices>(StringComparer.Ordinal);
     var cloudWeatherTextures = new Dictionary<string, int>(StringComparer.Ordinal);
+    // 天气图原始像素（--aurora-view ground 选晴朗夜空落点用；不提交渲染时为空）。
+    var cloudWeatherForSite = new Dictionary<string, CloudWeatherTexture>(StringComparer.Ordinal);
 
     // 低画质把互相独立的加载摊到线程池上：三颗天体的高度图并行；细节贴图读取 + 多级生成
     // 与高度图/皮肤解码没有依赖，也提前起任务（合计省约 0.6 s）。高画质保持原来的顺序加载。
@@ -435,6 +453,7 @@ static unsafe void Run()
                 $"{body.Id}-cloud-weather", weather.Width, weather.Height, weather.Rgba,
                 TSP.Render.TextureSampler.Equirectangular, srgb: false));
             cloudWeatherTextures[body.Id] = cloudIndex;
+            cloudWeatherForSite[body.Id] = weather;
             Log.Info($"[clouds] {body.Id} 天气图 {weather.Width}×{weather.Height} " +
                      $"{(cloudGenerated ? "新生成并已写盘" : "从磁盘加载")}，" +
                      $"槽位 {cloudIndex}/{TSP.Render.VulkanRenderer.MaxTextures}，" +
@@ -475,6 +494,13 @@ static unsafe void Run()
     Log.Info($"[gpu] {host.Renderer.Summary}");
 
     Glfw.PInvoke.FocusWindow(host.Window);
+
+    // ── 音频（TSP.Audio）：BGM / SFX / Ambience / Voice 四层 + 程序化合成；--no-audio / --mute / --audio-log / --audio-test ──
+    string[] audioArgs = Environment.GetCommandLineArgs();
+    using var gameAudio = new GameAudio(audioArgs, Log.Info);
+    Program.UiClickHook = gameAudio.PlayUiClick;
+    if (audioArgs.Contains("--audio-test"))
+        gameAudio.RunSelfTest();
 
     // 地图视图相机锁在北侧（世界 +Y 一侧）：
     //   · `ViewerCamera.FromOrbit` 的 up 取 +Y 在屏幕上的投影 → 北极始终朝屏幕上方；
@@ -630,6 +656,45 @@ static unsafe void Run()
     // 配合 scripts\play-seaside.cmd 让新海面系统一进游戏就在眼前。
     bool seasideStart = Environment.GetCommandLineArgs().Contains("--seaside");
 
+    // --aurora-view ground|orbit|limb：极光目检的固定机位（不带火箭、不走飞船环绕相机）。
+    //   地面：夜侧高磁纬陆地仰视极光卵；轨道：夜侧俯视极光卵环；临边：高空看夜侧地平线上的帘幕高度。
+    //   预设默认强制风暴强度 0.85（可用 --aurora-activity 覆盖）让截图里极光一直可见、可复现。
+    // --no-aurora：A/B 与回归用，不提交任何极光体（渲染路径零改动被触发）。
+    // --aurora-activity <0..1>：强制风暴强度（绕过确定性风暴调度）。
+    string? auroraView = null;
+    bool useAurora = !Environment.GetCommandLineArgs().Contains("--no-aurora");
+    double? auroraActivityOverride = null;
+    // --aurora-view ground 的落点（体固连方向）在开场算一次，落地与固定机位共用同一个点。
+    Double3 auroraGroundSiteBody = default;
+    bool auroraGroundSiteValid = false;
+    // --aurora-view 固定机位把极光动画相位冻结在这个时刻：落点选择（CPU 噪声镜像）与 shader 看到同一相位，
+    // 同一条命令每次出同一张图（否则落点随进程墙钟漂，偶尔会正好落在亮帘幕正下方的散斑区）。
+    const double AuroraViewPhaseSeconds = 40.0;
+    {
+        string[] auroraArgs = Environment.GetCommandLineArgs();
+        int viewIndex = Array.IndexOf(auroraArgs, "--aurora-view");
+        if (viewIndex >= 0 && viewIndex + 1 < auroraArgs.Length)
+        {
+            string requested = auroraArgs[viewIndex + 1].Trim().ToLowerInvariant();
+            if (requested is "ground" or "orbit" or "limb")
+                auroraView = requested;
+            else
+                Log.Warn($"[aurora] 未知 --aurora-view '{auroraArgs[viewIndex + 1]}'（可选 ground|orbit|limb），已忽略");
+        }
+
+        int activityIndex = Array.IndexOf(auroraArgs, "--aurora-activity");
+        if (activityIndex >= 0 && activityIndex + 1 < auroraArgs.Length &&
+            double.TryParse(auroraArgs[activityIndex + 1], CultureInfo.InvariantCulture, out double requestedActivity))
+            auroraActivityOverride = Math.Clamp(requestedActivity, 0.0, 1.0);
+
+        if (auroraView is not null && auroraActivityOverride is null)
+            auroraActivityOverride = 0.85;
+        if (auroraView is not null)
+            flightView = true;
+        if (!useAurora)
+            Log.Info("[aurora] --no-aurora：不提交任何极光体");
+    }
+
     // 地面模式的接触求解器。
     // 不只在 --ground 时创建：飞船从空中撞地时也必须挂上，否则走的是旧弹簧模型
     // （姿势会被弹簧"顶正"，与分支里的手感不一致）。创建时机见主循环的 groundState 跳变检测。
@@ -763,6 +828,7 @@ static unsafe void Run()
     string[] launchArgs = Environment.GetCommandLineArgs();
     bool menuOpen = launchArgs.Contains("--menu") || launchArgs.Contains("--settings");
     bool settingsOpen = launchArgs.Contains("--settings");
+    bool settingsAudioPage = launchArgs.Contains("--settings-audio");
 
     // VAB（载具装配车间）：从 ESC 菜单进入，进入后冻结游戏仿真并渲染独立的 96×72×135 m 车间。
     // --vab 启动即进车间（截图/调试）；--vab-demo 预放各部件供目检；--vab-test 无人值守自检。
@@ -794,6 +860,7 @@ static unsafe void Run()
 
     double lastTime = Glfw.Time;
     int lastGroundState = -1;
+    bool lastInWater = false;
     bool solverIsWaterborne = false;
 
     bool dragging = false;
@@ -1512,9 +1579,26 @@ static unsafe void Run()
         // 地形在体固连系里：把太阳方向转进去找"体固连地表上的阳面陆地"，再转回世界方向放置。
         Double3 towardSunBody = terrainBody.DirectionToBody(towardSun, simTime);
         Double3 seaTangentBody = default;
-        Double3 landingSpotBody = seasideStart
-            ? FindSeasideLandingSpot(terrainSurface, towardSunBody, out seaTangentBody)
-            : FindSunlitLandingSpot(terrainSurface, towardSunBody);
+        Double3 landingSpotBody;
+        if (seasideStart)
+        {
+            landingSpotBody = FindSeasideLandingSpot(terrainSurface, towardSunBody, out seaTangentBody);
+        }
+        else if (auroraView == "ground")
+        {
+            double spotNow = AuroraViewPhaseSeconds;
+            double spotActivity = auroraActivityOverride ?? AuroraActivity.Evaluate(spotNow, terrainBody.Aurora);
+            landingSpotBody = FindAuroraGroundSpot(
+                terrainSurface, towardSunBody, terrainBody.Aurora,
+                cloudWeatherForSite.TryGetValue(terrainBody.Id, out CloudWeatherTexture? siteWeather) ? siteWeather : null,
+                spotNow, spotActivity);
+            auroraGroundSiteBody = landingSpotBody;
+            auroraGroundSiteValid = true;
+        }
+        else
+        {
+            landingSpotBody = FindSunlitLandingSpot(terrainSurface, towardSunBody);
+        }
         Double3 landingDirection = terrainBody.DirectionToWorld(landingSpotBody, simTime);
 
         if (seasideStart && !yawOverridden)
@@ -1618,6 +1702,27 @@ static unsafe void Run()
             vessel.SetStateForTest(dropPos, vessel.Body.SurfaceVelocityAt(dropPos), dropOrientation);
             Log.Info($"[water-test] drop above ocean raw={bestRaw:F3} alt=25m");
         }
+    }
+
+    // ── 极光目检固定机位（--aurora-view ground|orbit|limb）：不跟飞船、不带火箭，相机随天体体固连固定在预设位置 ──
+    // （机位在每帧按当前 simTime 的体固连方向重建：行星自转时镜头贴着同一块地面/同一条夜侧子午线，不会漂走。）
+    bool auroraViewActive = auroraView is not null && useAurora;
+    if (auroraViewActive)
+    {
+        CloudWeatherTexture? siteWeather = cloudWeatherForSite.TryGetValue(terrainBody.Id, out CloudWeatherTexture? foundWeather) ? foundWeather : null;
+        if (auroraView == "ground" && !auroraGroundSiteValid)
+        {
+            double spotNow = AuroraViewPhaseSeconds;
+            double spotActivity = auroraActivityOverride ?? AuroraActivity.Evaluate(spotNow, terrainBody.Aurora);
+            Double3 towardSunNow = (system.Root.AbsolutePositionAt(simTime) - terrainBody.AbsolutePositionAt(simTime)).Normalized;
+            auroraGroundSiteBody = FindAuroraGroundSpot(
+                terrainSurface, terrainBody.DirectionToBody(towardSunNow, simTime), terrainBody.Aurora, siteWeather, spotNow, spotActivity);
+            auroraGroundSiteValid = true;
+        }
+        ViewerCamera preview = ComputeAuroraCamera(auroraView!, system, terrainBody, terrainSurface, simTime, fovY, siteWeather, auroraGroundSiteBody);
+        double cameraAltitude = (preview.Eye - terrainBody.AbsolutePositionAt(simTime)).Length - terrainSurface.MeanRadius;
+        Log.Info($"[aurora] view={auroraView} 固定机位：alt={cameraAltitude / 1000.0:F1} km, " +
+                 $"activityOverride={auroraActivityOverride:0.00}（火箭不渲染）");
     }
 
     var terrainLodSettings = new TerrainLodSettings
@@ -1975,6 +2080,8 @@ static unsafe void Run()
             SeparationResult? split = VesselSeparation.Split(oldAssembly, oldVessel.PropellantMass, currentIndex);
             if (split is null)
                 continue;
+
+            gameAudio.PlayDecouple();
 
             // 碰撞求解域绑的是旧刚体：先让域内所有船退回解析轨道再拆，下一帧粗相会按新船重建。
             if (collisionWorld is not null)
@@ -2639,6 +2746,7 @@ static unsafe void Run()
             if (vabActive)
             {
                 Log.Stage("vab");
+                gameAudio.UpdateVabFrame();
                 host.BeginUiFrame();
 
                 float2 mouse = ImGui.GetIO().MousePos;
@@ -3168,6 +3276,7 @@ static unsafe void Run()
                         Log.Info($"[stage] fired stage={vessel.Staging!.NextStageIndex}/{vessel.Staging.StageCount} " +
                                  $"actions=[{stageSummary}] activeThrust={vessel.Thrust:F0}N");
                         SeparateFiredDecouplers(fired, simTime);
+                        gameAudio.PlayStage();
                         ui.Say($"stage {stageSummary}", simTime);
                     }
                     else
@@ -3329,6 +3438,7 @@ static unsafe void Run()
                     }
 
                     ui.Say("collision", simTime);
+                    gameAudio.PlayImpact(1.0);
 
                     if (collisionTest && collisionTestPhase == 0)
                     {
@@ -3468,7 +3578,13 @@ static unsafe void Run()
                 }
 
                 lastGroundState = groundState;
+                if (groundState == 1)
+                    gameAudio.PlayTouchdown(1.0);
             }
+
+            // 音频：落水边沿状态跟踪（水花声在 ConsumeWaterEntry 处按冲击速度触发）。
+            if (vessel.IsInWater != lastInWater)
+                lastInWater = vessel.IsInWater;
 
             // ── 落水时把接触求解器挂上（浮力同样通过 Bepu 刚体积分）──
             if (useBepu && vessel.ContactSolver is null && vessel.IsInWater && !vessel.IsOnSurface
@@ -3525,6 +3641,7 @@ static unsafe void Run()
                         waterEntry.ImpactSpeed, waterEntry.HullRadius, waterGravity);
                 }
 
+                gameAudio.PlaySplash(waterEntry.ImpactSpeed, waterEntry.HullRadius);
                 Log.Info($"[water] splashdown impact={waterEntry.ImpactSpeed:F1}m/s hullR={waterEntry.HullRadius:F2}m");
             }
 
@@ -3781,8 +3898,15 @@ static unsafe void Run()
                     inspectedPosition, 0.6, 0.35, inspectDistance, fovY);
             }
 
+            // 极光目检固定机位（--aurora-view）：直接覆盖任何环绕相机（每帧按体固连方向重建，随自转贴住同一地点）。
+            if (auroraViewActive)
+            {
+                CloudWeatherTexture? siteWeather = cloudWeatherForSite.TryGetValue(terrainBody.Id, out CloudWeatherTexture? foundWeather) ? foundWeather : null;
+                camera = ComputeAuroraCamera(auroraView!, system, terrainBody, terrainSurface, simTime, fovY, siteWeather, auroraGroundSiteBody);
+            }
+
             // 切换受控船（分离 / 地图菜单）：把旧视角锚定到新船位置上再平滑滑向正常环绕视角。
-            if (flightView && !inspectMode && cameraGlideActive)
+            if (flightView && !inspectMode && !auroraViewActive && cameraGlideActive)
             {
                 double glideT = Math.Clamp((now - cameraGlideStart) / CameraGlideDuration, 0.0, 1.0);
                 if (glideT >= 1.0)
@@ -3797,7 +3921,7 @@ static unsafe void Run()
                 }
             }
 
-            hasLastFrameCamera = flightView && !inspectMode;
+            hasLastFrameCamera = flightView && !inspectMode && !auroraViewActive;
             if (hasLastFrameCamera)
             {
                 lastFrameCamera = camera;
@@ -3829,7 +3953,17 @@ static unsafe void Run()
             float near;
             float far;
 
-            if (flightView && !inspectMode)
+            if (flightView && !inspectMode && auroraViewActive)
+            {
+                // 极光固定机位：以相机高度与星球尺度定近远平面（地面 5 cm 近平面 / 轨道按高度略放）。
+                double planetFar = Math.Max(
+                    (planetCenterNow - camera.Eye).Length + vessel.Body.Radius,
+                    (terrainCenterNow - camera.Eye).Length + terrainSurface.MeanRadius);
+                double cameraAltitude = Math.Max((planetCenterNow - camera.Eye).Length - terrainSurface.MeanRadius, 0.0);
+                near = auroraView == "ground" ? 0.05f : (float)Math.Max(1.0, cameraAltitude * 0.002);
+                far = (float)(planetFar * 1.5);
+            }
+            else if (flightView && !inspectMode)
             {
                 // 飞行视图：以**飞船**为尺度。
                 // near 随飞船距离缩放，拉远后飞船才不会被 z-fighting 撕碎；
@@ -4287,6 +4421,17 @@ static unsafe void Run()
                     renderFrameRotation, body.RotationAngleAt(simTime), now, flightView);
             }
 
+            // ── 极光（按天体 AuroraProfile；无大气/未配天体静默跳过）──
+            // 风暴调度与动画相位用墙钟 now；体固连地磁基由 Core 给出、shader 用 BodyRotation 转到体固连系；
+            // Layer 按相机高度与云顶关系算（相机在云下 → 云前合成被云衰减；云上/无云 → 云后合成）。
+            if (useAurora)
+            foreach (CelestialBody body in system.All)
+            {
+                extract.AddAuroraVolume(
+                    body.Id, body.AbsolutePositionAt(simTime), camera.Eye,
+                    renderFrameRotation, body.RotationAngleAt(simTime), auroraViewActive ? AuroraViewPhaseSeconds : now, flightView, auroraActivityOverride);
+            }
+
             if (flightView)
             {
                 // ── 地形 patch ──
@@ -4431,6 +4576,9 @@ static unsafe void Run()
                 // 绘制，阴影级联只跟随受控船（primary），羽流/喷口发光各用各的 VesselVisual。
                 foreach (FleetMember member in fleet)
                 {
+                    // 极光目检固定机位：不画火箭（也不提交尾焰/等离子），避免遮挡画面。
+                    if (auroraViewActive)
+                        continue;
                     Vessel memberVessel = member.Vessel;
                     bool isActive = ReferenceEquals(member, activeMember);
 
@@ -4457,6 +4605,10 @@ static unsafe void Run()
                     Double3 memberBase = memberWorld
                         - memberVessel.Attitude.Orientation.Rotate(memberVessel.CenterOfMassLocal);
 
+                    // Plasma group must be assigned before AddVessel so every vessel is drawn against its own
+                    // airstream map layer and envelope size (inactive wreck reentering gets its own plasma too).
+                    extract.SetReentryPlasma(memberVessel, memberBase, memberAxis, memberRoll, camera.Eye);
+
                     extract.AddVessel(member.Id, memberBase, camera.Eye, memberAxis, memberRoll,
                         memberVessel.Thermal.TemperatureK, primary: isActive);
 
@@ -4469,9 +4621,12 @@ static unsafe void Run()
                     extract.SetVesselPlume(memberVessel, member.Assembly, memberWorld, memberAxis,
                         camera.Eye, (float)now, memberAltitude, memberAtm);
 
+                    // 音频：每台已激活且在燃烧的发动机一个循环声部（程序化火箭噪音，随油门/气压连续变化）。
+                    gameAudio.UpdateMemberEngines(member.Id, memberVessel, member.Assembly, memberBase,
+                        memberVessel.Attitude.Orientation, camera.Eye, memberAltitude, memberAtm);
+
                     if (isActive)
                     {
-                        extract.SetReentryPlasma(memberVessel, memberBase, memberAxis, camera.Eye);
                         extract.StepReentryParticles(memberVessel, memberBase, memberAxis, memberRoll,
                             camera.Eye, (float)Math.Min(frameSeconds, 0.1));
                     }
@@ -4481,6 +4636,10 @@ static unsafe void Run()
             // Splash spray and impact foam patches (advanced even when the vessel is out of the water so they fade).
             Double3 splashBodyCenterWorld = vessel.Body.AbsolutePositionAt(simTime);
             extract.StepWaterEffects((float)Math.Min(frameSeconds, 0.1), camera.Eye, splashBodyCenterWorld);
+
+            // 音频：监听者朝向、环境床权重（海面/海岸浪声）、暂停菜单 duck、音乐上下文（状态算完、UI 之前）。
+            gameAudio.UpdateFrame((camera.Eye - skyBody.AbsolutePositionAt(simTime)).Length - skyRadius,
+                atmosphereDensity, vessel.Thermal.EntryStrength, camera, menuOpen, skySurface, skyBody, simTime);
 
             extract.EndFrame();
 
@@ -4496,6 +4655,7 @@ static unsafe void Run()
                 bool enterVab = false;
                 if (DrawPauseMenu(ref menuOpen, ref settingsOpen, ref paused, ref predictedOrbitCount,
                         ref showNodeMarkers, ref antiAliasing, host.Renderer.SupportsSmaa, ref enterVab,
+                        gameAudio, ref settingsAudioPage,
                         host.Width, host.Height, uiScale))
                 {
                     host.Window.ShouldClose = true;
@@ -4514,7 +4674,7 @@ static unsafe void Run()
                     Log.Info("[vab] enter from pause menu");
                 }
             }
-            else
+            else if (!auroraViewActive)
             {
                 DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, effectiveScaleNow,
                     paused, warpRates, flightView, chaseCamera, ref trackVessel, uiScale);
@@ -5360,6 +5520,354 @@ static void DrawHud(
 /// 在向阳半球里找一个陆地落点：先看正午点，不是陆地就螺旋向外找。
 ///
 /// 为什么不能直接放在正午点：那颗星球 58% 是海，正午点很可能在水下。
+/// </summary>
+/// <summary>Cloud weather-map R channel (coverage) at a body-fixed direction; 0 when no weather map is loaded.</summary>
+static double AuroraSkyCoverage(CloudWeatherTexture? weather, Double3 bodyDir)
+{
+    if (weather is null)
+        return 0.0;
+    double u = (Math.Atan2(bodyDir.Z, bodyDir.X) / (Math.PI * 2.0)) + 0.5;
+    double v = 0.5 - (Math.Asin(Math.Clamp(bodyDir.Y, -1.0, 1.0)) / Math.PI);
+    int x = Math.Clamp((int)(u * weather.Width), 0, weather.Width - 1);
+    int y = Math.Clamp((int)(v * weather.Height), 0, weather.Height - 1);
+    return weather.Rgba[((y * weather.Width) + x) * 4] / 255.0;
+}
+
+static Double3 RotateAroundAxis(Double3 v, Double3 axis, double angle)
+{
+    axis = axis.Normalized;
+    double c = Math.Cos(angle);
+    double s = Math.Sin(angle);
+    return ((v * c) + (Double3.Cross(axis, v) * s) + (axis * (Double3.Dot(axis, v) * (1.0 - c)))).Normalized;
+}
+
+/// <summary>Nearest land (raw height above sea level) around <paramref name="dir" />, still on the night side.</summary>
+static Double3 FindAuroraLandNear(TerrainSurface surface, Double3 dir, Double3 antiSun)
+{
+    if (surface.RawHeightAt(dir) > surface.SeaLevel)
+        return dir;
+    Double3 a = Double3.Cross(dir, Double3.UnitY);
+    if (a.LengthSquared < 1e-8)
+        a = Double3.Cross(dir, Double3.UnitZ);
+    a = a.Normalized;
+    Double3 b = Double3.Cross(dir, a);
+    for (double offset = 0.015; offset < 0.30; offset += 0.015)
+    {
+        for (int step = 0; step < 24; step++)
+        {
+            double angle = step * Math.PI / 12.0;
+            Double3 candidate = (dir + (a * (Math.Cos(angle) * offset)) + (b * (Math.Sin(angle) * offset))).Normalized;
+            if (Double3.Dot(candidate, antiSun) <= 0.1)
+                continue;
+            if (surface.RawHeightAt(candidate) > surface.SeaLevel)
+                return candidate;
+        }
+    }
+    return default;
+}
+
+// ── 极光场噪声的 CPU 移植（只给 --aurora-view ground 选机位/落点用，必须与 ShaderSources.Aurora.cs 同式） ──
+// 与 shader 一样是梯度（Perlin）噪声：哈希、12 个方向表、五次插值与 GLSL 的 AuroraCellHash/AURORA_GRADS 完全一致。
+static uint AuroraCellHash(int cx, int cy, int cz)
+{
+    unchecked
+    {
+        uint h = ((uint)cx * 73856093u) ^ ((uint)cy * 19349663u) ^ ((uint)cz * 83492791u);
+        h ^= h >> 13;
+        h *= 1597334677u;
+        h ^= h >> 15;
+        return h;
+    }
+}
+
+static (int X, int Y, int Z) AuroraGrad(int index) => index switch
+{
+    0 => (1, 1, 0),
+    1 => (-1, 1, 0),
+    2 => (1, -1, 0),
+    3 => (-1, -1, 0),
+    4 => (1, 0, 1),
+    5 => (-1, 0, 1),
+    6 => (1, 0, -1),
+    7 => (-1, 0, -1),
+    8 => (0, 1, 1),
+    9 => (0, -1, 1),
+    10 => (0, 1, -1),
+    _ => (0, -1, -1),
+};
+
+static float AuroraPerlinCpu(float x, float y, float z)
+{
+    int ix = (int)MathF.Floor(x), iy = (int)MathF.Floor(y), iz = (int)MathF.Floor(z);
+    float fx = x - ix, fy = y - iy, fz = z - iz;
+    float ux = fx * fx * fx * ((fx * ((fx * 6f) - 15f)) + 10f);
+    float uy = fy * fy * fy * ((fy * ((fy * 6f) - 15f)) + 10f);
+    float uz = fz * fz * fz * ((fz * ((fz * 6f) - 15f)) + 10f);
+
+    float Corner(int ox, int oy, int oz, float dx, float dy, float dz)
+    {
+        (int X, int Y, int Z) g = AuroraGrad((int)(AuroraCellHash(ix + ox, iy + oy, iz + oz) % 12u));
+        return (g.X * dx) + (g.Y * dy) + (g.Z * dz);
+    }
+
+    float n000 = Corner(0, 0, 0, fx, fy, fz);
+    float n100 = Corner(1, 0, 0, fx - 1f, fy, fz);
+    float n010 = Corner(0, 1, 0, fx, fy - 1f, fz);
+    float n110 = Corner(1, 1, 0, fx - 1f, fy - 1f, fz);
+    float n001 = Corner(0, 0, 1, fx, fy, fz - 1f);
+    float n101 = Corner(1, 0, 1, fx - 1f, fy, fz - 1f);
+    float n011 = Corner(0, 1, 1, fx, fy - 1f, fz - 1f);
+    float n111 = Corner(1, 1, 1, fx - 1f, fy - 1f, fz - 1f);
+    float a = n000 + ((n100 - n000) * ux);
+    float b = n010 + ((n110 - n010) * ux);
+    float c = n001 + ((n101 - n001) * ux);
+    float d = n011 + ((n111 - n011) * ux);
+    float e = a + ((b - a) * uy);
+    float f = c + ((d - c) * uy);
+    return e + ((f - e) * uz);
+}
+
+static float AuroraNoise3Cpu(float x, float y, float z) => (AuroraPerlinCpu(x, y, z) * 0.5f) + 0.5f;
+
+static float AuroraNoise2Cpu(float x, float y) => AuroraNoise3Cpu(x, y, 0f);
+
+static float AuroraMixCpu(float a, float b, float t) => a + ((b - a) * Math.Clamp(t, 0f, 1f));
+
+static float AuroraSmoothStepCpu(float e0, float e1, float x)
+{
+    float t = Math.Clamp((x - e0) / (e1 - e0), 0f, 1f);
+    return t * t * (3f - (2f * t));
+}
+
+static float AuroraCircleCpu(float lon, float freq, float ox, float oy) =>
+    AuroraNoise2Cpu((MathF.Cos(lon) * freq) + ox, (MathF.Sin(lon) * freq) + oy);
+
+static float AuroraCircleFbmCpu(float lon, float freq, float ox, float oy, int octaves)
+{
+    float sum = 0f, amp = 0.5f, total = 0f;
+    for (int i = 0; i < octaves; i++)
+    {
+        sum += amp * AuroraCircleCpu(lon, freq, ox, oy);
+        total += amp;
+        freq *= 2.03f;
+        ox += 17.3f;
+        oy += 5.1f;
+        amp *= 0.5f;
+    }
+    return sum / MathF.Max(total, 1.0e-4f);
+}
+
+/// <summary>
+///     CPU mirror of the shader's main-ribbon centre offset at a body-fixed direction (slow warp + meander +
+///     three-octave fold, all gradient noise) and the local torn/effective half width plus the clump noise that
+///     decides whether the ribbon is present or broken by a gap there. Used only to place the fixed
+///     --aurora-view ground camera under a bright, continuous part of the actual animated ribbon.
+/// </summary>
+static float AuroraBandOffsetCpu(
+    Double3 dirBody, AuroraProfile profile, double now, out float halfWidth, out float clump)
+{
+    (Double3 north, Double3 east, Double3 forward) = AuroraGeometry.MagneticBasisBody(profile);
+    float bx = (float)dirBody.X, by = (float)dirBody.Y, bz = (float)dirBody.Z;
+    float lon = MathF.Atan2((float)Double3.Dot(dirBody, forward), (float)Double3.Dot(dirBody, east));
+    float seed = profile.Seed;
+    float phase = (float)(now * profile.AnimSpeed);
+    float foldStrength = (float)profile.FoldStrength;
+
+    float warpSlow = AuroraCircleCpu(lon, 1.9f, (seed * 2.7f) + (phase * 0.18f), (seed * 11.3f) - (phase * 0.14f)) - 0.5f;
+    float lonW = lon + (warpSlow * 0.55f);
+
+    float meanderA = AuroraCircleFbmCpu(
+        lon, 2.2f, (phase * 0.30f) + (seed * 13.1f), (seed * 7.7f) - (phase * 0.24f), 2) - 0.5f;
+    float shiftMain = meanderA * 0.95f * foldStrength;
+
+    float f1 = AuroraNoise3Cpu(
+        (bx * 5.2f) + (phase * 0.20f) + (seed * 5.1f), (by * 5.2f) + (seed * 3.7f), (bz * 5.2f) + (phase * 0.16f) - (seed * 2.9f)) - 0.5f;
+    float f2 = AuroraNoise3Cpu(
+        (bx * 12.7f) + (seed * 1.9f), (by * 12.7f) + (phase * 0.20f) + (seed * 8.1f), (bz * 12.7f) + (seed * 6.3f)) - 0.5f;
+    float f3 = AuroraNoise3Cpu(
+        (bx * 27.0f) + (phase * 0.12f) + (seed * 4.4f), (by * 27.0f) + (seed * 9.2f), (bz * 27.0f) + (phase * 0.10f)) - 0.5f;
+    float foldMain = ((f1 * 0.95f) + (0.62f * f2) + (0.34f * f3)) * foldStrength;
+
+    float wNoise = AuroraCircleCpu(lonW, 4.6f, (seed * 3.3f) + (phase * 0.20f), (seed * 19.1f) - (phase * 0.20f));
+    float wBroad = AuroraCircleFbmCpu(lonW, 3.1f, (seed * 8.8f) + (phase * 0.12f), (seed * 5.5f) - (phase * 0.14f), 2);
+    float widthFluc = AuroraMixCpu(0.55f, 1.45f, AuroraSmoothStepCpu(0.30f, 0.70f, wBroad)) * (0.72f + (0.56f * wNoise));
+    clump = AuroraCircleFbmCpu(lonW, 4.1f, (seed * 14.7f) + (phase * 0.16f), (seed * 6.9f) - (phase * 0.15f), 2);
+    float edgeN = AuroraCircleCpu(lonW, 8.5f, (seed * 11.5f) + (phase * 0.30f), (seed * 2.4f) - (phase * 0.26f));
+    float edgeTear = AuroraMixCpu(0.68f, 1.14f, edgeN);
+    float wBase = MathF.Max((float)profile.OvalHalfWidth * (1f + ((float)profile.WidthVariance * ((wNoise * 2f) - 1f))), 0.006f);
+    halfWidth = wBase * widthFluc * edgeTear;
+    return shiftMain + foldMain;
+}
+
+static Double3 LatDirBody(Double3 north, Double3 eq, double latNorm)
+{
+    double a = Math.Clamp(latNorm, -1.0, 1.0) * (Math.PI * 0.5);
+    return ((north * Math.Sin(a)) + (eq * Math.Cos(a))).Normalized;
+}
+
+/// <summary>
+///     --aurora-view ground 的落点：在夜侧一圈磁子午线上找陆地，并按 shader 同式的 ribbon 偏移把落点放在
+///     "风暴后卵形带中心向赤道偏一个半宽 + 视线在 100 km 高度跨越的纬距"处，使 26° 仰角的固定机位正好从帘幕底（绿）
+///     穿过中段（蓝紫）看到顶（粉红）；同时优先选天气图 coverage 最低（晴空）的方向。返回体固连单位方向。
+/// </summary>
+static Double3 FindAuroraGroundSpot(
+    TerrainSurface surface, Double3 towardSunBody, AuroraProfile profile, CloudWeatherTexture? weather,
+    double now, double activity)
+{
+    (Double3 north, Double3 east, _) = AuroraGeometry.MagneticBasisBody(profile);
+    Double3 antiSun = (-towardSunBody).Normalized;
+    Double3 eq = antiSun - (north * Double3.Dot(antiSun, north));
+    if (eq.LengthSquared < 1e-8)
+        eq = east;
+    eq = eq.Normalized;
+
+    double ovalCenterStorm = profile.OvalLatitude - (profile.StormEquatorwardShift * activity);
+    const double lookElevation = 26.0 * Math.PI / 180.0;
+    // Normalised latitude gained by the 26° look ray between the shell bottom (100 km) and the ground.
+    double latGain100Km = ((100_000.0 / Math.Tan(lookElevation)) / surface.MeanRadius) * (2.0 / Math.PI);
+
+    Double3 best = default;
+    double bestScore = double.MaxValue;
+    bool found = false;
+    for (int step = -20; step <= 20; step++)
+    {
+        double phi = step * 4.5 * Math.PI / 180.0;
+        Double3 eqPhi = RotateAroundAxis(eq, north, phi);
+        Double3 probeDir = LatDirBody(north, eqPhi, ovalCenterStorm - 0.04);
+        if (Double3.Dot(probeDir, antiSun) < 0.15)
+            continue;
+        float ribbon = AuroraBandOffsetCpu(probeDir, profile, now, out float halfWidth, out float clump);
+        // Skip meridians where the ribbon is broken by a gap or torn down to a hairline (the shader's clump gate
+        // opens above ~0.44; the site must sit under solid curtain, not inside a dark breakup hole).
+        if (clump < 0.42f || halfWidth < 0.022f)
+            continue;
+        double siteLat = Math.Clamp(ovalCenterStorm + ribbon - halfWidth - latGain100Km, 0.10, 0.88);
+        Double3 candDir = LatDirBody(north, eqPhi, siteLat);
+        if (Double3.Dot(candDir, antiSun) < 0.15)
+            continue;
+        Double3 land = FindAuroraLandNear(surface, candDir, antiSun);
+        if (land.LengthSquared < 0.5)
+            continue;
+        Double3 northT = north - (land * Double3.Dot(north, land));
+        if (northT.LengthSquared < 1e-8)
+            continue;
+        northT = northT.Normalized;
+        // Penalise meridians where the wavy ribbon drifts out of the frame sideways: sample the shader-equivalent
+        // ribbon offset a little east and west of the view axis (at the altitude band) and require it to stay near 0.
+        Double3 eastT = Double3.Cross(northT, land);
+        if (eastT.LengthSquared < 1e-8)
+            continue;
+        eastT = eastT.Normalized;
+        float lateralShift = 0f;
+        float lateralGap = 0f;
+        for (int k = -1; k <= 1; k += 2)
+        {
+            Double3 side = (land + (eastT * (0.10 * k)) + (northT * 0.06)).Normalized;
+            lateralShift += MathF.Abs(AuroraBandOffsetCpu(side, profile, now, out _, out float sideClump));
+            lateralGap += MathF.Max(0f, 0.42f - sideClump);
+        }
+        double score = AuroraSkyCoverage(weather, land)
+            + (0.8 * AuroraSkyCoverage(weather, (land + (northT * 0.06)).Normalized))
+            + (0.6 * AuroraSkyCoverage(weather, (land + (northT * 0.13)).Normalized))
+            + (4.0 * lateralShift)
+            + (8.0 * lateralGap);
+        if (!found || score < bestScore)
+        {
+            best = land;
+            bestScore = score;
+            found = true;
+        }
+    }
+    if (found)
+        return best;
+    // Fallback: nominal storm oval centre, a little equatorward.
+    return LatDirBody(north, eq, ovalCenterStorm - 0.08);
+}
+
+/// <summary>
+///     Builds the fixed --aurora-view camera rigs (no vessel involved):
+///     ground = night-side high geomagnetic latitude on clear land looking poleward and up at the oval;
+///     orbit = 1900 km over the night side looking down at the geomagnetic pole (the oval ring around it);
+///     limb = 1300 km over the night side aimed just inside the horizon so the curtains rise over the limb.
+/// </summary>
+static ViewerCamera ComputeAuroraCamera(
+    string view, StarSystem system, CelestialBody body, TerrainSurface surface, double simTime, double fovY,
+    CloudWeatherTexture? weather, Double3 groundSiteBody)
+{
+    Double3 bodyCenter = body.AbsolutePositionAt(simTime);
+    Double3 towardSun = (system.Root.AbsolutePositionAt(simTime) - bodyCenter).Normalized;
+    Double3 towardSunBody = body.DirectionToBody(towardSun, simTime);
+    AuroraProfile profile = body.Aurora;
+    (Double3 north, Double3 east, _) = AuroraGeometry.MagneticBasisBody(profile);
+    Double3 antiSun = (-towardSunBody).Normalized;
+    Double3 eq = antiSun - (north * Double3.Dot(antiSun, north));
+    if (eq.LengthSquared < 1e-8)
+        eq = east;
+    eq = eq.Normalized;
+
+    static Double3 LatDir(Double3 northAxis, Double3 eqDir, double latNorm)
+    {
+        double a = Math.Clamp(latNorm, -1.0, 1.0) * (Math.PI * 0.5);
+        return ((northAxis * Math.Sin(a)) + (eqDir * Math.Cos(a))).Normalized;
+    }
+
+    static Double3 RotateToward(Double3 from, Double3 toward, double angle)
+    {
+        Double3 axis = Double3.Cross(from, toward);
+        if (axis.LengthSquared < 1e-12)
+            return from;
+        return RotateAroundAxis(from, axis, angle);
+    }
+
+    switch (view)
+    {
+        case "orbit":
+        {
+            const double altitude = 1_700_000.0;
+            Double3 eyeDirBody = LatDir(north, eq, 0.32);
+            Double3 targetDirBody = LatDir(north, eq, 0.82);
+            Double3 eyeDirW = body.DirectionToWorld(eyeDirBody, simTime);
+            Double3 targetDirW = body.DirectionToWorld(targetDirBody, simTime);
+            Double3 eye = bodyCenter + (eyeDirW * (surface.MeanRadius + altitude));
+            Double3 target = bodyCenter + (targetDirW * surface.MeanRadius);
+            Double3 upHint = body.DirectionToWorld(north, simTime);
+            return ViewerCamera.LookAt(eye, target - eye, upHint, fovY, altitude * 1e-4);
+        }
+        case "limb":
+        {
+            const double altitude = 1_300_000.0;
+            Double3 eyeDirBody = LatDir(north, eq, 0.18);
+            Double3 eyeDirW = body.DirectionToWorld(eyeDirBody, simTime);
+            double ratio = surface.MeanRadius / (surface.MeanRadius + altitude);
+            double horizon = Math.Acos(Math.Clamp(ratio, -1.0, 1.0));
+            Double3 targetDirBody = RotateToward(eyeDirBody, north, horizon * 0.92);
+            Double3 targetDirW = body.DirectionToWorld(targetDirBody, simTime);
+            Double3 eye = bodyCenter + (eyeDirW * (surface.MeanRadius + altitude));
+            Double3 target = bodyCenter + (targetDirW * surface.MeanRadius);
+            return ViewerCamera.LookAt(eye, target - eye, eyeDirW, fovY, altitude * 1e-4);
+        }
+        default:
+        {
+            // "ground": eye 2 m above the chosen land site. The site (picked once from the shader-equivalent ribbon
+            // model in FindAuroraGroundSpot) sits one half-width + the 100 km look-ray latitude gain equatorward of
+            // the ribbon centre, so the 26° look ray enters the curtain at its green base (~100 km) and leaves it
+            // near the pink top (~300 km) — all three colour segments read in one frame, horizon at the bottom.
+            Double3 up = body.DirectionToWorld(groundSiteBody, simTime);
+            double radius = surface.RadiusAt(groundSiteBody) + 2.0;
+            Double3 eye = bodyCenter + (up * radius);
+            Double3 northWorld = body.DirectionToWorld(north, simTime);
+            Double3 northT = northWorld - (up * Double3.Dot(northWorld, up));
+            if (northT.LengthSquared < 1e-8)
+                northT = Double3.Cross(up, Double3.UnitY);
+            northT = northT.Normalized;
+            const double elevation = 26.0 * Math.PI / 180.0;
+            Double3 look = ((northT * Math.Cos(elevation)) + (up * Math.Sin(elevation))).Normalized;
+            return ViewerCamera.LookAt(eye, look, up, fovY, 0.05);
+        }
+    }
+}
+
+/// <summary>
 /// 飞船落到海底地形上会显得像穿模，而这不是渲染 bug。
 /// </summary>
 static Double3 FindSunlitLandingSpot(TerrainSurface surface, Double3 towardSun)
@@ -6510,6 +7018,8 @@ static bool PauseMenuButton(string label, string id, float2 size, float fontSize
 {
     float2 screenPos = ImGui.GetCursorScreenPos();
     bool clicked = ImGui.Button(id, size);
+    if (clicked)
+        Program.UiClickHook?.Invoke();
 
     ImFontPtr font = ImGui.GetFont();
     float2 extent = font.CalcTextSizeA(fontSize, float.MaxValue, 0f, label);
@@ -6532,6 +7042,8 @@ static bool DrawPauseMenu(
     ref TSP.Render.AntiAliasingMode antiAliasing,
     bool smaaAvailable,
     ref bool enterVab,
+    GameAudio audio,
+    ref bool settingsAudioPage,
     int width,
     int height,
     float scale)
@@ -6596,8 +7108,10 @@ static bool DrawPauseMenu(
         }
         else
         {
-            ImGui.SetCursorPos(new float2(40f * scale, cursorY));
-            ImGui.Text("Predicted orbit segments"u8);
+            if (!settingsAudioPage)
+            {
+                ImGui.SetCursorPos(new float2(40f * scale, cursorY));
+                ImGui.Text("Predicted orbit segments"u8);
 
             cursorY += 34f * scale;
             float stepButtonW = 44f * scale;
@@ -6655,9 +7169,74 @@ static bool DrawPauseMenu(
                 ImGui.TextDisabled("restart with --aa smaa"u8);
             }
 
-            ImGui.SetCursorPos(new float2(buttonX, panelH - (64f * scale)));
-            if (PauseMenuButton("BACK", "##settings_back", new float2(buttonW, buttonH), buttonFont))
+            }
+            else
+            {
+                // AUDIO 页：5 条音量（- 10% +）与静音开关；改动即时生效并写回 saves/settings.cfg。
+                void VolumeRow(string label, string id, ref float value, float rowY)
+                {
+                    ImGui.SetCursorPos(new float2(40f * scale, rowY));
+                    ImGui.Text(label);
+                    float stepW = 40f * scale;
+                    float stepH = 30f * scale;
+                    float rowWidth = (stepW * 2f) + (68f * scale);
+                    float rowX = (panelW - rowWidth) * 0.5f;
+                    ImGui.SetCursorPos(new float2(rowX, rowY + (20f * scale)));
+                    if (PauseMenuButton("-", id + "_minus", new float2(stepW, stepH), 18f * scale))
+                    {
+                        value = Math.Clamp(MathF.Round((value - 0.1f) * 10f) / 10f, 0f, 1f);
+                        audio.ApplySettings();
+                        audio.SaveSettings();
+                    }
+
+                    ImGui.SameLine(0f, 8f * scale);
+                    ImGui.SetCursorPosY(rowY + (26f * scale));
+                    ImGui.Text($"{MathF.Round(value * 100f):0}%");
+
+                    ImGui.SameLine(0f, 8f * scale);
+                    ImGui.SetCursorPosY(rowY + (20f * scale));
+                    if (PauseMenuButton("+", id + "_plus", new float2(stepW, stepH), 18f * scale))
+                    {
+                        value = Math.Clamp(MathF.Round((value + 0.1f) * 10f) / 10f, 0f, 1f);
+                        audio.ApplySettings();
+                        audio.SaveSettings();
+                    }
+                }
+
+                float rowY0 = 92f * scale;
+                VolumeRow("Master volume", "##vol_master", ref audio.Settings.Master, rowY0);
+                VolumeRow("Music", "##vol_music", ref audio.Settings.Music, rowY0 + (62f * scale));
+                VolumeRow("Sfx", "##vol_sfx", ref audio.Settings.Sfx, rowY0 + (124f * scale));
+                VolumeRow("Ambience", "##vol_ambience", ref audio.Settings.Ambience, rowY0 + (186f * scale));
+                VolumeRow("Dialogue", "##vol_voice", ref audio.Settings.Voice, rowY0 + (248f * scale));
+
+                ImGui.SetCursorPos(new float2(40f * scale, rowY0 + (316f * scale)));
+                ImGui.Text("Mute"u8);
+                ImGui.SetCursorPos(new float2((panelW - (132f * scale)) * 0.5f, rowY0 + (338f * scale)));
+                if (PauseMenuButton(audio.Settings.Muted ? "ON" : "OFF", "##audio_mute",
+                        new float2(132f * scale, 34f * scale), 18f * scale))
+                {
+                    audio.Settings.Muted = !audio.Settings.Muted;
+                    audio.ApplySettings();
+                    audio.SaveSettings();
+                }
+            }
+
+            // 底部导航：BACK（左）+ GAMEPLAY/AUDIO 翻页（右）
+            float navW = 150f * scale;
+            float navH = 38f * scale;
+            float navY = panelH - (52f * scale);
+            ImGui.SetCursorPos(new float2(36f * scale, navY));
+            if (PauseMenuButton("BACK", "##settings_back", new float2(navW, navH), 18f * scale))
+            {
                 settingsOpen = false;
+                audio.SaveSettings();
+            }
+
+            ImGui.SetCursorPos(new float2(panelW - (36f * scale) - navW, navY));
+            if (PauseMenuButton(settingsAudioPage ? "GAMEPLAY" : "AUDIO", "##settings_page",
+                    new float2(navW, navH), 18f * scale))
+                settingsAudioPage = !settingsAudioPage;
         }
     }
 
@@ -6829,6 +7408,21 @@ readonly struct ViewerCamera
         return new ViewerCamera(eye, right, up, forward, to.Focal, to.Near);
     }
 
+    /// <summary>Builds a camera from an explicit eye / forward / up (used by the fixed --aurora-view rigs).</summary>
+    public static ViewerCamera LookAt(Double3 eye, Double3 forward, Double3 upHint, double fovY, double near)
+    {
+        Double3 f = forward.Normalized;
+        Double3 u = upHint - (f * Double3.Dot(upHint, f));
+        if (u.LengthSquared < 1e-12)
+        {
+            Double3 fallback = Math.Abs(f.Y) > 0.9 ? Double3.UnitZ : Double3.UnitY;
+            u = fallback - (f * Double3.Dot(fallback, f));
+        }
+        u = u.Normalized;
+        Double3 r = Double3.Cross(f, u).Normalized;
+        return new ViewerCamera(eye, r, u, f, 1.0 / Math.Tan(fovY * 0.5), Math.Max(near, 0.01));
+    }
+
     public static ViewerCamera FromOrbit(Double3 target, double yaw, double pitch, double distance, double fovY)
     {
         double cp = Math.Cos(pitch);
@@ -6908,6 +7502,9 @@ partial class Program
 {
     /// <summary>面板数字格式化跟踪开关（--trace-panel）。</summary>
     internal static bool TracePanel;
+
+    /// <summary>暂停菜单/SETTINGS 按钮点击时的音频钩子（在创建 GameAudio 之后赋值）。</summary>
+    internal static Action? UiClickHook;
 
     /// <summary>
     /// 星空线段的颜色。显示参考值——写进 <see cref="LineOverlay" /> 时会被平方成线性，

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>TSP.Audio</RootNamespace>
+    <AssemblyName>TSP.Audio</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- OpenAL Soft output (Ahwoo.Brutal.OpenAl.Native is pulled transitively) and SDL3_mixer decoders
+         (SDL3 / SDL3_mixer natives pulled transitively). The mixer itself is ours; these are device/decoder plumbing. -->
+    <PackageReference Include="Ahwoo.Brutal.OpenAl" Version="2026.10.3" />
+    <PackageReference Include="Ahwoo.Brutal.Sdl.Mixer" Version="2026.10.3" />
+  </ItemGroup>
+
+</Project>

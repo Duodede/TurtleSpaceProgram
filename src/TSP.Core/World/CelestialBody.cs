@@ -54,6 +54,9 @@ public sealed class CelestialBody
     /// <summary>天体体积云配置。默认 <see cref="CloudProfile.None" />（无云、不提交渲染云体）。</summary>
     public CloudProfile Clouds { get; }
 
+    /// <summary>天体极光配置。默认 <see cref="AuroraProfile.None" />（无极光、不提交渲染极光体）。</summary>
+    public AuroraProfile Aurora { get; }
+
     /// <summary>t 时刻体固连系相对世界系的转角（rad）：<see cref="RotationRate" /> · t。</summary>
     public double RotationAngleAt(double time) => RotationRate * time;
 
@@ -110,7 +113,8 @@ public sealed class CelestialBody
         Orbit? orbitAroundParent = null,
         double rotationPeriod = 0.0,
         AtmosphereModel? atmosphere = null,
-        CloudProfile? clouds = null)
+        CloudProfile? clouds = null,
+        AuroraProfile? aurora = null)
     {
         if (radius <= 0.0) throw new ArgumentOutOfRangeException(nameof(radius));
         if (gravitationalParameter <= 0.0) throw new ArgumentOutOfRangeException(nameof(gravitationalParameter));
@@ -132,6 +136,8 @@ public sealed class CelestialBody
         Atmosphere = atmosphere ?? AtmosphereModel.Vacuum;
         Clouds = clouds ?? CloudProfile.None;
         Clouds.Validate();
+        Aurora = aurora ?? AuroraProfile.None;
+        Aurora.Validate();
     }
 
     /// <summary>相对父天体的位置（根天体恒为原点）。</summary>

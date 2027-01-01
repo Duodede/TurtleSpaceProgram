@@ -69,6 +69,9 @@ Desktop.ini
 *.wav
 *.ogg
 *.mp3
+*.flac
+
+# 音频资产不入库：只有 data/audio/audio.cfg 与 data/audio/manifest.json 入库；音频文件放 data/audio/{bgm,sfx,ambience,voice}/，由 scripts\fetch-audio.cmd 从独立 GitHub Release（audio-vN，规则见 AGENTS.md §3.14.1）拉取校验。
 
 # 程序生成的地形素材（高度图/彩色图/指纹）不入库，换机器会按种子重建。
 #
@@ -78,6 +81,8 @@ Desktop.ini
 /data/terrain/*/
 /data/terrain/*/*.png
 /data/terrain/*/*.meta
+/data/terrain/*.png
+/data/terrain/*.meta
 
 # 例外：地表细节贴图（四张 512×512 灰度图，合计约 0.9 MB）。
 # 它们是"跑起来就需要"的占位素材，入库后新 clone 才能直接开窗口。
@@ -97,6 +102,16 @@ Desktop.ini
 
 # UI 资源同样走 Releases（data/ui/<module>/ 是下载产物，只有 manifest.json 入库；见 AGENTS.md §3.14）
 /data/ui/*/
+
+# 角色资产（.blend / .glb / 贴图）属于 3D 资产，不入库；只跟踪生成脚本 tools/character/
+/data/characters/
+
+# Python 工具的字节码缓存
+__pycache__/
+*.pyc
+
+# 根目录的 .miora 会话笔记（agent/个人工作记录，不入库）
+/*.miora
 
 # ---- 第三方源码：只读参考，不入库（需要时重新 clone） ----
 /vendor/

@@ -28,13 +28,15 @@ namespace TSP.Render;
 /// </summary>
 internal static partial class ShaderSources
 {
-    /// <summary>Size of the airstream occlusion map (Firefly uses 512²; 256² is plenty for a 13 m rocket).</summary>
-    public const int AirstreamMapSize = 256;
+    /// <summary>Size of each airstream occlusion map layer (one layer per plasma instance).</summary>
+    public const int AirstreamMapSize = 512;
 
     private const string AirstreamPushBlock = """
         layout(push_constant) uniform Push
         {
             mat4 model;
+            vec4 originExtent;   // xyz: bound centre, w: orthographic half-extent (m)
+            vec4 windReach;      // xyz: unit wind, w: flow-axis half-depth reach (m)
         } pc;
         """;
 
@@ -63,17 +65,16 @@ internal static partial class ShaderSources
         void main()
         {
             vec3 world = (pc.model * vec4(position, 1.0)).xyz;
-            vec3 wind = normalize(frame.plasmaData[4].xyz);
+            vec3 wind = normalize(pc.windReach.xyz);
             vec3 e1;
             vec3 e2;
             AirstreamBasis(wind, e1, e2);
-            vec3 rel = world - frame.airstreamOriginExtent.xyz;
-            float extent = max(frame.airstreamOriginExtent.w, 1.0e-3);
+            vec3 rel = world - pc.originExtent.xyz;
+            float extent = max(pc.originExtent.w, 1.0e-3);
             vec2 planeUv = vec2(dot(rel, e1), dot(rel, e2)) / extent;
             float s = dot(rel, wind);
-            float near = frame.airstreamRange.x;
-            float far = frame.airstreamRange.y;
-            float depth01 = clamp((s - near) / max(far - near, 1.0e-3), 0.0, 1.0);
+            float reach = max(pc.windReach.w, 1.0e-3);
+            float depth01 = clamp((s + reach) / (2.0 * reach), 0.0, 1.0);
             // Firefly puts its ortho camera at vessel centre + velocity * distance — i.e. on the DOWNSTREAM
             // (+wind, in front of the nose) side looking back. The nearest surface for that camera is the one
             // with the LARGEST s (the windward nose), so the map must be stored front-near: invert the
@@ -111,6 +112,7 @@ internal static partial class ShaderSources
             vec4 colorGlow;      // rgb: glow colour (HDR)
             vec4 colorHot;       // rgb: hot colour (HDR)
             vec4 colorBlue;      // rgb: high-speed blue-violet colour (HDR)
+            vec4 airstreamParams; // x: reach (m), y: airstream map layer, z: valid, w reserved
         } pc;
         """;
 
@@ -146,42 +148,49 @@ internal static partial class ShaderSources
         """;
 
     private const string AirstreamSample = """
-        layout(set = 0, binding = 17) uniform sampler2D airstreamMap;
+        layout(set = 0, binding = 17) uniform sampler2DArray airstreamMap;
 
-        // Firefly's Shadow() lookup: fraction of the 3x3 taps whose recorded front-surface flow depth is at or
-        // behind the query point. 1 = fully visible to the oncoming airstream, 0 = hidden behind the hull.
-        float AirstreamVisibility(vec3 world, vec3 wind)
+        // Firefly's Shadow() lookup on one vessel's airstream map layer: fraction of the taps whose recorded
+        // front-surface flow depth is at or behind the query point. 1 = visible to the oncoming airstream,
+        // 0 = hidden behind the hull. Points outside the orthographic frame count as OCCLUDED (0): the CPU
+        // sizes the frame from the whole hull bounding box every frame, so a hull point outside means the lookup
+        // point is a plasma shell vertex floating well outside the craft.
+        float AirstreamVisibility(
+            vec3 world,
+            vec3 wind,
+            vec3 center,
+            float extent,
+            float reach,
+            float layer,
+            float valid
+        )
         {
-            if (frame.airstreamRange.w < 0.5)
+            if (valid < 0.5)
                 return 1.0;
 
             vec3 e1;
             vec3 e2;
             AirstreamBasis(wind, e1, e2);
-            vec3 rel = world - frame.airstreamOriginExtent.xyz;
-            float extent = max(frame.airstreamOriginExtent.w, 1.0e-3);
-            vec2 planeUv = vec2(dot(rel, e1), dot(rel, e2)) / extent;
+            vec3 rel = world - center;
+            float safeExtent = max(extent, 1.0e-3);
+            vec2 planeUv = vec2(dot(rel, e1), dot(rel, e2)) / safeExtent;
             if (abs(planeUv.x) > 1.0 || abs(planeUv.y) > 1.0)
-                return 1.0;
+                return 0.0;
 
+            float safeReach = max(reach, 1.0e-3);
             float s = dot(rel, wind);
-            float depth01 = 1.0 - ((s - frame.airstreamRange.x)
-                / max(frame.airstreamRange.y - frame.airstreamRange.x, 1.0e-3));
-            float texel = frame.airstreamRange.z;
-            // Firefly bias is -0.003 of the full depth range; our range is ~23 m for a 13 m vessel and the map
-            // is 256², so 0.006 widens the "grazing silhouette" band just enough that the rim ring of a slender
-            // cylinder is reliably marked visible instead of falling between texels.
-            float bias = 0.006;
+            float depth01 = 1.0 - ((s + safeReach) / (2.0 * safeReach));
+            // Two texel bias (map size 512, adaptive frame in metres): robust silhouette membership regardless
+            // of vessel size, instead of a fixed fraction of a fixed depth range.
+            float bias = 2.0 / 512.0;
             vec2 uv = (planeUv * 0.5) + 0.5;
             float visible = 0.0;
-            // 2x2 taps (Firefly samples 5x5 at 512²): a quarter of the texture reads per vertex, which matters
-            // because this runs in the vertex shader over the whole hull every frame.
             for (int y = 0; y < 2; y++)
             {
                 for (int x = 0; x < 2; x++)
                 {
-                    vec2 offset = (vec2(float(x), float(y)) - 0.5) * texel;
-                    float recorded = textureLod(airstreamMap, uv + offset, 0.0).r;
+                    vec2 offset = (vec2(float(x), float(y)) - 0.5) * (1.0 / 512.0);
+                    float recorded = textureLod(airstreamMap, vec3(uv + offset, layer), 0.0).r;
                     visible += (recorded + bias >= depth01) ? 1.0 : 0.0;
                 }
             }
@@ -202,6 +211,7 @@ internal static partial class ShaderSources
         layout(location = 0) out vec3 vWorld;
         layout(location = 1) out vec3 vNormal;
         layout(location = 2) out float vVisibility;
+        layout(location = 3) out float vWeight;
 
         void main()
         {
@@ -211,15 +221,37 @@ internal static partial class ShaderSources
 
             vec3 world = (pc.model * vec4(position, 1.0)).xyz;
             vec3 n = normalize(mat3(pc.model) * normal);
+            float localWeight = clamp(color.r, 0.0, 1.0);
 
-            // Firefly GlowPass fires the hull's envelope (part scaled ~1.05 in Firefly) so the windward skin
-            // glows without z-fighting; visibility is evaluated at the ORIGINAL surface point (Firefly Shadow()).
-            float visibility = AirstreamVisibility(world, wind);
-            world += n * (radius * (0.035 + (0.05 * entry)));
+            // Visibility is evaluated at the ORIGINAL surface point (Firefly Shadow()).
+            float visibility = AirstreamVisibility(
+                world,
+                wind,
+                pc.originExtent.xyz,
+                pc.originExtent.w,
+                pc.airstreamParams.x,
+                pc.airstreamParams.y,
+                pc.airstreamParams.z
+            );
 
+            // Metric envelope lift: grows with the real hull radius (never a fixed fraction of one part) and
+            // uses the per-part proxy vertex weight so thin parts get a thinner wrap than wide booster bodies.
+            float lift;
+            if (pc.modeParams.x > 4.5)
+            {
+                float thickness = clamp((radius * 0.14) + 0.06, 0.10, 0.85) * (0.42 + (0.58 * localWeight));
+                lift = thickness * (0.45 + (0.55 * entry)) * (0.70 + (0.50 * saturate(pc.modeParams.z)));
+            }
+            else
+            {
+                lift = clamp((radius * 0.10) + 0.05, 0.08, 0.80) * (0.25 + (0.55 * entry));
+            }
+
+            world += n * lift;
             vWorld = world;
             vNormal = n;
             vVisibility = visibility;
+            vWeight = localWeight;
             gl_Position = frame.viewProj * vec4(world, 1.0);
         }
         """;
@@ -228,6 +260,7 @@ internal static partial class ShaderSources
         layout(location = 0) in vec3 vWorld;
         layout(location = 1) in vec3 vNormal;
         layout(location = 2) in float vVisibility;
+        layout(location = 3) in float vWeight;
 
         layout(location = 0) out vec4 outColor;
 
@@ -239,6 +272,40 @@ internal static partial class ShaderSources
             vec3 wind = normalize(pc.flowParams.xyz);
             vec3 n = normalize(vNormal);
             float shadow = vVisibility;                    // airstream occlusion (windward-visible = 1)
+
+            // Mode 5: shape-conforming plasma sheath over the per-part proxy (additive). A Fresnel-weighted
+            // flow-noise shell inflated along the local part normals, so each part and side booster gets its own
+            // wrap and the layer reads as one plasma envelope around the real silhouette.
+            if (pc.modeParams.x > 4.5)
+            {
+                if (entry < 0.01 || shadow < 0.01)
+                    discard;
+
+                float entrySpeed = clamp((entry * 2800.0 / 4000.0) - (0.08 * fxState), 0.0, 1.0);
+                vec3 viewDir = normalize(frame.cameraPosition.xyz - vWorld);
+                float fres = pow(1.0 - saturate(abs(dot(n, viewDir))), 1.7);
+                float facing = smoothstep(-0.25, 0.65, dot(n, wind));
+
+                vec3 e1;
+                vec3 e2;
+                AirstreamBasis(wind, e1, e2);
+                vec3 rel = vWorld - pc.originExtent.xyz;
+                float angle01 = fract((atan(dot(rel, e2), dot(rel, e1)) / 6.2831853) + 0.5);
+                float flowS = dot(rel, wind);
+                float scroll = pc.timeSeed.x * (1.2 + (3.6 * entrySpeed));
+                float noiseA = ValueNoise(vec2((angle01 * 9.0) + (pc.timeSeed.y * 3.0), (flowS * 0.30) + scroll));
+                float noiseB = ValueNoise(vec2((angle01 * 4.0) - (pc.timeSeed.y * 1.3), (flowS * 0.12) + (scroll * 0.45)));
+                float nval = saturate((0.62 * noiseA) + (0.38 * noiseB));
+
+                float plasmaMix = smoothstep(0.18, 0.55, entrySpeed);
+                float intensity = entry * saturate(0.35 + (0.65 * fxState)) * shadow;
+                intensity *= mix(0.20, 1.0, fres) * (0.35 + (0.65 * facing)) * (0.55 + (0.65 * nval));
+
+                vec3 warm = mix(pc.colorGlow.rgb * 1.6, pc.colorHot.rgb, saturate(entrySpeed));
+                vec3 col = mix(warm, pc.colorBlue.rgb * 1.35, plasmaMix * 0.65);
+                outColor = vec4(col * intensity * 0.55, 1.0);
+                return;
+            }
 
             if (heatK < 650.0 || fxState < 0.02)
                 discard;
@@ -278,6 +345,7 @@ internal static partial class ShaderSources
         layout(location = 1) out vec3 vNormal;
         layout(location = 2) out float vVisibility;
         layout(location = 3) out vec3 vLocal;
+        layout(location = 4) out float vWeight;
 
         void main()
         {
@@ -287,10 +355,19 @@ internal static partial class ShaderSources
 
             // Firefly evaluates Shadow() at the base vertex in its geometry shader; do it here and hand the
             // visibility to the geometry stage so every extruded ribbon vertex inherits it.
-            vVisibility = AirstreamVisibility(world, wind);
+            vVisibility = AirstreamVisibility(
+                world,
+                wind,
+                pc.originExtent.xyz,
+                pc.originExtent.w,
+                pc.airstreamParams.x,
+                pc.airstreamParams.y,
+                pc.airstreamParams.z
+            );
             vWorld = world;
             vNormal = n;
             vLocal = position;
+            vWeight = clamp(color.r, 0.0, 1.0);
         }
         """;
 
@@ -302,6 +379,7 @@ internal static partial class ShaderSources
         layout(location = 1) in vec3 vNormal[];
         layout(location = 2) in float vVisibility[];
         layout(location = 3) in vec3 vLocal[];
+        layout(location = 4) in float vWeight[];
 
         layout(location = 0) out vec3 gWorld;
         layout(location = 1) out vec4 gColor;
@@ -404,9 +482,11 @@ internal static partial class ShaderSources
                 vec3 pJ = vWorld[j];
                 vec3 nJ = normalize(vNormal[j]);
 
-                // Firefly renders the FX from a slightly inflated envelope (1.05 / 1.07 / 1.05 about the part),
-                // so the ribbons start a few cm proud of the hull instead of z-fighting it.
-                float envelopeLift = radius * 0.06;
+                // Firefly renders the FX from a slightly inflated envelope, so the ribbons start proud of the hull
+                // instead of z-fighting it. Metric lift: scales with the true hull radius and the per-part proxy
+                // weight, so big / side-boosted craft get an envelope that clears the real surface everywhere.
+                float envelopeLift = clamp((radius * 0.10) + 0.05, 0.08, 0.75)
+                    * (0.50 + (0.50 * 0.5 * (vWeight[i] + vWeight[j])));
                 pI += nI * envelopeLift;
                 pJ += nJ * envelopeLift;
 
@@ -467,7 +547,15 @@ internal static partial class ShaderSources
                 // from the silhouette edge instead of a hard clip: a hard discard chopped the wake into ring-by-ring
                 // segments as the ship moved/tumbled).
                 vec3 midCheck = mix(b0, m0, mix(0.5, 0.1, saturate(entrySpeed - 0.5)));
-                float midVis = smoothstep(0.10, 0.85, AirstreamVisibility(midCheck, wind));
+                float midVis = smoothstep(0.10, 0.85, AirstreamVisibility(
+                    midCheck,
+                    wind,
+                    pc.originExtent.xyz,
+                    pc.originExtent.w,
+                    pc.airstreamParams.x,
+                    pc.airstreamParams.y,
+                    pc.airstreamParams.z
+                ));
                 float trailAlpha = alpha * mix(0.15, 1.0, midVis);
 
                 EmitStreak(b0, 0.0, 0.0, baseCol, trailAlpha, vVisibility[i]);

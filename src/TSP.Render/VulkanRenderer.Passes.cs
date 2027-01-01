@@ -71,112 +71,142 @@ public sealed partial class VulkanRenderer
     /// </summary>
     private unsafe void RecordAirstreamPass(Scene scene)
     {
-        if (scene.PlasmaCount <= 0 || scene.Plasmas[0].EntryStrength <= 0.004f)
+        int plasmaCount = Math.Min(scene.PlasmaCount, Math.Min(scene.Plasmas.Length, Scene.MaxPlasmas));
+        if (plasmaCount <= 0)
             return;
 
         const int size = ShaderSources.AirstreamMapSize;
-        _commandBuffer.PipelineBarrier(
-            VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.EarlyFragmentTestsBit,
-            VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.EarlyFragmentTestsBit,
-            VkDependencyFlags.None,
-            [],
-            [],
-            [
-                new VkImageMemoryBarrier
-                {
-                    SrcAccessMask = VkAccessFlags.None,
-                    DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
-                    OldLayout = VkImageLayout.Undefined,
-                    NewLayout = VkImageLayout.ColorAttachmentOptimal,
-                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = _airstreamImage.VkImage,
-                    SubresourceRange = _airstreamImage.GetFullRange(VkImageAspectFlags.ColorBit),
-                },
-                new VkImageMemoryBarrier
-                {
-                    SrcAccessMask = VkAccessFlags.None,
-                    DstAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
-                    OldLayout = VkImageLayout.Undefined,
-                    NewLayout = VkImageLayout.DepthAttachmentOptimal,
-                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = _airstreamDepthImage.VkImage,
-                    SubresourceRange = _airstreamDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
-                },
-            ]
-        );
-
-        var colorAttachment = new VkRenderingAttachmentInfo
+        for (var pi = 0; pi < plasmaCount; pi++)
         {
-            ImageView = _airstreamView.VkImageView,
-            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
-            LoadOp = VkAttachmentLoadOp.Clear,
-            StoreOp = VkAttachmentStoreOp.Store,
-            ClearValue = new VkClearColorValue { Float32 = new float4(1f, 1f, 1f, 1f) },
-        };
-
-        var depthAttachment = new VkRenderingAttachmentInfo
-        {
-            ImageView = _airstreamDepthView.VkImageView,
-            ImageLayout = VkImageLayout.DepthAttachmentOptimal,
-            LoadOp = VkAttachmentLoadOp.Clear,
-            StoreOp = VkAttachmentStoreOp.DontCare,
-            ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
-        };
-
-        _commandBuffer.BeginRendering(
-            new VkRenderingInfo
-            {
-                RenderArea = new VkRect2D(new VkExtent2D(size, size)),
-                LayerCount = 1,
-                ColorAttachmentCount = 1,
-                ColorAttachments = &colorAttachment,
-                DepthAttachment = &depthAttachment,
-            }
-        );
-
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = size, Height = size, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(new VkExtent2D(size, size))]);
-        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _airstreamPipeline);
-        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
-
-        for (var i = 0; i < scene.EffectiveObjectCount; i++)
-        {
-            SceneObject sceneObject = scene.Objects[i];
-            if (sceneObject.PlasmaGroup != 1 || sceneObject.PlasmaProxy)
+            PlasmaInstance plasma = scene.Plasmas[pi];
+            if (plasma.EntryStrength <= 0.004f)
                 continue;
 
-            var push = new AirstreamConstants { Model = sceneObject.Model };
-            _commandBuffer.PushConstants(_pipelineLayout, VkShaderStageFlags.VertexBit, new ByteSize(0), push);
-            BindMesh(sceneObject.MeshIndex);
-            _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
-        }
+            int layer = pi;
+            var colorRange = new VkImageSubresourceRange
+            {
+                AspectMask = VkImageAspectFlags.ColorBit,
+                BaseMipLevel = 0,
+                LevelCount = 1,
+                BaseArrayLayer = layer,
+                LayerCount = 1,
+            };
+            var depthRange = new VkImageSubresourceRange
+            {
+                AspectMask = VkImageAspectFlags.DepthBit,
+                BaseMipLevel = 0,
+                LevelCount = 1,
+                BaseArrayLayer = layer,
+                LayerCount = 1,
+            };
+            _commandBuffer.PipelineBarrier(
+                VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.EarlyFragmentTestsBit,
+                VkPipelineStageFlags.ColorAttachmentOutputBit | VkPipelineStageFlags.EarlyFragmentTestsBit,
+                VkDependencyFlags.None,
+                [],
+                [],
+                [
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.None,
+                        DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                        OldLayout = VkImageLayout.Undefined,
+                        NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = _airstreamImage.VkImage,
+                        SubresourceRange = colorRange,
+                    },
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.None,
+                        DstAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                        OldLayout = VkImageLayout.Undefined,
+                        NewLayout = VkImageLayout.DepthAttachmentOptimal,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = _airstreamDepthImage.VkImage,
+                        SubresourceRange = depthRange,
+                    },
+                ]
+            );
 
-        _commandBuffer.EndRendering();
+            var colorAttachment = new VkRenderingAttachmentInfo
+            {
+                ImageView = _airstreamLayerViews[layer].VkImageView,
+                ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+                LoadOp = VkAttachmentLoadOp.Clear,
+                StoreOp = VkAttachmentStoreOp.Store,
+                ClearValue = new VkClearColorValue { Float32 = new float4(1f, 1f, 1f, 1f) },
+            };
+            var depthAttachment = new VkRenderingAttachmentInfo
+            {
+                ImageView = _airstreamDepthLayerViews[layer].VkImageView,
+                ImageLayout = VkImageLayout.DepthAttachmentOptimal,
+                LoadOp = VkAttachmentLoadOp.Clear,
+                StoreOp = VkAttachmentStoreOp.DontCare,
+                ClearValue = new VkClearDepthStencilValue { Depth = 1.0f },
+            };
 
-        _commandBuffer.PipelineBarrier(
-            VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkPipelineStageFlags.VertexShaderBit,
-            VkDependencyFlags.None,
-            [],
-            [],
-            [
-                new VkImageMemoryBarrier
+            _commandBuffer.BeginRendering(
+                new VkRenderingInfo
                 {
-                    SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
-                    DstAccessMask = VkAccessFlags.ShaderReadBit,
-                    OldLayout = VkImageLayout.ColorAttachmentOptimal,
-                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
-                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = _airstreamImage.VkImage,
-                    SubresourceRange = _airstreamImage.GetFullRange(VkImageAspectFlags.ColorBit),
-                },
-            ]
-        );
-    }
+                    RenderArea = new VkRect2D(new VkExtent2D(size, size)),
+                    LayerCount = 1,
+                    ColorAttachmentCount = 1,
+                    ColorAttachments = &colorAttachment,
+                    DepthAttachment = &depthAttachment,
+                }
+            );
 
+            _commandBuffer.SetViewport(0, [new VkViewport { Width = size, Height = size, MaxDepth = 1 }]);
+            _commandBuffer.SetScissor(0, [new VkRect2D(new VkExtent2D(size, size))]);
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _airstreamPipeline);
+            _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+
+            float extent = MathF.Max(plasma.AirstreamExtent, 0.05f);
+            float reach = MathF.Max(plasma.AirstreamReach, 0.05f);
+            for (var i = 0; i < scene.EffectiveObjectCount; i++)
+            {
+                SceneObject sceneObject = scene.Objects[i];
+                if (sceneObject.PlasmaGroup != layer + 1 || sceneObject.PlasmaProxy)
+                    continue;
+
+                var push = new AirstreamConstants
+                {
+                    Model = sceneObject.Model,
+                    OriginExtent = new float4(plasma.Position, extent),
+                    WindReach = new float4(plasma.Wind, reach),
+                };
+                _commandBuffer.PushConstants(_pipelineLayout, VkShaderStageFlags.VertexBit, new ByteSize(0), push);
+                BindMesh(sceneObject.MeshIndex);
+                _commandBuffer.DrawIndexed(MeshIndexCount(sceneObject.MeshIndex), 1, 0, 0, 0);
+            }
+
+            _commandBuffer.EndRendering();
+
+            _commandBuffer.PipelineBarrier(
+                VkPipelineStageFlags.ColorAttachmentOutputBit,
+                VkPipelineStageFlags.VertexShaderBit | VkPipelineStageFlags.GeometryShaderBit | VkPipelineStageFlags.FragmentShaderBit,
+                VkDependencyFlags.None,
+                [],
+                [],
+                [
+                    new VkImageMemoryBarrier
+                    {
+                        SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                        DstAccessMask = VkAccessFlags.ShaderReadBit,
+                        OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                        NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                        SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                        Image = _airstreamImage.VkImage,
+                        SubresourceRange = colorRange,
+                    },
+                ]
+            );
+        }
+    }
     /// <summary>
     ///     Renders one sun-shadow cascade layer. Layer 0 is the near box around the ship (front-face culling
     ///     keeps the ship's self-shadowing crisp); the outer layers cover terrain and use back-face culling
@@ -1205,13 +1235,8 @@ public sealed partial class VulkanRenderer
         if (count <= 0)
             return;
 
-        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plasmaMeshPipeline);
-        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
-
-        // Pass order mirrors Firefly: GlowPass first, then the geometry-shader MainPass port (streaks + wrap +
-        // bow-shock fins). The old bow-shock "bowl" pass is gone (a translated/scaled hull copy never read as a
-        // detached shock); the shock look comes from the glow skin + the airstream-driven shear layer.
         var pipe = _pipelineLayout;
+        _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, pipe, 0, _descriptorSet, []);
 
         for (var pi = 0; pi < count; pi++)
         {
@@ -1220,7 +1245,8 @@ public sealed partial class VulkanRenderer
             if (entry <= 0.004f)
                 continue;
 
-            float extent = PlasmaEnvelopeExtent(plasma);
+            float extent = MathF.Max(plasma.AirstreamExtent, 0.05f);
+            float reach = MathF.Max(plasma.AirstreamReach, 0.05f);
 
             void DrawObjects(float mode, bool proxyOnly)
             {
@@ -1246,6 +1272,7 @@ public sealed partial class VulkanRenderer
                         ColorGlow = ReentryPalette.Glow,
                         ColorHot = ReentryPalette.Hot,
                         ColorBlue = ReentryPalette.Blue,
+                        AirstreamParams = new float4(reach, pi, 1f, 0f),
                     };
 
                     _commandBuffer.PushConstants(
@@ -1260,21 +1287,20 @@ public sealed partial class VulkanRenderer
                 }
             }
 
-            // The windward/leeward skin heating is NOT an overlay mesh pass any more: it is an additive surface
-            // term in the PBR fragment shader (ShaderSources.cs, pc.heat.x × frame.reentryWind), drawn on the
-            // parts' own surfaces like the old red-hot glow, so the part texture stays intact underneath.
-            // Firefly MainPass port (geometry shader): streaks + wrap layer on the coarse low-poly stack proxy.
-            // The geometry shader costs per triangle and our glTF parts carry ~20k triangles each (KSP parts
-            // have a few hundred), so this pass runs on the proxy, not the visual meshes.
+            // 1) Firefly GlowPass on the real hull meshes (premultiplied alpha, covers the windward skin).
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plasmaGlowPipeline);
+            DrawObjects(0f, proxyOnly: false);
+
+            // 2) Shape-conforming plasma sheath on the per-part proxy (mode 5, additive): inflated along the
+            //    proxy normals with local-thickness weights so it wraps every part / side booster individually.
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plasmaMeshPipeline);
+            DrawObjects(5f, proxyOnly: true);
+
+            // 3) Firefly MainPass port (geometry shader): flow-extruded streak ribbons from visible rim edges.
             _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _plasmaStreakPipeline);
             DrawObjects(4f, proxyOnly: true);
         }
     }
-
-    /// <summary>Airstream orthographic half-extent (m): encloses the whole hull from any wind direction.</summary>
-    private static float PlasmaEnvelopeExtent(in PlasmaInstance plasma) =>
-        (MathF.Max(plasma.ShipHalfLength, plasma.ShipRadius) * 1.25f) + 0.5f;
-
     /// <summary>
     ///     Draws the alpha-blended surfaces into their own premultiplied target, back to front. They run after the
     ///     opaque pass has been resolved because they refract the scene colour behind them; the depth buffer is

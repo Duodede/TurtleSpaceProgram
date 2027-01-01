@@ -27,14 +27,16 @@ tests/TSP.Core.Tests/             xunit，238 项
 tests/TSP.Render.Smoke/           渲染器 headless 冒烟（退出码 0 = 全过）
 tools/TSP.Sandbox/                数值体检 CLI
 tools/TSP.TerrainGen/             地形素材强制重生成 CLI
-tools/TSP.Assets/                 资产拉取/校验 CLI（data/models/manifest.json 的 models[] 与 data/ui/manifest.json 的 packages[] ↔ GitHub Releases）
+tools/TSP.Assets/                 资产拉取/校验 CLI（data/models/manifest.json 的 models[] 与 data/ui/manifest.json、data/audio/manifest.json 的 packages[] ↔ GitHub Releases）
 tools/blender/                    占位零件建模（Blender MCP 建模；optimize_parts.py 导出 glTF + 三级 LOD）；规则/经验见 README.md（改模型必读）
 tools/ui/                         UI 资源生成与打包（draw_<module>_ui.py 纯程序绘制；pack_ui_release.py 打 zip + 更新 data/ui/manifest.json；规则见 §3.14）
+tools/audio/                      音频资源打包（pack_audio_release.py 把 data/audio 下的 BGM/音效/环境/语音打 zip + 更新 data/audio/manifest.json；规则见 §3.14.1）
 tools/TSP.Shot/                   截图裁剪/放大/求差（在磁盘上，不在 slnx 里）
-scripts/                          启动脚本：play（不编译）/ test-window / build / run-viewer / run-tests / open-log / fetch-models / fetch-ui
+scripts/                          启动脚本：play（不编译）/ test-window / build / run-viewer / run-tests / open-log / fetch-models / fetch-ui / fetch-audio
 data/terrain/                     地形素材（height/color/planet-* 不入库；detail 的旧灰度图与真实 PBR 八图入库）
 data/models/                      零件模型：仅 manifest.json 入库；glTF/.bin/贴图由 fetch-models.cmd 从 Releases（models-vN）拉取（gitignore）
 data/ui/                          UI 资源：仅 manifest.json 入库；<module>/*.png 由 fetch-ui.cmd 从独立的 Releases（ui-vN）拉取（gitignore）
+data/audio/                       音频资源：audio.cfg + manifest.json 入库；bgm/sfx/ambience/voice/*.wav 由 fetch-audio.cmd 从独立的 Releases（audio-vN）拉取（gitignore）
 docs/                             决策记录 + ADR + 计划（尾焰计划在 docs/plume/）
 artifacts/screenshots/            截图输出（gitignore）
 logs/                             viewer 的落盘日志与崩溃现场（gitignore）
@@ -70,9 +72,10 @@ Engine/BRUTAL/                    框架上游快照（独立 git 仓库，gitig
 | `VulkanRenderer.Lines.cs` | 屏幕空间线 overlay（星空/轨道/标记） |
 | `VulkanRenderer.Ui.cs` | ImGui 的 legacy `VkRenderPass` overlay（**渲染器里唯一不用动态渲染的地方**） |
 | `VulkanRenderer.AntiAliasing.cs` | SMAA 1x 后处理抗锯齿：LDR/edges/weights 目标、Area/Search 查找表、描述符集与三条全屏管线、`RecordSmaaPasses`、`SupportsSmaa` |
+| `VulkanRenderer.Aurora.cs` | 极光 pass：`AuroraConstants`（16 B push）、`AuroraVolumeGpu`（12×vec4 = 192 B）、SSBO 填充 `FillAuroraVolumes`、`RecordAuroraPass(scene, layer)`（半分辨率步进写 `_auroraImage` → 加法合成进工作 HDR）、`AuroraVolumeInView` 视锥剔除、`AuroraScale`（High 0.5 / Low 0.4） |
 
-着色器源码分六个文件：`ShaderSources.cs`（PBR/天空/粒子/合成/IBL/线）、`ShaderSources.Ocean.cs`（海面全屏 pass）、
-`ShaderSources.Smaa.cs`（SMAA 1x 边检测/混合权重/邻域混合）、`ShaderSources.Plume.cs`（求解器体积）、`ShaderSources.PlumeSim.cs`（求解器 compute）、`ShaderSources.WaterfallPlume.cs`（分层锥）。
+着色器源码分七个文件：`ShaderSources.cs`（PBR/天空/粒子/合成/IBL/线）、`ShaderSources.Ocean.cs`（海面全屏 pass）、
+`ShaderSources.Smaa.cs`（SMAA 1x 边检测/混合权重/邻域混合）、`ShaderSources.Plume.cs`（求解器体积）、`ShaderSources.PlumeSim.cs`（求解器 compute）、`ShaderSources.WaterfallPlume.cs`（分层锥）、`ShaderSources.Aurora.cs`（极光步进 + 加法合成；云在 `ShaderSources.Clouds.cs`）。
 所有 GLSL 以 C# 字符串常量形式内嵌，运行时用 `Brutal.ShaderC` 编译成 SPIR-V。
 
 ### 3.2 场景与材质（host API）
@@ -116,6 +119,9 @@ solver plume ladder（仅 PlumeStyle.Solver）
 → 平面反射        RecordReflectionPass      镜像相机，半分辨率，不透明几何 + 天空
 → 场景 pass       RecordScenePass           Opaque/Mask + 天空，HDR + MSAA；结束即 resolve 到 `_hdrResolve`
 → 大气散射        RecordAtmospherePass      全屏单次散射写回工作 HDR；**在加性特效之前**，粒子/尾焰/等离子不被大气冲淡
+→ 极光（云下层）  RecordAuroraPass(scene,0)  相机在云顶以下（Layer 0）：半分辨率 RGBA16F `_auroraImage` 步进，再 ONE/ONE 加法合成进工作 HDR；在云/海面之前，云按预乘 alpha 自然遮住它（无可视体直接 return）
+（海面 RecordOceanPass → 云 RecordCloudPass 见 §3.12）
+→ 极光（云上层）  RecordAuroraPass(scene,1)  相机在云顶以上或无云天体（Layer 1）：云之后合成，极光在云前（无可视体直接 return）
 → 海面 pass       RecordOceanPass           全屏解析海面球（Load 工作 HDR + 预乘 coverage 混合；深度/掩码裁海岸、折射/吸收/天空反射/气透视）
 → 粒子 pass       RecordParticlePass        粒子 + 尾焰 + 等离子网格 pass（Reentry：glow/bowshock/trails/wrap）；结束时把工作 HDR resolve/拷回 `_hdrResolve`；随后 RecordLinePass 画线
 → 透明 pass       RecordTransparentPass     独立颜色目标（Load 只读深度），片元做屏幕空间折射，再 resolve
@@ -617,57 +623,45 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
      的连续门控做目标、按 `dt·(1+2|Δ|)` 平滑追踪，渲染全部以它为主输入）、`FxState`（`_FxState`：0 低速白雾 → 1 再入
      等离子，由马赫/速度连续插值，>0.55 启用包覆层）、`AngleOfAttackDeg`（0 顺轴 → 90 横飞，大攻角增强拖尾）；
      `PlasmaStrength` 仍是瞬时门控值（测试/HUD）。
-  2. **气流深度图（airstream occlusion）**：`RecordAirstreamPass` 在阴影 pass 之后、场景 pass 之前，把 `PlasmaGroup==1`
-     的船体网格从**正交视角**渲染到 256² R32F `_airstreamImage`（descriptor binding 17），存沿流方向的归一化深度；
-     `AirstreamVertex` 用 `frame.plasmaData[4]` 的风向 + `frame.airstreamOriginExtent/airstreamRange` 解析求 UV/深度，不用矩阵。
+  2. **气流深度图（airstream occlusion）**：`RecordAirstreamPass` 在阴影 pass 之后、场景 pass 之前，把每个等离子实例的
+     `PlasmaGroup == 实例序号+1` 真实船体网格从**正交视角**渲染到 512² R32F `_airstreamImage` 的**对应数组层**
+     （`MaxPlasmas = 4` 层 2D array，descriptor binding 17 是 `sampler2DArray`；每层独立深度附件视图，渲染完各自 barrier 到
+     ShaderReadOnly）。`AirstreamVertex` 用 push 常量 `AirstreamConstants`（96 字节：`model` + `originExtent` + `windReach`）
+     解析求 UV/深度，不用矩阵、也不再读 frame 里的旧 airstream 字段。
      **方向必须是"前近后远"**（`vFlowDepth = 1 - depth01`，`LessOrEqual` 留下的是 s 最大的面）：Firefly 的相机摆在下游
      `center + velocity·distance` 往回看，最近面是**迎风的头锥/前缘**；写成"上游近"会把引擎端当可见面、整船的激波和等离子
      都落到船尾（2026-12-27 查实的根因，冒烟有断言锁 `vFlowDepth = 1.0 - depth01`）。效果 shader 在**原始顶点**处做 2×2 tap
-     比较 `AirstreamVisibility`（Firefly 的 `Shadow()` 是 5×5；bias 0.006 ≈ 0.14 m，tap 少是顶点着色器里的性能取舍）。
+     比较 `AirstreamVisibility`（Firefly 的 `Shadow()` 是 5×5；偏置固定为 2/512，按 512 贴图尺度与包络无关）。**超出正交框
+     的查询点返回 0（不可见）**，不是 1；框本身由 Viewer 每帧把逐零件代理壳的顶点按真实姿态投影到风向平面/流轴动态求得
+     （`PlasmaInstance.AirstreamExtent / AirstreamReach`，中心是整船 AABB 中心、含侧贴偏移），大攻角/宽体/捆绑载具不会裁轮廓。
      气流图只画真实船体网格（跳过 `PlasmaProxy`）。binding 17 的可见阶段含 **GeometryBit**（GS 的中点遮挡判别要采样它）。
-  3. **不再有解析体积，也没有手搓激波壳 pass**：删除旧的相机朝向 quad 光线步进（`PlasmaVertex/PlasmaFragment`、`PlasmaConstants` 208 字节、
-     `PlasmaInstance.Profile[8]`、`RenderExtract.BuildPlasmaProfile`），以及 2026-12-27 试过的两种弓形激波壳（着色器里平移/放大船体副本、
-     CPU 按轮廓现算的 `RebuildShockMesh` + `SceneObject.PlasmaShock`）——用户明确否决（"不像激波、不是一个模型"），代码整段移除，
-     冒烟锁 `SceneObject` 不得再有 `PlasmaShock`、mesh pass 只能是 Glow。`RecordPlasmaPass`（粒子 pass 内，
-     push 常量 `PlasmaMeshConstants` 192 字节，≤212）先绑 `_plasmaGlowPipeline`（Firefly **GlowPass**，预乘 alpha 混合
-     `One / OneMinusSrcAlpha`；`_plasmaMeshPipeline` 同着色器加性版保留）画真实船体的迎风辉光：
-     - 沿法线膨胀 3.5–8.5% 的薄壳；`entrySpeed = saturate(entry·2800/4000)`、`whiteRatio = saturate(entrySpeed/0.42)`、
-       `faintRatio = saturate(entrySpeed/0.5)/2`、`velDot = saturate(dot(n,wind)+0.2)`、`alpha = saturate(vis·whiteRatio·velDot·fxState)`、
-       `entryHeat = GetEntryColor(glow, hot, entrySpeed+0.1)·vis·velDot·lerp(0,4,faintRatio)`（`whiteRatio<2` 时向白混合），
-       输出 `vec4(entryHeat·alpha, alpha)` → 迎风面被发光等离子**盖住**（alpha 覆盖，不是叠色）。
-     再绑 `_plasmaStreakPipeline`（Vertex + **Geometry** + Fragment，`ShaderKind.GeometryShader`，
-     `layout(triangle_strip, max_vertices = 54)`，descriptor binding 0 与 push range 的 StageFlags 都带 `GeometryBit`）
-     只画 `PlasmaProxy` 对象（mode 4）——**GS 忠实移植 Firefly MainPass 的 `EmitStreak`**，每个顶点最多三条带。
-     **性能**：几何着色器按三角形计费，把 4 个 glTF 零件（合计 ~80k 三角）塞进 GS 在 1080p 实测掉到 39 fps（单这一趟 ≈9 ms）；
-     改成 `RenderExtract.BuildPlasmaProxyMesh` 生成的整船低模回转体（24 环 × 32 段、环向鼻端加密、半径取各站位最大半径，
-     ~1.4k 三角）后回到 58 fps（与没有等离子时同档）。丝带/包覆层的发射顶点、几何都在这个代理网格上，
-     **velDots/visibility 也按代理顶点算**（它贴合约外层）；真实船体只喂气流图 + glow：
-     - **layer 0 拖尾丝带**：rim/背风顶点（`dot(-n,wind) > −0.1`）以本顶点与较优邻点 `pI/pJ` 为基边，沿 `−wind`
-       拉两段（中段 20%、尾段全长 `effectLen = min((baseLength + n·baseLength·0.9)·lengthMultiplier, 9)`，
-       `baseLength = entry·2800·0.0013`、`lengthMultiplier = 1+(max(halfLen,radius)/4−1)·0.3`）并沿法线外扩，
-       宽度沿 `sizeVector = normalize(cross(wind, n))`；30% 顶点（哈希）成为更蓝更长（×1.8）的 streak；
-       颜色 `glow×2 → hot → blue`（`interpolation = saturate(speedTerm + fxState)` 向白混合）。
-     - **layer 1 包覆层**（`fxState ≥ 0.6`）：同一基边先沿法线外推 0.14 m，再沿 `−wind` 拉长到
-       `clamp(effectLen·3.4·clamp(entrySpeed,0,0.6)·fxState, 0, maxEffectLength·1.6)`；底橙、中段蓝紫（streak 为橙）、
-       尾端蓝 → 热橙，Fresnel 权重 `0.03+0.20·(1−dot(n,view))` → 画面上的紫色等离子鞘层。
-     - **layer 2 激波鳍**：迎风环（`0.05 < dot(n,wind) < 0.55`、`vis > 0.9`、轮廓 Fresnel > 0.12）沿法线外 + 向后
-       发散的 0.3–0.6 m 蓝白短鳍（α = 0.42·bowFres·entrySpeed·(1−0.55·bowFres)·edgeMul）。
-     - **发射门**：Firefly 原门 `dot(-n,wind) > −0.1 && vis > 0.9` —— 即**迎风可见的前缘环**（被气流看到的轮廓环，
-       压缩空气从那里溢到背后），不是整船也不是船尾；代理网格顶点已很稀（~1.4k 三角），哈希门只作保险
-       （`Hash11(local+seed) > 1.0` 实际全放行，需要再稀时可调小），丝带基边沿法线外抬 `radius·0.06`；
-       单条 α `saturate(entrySpeed/0.025)·(0.004+0.004·vertNoise)·saturate(aoa+speedTerm+0.5)·saturate(fres+0.5+0.3·vertNoise)·edgeMul`
-       （streak ×2）；wrap `0.035·wrapFresnel·min(entrySpeed,0.7)·fxState`；片元 `alpha0 = c.a + n·0.05`、
-       `alpha1 = c.a − n·c.a·7`；`lengthMultiplier = 1+(boundRadius/2−1)·0.3`（≈1.70）。
-       **噪声滚动方向**：uv.y = `flowS·k + scroll`（flowS 向船头增大）——图案在屏幕上向 **s −wind（向后）** 漂；
-       写成 `− scroll` 纹理会朝船头爬（用户报的"纹理运动方向反了"，已改）。
-     - **中点遮挡裁剪**（Firefly MainPass `discardSegment`）：层 0 条带算完后在 `mix(b0, m0, mix(0.5, 0.1, saturate(entrySpeed−0.5)))`
-       处再查一次 `AirstreamVisibility`，< 0.9 就给整条 6 个顶点传负数 layer（`0 − discardSegment`），片元 `layer < −0.5` 直接 `discard`
-       → 只有仍暴露在气流轮廓之外的火舌保留（贴在船身里侧的条带被裁掉）。
-     两条 pass 都走 `GreaterOrEqual` 逆 Z 深度测试（写深度关）、不读 `sceneDepth`：Glow 是预乘 alpha 混合（覆盖），
-     streak/wrap/fins 是加性混合（`col·alpha·1.5`）；`frame.plasmaData[20]`（4×5 vec4）随帧 UBO 传实例
-     （originExtent / windStrength / shapeState / params / axis），`ReentryPalette` 是唯一调色板
-     （`Glow=(0.73,0.12,0.05)`、`Hot=(1.30,0.25,0.13)`、`Blue=(0.15,0.18,1.14)`，来自 Default.cfg 的 glow/glow_hot/trail_tertiary）。
-- **烧蚀粒子在渲染层**：`TSP.Render.ReentryParticlePool`（纯数学、冒烟可测；High 2200 / Low 800 容量）在
+  3. **不再有解析体积，也没有手搓激波壳 pass**：删除旧的相机朝向 quad 光线步进（`PlasmaVertex/PlasmaFragment`、
+     `PlasmaConstants`、`PlasmaInstance.Profile[8]`）与两种弓形激波壳（`SceneObject.PlasmaShock` 已删，冒烟锁）。
+     `RecordPlasmaPass`（粒子 pass 内，push 常量 `PlasmaMeshConstants` **208 字节**（13 vec4，≤212），新增
+     `airstreamParams = (reach, layer, valid, reserved)`）按实例画三趟：
+     - **GlowPass（mode 0）**：`_plasmaGlowPipeline`（预乘 alpha `One/OneMinusSrcAlpha`）画真实船体网格。沿法线米制外抬
+       `clamp(radius*0.10+0.05, 0.08, 0.80)·(0.25+0.55·entry)`（`radius` = 含侧贴的最大离轴距离）。
+       片元仍按 `heatK≥650 && fxState≥0.02` 门控，输出 `ramp * glow`（加性项在预乘通道里覆盖迎风面）。
+     - **贴形鞘层（mode 5）**：`_plasmaMeshPipeline`（加性）画 `PlasmaProxy`。顶点沿代理法线外推
+       `clamp(radius*0.14+0.06, 0.10, 0.85)·(0.42+0.58·局部权重)·(0.45+0.55·entry)·(0.70+0.50·fxState)`；片元 Fresnel
+       `pow(1-|dot(n,V)|,1.7)` × 迎风 `smoothstep(-0.25,0.65,dot(n,wind))` × 沿流向滚动角度噪声 × 暖橙→蓝紫混色。
+     - **MainPass 丝带（mode 4）**：`_plasmaStreakPipeline`（Vertex+Geometry+Fragment，max_vertices=54，binding 0 与 push
+       range 都带 GeometryBit）。`dot(-n,wind) > -0.1 && vis > 0.9` 的迎风轮廓环顶点以基边 `pI/pJ` 沿 `-wind` 拉两段
+       （中段 20%、尾段 `min((baseLength + n²·baseLength·5)·lengthMultiplier, maxEffectLength)`，`baseLength = entry·2800·0.0013`、
+       `lengthMultiplier = 1+(boundRadius/2-1)·0.3`、`boundRadius = sqrt(halfLen²+radius²)`）；基边外抬
+       `clamp(radius*0.10+0.05, 0.08, 0.75)·(0.50+0.50·平均局部权重)`；30% 顶点哈希成更蓝更长 streak；颜色
+       `glow×2 → hot → blue`（`interpolation = saturate(speedTerm+fxState)`）；片元 `alpha0/alpha1` 按 `trailPosScalar` 混合、
+       `col·alpha·1.5`。**旧 wrap 层（wrapLen/wrapAlpha）保持删除**，包络由 mode 5 鞘层承担。
+       中点遮挡：`mix(b0,m0, mix(0.5,0.1,saturate(entrySpeed-0.5)))` 处再查同一实例层 `AirstreamVisibility`，
+       `smoothstep(0.10,0.85)` 软衰减尾段（不硬切）。噪声 uv.y=`flowS·k + scroll`（flowS 向船头增大 → 纹向后漂）。
+     - **代理网格**：`RenderExtract.BuildPlasmaProxyMesh` 逐零件生成 12 段截锥壳（侧壁 + 上下端盖，约 48 三角），放在零件真实
+       `OffsetX/BaseOffset/OffsetZ`，零件之间不桥接；顶点色存"该零件半径 / 最大零件半径"权重。`ComputeVesselEnvelope`
+       一次算整船 AABB（含 X/Z 偏移）与真实 `HullRadius = max(|offset_xz|+r)`。旧的绕主轴 24 环旋转体已删除。
+     - 深度：三趟均 `GreaterOrEqual` 逆 Z、写深度关、不读 `sceneDepth`。`frame.plasmaData[20]` 仍传实例（4×5 vec4），
+       `ReentryPalette` 唯一调色板（`Glow=(0.73,0.12,0.05)`、`Hot=(1.30,0.25,0.13)`、`Blue=(0.15,0.18,1.14)`）。
+     - **多船**：`SetReentryPlasma(vessel, baseWorld, shipAxis, rollAxis, eye)` 每帧在 `AddVessel` 之前对每个 fleet 成员调用，
+       分配 1-based `PlasmaGroup`（`VesselVisual.PlasmaGroup`，`BeginFrame` 清零）；`AddVessel` 的零件与代理都用它，
+       `RecordAirstreamPass` 按 `PlasmaGroup == 实例+1` 画进对应地图层，各船独立。- **烧蚀粒子在渲染层**：`TSP.Render.ReentryParticlePool`（纯数学、冒烟可测；High 2200 / Low 800 容量）在
   风对齐局部系里模拟：沿风速度松弛到 -滑流速度（默认 `0.045·|v|`，18..170 m/s）、横向阻尼、T⁴ 辐射冷却、
   缩小淡出（寿命 0.85–2.0 s、尺寸 0.06–0.19 m）；颜色用 `PlumeSpectrum.LinearColor(T)`。
   `TSP.Viewer.RenderExtract.StepReentryParticles` 按 Core 的最大烧蚀速率在热零件（头锥）外表面撒粒子
@@ -685,8 +679,8 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
   来得晚、陡再入来得早，对比截图要各自选帧（例：-8° 第 380 帧、-5° 第 560 帧、-18° 第 210 帧）。截图参数示例：
   `--reentry --no-attitude --warp 2 --distance 20 --yaw 1.9 --pitch 0.2 --size 1280x720 --shot artifacts/screenshots/firefly_aoa00.png --shot-frame 380`。
 - 调参固化点：低速加热下限 3600 m/s 与渐入 1400→1800（`ReentryThermalModel`）、Firefly 等离子增益
-  （GlowPass 输出 `entryHeat·alpha`，无额外倍率；streak 片元 `col·alpha·1.5`）与 `ReentryPalette` 线性颜色（`ShaderSources.Reentry.cs`）、低模代理网格分辨率
-  （`RenderExtract.cs` 的 `ProxyStations/ProxySegments`）、
+  （streak 片元 `col·alpha·1.5`、鞘层 `intensity·0.55`）与 `ReentryPalette` 线性颜色（`ShaderSources.Reentry.cs`）、
+  逐零件代理段数 `RenderExtract.ProxySegments = 12` 与米制外抬/鞘层厚度公式、
   粒子撒布 16000 粒/kg + 480 粒/s 热表面下限（`RenderExtract.cs` 顶部常量）、
   `EmissionGain 26` / `CoolingConstant 3.0e-11`（`ReentryParticles.cs`）——亮度已按截图定稿，别随手调高。
 
@@ -842,6 +836,55 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
 - **发布流程（用户明确说「上传」/「push」时才做）**：改生成器 → `python tools/ui/pack_ui_release.py --tag ui-vN` → 建 GitHub Release `ui-vN`（target `main`）并上传 `tsp-ui-<module>-vN.zip`（`gh release create` 或 REST API：`POST /repos/{owner}/{repo}/releases` 建 Release，`POST https://uploads.github.com/repos/{owner}/{repo}/releases/{id}/assets?name=<archive>` 上传资产）→ `scripts\fetch-ui.cmd fetch --force` 从线上回拉校验通过 → 清单与脚本随提交入库。**只改资源没让上传时**：只更新本地 `data/ui/`（或 `artifacts/` 预览）与脚本，不要自行打 Release。
 - **当前清单（ui-v1，2027-01-01）**：`staging` 包（`tsp-ui-staging-v1.zip`，4 个文件）：`staging/icon_engine.png`（发动机 512×512 透明圆角：左下带肋喷管是全图形唯一的喷管，右上又短又大的截锥座 + 厚法兰，中段不画圆球）、`staging/icon_decoupler_stack.png`（堆叠分离器：横向两板 + 橙点）、`staging/icon_decoupler_radial.png`（径向分离器：竖向两板 + 橙点）、`staging/staging_ui_preview.png`（总览图 1920×1080：三枚图标 + 分级栏组装示意）。调色板（扁平，无渐变/阴影）：面板底 `#11141A`、容器 `#232832`、图标底 `#303744`、外框 `#586376`、图标白 `#F0F3F8`、KSP 橙 `#F08020`。
 
+### 3.14.1 音频资源与独立 Release 包（`audio-vN`，2027-01-02 用户定）
+
+- **定位**：音频二进制（`data/audio/{bgm,sfx,ambience,voice}/` 下的 `.wav/.ogg/.mp3/.flac`）不进 git，由 `data/audio/manifest.json`（入库）描述、GitHub Releases 分发，走**自己的独立 Release 线** `audio-vN`（`audio-v1`、`audio-v2`…），**不要**和 `models-vN` / `ui-vN` 混在同一个 Release，也不要覆盖旧 Release 的资产——每次新包都用新 tag。`data/audio/audio.cfg` 与 `manifest.json` 两个文本文件入库。
+- **打包**：`python tools/audio/pack_audio_release.py --tag audio-vN` → 收集 4 个子目录下全部受支持扩展名文件，打成 `_scratch/audio_release/<tag>/tsp-audio-<vN>.zip`（zip 内路径 = 相对 `data/audio/` 的 `bgm/...`、`sfx/...`，固定时间戳字节可复现），并重写 `data/audio/manifest.json`（`schema:1` / `release` / `kind:"audio"` / `packages[]`：`name:"audio"`、`title`、`archive`、`url`、`sha256`、`bytes`、`files[]`）。脚本不联网、不碰令牌。
+- **拉取/校验**：`scripts\fetch-audio.cmd [verify] [fetch --force]` → `TSP.Assets --manifest data\audio\manifest.json`（复用既有 packages 清单解析：根目录 = `data/audio`，整包下载校验 sha256 后解压并逐文件校验）；不会动 `audio.cfg`/`manifest.json`。
+- **发布流程（用户明确说「上传」/「push」时才做；用户 2027-01-02 已要求并完成 audio-v1）**：`pack_audio_release.py --tag audio-vN` → GitHub REST `POST /repos/Duodede/TurtleSpaceProgram/releases`（tag `audio-vN`、target `main`）→ `POST https://uploads.github.com/.../releases/{id}/assets?name=tsp-audio-vN.zip`（144 MB 级别上传实测约 41 s；`curl.exe` 走 schannel 出现 SSL exit 35，改用 PowerShell `Invoke-RestMethod -InFile` 成功；凭据取 `git credential fill`，勿把令牌写进文件/日志）→ `scripts\fetch-audio.cmd fetch --force` 线上回拉校验通过 → 清单/脚本随提交入库。
+- **当前清单（audio-v1，2027-01-02）**：`tsp-audio-v1.zip`（143,812,004 B，sha256 `85ac92681295181f840f7b31a39f63f8e2bf079a05888ff01edec3515548ccdb`，8 个文件）：`bgm/reentry_calm.wav`、`bgm/reentry_intense.wav`、`bgm/space_orbital.wav`、`bgm/vab_build.wav`、`sfx/splash.wav`、`sfx/splash_1.wav`、`sfx/surf.wav`、`sfx/surf_1.wav`。Release: https://github.com/Duodede/TurtleSpaceProgram/releases/tag/audio-v1 。以后新增/替换音频资产 → 重新打包用新 tag（audio-v2…）。
+
+### 3.15 极光（`docs/aurora/0001-aurora-system-plan.md`）
+
+- **数据模型（Core）**：`AuroraProfile`（`src/TSP.Core/World/AuroraProfile.cs`）挂在 `CelestialBody.Aurora`，默认 `AuroraProfile.None`（无大气 Tunar/Tolar 不提交极光体，渲染器零开销）；Tulth 用 `AuroraProfile.TulthLike()`（`Seed = 7`、`MagneticTiltDeg = 9.5`、`MagneticLongitudeDeg = 72`、`OvalLatitude = 0.72`、`StormEquatorwardShift = 0.09`、`StormWiden = 0.45`、`FoldStrength = 0.22`、`BottomAltitude = 100 km`、`TopAltitude = 340 km`、`StormTopAltitude = 460 km`、`Brightness = 1.5`（自然强度，2027-01-01 用户验收效果后从测试期的 2.4 调回））。`AuroraGeometry`（体固连地磁基 `MagneticBasisBody` 正交归一、`MagneticLatitudeNorm`）与 `AuroraActivity`（无状态确定性风暴调度 `Evaluate(seconds, profile)`、`ArcFade(threshold, activity)`）。**`ActivityFloor = 0.15`**（必须 `< PeakMin`）：风暴包络取 `max(floor, storm(t))`，谷底只剩主弧一条淡淡的底光（第二条弧阈值 0.35，只在风暴里渐开；第三条弧阈值 0.60 只在接近峰值时出现），天空不至于全黑但自然多了——测试期是 0.45（保证一直可见），验收后已调回 0.15。当前调度 `QuietMeanSeconds = 420`（周期 672 s ≈ 11 分钟，风暴 25–45 s 峰值 + 4–12 s 上升 + 8–20 s 下降；测试期是 240）、`PeakMin/Max = 0.65/1.0`。想要更暗的间隙把 `ActivityFloor` 降到 0；想要常见风暴就调小 `QuietMeanSeconds`。
+- **颜色三段**：`ColorLow = (0.18, 1.00, 0.42)` 绿 → `ColorMid = (0.32, 0.28, 0.95)` 蓝紫 → `ColorHigh = (1.00, 0.28, 0.38)` 粉红；shader `AuroraColor(vol, e, colorShift, tip)` 两段过渡 `smoothstep(0.20 + 0.10·colorShift, 0.42 + 0.14·colorShift, e)`（绿→蓝紫）与 `smoothstep(0.50 + 0.14·colorShift, 0.74 + 0.14·colorShift, e) · (0.55 + 0.45·tip)`（蓝紫→粉红）。过渡高度沿飘带随机游走（`colorShift` 来自 `AuroraCircle` 噪声），粉红只在 `tip = smoothstep(0.35, 0.80, colN)` 高的光柱上占主导——三段都可见，但不再是三条平行彩虹条纹。
+- **GPU 契约（冒烟锁死）**：`Scene.AuroraVolumes` / `AuroraVolumeCount`（`MaxAuroraVolumes = 2`，= shader `volumes[2]`），`AuroraVolume` 是纯数据（CenterDir/PlanetUp/Radius/Altitude/**体固连** MagNorth/MagEast/MagForward/BodyRotation、Bottom/TopAltitude、AnimPhase/FastPhase、OvalLatitude/OvalHalfWidth/FoldStrength/Seed、Activity/Brightness/DaylightFade、ColorLow/Mid/High、Arc2Fade/Arc3Fade/WidthVariance/TopSpread/HeightVariance/BottomSoftness/RayScale/RayThreshold/RayGain/RayTaper、Layer）。SSBO **binding 23**（`AuroraVolumeGpu` 12×vec4 = **192 B**，字段顺序 CenterRadius/UpAltitude/MagNorthBottom/MagEastTop/MagFwdPhase/OvalSeed/ColorLowActivity/ColorMidBrightness/ColorHighDaylight/Arcs/Rays/Flow），push `AuroraConstants` **16 B**（`Params = (volumeIndex, 1/AuroraScale, 0, 0)`），半分辨率 `_auroraImage` 采样器在 **binding 24**（`_auroraImage/_auroraView/_auroraExtent` 随 `Resize` 重建，RGBA16F 单采样，宽高 `max(8, round(extent·scale))`）。**不占任何材质纹理槽**（程序化**梯度（Perlin）噪声** `AuroraCellHash(ivec3)` + 12 方向表 `AURORA_GRADS[12]` + `AuroraPerlin/AuroraNoise3/AuroraNoise2/AuroraCircle/AuroraCircleFbm/AuroraCurtainNoise`，`cos/sin(lon)` 球面嵌入无接缝；**不要退回值噪声 `fract(p*0.1031)`/`AuroraHash3/AuroraHash2`**——值噪声平台被阈值切出来就是矩形方块，用户反馈“太方了/太有规律”的根因），也不引 Core 类型进渲染器。`Program.cs` 的 `AuroraCellHash/AuroraGrad/AuroraPerlinCpu/AuroraNoise3Cpu/AuroraBandOffsetCpu` 是同一哈希与方向表的 CPU 移植（只用于 ground 固定机位落点，改噪声必须两边同步）。23/24 与云 19–22 一样写进 4 处：构造 frame set writes、mirror copy、probe copy、`UpdateHdrSceneDescriptor` resize 三套 set（池 `CombinedImageSampler 3*(19+MaxTextures)` + `StorageBuffer 12`）。
+- **Shader 流程（`ShaderSources.Aurora.cs`）**：`AuroraFragment(multisampledDepth, lowQuality)`（全屏三角 `vNdc`，读 `sceneDepth` binding 10，MSAA 变体 `sampler2DMS` 取 4 样本 max）+ `AuroraCompositeFragment`（binding 24 `textureLod(auroraMap…)` 的 **5-tap tent**：中心 0.40 + 上下左右邻 texel 各 0.15，用来抹掉 march 步进抖动留下的单 texel 抖动；RGB 写掩码、ONE/ONE 加法、`LoadOp.Load`；MSAA 时复合管线与 `oceanPipelineInfo` 同采样数）。每像素：外球空天剔除（`a0 >= top` 时 `discCull <= 0 || bRay + sqrt(discCull) <= 0` return）→ 场景距离（reversed-Z：`rawDepth <= 0` 才是天空）→ 球壳求交（`c(h) = (a0−h)(2R+a0+h)`，相机在壳内 `a0 < bottom` 取 `t1i` 为 `tEntry`；`tExit` 钳到内球 `t0i`）→ 前景遮挡 `sceneDist < tEntry − max(2000, tEntry·0.02)`（宽相对余量；`tEnd = min(tExit, max(sceneDist, tEntry))`）→ **带状区间限制步进**：`preGate = halfWidth(1+widthVar)(1+topSpread) + 1.9·foldStrength + 0.20`，沿 `[tEntry,tEnd]` 17 点扫描 `|dot(dirBody, magNorth)|` 落在 `[sin(thetaLo), sin(thetaHi)]` 的 first..last 命中，`tMarchStart = max(tEntry, scanT0 − scanStep)`、`tMarchEnd = min(tEnd, scanT1 + scanStep)`，无命中直接 return；步进指数展布 `AURORA_STEP_SPREAD = 1.7`、`stepRatio = exp(SPREAD/N)`、`dt = min(stepScale·eStep·(ratio−1), tMarchEnd − t)`，`ts = t + dt·jitter`（interleaved gradient；**不要改回确定性中点**——阈值化发射 + 大末步会变成水平阶梯条纹；也**不要白噪声 jitter**——会变成椒盐点；交错梯度 + 5-tap tent 才平滑），稳定高度 `num = a0(2R+a0) − 2·bRay·ts + ts²; alt = num/(sqrt(num+R²)+R)`。每样本：`dirBody = AuroraToBody(normalize(viewDir·ts − q0), BodyRotation)` → 磁纬 `latAbs = |asin(dot(dirBody, magNorth))·2/π|`（南半球 `sSeed = seed + 41.7`）→ gate 跳步 → `lon = atan2(dot(dirBody, magFwd), dot(dirBody, magEast))` → **不规则性栈（全部写成梯度噪声，按 `lonW = lon + 0.55·warpSlow` 域扭曲后的经度采样）**：
+  - 主弧中心 `ribbonMain = ovalLat + shiftMain + foldMain`：`shiftMain = (AuroraCircleFbm(lon, 2.2, …) − 0.5)·0.95·foldStrength`（大尺度蜿蜒）；`foldMain = (0.95·fold1 + 0.62·fold2 + 0.34·fold3)·foldStrength`（3D `AuroraNoise3(dirBody·5.2 / 12.7 / 27.0)` 三尺度折叠，High 三档 / Low 只第一档）——帘幕会弯折、打结、分叉，不再是一条均匀的圆环带。
+  - 半宽 `wBase = max(halfWidth·(1+widthVar·(2·wNoise−1)), 0.006)`，`widthFluc = mix(0.55,1.45, smoothstep(0.30,0.70,wBroad))·(0.72+0.56·wNoise)`，`wMain = max(halfWidth·(1+topSpread·h01²)·(wBase/halfWidth)·widthFluc·edgeTear, fpLat·1.5)`；`edgeTear = mix(0.68, 1.14, edgeN)`（高频 `AuroraCircle(lonW, 8.5)`）让纬向边缘撕裂/毛糙；`fpLat = footprint/(1.5708·R)` 足迹下限防走样。
+  - **断裂**：`clump = AuroraCircleFbm(lonW, 4.1, …)`，`gapMain = smoothstep(0.36, 0.43, clump)`，`flare = 0.55 + 1.25·smoothstep(0.25, 0.75, clump)`——飘带沿经度时亮时暗、在 `clump` 低谷断成若干独立弧段（暗缝/空洞），不再是整条闭环。
+  - **arc2 / arc3 各自独立**（不是主弧的等比例平移副本）：各自有独立的 `shift2/3`（`AuroraCircleFbm(lon, 2.6 / 2.9)`）、`foldA2/3`（`AuroraNoise3(dirBody·7.3 / 8.4)`）、`off2/3`（`AuroraCircle(lonW±, 3.8 / 4.4)` ±0.16/±0.14 rad 的纬向漂移）、`width2N/3N`、`edge2/3`、`clump2/3` 与 `gap2 = smoothstep(0.40,0.48,clump2)` / `gap3 = smoothstep(0.44,0.52,clump3)`；`center2 = ovalLat − 0.050 + shift2 + foldA2·foldStrength·1.25 + off2`（`arc2Fade·0.75`，宽 `wMain·(0.48+0.62·width2N)`），`center3 = ovalLat + 0.046 + shift3 + foldA3·foldStrength·1.2 + off3`（`arc3Fade·0.60`，宽 `wMain·(0.40+0.55·width3N)`）。边核心 `AURORA_EDGE_CORE = 0.25`；`bandGate ≤ 0.001` 跳过。
+  - **顶缘锯齿（picket fence）**：`ceilN = AuroraCircleFbm(lonW, 3.3)`，`ceilSpike = AuroraCircle(lonW, 11.0)`，`colN = AuroraCircle(lonW, rayScale·9.0)`（逐光柱高度）；`localTop = mix(1 − heightVar, 1, ceilN) · mix(0.86, 1.12, ceilSpike) · mix(0.70, 1.16, smoothstep(0.28, 0.72, colN))`，`e = h01/max(localTop, 0.1)`，`vEnv = smoothstep(0, bottomSoft, e)·(1 − smoothstep(1 − AURORA_TOP_SOFTNESS, 1, e))`。高柱比邻居高出一截，顶缘不再是光滑帽沿。
+  - **竖光柱**：`baseFreq = rayScale·20`、`rayFreq = rayScale·34`，按每像素足迹 `fpAng = footprint/(R·max(cosLat, 0.15))` 的 `saturate((cell/fpAng − 1)·0.5)` 把 `basePat/rayPat` 淡到 0.5 均值；`AuroraCurtainNoise(lon, e, warpRay, freq, off, zScale, shear)`——**噪声沿高度要柱状**（zScale：base 0.45 / ray 0.16 / High 细节 0.35），`shear` 幅度只有 `0.08`（`e*shear` 只倾几度），`rayWarp` 幅度 0.06：早先 zScale 0.55 + shear 1.6 让光柱沿高度拧过上百个噪声格 → 采样走样成斜纹/满屏噪点；High 且 `e > 0.45` 叠 `rayFreq·2.1` 细节 `+(det−0.5)·0.46·fadeDet`（Low 关）。`pattern = mix(basePat, rayPat, smoothstep(0.08, 0.40, e))`，再 `pattern = saturate(0.5 + (pattern − 0.5)·2.3)` 拉回对比（梯度噪声分布比旧值噪声窄）。
+  - **密度/颜色**：`thr = rayThreshold + rayTaper·0.16·e`、`density = saturate((pattern·bandGate·flare − thr)·rayGain)·vEnv·(1 + 0.25·e)·mix(1, 0.78, smoothstep(0.5, 1, e))`（`AURORA_HIGH_ALT_BOOST = 0.25`）；`dayFade = 1 − daylightFade·smoothstep(−0.75, 0.10, dot(dirRender, sunDir))`（宽过渡，临边不出现竖直硬切边）；`colorShift = (AuroraCircle(lonW, 5.3) − 0.5)·2`、`tip = smoothstep(0.35, 0.80, colN)`、`AuroraColor(vol, e, colorShift, tip)`；`L += col·density·dt·kShell·dayFade·actMul`，`kShell = 1.5/thickness`，`actMul = 0.45 + 0.55·activity`；`L` 和 >4 早退；High 用 `SkyAtmosphereScattering(viewDir, sunDir, sunRadiance, planetUp, R, a0, densityScale, tEntry, airT)` 乘气透视（Low 不开）→ `outColor = vec4(L·brightness, 0)`。
+  - **两档宏**：High `AURORA_MAX_STEPS 64 / AURORA_MEANDER_OCT 2 / AURORA_DETAIL 1 / AURORA_SKY_TRANSMITTANCE 1 / SKY_VIEW_STEPS 8`；Low `24 / 1 / 0 / 0 / 4`。默认 profile：`RayThreshold = 0.40`、`RayGain = 4.6`、`RayTaper = 0.45`、`BottomSoftness = 0.14`、`HeightVariance = 0.72`、`FoldStrength = 0.22`。
+- **提取层与 Viewer 接线**：`RenderExtract.RegisterBodies` 给 `body.Aurora.Enabled` 的天体登记 `AuroraBody(radius, profile, 是否有云, cloudTopAltitude)`；`BeginFrame`/`EndFrame` 清空/写回 `Scene.AuroraVolumes`；`AddAuroraVolume(bodyId, worldCenter, eye, frameRotation, bodyRotation, now, flightView, double? activityOverride)` 计算：`Radius = surface.MeanRadius`、`CenterDir = 相机→地心单位`、`PlanetUp = 地心→相机单位`、`Altitude = 相机高度`、`BodyRotation = bodyRotation − frameRotation`、`MagNorth/East/Forward = AuroraGeometry.MagneticBasisBody(profile)`（体固连基，shader 把采样方向转到体固连系后点积）、`Activity = override ?? AuroraActivity.Evaluate(now, profile)`、`TopAltitude = lerp(TopAltitude, StormTopAltitude, activity 平滑)`、`OvalLatitude = OvalLatitude − StormEquatorwardShift·activity`、`OvalHalfWidth = OvalHalfWidth·(1 + StormWiden·activity)`、`Arc2Fade = ArcFade(Arc2Threshold, activity)`、`Arc3Fade = ArcFade(Arc3Threshold, activity)`、`AnimPhase = now·AnimSpeed` / `FastPhase = now·FastAnimSpeed`（double 累积成 float，不 wrap——噪声周期由相位单位连续平移，绝对相位不跳）、`Layer = HasClouds && Altitude < CloudTopAltitude ? 0 : 1`。`Program` 每帧在 `AddCloudVolume` 循环后 `if (useAurora) foreach body AddAuroraVolume(...)`。**固定机位目检**（`--aurora-view ground|orbit|limb`）：`ground` 落在夜侧一块晴空陆地（`FindAuroraGroundSpot`：用 CPU 移植的 shader 同式噪声 `AuroraBandOffsetCpu` 求该经度实际蜿蜒+折叠偏移，落点取"卵形带中心 + 偏移 − 半宽 − 26° 视线从地面到 100 km 的纬距"，使 26° 仰角视线正好从帘幕底绿穿到顶粉，天气图 coverage 低 + 东西 ±0.10 rad 偏移小者优先；落点体固连算一次，落地与机位共用）、`orbit`（1700 km、眼磁纬 0.32 看向 0.82）、`limb`（1300 km、眼磁纬 0.18 看向极向 0.92 倍地平线角）；`--aurora-view` 强制 `flightView = true`、默认 `--aurora-activity 0.85`、**不渲染火箭/尾焰/等离子也不画整套 HUD/导航球**（截图无遮挡），相机与近远平面覆盖在 inspect 之后（地面 near 0.05、轨道 `max(1, altitude·0.002)`、far `planetFar·1.5`），glide/`hasLastFrameCamera` 对固定机位关闭；`--no-aurora` 不提交任何极光体（且 `--aurora-view` 同时失效回到普通开场）。**固定机位每帧按当前 `simTime` 的体固连方向重建**（只算一次会被自转把镜头带进地下/白天）；`--aurora-view` 下极光动画相位冻结在 `AuroraViewPhaseSeconds = 40`（落点 CPU 镜像与 shader 用同一相位，同一条命令每次出同一张图；普通游玩仍用墙钟 `now`）。
+- **坑**：① 相机/飞船默认在体固连渲染帧里，极光基是体固连的，shader 必须先 `AuroraToBody` 再点积（直接用渲染空间基会在自转时漂移）；② 地面目检相机必须随自转重建，并选天气图 coverage 低的陆地——否则厚云把 layer 0 遮死/白天地面开场全黑；③ 带半宽别低于 `0.018` 且地面落点要按实时摇头噪声放，否则极光带隔着半个屏幕；④ `AnimPhase` 不要 fract wrap（相位平移是整段连续，wrap 会跳变）；⑤ 前方遮挡只准用宽相对余量（同云 §3.12 坑⑨），不要解遮挡球；⑥ `a0 < bottom`（地面相机在壳内）内球根取 `t1i` 作 `tEntry`，不是 `t0i`；⑦ 极光只叠加在 `_hdrColorImage` 上、不进反射/探针/SSR/透明折射（已知取舍，与大气/云/海面同类）；⑧ 截图目检：`src\TSP.Viewer\bin\Release\net10.0\TSP.Viewer.exe --aurora-view ground|orbit|limb --shot artifacts/screenshots/aurora-<view>.png --shot-frame 50 --frames 70 --size 1280x720`（约 10–15 s/张）；低画质加 `--quality low`；A/B 用 `--no-aurora`（此时不加 `--aurora-view` 会落到普通地面开场）；⑨ **“太有规律 / 太方 / 像平板彩虹”别回退**：根因是值噪声晶格 + 单八度小幅折叠 + 三条等比例平行弧 + 无断裂的均匀满带 + 干净顶帽；现在的做法是梯度噪声、三度折叠 + 域扭曲、arc2/arc3 各自独立的中心/宽度/断裂、`clump` 暗缝、`edgeTear` 撕边、逐光柱 `colN` 锯齿顶、颜色过渡随 `colorShift`/`tip` 游走。改外观时保持 `zScale ≤ 0.45`、`shear` 幅值 ≤ 0.08、交错梯度 jitter + 5-tap tent（改回确定性中点会出水平阶梯条纹，改回白噪声 jitter 会出椒盐点，加大 shear/zScale 会出斜纹）。
+- **测试与验证**：冒烟新增 `aurora pass: analytic shell + band-restricted march, layout locked, binding 23/24 wired`（`AuroraFragment` 三变体必含串、`AuroraConstants` 16 B、`AuroraVolumeGpu` 192 B 全 float4、`Scene.AuroraVolumes/AuroraVolumeCount/MaxAuroraVolumes=2`、`AuroraVolume` 全字段、`RecordAuroraPass/FillAuroraVolumes/CreateAuroraResources/DisposeAuroraResources` 与 `_aurora*` 字段、`AuroraScale` 存在、球壳/高度公式 CPU 对照、禁旧 fold 幅度）；`tests/TSP.Core.Tests/AuroraTests.cs` 5 条（Profile/Validate/地磁基/调度有界连续且不低于 floor/峰值与 ArcFade）。**本机受限环境 `dotnet test` 因 testhost `OpenProcess` 被拒（Win32Exception 5）跑不起来**（既有问题），Aurora 这 5 条的断言已由临时独立控制台程序逐条复跑通过（2027-01-01，`mean = 0.495`, `max = 0.993`, `maxDelta = 0.0109`）。冒烟整体仍有既有失败 `the atmosphere follows the layered USSA76 profile and reaches zero at 90 km: density jumped at 12000 m`（与极光无关），`GltfImporterChecks` 需把 `TEMP/TMP` 指到可写目录才能跑完。验收截图：`artifacts/screenshots/aurora-ground.png`（地面仰视：绿底 + 蓝紫/粉红顶帘幕与竖光柱，带地平线）、`aurora-orbit.png`（1700 km 沿临边的三段色彩虹帘幕）、`aurora-limb.png`（1300 km 临边彩虹弧带）；`_dbg-aurora-low.png`（Low 档）、`_dbg-noaurora.png`（`--no-aurora` 回普通开场，带火箭与 HUD）为回归对照，已删。`--no-aurora` 与正常地面/轨道视图回归：日面场景无异常变化。
+
+### 3.16 音频系统（`docs/audio/0001-audio-system-plan.md`）
+
+- **工程与依赖**：`src/TSP.Audio` 独立工程（不引 `TSP.Core` / `TSP.Render`，只引 `Ahwoo.Brutal.OpenAl` 2026.10.3（带 OpenAl.Native，win-x64 `OpenAL32.dll`，openal-soft）与 `Ahwoo.Brutal.Sdl.Mixer` 2026.10.3（带 Sdl.Mixer.Native/Sdl.Native，解码 OGG/MP3/FLAC））。`TSP.Core`/`TSP.Render` 不感知音频。测试 `tests/TSP.Audio.Smoke`（普通 Exe，退出码 0 = 全过，已进 `TSP.slnx` 与 `scripts\run-tests.cmd` 第 3 步）。
+- **口径**：内部统一 48 kHz / 双声道 / float32；混音块 512 帧（10.67 ms）；输出 = 单条 OpenAL 流式源（`AL_FORMAT_STEREO_FLOAT32`，4 块环形缓冲，`SourceRelative=true`、`Position=0`、4 块预排 ≈43 ms）。设备打不开 → 记 warn 退回 `NullOutput`；`--no-audio` 不碰设备，仍用 `NullOutput` 节拍线程消费命令。`Dispose` 顺序：停线程（join 1.5 s）→ 停/删 AL 源与缓冲 → `MakeCurrent(null)` → 删 Context → 关 Device。
+- **线程（零分配热路径）**：主线程只做三件事——写命令环（`AudioCommand[256]` SPSC：`PlayOneShot / StartLoop / StopLoop / MusicSetPlaylist / MusicStop / DialoguePlay`）、写 volatile 参数（`Controls[i]` 的 `Gain/Pitch/Throttle/Pressure/RelX/Y/Z`、`BedWeights[]`、五条音量+Muted、监听者 `Right`）、读统计；音频线程（`Output/AudioThread.cs`，AboveNormal）每块 `MixerCore.RenderBlock` → `IAudioOutput.Submit`。循环声部用控制 id（`AudioEngine.AcquireControl(key)`，引擎用 `"memberId:engineIndex"`）；同控制同 cue 的 `StartLoop` 幂等，`StopLoop` 解绑并淡出（默认 cue `FadeOut`）。音频线程**不写日志**、不取锁、不抛异常；线程异常 → 捕获并记一条 `[audio] audio thread stopped: …`。
+- **总线与 duck**：`Master → {Music, Sfx, Ambience, Voice}`，每级 `用户音量² × 程序增益 × duck`。Duck：对话活动 → Music −6 dB / Ambience −4 dB / Sfx −2 dB（attack 80 ms / release 400 ms）；暂停菜单打开 → Music/Ambience −6 dB（attack 150 / release 300）。主输出软限幅（阈值 0.85，之上 tanh 封顶 ≤1；实测 8 路满幅叠加 peak ≤ 1.0 且 ≥ 0.9）。
+- **声部池**：64 槽：0..1 = Music（交叉淡化），2..3 = Dialogue，4..63 共享 Sfx/Ambience。分配：空闲 → 否则抢"最低优先级、同优先级最旧"；**不抢** Music/Dialogue/Bed（没有可抢槽就丢本次触发）；`MaxInstances`（按 cue 计未处于 Stopping 的声部）与 `MinInterval`（`_lastPlayFrame[cue]`）在分配前检查。高优先级被低优先级抢是允许的（简化规则，见计划）。
+- **声部渲染（`Mixer/MixerCore.cs`）**：来源 = `PcmClip`（double 播放头 + 线性插值，`pitch ∈ 0.25..4` 变调）或实时 `SynthState`；每样本 20 ms 一阶增益平滑（`GainSmooth = 0.00104`）+ sin 曲线淡入淡出（循环默认 `cue.FadeIn/FadeOut`，one-shot 64 帧 ≈1.3 ms 防爆音）；淡出结束/文件播完/Hold 完成即释放。3D：`rel = worldPos − camera.Eye`（double 差在 Viewer 里做，窄化成三个 float 传进引擎），`g = 1/(1 + rolloff·(d−min)/min)`，`max` 的 80%→100% 线性收尾，`pan = clamp(dot(rel̂, listenerRight), −1, 1)` 等功率声像。立体声直通 = Music/Voice/Ambience 的文件声部；其余取 L/R 均值和再 pan（非 spatial 的 Sfx 用命令里给的等功率 pan）。
+- **数据（`SoundBank.cs`）**：内置 21 条默认 cue（`engine_loop`（Gain 2.15，min 60 / max 4000 m）、`engine_ignite`（Gain 2.2，min 40 / max 3000 m，默认走程序化爆炸）、`reactor_loop`（Gain 1.1，ReactorPulse 独立 cue 保留，发动机本体也已并入空气脉动层）、`ui.click, ui.stage, decouple, decouple_blast, impact, touchdown, splash, vab.pick/snap/cancel/save/load/launch, wind, aero_wind, surf, reentry, vab`）+ 4 个床（`wind→wind`, `surf→surf`, `reentry→reentry`, `vab→vab`）；`data/audio/audio.cfg`（入库，只有注释示例 + 实际 `space`/`reentry`/`vab` 播放列表 + `splash`/`reentry_*` CUE 覆盖）用 `CUE / PLAYLIST / BED` 块覆盖；**音频二进制经 `data/audio/manifest.json` 由独立 GitHub Release `audio-v1` 分发，`scripts\fetch-audio.cmd` 拉取校验（规则见 §3.14.1）**；**`PLAYLIST { id = space … tracks = space_orbital }` 已启用，指向 `data/audio/bgm/space_orbital.wav`（AI 生成的太空氛围 BGM，纯合成器、无人声呢喃，4:47，48 kHz 立体声，本地二进制不入库）；`PLAYLIST { id = reentry, mode = adaptive, crossfade = 3.0, thresholds = 0.5, tracks = reentry_calm, reentry_intense }` + `CUE reentry_calm(volume −1)/reentry_intense(volume +4)`，指向 `data/audio/bgm/reentry_calm.wav`（慢板钢琴+大提琴+暖 pad，2:00）与 `reentry_intense.wav`（原创管弦+军鼓/大鼓+铜管齐奏+无词合唱，2:00，同为 AI 生成）；`PLAYLIST { id = vab, loop = true, crossfade = 2.0, tracks = vab_build }` 指向 `data/audio/bgm/vab_build.wav`（AI 生成的 VAB 建造 BGM：马林巴琴为主 + 钟琴/音乐盒 + 柔和电钢琴/pad，慢速轻声带童趣，2:17）；**环境/音效实拍素材（Mixkit Sound Effects Free License，2027-01-01 下载转 48 kHz WAV，二进制不入库）：海浪循环必须放 `data/audio/sfx/` 文件夹（**扫描器按文件夹强制重设 cue 的 Bus：sfx→Sfx、ambience→Ambience**，放 ambience 文件夹会被改回 10% 音量的 Ambience 总线，实测 −70 dB 听不见）→ `data/audio/sfx/surf.wav`（Mixkit 1196 "Sea waves loop" 0:48，surf cue 主变体）、`surf_1.wav`（Mixkit 1206 "Sea coast breaking waves" 2:00，变体 1）、`splash.wav`（Mixkit 1180 "Jump into the water" 经 ffmpeg 重加工：降调 0.80× + 叠加 64→38 Hz 衰减正弦重击与 92 Hz 低频冲击，时长 2.62 s，均值由 −20.6 → −14.3 dB）、`splash_1.wav`（Mixkit 1198 "Sea water splash" 同样降调 0.78× + 叠 66→36 Hz 重击，2.05 s，均值 −13.5 dB）；来源 https://mixkit.co/free-sound-effects/ocean/ 与 /splash/。**`surf` cue 已从 Ambience 挪到 Sfx 总线、Gain 1.8（原来在默认 10% 的 Ambience 总线上等于 −70 dB 根本听不见）；`splash` cue 在 audio.cfg 里 volume = +6 dB，`GameAudio.PlaySplash(impactSpeed, hullRadius)` 再按冲击速度/船体尺寸乘增益（`clamp(impactSpeed/12,0.8,2)×clamp(hullRadius/1.5,0.8,1.6)` 夹 0.9..2.4，13.6 m/s 实测 1.13），在 `ConsumeWaterEntry` 块触发（取代原来的入水上升沿）**；扫描 `data/audio/{bgm,sfx,ambience,voice}/`（`.wav/.ogg/.mp3/.flac`，二进制被 `.gitignore` 忽略），文件名去扩展名 = cue id，尾部 `_数字` = 同 cue 变体；`TSP_AUDIO_DIR` 优先，否则从程序目录/当前目录向上找 `data/audio`；目录不存在 = 0 文件仍可用程序化配方。WAV 走托管 `Decoders/WavDecoder.cs`（PCM 8/16/24/32 + float32/64、单/双声道，`Resampler.ToStereo48k` 线性重采样），其余走 `Decoders/SdlDecoder.cs`（`MIX_CreateAudioDecoder` → `MIX_DecodeAudio`（请求 F32le/2ch/48k）→ `Destroy`，首次先 `SdlMixer.Init()`）。坏文件 → 记日志 + `FailedFiles++` + 跳过。`Load` 末尾 `FinalizeIndices()` 写 `AudioCue.Index` / `PlaylistCues` / `BedCues`。
+- **程序化合成（`Synth/`）**：`SynthState` 四个配方，块间滤波/相位/PRNG 状态连续，同种子逐字节确定：
+  - `EngineRocket`（`engine_loop`，多次调校后当前值）：Brown→LP（≈220 Hz×pitch）隆隆 `×3.10` + Pink→BP（≈170 Hz×pitch Q0.6）**低中频轰隆主体 `×2.15`**（小喇叭可闻） + Pink→BP（≈520×pitch）轰鸣 `(0.5+0.5p)×1.50` + White→HP（≈1800×pitch）噼啪 `p²·0.28`（火花概率 0.0032、衰减 0.992） + 周期性音爆/激波 pop（概率 0.00016、78→123 Hz、衰减 0.988、`×1.40`） + **空心空气柱脉动层（“拍塑料管子”，2.6 Hz×pitch：165 Hz 下坠正弦 50 ms 包络 + BP300 Q2.8 共振环，`×1.35` / `×2.00`）** + **双三角波底噪（88 Hz×pitch `×0.55` + 137 Hz×pitch `×0.35`，稳态三角载波）**——三角波是“底噪地板”，随机噪声低谷不会再让发动机听起来断断续续；`pressure` 控制轰鸣与噼啪，并乘总气压包络 **`airScale = 0.02 + 0.98·p^0.65`**（海平面 1，真空只剩约 2% 的固体传声小哼声）；`throttle` 线性定幅（上升 90 ms；**`throttle ≤ 0` 时 20 ms 去 click 斜坡后严格静音**）；驱动 `level = th·0.48·airScale`（压在 tanh 饱和区以下，油门仍能听出强弱；响度靠 cue Gain 2.15 与主限幅），`tanh(mix·level·mod·1.15)·0.95`。cue 空间参数 `MinDistance 60 / MaxDistance 4000 / Rolloff 0.6`（旧 15 m/0.8 在默认 85 m 相机下只有 0.21 增益——叠加默认用户音量后只剩高频噼啪，是“只听得到噼啪”的主因）；
+  - `IgnitionBoom`（`engine_ignite`，**一次性** 1.5 s）：55→205 Hz 快速下扫正弦 thump（衰减 0.30 s）+ Pink→BP190 中频冲拳（衰减 0.16 s，`×1.65`）+ Pink→LP1800 爆炸主体（衰减 0.32 s）+ White→HP300 噼啪（衰减 0.06 s），`tanh×1.35`；`SynthState.Finished` 到时长后由 `MixerCore.RenderVoice` 释放声部（一次性 synth 声部自动结束）；cue `MinDistance 40 / Rolloff 0.6 / Gain 2.2`（85 m 默认机位仍清晰可闻）；
+  - `ReactorPulse`（`reactor_loop`）：2.1 Hz×pitch 节奏的“空心空气柱”脉冲——95 Hz 下坠正弦 thump（`_pulseEnv` 衰减 τ≈60 ms）+ Pink→BP260 Q3.2 共振环 + White→BP900 持续气流底噪 0.10 + 50 Hz 电流哼声 0.05，`throttle` 定幅（0 严格静音）——听感像“拍塑料管子 / 空气震动”；
+  - `FilteredNoise`（`wind`/`reentry`/`aero_wind`）：白/粉/棕噪声经 LP/BP/HP，截止 `BaseCutoff×(0.72+0.28·pressure)×pitch`（只随密度略微变暗：高空稀薄空气仍要有风声，不能闷成隆隆），`level = throttle × 2.8`（窄带带通噪声本身很轻，生成器内归一，cue Gain 不必写成天文数字）。`wind` 床与 `aero_wind` **在 Sfx 总线上**（用户要求“风声要比环境音大”：环境床留在默认 10% 的 Ambience 总线，风声走 Sfx 不受它影响）：`wind` = **Pink→BP320 Q0.6、Gain 0.9**（cue 保留但默认不再被驱动——2027-01-01 用户要求停掉地面持续环境音）；`aero_wind` = **Pink→BP320 Q0.6、Gain 1.25**（与 wind 同一音色；2027-01-01 调大音量并减弱密度关联）；`reentry` 仍在 Ambience，Gain 0.8。`BakedSynthLoop.Bake` 把配方烘成无缝循环（多算一段尾等功率叠回头部）——`audio.cfg` 写 `synthBaked = true` 即变普通循环片段。**来源规则**：`source = auto`（默认）= 有文件用文件（变体随机）、否则用 `synth` 配方、都没有则静音 + 该 cue 首次 warn `[audio] cue '…' has no audio file and no synth recipe (silent)`；`file` / `synth` 强制其一。**配了配方的 cue**：`engine_loop`（engine_rocket）、`engine_ignite`（ignition_boom）、`reactor_loop`（reactor_pulse）、`wind`/`reentry`/`aero_wind`（filtered_noise）；其它一次性音效（`ui.click/decouple/impact/touchdown/splash/vab.*`）没有程序化兜底、等素材。`StopLoop` 与 `StartLoop` 的换绑都经 `UnbindControl`：把控制槽当前 Gain/Pitch/Throttle/Pressure/RelXYZ **烘进声部**再解绑，淡出声部按最后值渲染（否则会掉回声部默认值——引擎在油门 0 停声时曾因此在淡出 0.3 s 内跳回满油门声）。
+- **四层机**：`MusicPlayer`：`MusicSetPlaylist(index, fade)`——旧声部淡出（槽 0..1 交替），新曲淡入，同播放列表在播则 no-op；曲终自动下一首，列表尾 `loop=true` 回绕，单曲列表直接循环整段；**自适应播放列表**（`PLAYLIST { mode = adaptive; thresholds = …; tracks = 平静档, 激烈档 }` → `Playlist.Adaptive / Thresholds`，曲目按强度从平静到激烈排序）：`AudioEngine.SetMusicIntensity(0..1)` 写 volatile 目标值，混音线程按 0.9 s 一阶平滑成 `_musicIntensityCur`，越过档位阈值（±0.04 迟滞防抖）→ `StartAdaptiveTrack` 在另一条音乐槽启动该档整段自循环（`v.Loop = true`）并按 `playlist.Crossfade` 淡出旧档（3 s）；`UpdateMusic(frames)` 驱动，当前档声部意外结束则原位重起。**播完再切**：`AudioEngine.MusicSetPlaylistAfterTrack(playlistIndex, fade)`（`CmdType.MusicSetPlaylistAfterTrack = 7`）把当前音乐声部 `Loop=false` 并记 `_musicQueuedPlaylist/_musicQueuedFade`，让当前曲放完这一遍（不循环）后再启动排队列表；排队期间 `UpdateMusic` 直接 return（不推进/不重起）；被 `MusicStop` 或显式 `MusicSetPlaylist` 取消（对同一自适应列表再 Set 会把声部 `Loop` 恢复 true）。**BGM 目前整段解码成 PcmClip（非流式）**。`AmbienceRack`：`SetAmbienceWeight(bed, 0..1)`（`BedWeights[]`），权重 0.15 s 平滑、声部 gain = `cue.Gain × 权重`，权重→0 且 <0.001 后按 `cue.FadeOut` 淡出释放，再次抬起时新建声部；synth 床把权重当 `pressure`（渐隐变暗）。`DialoguePlayer`：`PlayDialogue(cue, priority, interrupt)`，活动行 + 8 条队列、同 cue 去重、仅 `interrupt && priority > 当前` 打断（旧行 80 ms 淡出，新行用另一个 Dialogue 槽）；播完自动取队首；`DialogueActive / CurrentCue / StartFrame` 为 volatile 发布（预留给 HUD 字幕，UI 未画）。`Music/Dialogue` 各自独占保留槽，绝不与 Sfx 互抢。
+- **Viewer 接线（`src/TSP.Viewer/Audio/GameAudio.cs`、`AudioSettingsStore.cs`，全局命名空间）**：`Program.cs` 在 `RenderHost` 之后 `using var gameAudio = new GameAudio(args, Log.Info); Program.UiClickHook = gameAudio.PlayUiClick;`。主循环 fleet 循环里 `gameAudio.UpdateMemberEngines(member.Id, memberVessel, member.Assembly, memberBase, memberVessel.Attitude.Orientation, camera.Eye, memberAltitude, memberAtm)`：逐台 `vessel.IsEngineActive(partIndex) && EffectiveThrottle > 1e-4` 的发动机 → `StartLoop(engine_loop)`（首次点火边沿同帧 `PlayOneShot(engine_ignite)`），每帧 `SetControl(gain 1, pitch 1, throttle = EffectiveThrottle, pressure = clamp(SkyModel.PressureAtAltitude(altitude) × atmosphereDensityScale))` + `SetControlPosition(rel)`（喷口 = `baseWorld + orientation.Rotate(engine.NozzlePosition)`）；**节流阀 ≤ 1e-4 或发动机未激活 → 该发动机必无声**：先 `SetControl(control, 1, 1, 0, pressure)` 再 `StopLoop(0.12s)`（合成器 20 ms 归零 + 短淡出）；同一方法里还驱动**气动风声** `aero_wind`（`UpdateAeroWind`）：`air = vessel.AirData`，`Valid` 时 `pressure = clamp(SkyModel.DensityRatio(air.Altitude) × densityScale)`、`intensity = clamp(|RelativeAirVelocity|/200, 0, 1) × densityWeight`，`densityWeight = (0.70 + 0.30·pressure^0.25) × clamp((110 km − 高度) / 35 km, 0, 1)`（**速度为主、密度只微调**：70–76 km 稀薄高空只要 2–4 km/s 照样大声；大气模型 90 km 硬归零处不再断崖，风声从约 75 km 起线性衰减到 110 km 才完全消失；无大气天体 `atmosphereDensityScale <= 0.01` → 0）；`intensity > 0.02` → `StartLoop(aero_wind)` + `SetControl(c, 1, 1, intensity, pressure)`（合成器截止随 pressure、增益随 throttle = 速度×密度：越快越响、越慢越小）；≤ 0.02 → `SetControl(…, 0, pressure)` + `StopLoop(0.35s)`。原地停放/真空里 intensity=0 不发声；控制 key `"memberId:aero_wind"`。**风声现在只来自这个飞船气动风（按速度）**。`extract.EndFrame()` 之前 `gameAudio.UpdateFrame(cameraAltitude, atmosphereDensity, vessel.Thermal.EntryStrength, camera, menuOpen)`：设监听者 Right、菜单 duck（仅变化时发命令）、**环境床：只有海面/海岸的 `surf` 床在驱动（`UpdateSurfBed(cameraAltitude, camera, surface, body, simTime)`，`UpdateFrame` 新签名尾部多收 `skySurface, skyBody, simTime`）**：无海/无地表 → 0；`altFade = clamp(1 − (高度 − 200 m)/6000 m, 0, 1)`；相机星下点体固连方向 `body.DirectionToBody(worldDir, simTime)`，`RawHeightAt(dir) < SeaLevel` 判海：正下方是海 → 权重 1；否则在 2 km 与 6 km 各采 12 方位圆环求海洋占比 `near/far` → `clamp(0.85·near + 0.40·far, 0, 1)`，再乘 `altFade`（海边陆地实测 0.66、海面 1.00；约 0.05 以上才算可闻，`--audio-log` 写 `surf bed on/off weight=…`）；`wind`/`reentry`/`vab` 床仍恒 0、**音乐上下文按环境选择（优先级 reentry > space > flight）**：`UpdateReentryMusic(vessel, densityScale)`（在 `UpdateMemberEngines` 里紧跟 `UpdateAeroWind` 之后调用）——`air.Valid && density > 0` 时 `speedN = clamp(speed/6000, 0, 1)`、`heatN = clamp(EntryStrength/0.5, 0, 1)`；`speedN < 0.10 && heatN < 0.10` 视为普通慢速飞行不算再入；否则 `intensity = clamp(0.7·speedN + 0.3·heatN, 0, 1)`，把本帧所有成员取最大值暂存 `_reentryMusicActive / _reentryMusicIntensity`（在 `UpdateFrame` 消费后清零）；`UpdateFrame` 里若再入 → `SetMusicIntensity(intensity)` + `SetMusicContext("reentry")`（播放自适应列表 `reentry`：`reentry_calm → reentry_intense`，thresholds 0.5，crossfade 3.0 s，cue `reentry_calm` −1 dB / `reentry_intense` +4 dB），否则 `inSpace = atmosphereDensity <= 0.01 || cameraAltitude > 90 km` → `"space"`（`space` 列表：`space_orbital`），否则 `"flight"`（无 flight 列表→静音）；**从 `reentry` 进 `space`（上升冲出大气）时不等交叉淡化，而是 `MusicSetPlaylistAfterTrack(space, 2.5 s)`：让正在放的再入曲（再入清单两首激昂管弦曲）把当前这一遍播完再切太空 BGM**（日志 `music context -> space after reentry track ends (playlist space)`）；若排队期间又回再入（`SetMusicContext("reentry")`）会取消排队并恢复循环。VAB 整帧分支开头 `gameAudio.UpdateVabFrame()`（四个床同样 0、清再入标记、音乐上下文 `vab`）。事件：`SeparateFiredDecouplers` 每次成功 `Split` 后 `PlayDecouple()`；stage 触发后 `PlayStage()`；船-船接触 `contactThisFrame` 块 `PlayImpact(1)`；`lastGroundState` 0→1 `PlayTouchdown(1)`；`vessel.IsInWater` 上升沿 `PlaySplash()`；`PauseMenuButton` 点击调 `Program.UiClickHook`。`GameAudio.UpdateReactor(memberId, running, power, worldPos, cameraEye)`（控制 key `"memberId:reactor0"`，`StartLoop(reactor_loop)` + `SetControl(1,1,power,1)` + 位置；熄火先归零再 `StopLoop(0.25s)`）已就绪但**尚无调用点**（当前没有核反应堆零件/模块）。`--audio-test` 在进主循环前 `gameAudio.RunSelfTest()`（同时武装 `engine_loop` 0.85、`aero_wind` 控制 0.6/0.8 与 `reactor_loop` 0.6；不再武装 wind 环境床）。
+- **设置**：`AudioSettings {Master, Music, Sfx, Ambience, Voice, Muted}` 默认 0.8 / 0.6 / 0.8 / **0.1**（Ambience = 10%，只给 surf/vab/reentry 等环境床用；风声在 Sfx 上不受影响；2027-01-01 用户要求 0.1 → 0.3 → 0.25 → 0.1） / 0.9 / false，存 `saves/settings.cfg` 的 `AUDIO { … }` 节（`/saves/` 已 gitignore；缺文件/坏值用默认；每次改动即 `ApplySettings()` + `SaveSettings()`）。ESC → SETTINGS 底部行改为 `BACK`（左 150px）+ `AUDIO / GAMEPLAY`（右 150px）翻页；AUDIO 页 5 行 `- 值 +`（10% 步进，显示百分比）+ MUTE 开关。`--settings-audio` 启动直接停在 AUDIO 页（配 `--settings --shot` 截图：`artifacts/screenshots/audio-settings.png`）。注意 `PauseMenuButton` 是统一的点击音入口，SETTINGS 里点 +/- 也会触发 `ui.click`。
+- **开关**：`--no-audio`（不碰设备，NullOutput）、`--mute`（主增益 0）、`--audio-log`（引擎起停/音乐上下文写 info）、`--audio-test`（武装测试循环并打 `[audio-test] PASS/FAIL`）、`--audio-render <wav> [--audio-render-seconds N]`（在开窗与地形加载**之前**走 `GameAudio.RenderOfflineScript`：离线引擎 0.25 s 起 0.4 s 内油门 0→1、末尾 0.5 s 收油门、`start+ramp+0.3` 播 `ui.stage`，写 16-bit 立体声 WAV 后 `return`；不需要声卡）、`--settings-audio`。
+- **测试与实测**：`tests/TSP.Audio.Smoke` 23 项（WAV 16/float 解码、44.1k 单声道重采样过零 ≈1 kHz、单发/硬左 pan、两半增益 = 一全增益线性叠加 <1e-3、循环回绕不断、MaxInstances/MinInterval/池上限 60、淡入无首样本 click + 淡出归零释放、对话 duck 比值 0.5 附近且 release 恢复 >0.85 且清空当前行、交叉淡化无 20 ms 静音窗、风床权重→增益→释放、8 路满幅被限幅 ≤1 且 ≥0.9、`engine_loop` 控制端到端（含幂等 StartLoop、油门 0 尾窗 <2e-3、StopLoop 释放）、合成器同种子相同/异种子不同/油门 0 严格静音/油门→RMS 单调/气压→高频亮度 atmo>1.5×vac/块边界跳变不超全局最大、烘焙循环无缝、坏 WAV 跳过 + cfg 覆盖（volume dB→增益、source=synth、pitchJitter）+ 变体归并 `beep_1/_2`、空目录静音不崩、离线渲染逐字节确定、**StopLoop 淡出沿用最后控制值不跳增益**、**发动机油门 0 严格静音且 StopLoop 淡出不再出声**、**`aero_wind` 程序化风声（intensity 0 静音 / 0.8 有声 / 稀薄空气更暗 brightness < 0.8×）**、**风床在出厂默认音量（master 0.8 / sfx 0.8）下 RMS > 0.02**（wind 已挪到 Sfx）、**三角波底噪抗断音（100 ms 窗最小 RMS / 平均 RMS > 0.55）**、**气压→响度（真空稳定尾段 RMS < 海平面 0.12× 且 > 0.01×）**、**`engine_ignite` 点火爆炸（前 0.15 s RMS > 0.25、远超 0.8–1.3 s 段 4 倍以上、峰值 ≤1、1.5 s 后静音、声部自动释放、85 m 距离仍 > 0.08）**、**`reactor_loop` 脉冲（有声 RMS > 0.03、60 ms 窗 max/min > 1.8、油门 0 静音）**、**发动机低中频占比（一阶 380 Hz 低通 RMS/总 RMS > 0.35）与空气脉动节奏（50 ms 窗 max/min > 1.3）**）。`dotnet run --project tests/TSP.Audio.Smoke -c Release` 全过；`--audio-test --audio-log --frames 90 --quality low` → `output=OpenAL (OpenAL Soft)` + `[audio-test] PASS`；`--burn 2.5 --audio-log --frames 160` → `engine start tulsat-1:engine0 throttle=1.00 pressure=0.99` → 2.44 s 后 `engine stop`；`--audio-render artifacts\audio-render-test.wav --audio-render-seconds 6` 的 0.5 s 窗 RMS ≈ 0.87–0.93（master/sfx=1 口径；默认用户音量 master 0.8²×sfx 0.8² ×0.41、默认 85 m 机位空间增益 0.8 后约 0.29–0.31）。
+- **已知限制 / 未做**：BGM 未流式（整段解码常驻）；`surf` 床权重恒 0（缺离岸距离输入）；字幕 HUD 未画；程序化只有 `engine_loop / engine_ignite / reactor_loop / wind / reentry / aero_wind`（其余一次性音效 `ui.click / decouple / impact / touchdown / splash / vab.*` 等素材）；`reactor_loop` 配方与 `GameAudio.UpdateReactor` 已就绪但当前没有核反应堆零件可接；多普勒/HRTF/遮挡/EFX 混响/电台 DSP 不做；`SdlDecoder`（OGG/MP3/FLAC）没有真实素材做过端到端验证（失败会记 error 跳过，不崩）。
+
+---
+
 ## 4. ImGui 与窗口
 
 - 窗口：GLFW + `GLFW_NO_API`，Vulkan 表面由 GLFW 创建。开窗前先碰一下 `Vulkan.GetInstanceProcAddr`
@@ -988,7 +1031,8 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       `ReferenceArea`/底部投影/迎风台阶/波阻都逐柱求和；`PartGeometry` 带 `OffsetX/OffsetZ/HasEngine`，
       横流按零件三维偏移与完整 ω×r 算力矩；`AxialOrder/TopPartIndex/BottomPartIndex` 供热与旧接口，
       `ReentryThermal` 迎风端取 Top/BottomPartIndex；再入粒子从侧贴零件自己的 X/Z 位置喷出。
-      ⚠️ 仍是近似的部分：每根柱做独立细长体（不模拟柱间遮挡/干扰流场）、再入等离子 proxy 仍是绕船轴的旋转体、
+      ⚠️ 仍是近似的部分：每根柱做独立细长体（不模拟柱间遮挡/干扰流场）、再入等离子 proxy 按零件截锥壳近似
+      （逐零件独立、含真实 X/Z 偏移，但零件内部细节如尾翼/管线不单独建模）、
       RCS 模块虽有每轴汇总模型但当前无零件挂载、`Gimbal` 类保留但当前发动机不摆动。
     - `VesselCraftFile`：craft 文本存档 `SHIP { name, partCount, PART { part, parent, attach, x, y, z } }`
       （`x/y/z` 相对根中心，`0.######` 格式）；`Save/Load/LoadAssembly`。VAB `SAVE/LOAD/LAUNCH` 用
@@ -1242,8 +1286,11 @@ scripts\play.cmd shot ground        # 渲染 120 帧到 artifacts\screenshots\gr
 # 改完代码想“构建 + 启动 + 退出后打印日志尾部”
 scripts\run-viewer.cmd
 
-# 全量验证：xunit + 渲染冒烟（headless）
+# 全量验证：xunit + 渲染冒烟 + 音频冒烟（headless）
 scripts\run-tests.cmd
+
+# 只跑音频离线冒烟（不需要声卡；退出码 0 = 全过）
+dotnet run --project tests/TSP.Audio.Smoke -c Release
 ```
 
 Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准**）：
@@ -1285,6 +1332,12 @@ Viewer 的开关（**全部以 `src/TSP.Viewer/Program.cs` 的解析代码为准
 | `--side-velocity <m/s>` | 落地后给横向初速（贴地横飞、弹道线） |
 | `--trace-panel` | 面板每次数字格式化前落盘，定位"格式化里崩" |
 | `--crash-test` / `--crash-test-overflow` | 自毁开关，验证崩溃取证链路 |
+| `--no-audio` | 不打开音频设备（`NullOutput` 节拍线程，主线程音频调用照常）；无声卡/截图/CI |
+| `--mute` | 打开设备但主增益 0（SETTINGS 的 MUTE 等效） |
+| `--audio-log` | 引擎起停/音乐上下文等写 `[audio] …` info 日志 |
+| `--audio-test` | 启动即武装程序化引擎循环 + 风床 + `ui.click`，日志 `[audio-test] PASS/FAIL` |
+| `--audio-render <wav>` / `--audio-render-seconds <秒>` | 不开窗、不碰声卡的离线渲染（程序化发动机油门 0→1→0 脚本，默认 8 s，16-bit 立体声 WAV），退出码 0 |
+| `--settings-audio` | 配 `--settings --shot` 截图用：SETTINGS 直接停在 AUDIO 页 |
 
 - **落盘日志是唯一的崩溃证据**：`logs/viewer-*.log` + `logs/last-stage.txt`（`src/TSP.Viewer/Diagnostics/Log.cs`）。
   `scripts\open-log.cmd` 打开最新一份。窗口崩溃时 cmd 会跟着消失，控制台里的堆栈等于没写，所以 `Log.Open(args)` 必须最先调用。
