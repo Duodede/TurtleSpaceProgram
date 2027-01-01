@@ -4731,3 +4731,11 @@ VAB 自定义装填让液氢远少于液氧，液氢烧到 0 后段里还剩大�
 - 回归测试 `ManualThrustTests.液氢在VAB被抽走后烧光液氢就熄火且不消耗剩余液氧`：14 kg LH2 + 满箱 LOX，烧 40 s 后 LH2=0、LOX 只少了 84 kg（1:6）、`Thrust==0`、`!IsBurning`、`DeltaVRemaining==0`；继续满油门 20 s 液氧不再变化。
 
 **验证**：Core 452/452 通过；默认 `bin/Release` 重建。
+
+### 76 飞行/地图视图分级 HUD 移到右侧、底边与速度数值对齐（2027-01-02）
+
+- 原位置：屏幕底部左起 `x0=430*scale`、`y=height-26*scale`，宽 216*scale（在下半屏左侧，远离导航球）。
+- 新位置（`Program.DrawStagingHud(vessel, width, height, scale)`）：与导航球/速度读数同一列居中——`x0 = navCenterX - panelWidth/2`
+  （216 + 右边距 16 = 2×(球半径 84 + 球边距 40)，中心正好落在导航球中轴线上）；底边 `y = speedY - 8*scale`（贴着速度数值上方），
+  卡片仍向上堆叠、标题在整堆上方。地图视图共用同一函数，因此两视图一致。
+- 验证：`--orbit`/`--map` 1320×900 截图 `hud_staging_right.png` / `hud_staging_right_map.png`，位于导航球正上方、不遮速度/SAS 按钮。

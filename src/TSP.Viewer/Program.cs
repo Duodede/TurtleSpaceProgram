@@ -5306,7 +5306,7 @@ static unsafe void Run()
             {
                 DrawPanel(system, ref focus, vessel, ui, ref simTime, ref warpIndex, ref timeScale, effectiveScaleNow,
                     paused, warpRates, flightView, chaseCamera, ref trackVessel, uiScale);
-                DrawStagingHud(vessel, host.Height, uiScale);
+                DrawStagingHud(vessel, host.Width, host.Height, uiScale);
 
                 // 地图视图：航天器标记的悬停/点击弹出菜单（菜单内 Control 切换受控船）。
                 if (!flightView)
@@ -5527,19 +5527,23 @@ static unsafe void Run()
 /// 左上角面板：时间控制 + 天体列表 + 焦点天体 + 飞船 + 机动节点 + 转移规划。
 /// 文字用英文——ImGui 默认字体只有 ASCII 字形，中文会渲染成方块。
 /// </summary>
-/// <summary>飞行/地图视图左下角的分级 HUD：最下面 = 下一次按空格触发的级（KSP 风格）。</summary>
-static void DrawStagingHud(Vessel vessel, int height, float scale)
+/// <summary>飞行/地图视图右下角的分级 HUD：最下面 = 下一次按空格触发的级（KSP 风格），叠在速度读数正上方。</summary>
+static void DrawStagingHud(Vessel vessel, int width, int height, float scale)
 {
     if (vessel.Staging is not { } staging || staging.StageCount == 0)
         return;
 
-    // 前景 drawlist：TSP 面板（左侧 404*scale 宽、常占满整列）会盖住背景 drawlist 的底部；
-    // 放到面板右侧、屏幕底部，保证任何 HUD 窗口都不遮住分级条。
+    // 前景 drawlist：放在屏幕右侧、与导航球/速度读数同一列居中，底边贴着速度数值上方
+    // （宽 216 + 右边距 16 = 2·(球半径 84 + 球边距 40)，中心正好落在导航球中轴线上）。
     ImDrawListPtr dl = ImGui.GetForegroundDrawList();
     ImFontPtr font = ImGui.GetFont();
-    float x0 = 430f * scale;
-    float width = 216f * scale;
-    float y = height - (26f * scale);
+    float navRadius = NavBallRenderer.BallRadius * scale;
+    float navCenterX = width - navRadius - (NavBallRenderer.BallMargin * scale);
+    float navCenterY = height - navRadius - (NavBallRenderer.BallMargin * scale);
+    float speedY = navCenterY - navRadius - (50f * scale);
+    float panelWidth = 216f * scale;
+    float x0 = navCenterX - (panelWidth * 0.5f);
+    float y = speedY - (8f * scale);
 
     // 只显示尚未触发的级；最下面 = 下一次按空格的级（与 VAB 面板同序）。
     for (int i = staging.NextStageIndex; i < staging.Stages.Count; i++)
@@ -5551,8 +5555,8 @@ static void DrawStagingHud(Vessel vessel, int height, float scale)
 
         ImColor8 bg = next ? new ImColor8(28, 44, 66, 232) : new ImColor8(15, 21, 32, 218);
         ImColor8 border = next ? new ImColor8(255, 196, 96, 255) : new ImColor8(56, 76, 106, 230);
-        dl.AddRectFilled(new float2(x0, y), new float2(x0 + width, y + cardH), bg);
-        dl.AddRect(new float2(x0, y), new float2(x0 + width, y + cardH), border, 3f * scale);
+        dl.AddRectFilled(new float2(x0, y), new float2(x0 + panelWidth, y + cardH), bg);
+        dl.AddRect(new float2(x0, y), new float2(x0 + panelWidth, y + cardH), border, 3f * scale);
 
         string header = $"STAGE {i + 1}" + (next ? "  NEXT [SPACE]" : string.Empty);
         ImColor8 headerColor = next ? new ImColor8(255, 216, 150, 255) : new ImColor8(220, 232, 248, 255);
