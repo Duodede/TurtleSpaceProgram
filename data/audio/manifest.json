@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "release": "audio-v1",
+  "kind": "audio",
+  "packages": [
+    {
+      "name": "audio",
+      "title": "TSP 音频资源包：BGM（太空/再入/再入激烈/VAB）、海浪环境音、落水音效",
+      "archive": "tsp-audio-v1.zip",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/audio-v1/tsp-audio-v1.zip",
+      "sha256": "85ac92681295181f840f7b31a39f63f8e2bf079a05888ff01edec3515548ccdb",
+      "bytes": 143812004,
+      "files": [
+        {
+          "path": "bgm/reentry_calm.wav",
+          "sha256": "2adff328a49262c25c76d0f300ba8e6011d70f3a0f3276186875780bdcc4ded8",
+          "bytes": 23040078
+        },
+        {
+          "path": "bgm/reentry_intense.wav",
+          "sha256": "62c6814fc4f3b95ce20598c2d592e5d8697deecf638586e3167358037185711b",
+          "bytes": 23040078
+        },
+        {
+          "path": "bgm/space_orbital.wav",
+          "sha256": "0e172232e12ba0b9f87d9db01e3b97d3830e340f250ab26517fafcf63a8688da",
+          "bytes": 55104078
+        },
+        {
+          "path": "bgm/vab_build.wav",
+          "sha256": "8c1ac336b0a159331eecd2888323d766652eb1fba0da9f8ff515b9e952b6a02c",
+          "bytes": 26304078
+        },
+        {
+          "path": "sfx/splash.wav",
+          "sha256": "c114b0f5ea24d0ddcf5795e2de92d5351b35ff8c68c707e286f4323821b97131",
+          "bytes": 503086
+        },
+        {
+          "path": "sfx/splash_1.wav",
+          "sha256": "415f61263e4f498a0baa49c530236d233d2291accdc119d4543ded4f29bd8e36",
+          "bytes": 392886
+        },
+        {
+          "path": "sfx/surf.wav",
+          "sha256": "08a83739b673a66b722eabcfea9ea47d8aaf65208f4202e29d92a526aec9b264",
+          "bytes": 9263334
+        },
+        {
+          "path": "sfx/surf_1.wav",
+          "sha256": "6ead009ebaa670d5d5f6dcc1d6a4f460b59038093b6df7b595b041f36b8e26bb",
+          "bytes": 23068306
+        }
+      ]
+    }
+  ]
+}

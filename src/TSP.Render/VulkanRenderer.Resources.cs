@@ -137,6 +137,10 @@ public sealed partial class VulkanRenderer
             null
         );
 
+        // SMAA targets: the composite's display-space output, the edge table (RG8) and the blending weights
+        // (RGBA8). Rebuilt on every resize together with the swapchain.
+        CreateSmaaTargets();
+
         // Bloom chain: progressively smaller single-sample HDR targets, level 0 at half the window size.
         for (var level = 0; level < BloomLevels; level++)
         {
@@ -219,6 +223,60 @@ public sealed partial class VulkanRenderer
         _ssrView = _ssrImage.CreateImageView(
             VkImageViewType._2D,
             _ssrImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
+        // Cloud march target: half resolution RGBA16F, single sample. The cloud pass renders premultiplied
+        // coverage here and the cloud composite pass upsamples it over the working HDR target.
+        int cloudWidth = Math.Max(1, _extent.Width / 2);
+        int cloudHeight = Math.Max(1, _extent.Height / 2);
+        _cloudExtent = new VkExtent2D(cloudWidth, cloudHeight);
+        _cloudImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "cloud-march",
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(cloudWidth, cloudHeight, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _cloudView = _cloudImage.CreateImageView(
+            VkImageViewType._2D,
+            _cloudImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
+        // Aurora march target: reduced resolution RGBA16F, single sample (0.5x High / 0.4x Low). The aurora pass
+        // overwrites it with the accumulated emission and the aurora composite adds it over the working HDR target.
+        int auroraWidth = Math.Max(8, (int)MathF.Round(_extent.Width * AuroraScale));
+        int auroraHeight = Math.Max(8, (int)MathF.Round(_extent.Height * AuroraScale));
+        _auroraExtent = new VkExtent2D(auroraWidth, auroraHeight);
+        _auroraImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "aurora-march",
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(auroraWidth, auroraHeight, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _auroraView = _auroraImage.CreateImageView(
+            VkImageViewType._2D,
+            _auroraImage.GetFullRange(VkImageAspectFlags.ColorBit),
             null
         );
 
@@ -355,6 +413,7 @@ public sealed partial class VulkanRenderer
     private void CreateAirstreamResources()
     {
         const int size = ShaderSources.AirstreamMapSize;
+        const int layers = Scene.MaxPlasmas;
         _airstreamImage = _device.CreateImage(
             new ImageEx.CreateInfo
             {
@@ -363,7 +422,7 @@ public sealed partial class VulkanRenderer
                 ImageFormat = VkFormat.R32SFloat,
                 ImageExtent = new VkExtent3D(size, size, 1),
                 ImageMipLevels = 1,
-                ImageArrayLayers = 1,
+                ImageArrayLayers = layers,
                 ImageSamples = VkSampleCountFlags._1Bit,
                 ImageTiling = VkImageTiling.Optimal,
                 ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
@@ -372,10 +431,26 @@ public sealed partial class VulkanRenderer
             }
         );
         _airstreamView = _airstreamImage.CreateImageView(
-            VkImageViewType._2D,
+            VkImageViewType._2DArray,
             _airstreamImage.GetFullRange(VkImageAspectFlags.ColorBit),
             null
         );
+        _airstreamLayerViews = new ImageViewEx[layers];
+        for (var layer = 0; layer < layers; layer++)
+        {
+            _airstreamLayerViews[layer] = _airstreamImage.CreateImageView(
+                VkImageViewType._2D,
+                new VkImageSubresourceRange
+                {
+                    AspectMask = VkImageAspectFlags.ColorBit,
+                    BaseMipLevel = 0,
+                    LevelCount = 1,
+                    BaseArrayLayer = layer,
+                    LayerCount = 1,
+                },
+                null
+            );
+        }
 
         _airstreamDepthImage = _device.CreateImage(
             new ImageEx.CreateInfo
@@ -385,7 +460,7 @@ public sealed partial class VulkanRenderer
                 ImageFormat = VkFormat.D32SFloat,
                 ImageExtent = new VkExtent3D(size, size, 1),
                 ImageMipLevels = 1,
-                ImageArrayLayers = 1,
+                ImageArrayLayers = layers,
                 ImageSamples = VkSampleCountFlags._1Bit,
                 ImageTiling = VkImageTiling.Optimal,
                 ImageUsage = VkImageUsageFlags.DepthStencilAttachmentBit,
@@ -393,11 +468,22 @@ public sealed partial class VulkanRenderer
                 ImageInitialLayout = VkImageLayout.Undefined,
             }
         );
-        _airstreamDepthView = _airstreamDepthImage.CreateImageView(
-            VkImageViewType._2D,
-            _airstreamDepthImage.GetFullRange(VkImageAspectFlags.DepthBit),
-            null
-        );
+        _airstreamDepthLayerViews = new ImageViewEx[layers];
+        for (var layer = 0; layer < layers; layer++)
+        {
+            _airstreamDepthLayerViews[layer] = _airstreamDepthImage.CreateImageView(
+                VkImageViewType._2D,
+                new VkImageSubresourceRange
+                {
+                    AspectMask = VkImageAspectFlags.DepthBit,
+                    BaseMipLevel = 0,
+                    LevelCount = 1,
+                    BaseArrayLayer = layer,
+                    LayerCount = 1,
+                },
+                null
+            );
+        }
 
         _airstreamSampler = CreateSampler(TextureSampler.Clamped);
     }
@@ -752,6 +838,140 @@ public sealed partial class VulkanRenderer
         return new GpuTexture(gpuImage, view, CreateSampler(sampler));
     }
 
+    /// <summary>
+    ///     Creates a mipmapped 3D (RGBA8) image, uploads every cubic level through one staging buffer and leaves
+    ///     it shader-readable with a repeat/linear sampler. Used by the cloud shape (64³) and detail (32³) noise.
+    /// </summary>
+    private unsafe GpuVolumeTexture UploadVolume(byte[][] levels, int size, string name)
+    {
+        var gpuImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = name,
+                ImageType = VkImageType._3D,
+                ImageFormat = VkFormat.R8G8B8A8UNorm,
+                ImageExtent = new VkExtent3D(size, size, size),
+                ImageMipLevels = levels.Length,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.SampledBit | VkImageUsageFlags.TransferDstBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+
+        var totalBytes = 0;
+        foreach (var level in levels)
+            totalBytes += level.Length;
+
+        var byteSize = ByteSize.Of(totalBytes);
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = byteSize, Usage = VkBufferUsageFlags.TransferSrcBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var stagingBuffer,
+            out var stagingAllocation,
+            out var stagingInfo
+        );
+
+        var staging = new Span<byte>((void*)stagingInfo.PMappedData, totalBytes);
+        var regions = new VkBufferImageCopy[levels.Length];
+        var offset = 0;
+        var levelSize = size;
+        for (var i = 0; i < levels.Length; i++)
+        {
+            levels[i].CopyTo(staging[offset..]);
+            regions[i] = new VkBufferImageCopy
+            {
+                BufferOffset = new ByteSize64((ulong)offset),
+                ImageSubresource = new VkImageSubresourceLayers
+                {
+                    AspectMask = VkImageAspectFlags.ColorBit,
+                    MipLevel = i,
+                    BaseArrayLayer = 0,
+                    LayerCount = 1,
+                },
+                ImageOffset = new VkOffset3D(0, 0, 0),
+                ImageExtent = new VkExtent3D(levelSize, levelSize, levelSize),
+            };
+
+            offset += levels[i].Length;
+            levelSize = Math.Max(1, levelSize / 2);
+        }
+
+        _allocator.FlushAllocation(stagingAllocation, ByteSize.Zero, byteSize);
+
+        var pool = _device.CreateCommandPool(
+            new VkCommandPoolCreateInfo { QueueFamilyIndex = _queueFamily, Flags = VkCommandPoolCreateFlags.TransientBit },
+            null
+        );
+        var commands = _device.AllocateCommandBuffer(
+            new VkCommandBufferAllocateInfo { CommandPool = pool, Level = VkCommandBufferLevel.Primary }
+        );
+
+        commands.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+        var fullRange = gpuImage.GetFullRange(VkImageAspectFlags.ColorBit);
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TopOfPipeBit,
+            VkPipelineStageFlags.TransferBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.TransferWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.TransferDstOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = gpuImage.VkImage,
+                    SubresourceRange = fullRange,
+                },
+            ]
+        );
+
+        commands.CopyBufferToImage(stagingBuffer, gpuImage.VkImage, VkImageLayout.TransferDstOptimal, regions);
+
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TransferBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.TransferWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.TransferDstOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = gpuImage.VkImage,
+                    SubresourceRange = fullRange,
+                },
+            ]
+        );
+
+        commands.End();
+
+        _queue.Submit([], [], [commands], [], VkFence.NullHandle);
+        _device.WaitIdle();
+
+        _device.DestroyCommandPool(pool, null);
+        _allocator.DestroyBuffer(stagingBuffer, stagingAllocation);
+
+        var view = gpuImage.CreateImageView(VkImageViewType._3D, fullRange, null);
+        return new GpuVolumeTexture(gpuImage, view, CreateSampler(TextureSampler.Default));
+    }
+
     private VkSampler CreateSampler(in TextureSampler sampler) =>
         _device.CreateSampler(
             new VkSamplerCreateInfo
@@ -1071,16 +1291,27 @@ public sealed partial class VulkanRenderer
         _device.DestroySampler(_probeSampler, null);
 
         _airstreamView.Dispose();
+        foreach (ImageViewEx layerView in _airstreamLayerViews)
+            layerView.Dispose();
         _airstreamImage.Dispose();
-        _airstreamDepthView.Dispose();
+        foreach (ImageViewEx layerView in _airstreamDepthLayerViews)
+            layerView.Dispose();
         _airstreamDepthImage.Dispose();
         _device.DestroySampler(_airstreamSampler, null);
 
         _ssrView.Dispose();
         _ssrImage.Dispose();
 
+        _cloudView.Dispose();
+        _cloudImage.Dispose();
+
+        _auroraView.Dispose();
+        _auroraImage.Dispose();
+
         DisposePlumeSolver();
         DisposeWaterfallPlume();
+        DisposeCloudResources();
+        DisposeAuroraResources();
 
         if (_sampleCount != VkSampleCountFlags._1Bit)
         {
@@ -1093,6 +1324,8 @@ public sealed partial class VulkanRenderer
 
         _depthView.Dispose();
         _depthImage.Dispose();
+        DestroySmaaTargets();
+        DisposeSmaa();
         _descriptorPool.Dispose();
         _device.DestroyPipeline(_shadowPipeline, null);
         _device.DestroyPipeline(_shadowFarPipeline, null);
@@ -1103,6 +1336,12 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_skyPipeline, null);
         _device.DestroyPipeline(_pbrPipeline, null);
         _device.DestroyPipeline(_pbrNoCullPipeline, null);
+        if (_pbrMaskedStages is not null)
+        {
+            _device.DestroyPipeline(_pbrMaskedPipeline, null);
+            _device.DestroyPipeline(_pbrMaskedNoCullPipeline, null);
+            _pbrMaskedStages.Dispose();
+        }
         _device.DestroyPipeline(_pbrBlendPipeline, null);
         _device.DestroyPipeline(_pbrMirrorPipeline, null);
         _device.DestroyPipeline(_skyReflectionPipeline, null);
@@ -1127,6 +1366,14 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_oceanMeshPipeline, null);
         _oceanMeshStages.Dispose();
         DestroyOceanGrid();
+        _device.DestroyPipeline(_cloudPipeline, null);
+        _cloudStages.Dispose();
+        _device.DestroyPipeline(_cloudCompositePipeline, null);
+        _cloudCompositeStages.Dispose();
+        _device.DestroyPipeline(_auroraPipeline, null);
+        _auroraStages.Dispose();
+        _device.DestroyPipeline(_auroraCompositePipeline, null);
+        _auroraCompositeStages.Dispose();
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
         _device.DestroyPipeline(_bloomDownPipeline, null);
@@ -1227,51 +1474,51 @@ public sealed partial class VulkanRenderer
         // xyz: unit relative-airflow direction in render space (w reserved).
         public float4 ReentryWind;
 
-        // Firefly-style airstream occlusion pass: xyz = vessel centre (render space), w = ortho half-extent (m).
+        // Reserved legacy airstream fields (per-instance bounds now travel in the plasma push constants).
         public float4 AirstreamOriginExtent;
-
-        // x = near flow coordinate s (m), y = far s (m), z = 1/airstream map size, w = 1 when the map is valid.
         public float4 AirstreamRange;
 
         // Up to MaxPlasmas entries, five float4 each: originExtent, windStrength, shapeState, params, axis.
         public fixed float PlasmaData[Scene.MaxPlasmas * 20];
     }
 
-    /// <summary>Per-draw constants; matches the <c>Push</c> block in the shaders byte for byte.</summary>
     /// <summary>
-    ///     Push block of the Firefly-style plasma mesh passes: 192 bytes (12 vec4) — mast4 model, vessel
-    ///     origin/extent, mode + signals, wind/speed, shape, time/seed and the three HDR palette colours.
+    ///     Push block of the Firefly-style plasma mesh passes: 208 bytes (13 vec4) — mat4 model, vessel
+    ///     origin/extent, mode + signals, wind/speed, shape, time/seed, palette and airstream lookup params.
     /// </summary>
     private struct PlasmaMeshConstants
     {
-        public float4x4 Model;      // 0..64
-        public float4 OriginExtent; // 64..80   xyz: vessel centre, w: airstream half-extent
-        public float4 ModeParams;   // 80..96   x: mode, y: entry strength, z: fx state, w: shock temperature
-        public float4 FlowParams;   // 96..112  xyz: wind, w: speed (m/s)
-        public float4 ShapeParams;  // 112..128 x: radius, y: half length, z: Mach, w: AoA (deg)
-        public float4 TimeSeed;     // 128..144 x: time, y: seed
-        public float4 ColorGlow;    // 144..160
-        public float4 ColorHot;     // 160..176
-        public float4 ColorBlue;    // 176..192
+        public float4x4 Model;         // 0..64
+        public float4 OriginExtent;    // 64..80   xyz: bound centre, w: airstream half-extent
+        public float4 ModeParams;      // 80..96   x: mode, y: entry strength, z: fx state, w: shock temperature
+        public float4 FlowParams;      // 96..112  xyz: wind, w: speed (m/s)
+        public float4 ShapeParams;     // 112..128 x: radius, y: half length, z: Mach, w: AoA (deg)
+        public float4 TimeSeed;        // 128..144 x: time, y: seed
+        public float4 ColorGlow;       // 144..160
+        public float4 ColorHot;        // 160..176
+        public float4 ColorBlue;       // 176..192
+        public float4 AirstreamParams; // 192..208 x: reach, y: layer index, z: valid, w reserved
     }
 
-    /// <summary>Push block of the airstream depth pass: the object model matrix only.</summary>
+    /// <summary>Push block of the airstream depth pass: model plus this layer's bounds and wind.</summary>
     private struct AirstreamConstants
     {
         public float4x4 Model;
+        public float4 OriginExtent; // xyz: bound centre in render space, w: ortho half-extent (m)
+        public float4 WindReach;    // xyz: unit wind, w: flow-axis half-depth (m)
     }
 
     /// <summary>Push block of the ocean pass; matches the <c>OceanPush</c> block in the ocean shader byte for byte.</summary>
     private struct OceanConstants
     {
         public float4 CenterRadius;  // xyz: sea-level sphere centre (render space, float32 high part), w: radius (m)
-        public float4 CenterRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: unused
+        public float4 CenterRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: radius of the viewer's opaque body sphere (m, 0 = none)
         public float4 Wave;          // x: dominant wavelength (m), y: steepness, z: speed scale, w: time (s)
         public float4 WindMask;      // xy: wind direction (east, north), z: 1 = mask trim, w: mask texture index
         public float4 DeepColor;     // rgb: water body scatter colour, w: foam strength
         public float4 Absorption;    // rgb: per-metre absorption, w: refraction strength
         public float4 TerrainParams; // x: sea level raw (0..1), y: metres per raw below sea level, z: height texture index, w: 1 when valid
-        public float4 Anchor;        // xyz: sea-level point radially below the eye (camera-relative render space), w: unused
+        public float4 Anchor;        // xyz: sea-level point radially below the eye (camera-relative render space), w: body rotation (rad, render -> body frame)
         public float4 GroundHi;      // xy: body-fixed wave anchor x/z (hi part, only feeds slow noise fields), zw: unused
         public float4 GroundLo;      // xy: residual of GroundHi (lo part), zw: unused
         public float4 WavePhase0;    // x/y/z/w: absolute base phases of waves 0..3 (rad, computed in double on the CPU)

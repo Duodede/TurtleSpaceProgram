@@ -28,6 +28,7 @@
     <!-- The renderer owns the frame: window surface, swapchain, passes, pipelines, mesh/texture uploads. -->
     <ProjectReference Include="..\TSP.Render\TSP.Render.csproj" />
     <ProjectReference Include="..\TSP.Core\TSP.Core.csproj" />
+    <ProjectReference Include="..\TSP.Audio\TSP.Audio.csproj" />
   </ItemGroup>
 
 </Project>

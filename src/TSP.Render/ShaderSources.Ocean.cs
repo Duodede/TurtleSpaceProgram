@@ -38,13 +38,13 @@ internal static partial class ShaderSources
         layout(push_constant) uniform OceanPush
         {
             vec4 centerRadius;  // xyz: sea-level sphere centre (float32 high part), w: radius (m)
-            vec4 centerRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: unused
+            vec4 centerRadiusLo; // xyz: residual of the sphere centre (double-single low part), w: opaque body-sphere radius (m, 0 = none)
             vec4 wave;          // x: dominant wavelength (m), y: steepness, z: speed scale, w: time (s)
             vec4 windMask;      // xy: wind direction (east, north), z: 1 = mask trim, w: mask texture index
             vec4 deepColor;     // rgb: water body scatter colour, w: foam strength
             vec4 absorption;    // rgb: per-metre absorption, w: refraction strength
             vec4 terrainParams; // x: sea level raw (0..1), y: metres per raw below sea level, z: height texture index, w: 1 when valid
-            vec4 anchor;        // xyz: sea-level point below the eye (near mesh origin), w: unused
+            vec4 anchor;        // xyz: sea-level point below the eye (near mesh origin), w: body rotation (rad, render -> body frame)
             vec4 groundHi;
             vec4 groundLo;
         } wp;
@@ -197,6 +197,7 @@ internal static partial class ShaderSources
             vec3 center = wp.centerRadius.xyz;
             vec3 centerLo = wp.centerRadiusLo.xyz;
             float radius = wp.centerRadius.w;
+            float occluderRadius = wp.centerRadiusLo.w;
 
             // oc = cam - center in double-single; b = dot(oc, viewDir); c = |oc|^2 - R^2; disc = b^2 - c.
             vec2 ocX = dsAdd(dsTwoSum(cam.x, -center.x), vec2(-centerLo.x, 0.0));
@@ -230,6 +231,18 @@ internal static partial class ShaderSources
             vec3 hit = cam + (viewDir * tHit);
             vec3 radial = normalize(hit - center);
 
+            // Height map / ocean mask are body-fixed maps: rotate the radial into the body-fixed frame
+            // (RotY(-BodyRotation), same convention as the cloud shader). Geometry, lighting and waves stay in
+            // the render frame. The map view renders with frameRotation = 0 while the planet spins, so an
+            // unrotated radial samples the wrong longitude and the coastline trim opens holes onto the sea floor.
+            float bodyRotCos = cos(wp.anchor.w);
+            float bodyRotSin = sin(wp.anchor.w);
+            vec3 bodyRadial = vec3(
+                (bodyRotCos * radial.x) - (bodyRotSin * radial.z),
+                radial.y,
+                (bodyRotSin * radial.x) + (bodyRotCos * radial.z)
+            );
+
             float rawDepth = OceanSceneDepth();
 
             bool useMask = wp.windMask.z > 0.5;
@@ -247,8 +260,8 @@ internal static partial class ShaderSources
             if (useHeight && heightIndex >= 0)
             {
                 vec2 hUv = vec2(
-                    atan(radial.z, radial.x) * 0.15915494 + 0.5,
-                    0.5 - (asin(clamp(radial.y, -1.0, 1.0)) * 0.31830989)
+                    atan(bodyRadial.z, bodyRadial.x) * 0.15915494 + 0.5,
+                    0.5 - (asin(clamp(bodyRadial.y, -1.0, 1.0)) * 0.31830989)
                 );
                 // Manual bilinear from texelFetch: GPU hardware bilinear on an 8-bit texture only resolves
                 // sub-texel weights to ~8 bits, so on this 4.5 km height texel the raw value steps by ~1.5e-5
@@ -283,8 +296,8 @@ internal static partial class ShaderSources
                 if (maskIndex < 0)
                     discard;
                 vec2 maskUv = vec2(
-                    atan(radial.z, radial.x) * 0.15915494 + 0.5,
-                    0.5 - (asin(clamp(radial.y, -1.0, 1.0)) * 0.31830989)
+                    atan(bodyRadial.z, bodyRadial.x) * 0.15915494 + 0.5,
+                    0.5 - (asin(clamp(bodyRadial.y, -1.0, 1.0)) * 0.31830989)
                 );
                 float maskWidth = max(float(textureSize(materialTextures[maskIndex], 0).x), 1.0);
                 float texelWorld = 6.2831853 * radius / maskWidth;
@@ -297,9 +310,9 @@ internal static partial class ShaderSources
             {
                 // Fallback near trim for bodies without a height texture: plain depth-buffer occlusion, just
                 // what a depth-tested ocean mesh gets from the hardware; with a distance-capped bias.
-                vec4 waterClip = frame.viewProj * vec4(hit, 1.0);
-                float waterRaw = waterClip.z / waterClip.w;
-                float sceneDistance = rawDepth > 1.0e-6 ? tHit * (waterRaw / rawDepth) : 1.0e30;
+                // Reconstruct the scene distance from the reversed-Z depth (0 = sky); no fixed depth epsilon:
+                // a planet seen from orbit stores ~1e-7 in the depth buffer.
+                float sceneDistance = OceanSceneDistance(vNdc, rawDepth);
                 waterDepth = sceneDistance - tHit;
                 float depthBias = clamp(tHit * 0.0008, 0.8, 1.6);
                 if (waterDepth < depthBias)
@@ -310,19 +323,22 @@ internal static partial class ShaderSources
             if (coverage <= 0.001)
                 discard;
 
-            // Occlusion by foreground opaque objects (vessel, ...): the height-map trim above only knows land
-            // from sea; without this the full-screen ocean pass paints over a nearer rocket that sits against
-            // the sea. Test the scene depth with a tolerance much larger than the depth-buffer noise at the
-            // waterline, so the coastline itself stays entirely driven by the static height map (no shimmer) —
-            // only objects clearly in front of the sea (metres nearer) hide it. Far/map view keeps the old
-            // behaviour because the inflated 1.002 body sphere sits above the sea everywhere there.
-            if (!useMask)
+            // Occlusion by foreground opaque objects (vessel, another body, ...): the pass writes colour only (no
+            // depth attachment), so anything the scene pass drew in front of the water must hide the sea by hand.
+            // Near view compares against the sea hit itself with a tight margin (metre-scale distances, both
+            // the depth reconstruction and the terrain depth are accurate there). Far / map view MUST use a wide
+            // RELATIVE margin against the sea hit and never compare against the inflated body sphere's analytic
+            // hit: OceanSceneDistance goes through the float32 invViewProj, whose translation is the camera
+            // position (~3e7 in map view) — the reconstruction carries kilometre-scale per-pixel bias there, and
+            // the drawn body sphere (R * 1.002, 5.8 km above sea level) legitimately hits before the sea sphere.
+            // The old `sceneDist < tOcc - 4.4 km` test flipped with that bias and dropped whole open-ocean
+            // patches in the far map view (only showing them again once the camera came close). With a 2 %
+            // margin the planet never hides its own sea, while a ship tens of metres from the camera still does.
+            if (rawDepth > 0.0)
             {
-                vec4 waterClipOcc = frame.viewProj * vec4(hit, 1.0);
-                float waterRawOcc = waterClipOcc.z / waterClipOcc.w;
-                float sceneDistOcc = rawDepth > 1.0e-6 ? tHit * (waterRawOcc / rawDepth) : 1.0e30;
-                float occludeMargin = max(1.5, tHit * 0.003);
-                if (sceneDistOcc < tHit - occludeMargin)
+                float sceneDistance = OceanSceneDistance(vNdc, rawDepth);
+                float occludeMargin = useMask ? max(2000.0, tHit * 0.02) : max(1.5, tHit * 0.003);
+                if (sceneDistance < tHit - occludeMargin)
                     discard;
             }
 

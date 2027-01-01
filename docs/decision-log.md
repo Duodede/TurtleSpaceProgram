@@ -4041,6 +4041,341 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
 - 关闭水体折射：`OceanMesh` 删除 `refract()` 屏幕空间偏移与深度校验采样，直接按 `screenUv` 取 `sceneColor`，光程用 `viewDir` 的径向投影 `path=min(waterDepth/max(-dot(viewDir,radial),0.25),80)`。
 - 验证：Release 构建 0 错误；截图 `artifacts/screenshots/fx2-92.png`（大泡沫斑+密集水花）、`fx2-96.png`（水花散开）、`fx2-112.png`（泡沫斑已消失，只剩飘散水珠）。
 
+**修复（轨道上飞船经过海面上空时被海面盖住不渲染，2027-01-01）**
+
+- **根因 1（近距飞行视图 / 网格海面，轨道高度仍走此路径）**：`OceanMesh` 片元的前景遮挡用 `rawDepth > 1.0e-6 ? ... : 1e30` 把过小的 reversed-Z 深度当成天空。reversed-Z 的 `rawDepth = range·(far/z − 1)`，轨道上 `near = 0.01·vesselDistance` 很小、`far ≈ 1.5·planetFar`，行星表面在 2000–3000 km 处只有 ~1e-7，于是场景距离恒为 `1e30`、遮挡永远不触发，海面整片盖在飞船像素上。改为 `OceanSceneDistance(fragmentNdc, rawDepth)` 从 reversed-Z 深度直接重建场景距离（0 = 天空，不用任何固定 epsilon 阈值）。
+- **根因 2（远距简化 / 地图视图 `UseMask=1`，全屏解析海面）**：前景遮挡块被 `if (!useMask)` 包住，远距/地图视图完全不测；该视图深度缓冲里不透明背景是膨胀 1.002 的底球（比海平面高 ~5.8 km，所以不能拿 `tHit` 直接比）。新增 `WaterSurface.OccluderRadius`（`RenderExtract.AddWaterSurface` 取 `_bodyMeshes` 的 `body.Radius·BodyInflation`，经 `OceanPush.CenterRadiusLo.w` 传入，push 仍 208 字节），解析片元用同一套 double-single 解出底球交点 `tOcc`，`sceneDist < tOcc − max(4, occluderRadius·0.0015)` 就 `discard`（容差覆盖底球三角网格弦高与深度重建误差）；无底球时退回与 `tHit` 比。备用近距分支里旧的 `rawDepth > 1.0e-6` 同样改为 `OceanSceneDistance`。
+- 冒烟 `ocean pass` 检查新增：解析着色器必须含 `occluderRadius` + `OceanSceneDistance(vNdc, rawDepth)` 且不含 `rawDepth > 1.0e-6` / `waterClipOcc`，网格着色器必须含 `OceanSceneDistance(fragmentNdc, rawDepth)`，`WaterSurface` 必须有 `OccluderRadius` 字段。
+- 验证：Release 全解决方案 0 错误；`TSP.Render.Smoke` ocean 检查通过（其后 `GltfImporterChecks` 在本机因 Temp 目录访问被拒崩溃，属环境中既有问题，与本次改动无关）；Viewer 截图 `artifacts/screenshots/orbit-ocean-fixed.png`（200 km 轨道、海面上空，网格海面路径飞船可见）、`artifacts/screenshots/orbit-farsimp-ocean-fixed3.png`（5000 km 远距简化、解析海面路径，飞船压在海洋圆盘上仍完整渲染）。
+
+## 54. 星球体积云系统：全屏解析球壳 + 体积步进（2027-01-01）
+
+- **需求**：给 Tulth 一套低开销的体积云，可复用到其他星球；云随时间自动变化（随风漂移 + 形状演化）。设计/实施计划见 `docs/clouds/0001-volumetric-cloud-plan.md`（P0–P3 完成、P4 时间累积/卷云/地面云影未做），口径摘要见 `AGENTS.md` §3.12。参考了 EVE-Redux 的 raymarched clouds wiki（CoverageMap/CloudTypes/RaymarchingSettings/时间放大/Erosion）、Low-End Volumetric Clouds 的 1/4 分辨率 + 12 步上限思路、Blackrack 更新日志、SebLague/Clouds、Nubis/HZD 与 Aerkanis。
+- **结构**：`CelestialBody.Clouds`（Core `CloudProfile`，默认 `None`，Tulth `TulthLike()`）；每颗云行星生成 1 张 2048×1024 等距圆柱天气图（R coverage / G type / B topBias / A cirrus，方向域噪声 + 地气候带 + 指纹缓存 `data/clouds/<id>/weather*.png`）占 1 个 2D 纹理槽；2 张启动生成的 3D 噪声（shape 64³ / detail 32³ + CPU mip）走 binding 20/21；云卷参数 SSBO 走 binding 19（`CloudVolumeGpu` 192 B，4 卷）；云缓冲 `cloudMap` 绑定 22。新增 `RecordCloudPass` 位于 Atmosphere→Ocean 之后、Particle 之前：先半分辨率（宽高 /2、单采样 RGBA16F、预乘混合）步进，再全屏合成上采样回 `_hdrColorImage`；`Resize` 重建云缓冲并在 `UpdateHdrSceneDescriptor` 三套 set 重写 binding 22。
+- **时间演化**：`RenderExtract.AddCloudVolume(bodyId, worldCenter, eye, frameRotation, bodyRotation, now, flightView)` 在 CPU 用 double 算好风偏移（天气图 u + shape/detail 3D 噪声偏移）与径向演化相位（`fract(speed·now/tile)`，整数 tile 周期 wrap 无跳）再传给 shader；`uvw += bodyDir·vol.evolution.x/y` 沿当地径向滚动（零额外采样）；两者都在体固连系（`RotationAngleAt − frameRotation`），无风时云随地面不动但形状仍变。`now = Glfw.Time`。默认 `WindEast=12 m/s`、`EvolutionSpeed=2 m/s`、`DetailEvolutionSpeed=5 m/s`。
+- **解析远距模式**：地图视图或飞行视图 `altitude > max(50 km, (low?8:12)·thickness)` 时不做体积步进，按中云高球面 + 天气图 + 前景遮挡（`OccluderRadius` = 底球膨胀半径）着色，`0.85–1.15×FarAltitude` 线性交叉淡入/淡出。
+- **实现中修掉的关键 bug（第一版云完全不画 / 平白 / low 起不来）**：
+  1. 球面二次方程 `t² − 2·bRay·t + c = 0` 的根是 `bRay ± sqrt(bRay² − c)`（`bRay = d·u`、`q0 = centerDir·(R+a0)` 是相机→地心）；高度分子是 `a0(2R+a0) − 2·bRay·t + t²`（负号）；采样点相对地心 `viewDir·t − q0` 再 `CloudToBody`。旧写法把 `bRay` 符号和高度项正负号都写反（还混用了相机相对方向做天气 uv / 噪声），修正后云才出现。
+  2. 半分辨率 march 里 `CloudSceneDepth` 不能用 `gl_FragCoord.xy` 直接 texelFetch 全分辨率深度（会读到左上 1/4，飞船/地形随机被云盖），改由 NDC × `textureSize(sceneDepth)` 定位；单采样分支必须写 `textureSize(sceneDepth, 0)`（Low 无 MSAA，漏了导致 `--quality low` shader 编译失败）。
+  3. `CloudPhase` 双叶 HG 前向峰在 `g=0.75` 时 ~28 倍，正午抬头看天整层云被洗成平白；改成限幅 `0.40 + 0.45·min(HG(gF),4) + 0.25·min(HG(gB),2)`。
+  4. `Density` 从 0.02 降到 0.0035 /m（原值一两步就光学厚成灰板）；夜面项 `dot(bodyDir, sunDir)` 改 `sunDirBody`（同一体固连系）。
+  5. EarthLike 天气图第一版赤道/中纬是整圈饱和（R=255）的阴云带：气候带改为概率偏置 + 低频经向干湿扇区 + 更大噪声幅度 + `SmoothStep(0.32,0.92)`，`GeneratorVersion → 4`；Tulth `Seed → 19` 使默认黎明/正午着陆点上空都是可见碎云而不是晴空或全天阴。
+- **验证**：Release 全解决方案 0 错误；冒烟新增 `cloud pass` 检查通过；`CloudTextureAssetsTests`（7 条）因本机 testhost 启动 `Win32Exception(5)`（既有环境问题）未能用 xunit 跑，已用独立 TSP.Core 探针逐条验证通过；冒烟中 `atmosphere ... density jumped at 12000 m` 是既有失败（未改 `SkyModel`/`AtmosphereModel`）。目检与帧率：`artifacts/screenshots/clouds-ground-up.png`（默认黎明仰视）、`clouds-noon-up.png`（正午仰视）、`clouds-noon-up-low.png`（`--quality low`）、`clouds-inspect.png` / `clouds-inspect-t600.png`（5500 km 解析视图相隔 10 min，云带移动+形态变化，逐像素平均差 9.7/255）、`clouds-inspect-tunar.png`（无云）、`clouds-orbit-200.png`、`weather-preview.jpg`；RTX 2060 SUPER @1280×720：地面仰视 14.7 fps（high）/ 15.6 fps（low，受地形 patch 主导），2000 km 轨道解析模式 56.6 fps（high）/ 61.9 fps（low）。
+
+## 55. 修复体积云两个硬裁剪：轨道盘面圆洞与地面天顶圆盖（2027-01-01）
+
+- 用户目检发现：轨道/远距截图里镜头中间有一个圆形区域完全没有云且云被圆边生硬裁掉；地表仰望时只有火箭/天顶附近一圈有云、远处（地平线方向）没云、边界也是一道锋利的圆。
+- **根因 1（解析远距模式前景遮挡量纲错误）**：`CloudFragment` 解析分支写了 `if (occluderRadius > 0 && sceneDist < occluderRadius - tol) return;`——把"相机到不透明场景的距离"和"遮挡球半径"（约 2.92e6 m）直接比大小。审视距离 5.5e6 m 时星下点 `sceneDist ≈ 2.59e6 < occluderRadius`，整个盘面中央被剔除，只有靠边（距离大于半径）留一圈云；200 km 轨道时全盘剔除。改为求射线与遮挡球面的交点距离 `tOcc`（`occAlt = occluderRadius − R`、`cOcc = (a0−occAlt)(2R+a0+occAlt)`、`tOcc = bRay − sqrt(bRay² − cOcc)`，命中取 `tOcc`，未命中退回云面命中 `tHit`），再 `sceneDist < occluderLimit − max(4, R·0.0015)` 才剔除。判遮挡永远比较"距离"而不是"半径"。
+- **根因 2（体积步进固定步长预算 + 最远距离截断）**：地面仰望时掠射视线在 1.2–6.5 km 薄壳里要走 80–195 km，而步进从 60 m 起步按 ×1.05 增长、单步上限 1500 m，56 步只能走约 15.7 km；同时 `tEnd = min(tExit, maxMarch=24000, sceneDist)`，对 `tExit > 24 km`（仰角低于约 15.7°）的射线 `tEnd` 被钳成 24 km 且 `farFade = 1 − smoothstep(20.4, 24, 24) = 0`，于是天顶周围约 16°–19° 仰角以外整片天空零云 → 硬圆边。改为 `tEnd = min(tExit, sceneDist)`（球壳几何本身有界，不再有距离截断/farFade），在 `[tEntry, tEnd]` 上用 `CLOUD_STEP_SPREAD = 3.0` 的指数展散步长（`spanExp = exp(SPREAD)−1`、`stepRatio = exp(SPREAD/N)`、`stepScale = (tEnd−tEntry)/spanExp`、`dt_i = stepScale·e·(stepRatio−1)`、`e *= stepRatio`，起始 jitter），N 步之和恰为整段：High N=56（天顶首步约 15 m、地平线首步约 300 m、末步约 20×），Low N=24；`footprint = max(dt, t·pixelAngle)` 选 shape/detail mip，大步自动采粗 mip 保持平滑。`CloudVolume.MaxMarchDistance` 保留在 `CloudVolumeGpu.march.x` 布局里但不再使用（不删字段，避免动 192 B 契约）。
+- **连带修掉**：远处/地平线云只乘 `airT` 没加气透视入射散射，导致消失区外一旦可见就成暗褐色剪影/块。两支都改为把 `SkyAtmosphereScattering(...)` 的返回值 `airIn` 计入预乘色：体积 `vec4(scattered*airT*volumeFade + airIn*alpha, alpha)`、解析 `vec4((color*airT + airIn)*alpha, alpha)`（与海面 `color*transmittance + inscatter` 同口径），远景云自然融进地平线霾色。
+- **验证**：Release 0 错误；冒烟 `cloud pass` 通过（新增必须含 `spanExp`/`occluderLimit`/`tOcc`/`airIn * alpha`，禁止 `sceneDist < occluderRadius`/`farFade`/`CLOUD_MAX_MARCH`/`CLOUD_BASE_STEP`，同次运行唯一失败仍是既有 USSA76 12000 m 检查）。截图（修复后覆盖 `artifacts/screenshots/`）：`clouds-ground.png`（默认地面视角：地平线上方有连续的云带并消融在霾里）、`clouds-ground-yaw0.png` / `clouds-ground-up.png`（仰望，天顶到地平线满云无圆边）、`clouds-inspect.png` / `clouds-inspect-t600.png`（5500 km 盘面无圆洞、10 min 后云系移动）、`clouds-orbit-200.png`（200 km 轨道盘面有云）、`clouds-noon-up.png` / `clouds-noon-up-low.png`（正午 High/Low）。帧率 RTX 2060 SUPER @1280×720：地面默认 15.0 fps（high）/ 15.1（low）、地面仰视 16.6（high）/ 17.5（low）、5500 km 审视 51.2 fps（high），与修复前同档。`AGENTS.md` §3.12 与 `docs/clouds/0001-volumetric-cloud-plan.md` §12 已同步口径与坑清单。
+
+## 56. 体积云三轮目检修复：过渡交叉溶解、地图边缘竖条纹、云发灰与棉团感（2027-01-01）
+
+- **轨道↔大气过渡突变**：旧 `CloudFragment` 用 `Mode` 在解析/体积两支间二选一 `return`，但 `Fade` 在 54–64 km 把体积 alpha 乘了 `(1−fade)` 而解析支尚未绘制（mode=0）→ 云先淡出、到 64 km 又突然以解析出现。重构：`CloudAnalytic(...)` 与 `CloudVolumetric(...)` 各自返回预乘 `vec4(rgb, a)`，`main` 在 `fade > 0.001` 时加 `CloudAnalytic(..., fade)`、`fade < 0.999` 时加 `CloudVolumetric(..., 1−fade)`，实现真正的交叉溶解；`RenderExtract` 过渡带改为 `fade = clamp((altitude − 0.55·farAlt)/(0.80·farAlt), 0, 1)`（Tulth 约 35–86 km）。`Scene.CloudVolume.Mode` 变为提示字段。
+- **地图视图靠近星球边缘出现竖条纹**：解析支天气图 lod 未计球面边缘前缩（1/graze），边缘像素跨多条经线导致欠 mip 条纹。`lodWeather = clamp(log2(max(tHit·pixelAngle,1)/(weatherTexel·max(graze,0.05))),0,8)`，`limb = smoothstep(0.03,0.30,graze)`。
+- **云偏灰、厚重像棉团**：`ambient` 改近白 `CloudAmbientTint = mix(ambient.rgb, vec3(1), 0.45)` × `(0.08 + 1.05·daylight)`（夜面仍 0.08 暗轮廓）；多散射加宽 `0.55·beer + 0.38·e^-0.5τ + 0.26·e^-0.22τ` × `MultiScatter` × 1.25；`powder = mix(1, 1−e^-2ρ, 0.65)`；`ao = mix(0.72,1,smoothstep(0,0.75,h))·(1−0.10·density)`；密度层 `raw` smoothstep 柔边、高度剖面 `smoothstep(0,0.18,h)·smoothstep(1,0.78,h)`、侵蚀 `mix(0.45,1.0,h)`；HG 底 0.46；解析支环境光/daylight 同口径（方便过渡）。
+- **步长展布试验**：`CLOUD_STEP_SPREAD` 3.0→2.0（整段覆盖保留，地平线末步 6→4 km，减轻横向条带）。曾试 `CLOUD_MAX_RAY=48 km` 远距淡出上限，实测把地平线以上约 8° 的云全清掉（"远处没云"回归），已撤销；残留 4× 放大可见地平线云轻微横向条带（大末步欠采样），记录在案。
+- **验证**：Release 0 错误；冒烟 `cloud pass` 通过（新增 `CloudAnalytic(`/`CloudVolumetric(`/`fade > 0.001`/`fade < 0.999`/`1.0 - fade`/`weatherTexel * max(graze, 0.05)` 断言，仍禁旧裁剪构造；同次运行唯一失败仍是既有 USSA76 检查）。帧率 RTX 2060 SUPER @1280×720：地面默认 12.3 fps high / 17.0 low、地面仰视 14.0 high、60 km 交叉带 21.5 high、5500 km 审视 48.8 high。截图：`artifacts/screenshots/clouds-orbit-45km/60km/75km.png`（过渡连续）、`clouds-ground.png`（地平线云带白而柔）、`clouds-ground-yaw0.png`、`clouds-noon-up.png`、`clouds-noon-up-low.png`、`clouds-mapzoom.png`（地图边缘无竖条纹）、`clouds-inspect.png`/`clouds-inspect-t600.png`、`clouds-orbit-200.png`。`AGENTS.md` §3.12 与 `docs/clouds/0001-volumetric-cloud-plan.md` §12 已同步。
+
+## 57. 体积云形状噪声重做 + 地图视角大气/海面/云渲染修复（2027-01-01）
+
+- **用户目检**：① 云太小一团、大小一致，应有大有小、有的连片有的零散；② 地图视角崩坏：没有大气、海面缺失、云渲染不完整还有竖条。
+- **云形状（云噪声）**：`CloudNoiseVolume` shape R 从 4 周期 Worley 主项（0.55·worley+0.45·perlin，Worley 点是锥形尖峰 + Voronoi C1 折痕 → 每个 8 km 格子都长同尺寸小棉球）改为**低频平滑值噪声 fBm**（周期 2 两阶 ×0.65 + 周期 3 一阶 ×0.35），WorleyBillow 改 `smoothstep(1−d/0.85)` 圆顶（G/B/A 仍用）；`GenerateShapeMips/GenerateDetailMips` 之后对**每一级 mip 的红通道做秩归一化** `EqualiseRedMips`（均匀 0..1），粗 mip 不会因盒滤波拉平而在远距阈值化时退化成稀疏点阵；冒烟锁各级 mip 均值 0.42–0.58、方差 ≥0.04。`CloudEffectiveCoverage = saturate(raw)²` 让中覆盖气候带留出蓝天、高覆盖才连片。解析支改软云盖（`coverage·mix(0.35,1.45,shape)` + smoothstep alpha，不用密度阈值），shape 采样 +1 mip 偏置。
+- **地图视角大气/海面**：`Program` 以前只在 `flightView` 分支喂 `SetSkyFromAltitude/SetSkyUp/SetEclipseOccluder`，地图视图 `SkyMode.None` 下 `AtmosphereParams.z=0`、`SkyUp=+Y`、无本影 → 大气散射 pass 退化为拷贝、海面反射/气透视与云气透视缺失。现在两种视图统一按相机目标天体（`inspectBody ?? (!flightView && !trackVessel ? focus : vessel.Body)`）喂参数；`VulkanRenderer` 直接传 `clamp(SkyDensityScale)` 不再按 `SkyMode.Atmosphere` 门控（VAB/无大气天体仍 0）；`SkyAtmosphereScattering` 加 `altitude > radius * 64` 早退防 float32 球壳求交精度崩溃（64R 外 90 km 壳 <0.1 px 不可见）。海面 shader 里上一轮遗留的调试回显 `outColor = vec4(closerThanOcc, muchCloser, farGap, 1.0)` 恢复为 `discard;`（它把被遮挡的地图盘缘海面画成蓝/品红/青亮带，正是"海面缺失 + 假光晕"）。ocean 冒烟禁这三个标识符。
+- **竖条纹根因补全**：云 pass 半分辨率渲染但 `pixelAngle` 按全分辨率算（footprint 小 2×），且没算等距圆柱 `cos(lat)` 经度压缩、无各向异性保守偏置。统一 `CloudWeatherLod = clamp(log2(max(t·pixelAngle,1)/(weatherTexel·max(graze,0.05)·max(cosLat,0.25)))+1, 0, 10)`，`pixelAngle = 4·tanHalfFov·postParams.z/(1+tan²)`；体积 gate/每步采样与解析支共用。冒烟锁 `CloudWeatherLod(`/`CloudEffectiveCoverage(`/`max(cosLat, 0.25)`/`4.0 * tanHalfFov * frame.postParams.z`。
+- **验证**：Release 0 错误；冒烟 atmosphere/ocean/cloud 三项 ok（既有 USSA76 12000 m 失败仍在，glTF 检查因环境 Temp 权限中止）。目检：`artifacts/screenshots/map-after-7.png`（地图审视：蓝色大气晕、海面、大片+零散云系、无竖条）、`map-after-topdown7.png`、`map-after-42c.png`、`map-after-120c.png`、`map-after-system.png`、`map-after-low.png`、`map-after-tunar.png`、`clouds-dawn-after7.png`、`clouds-noon-yaw-after7.png`、`flight-after-alt12/60/200.png`。`AGENTS.md` §3.12 与 `docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 3」已同步。
+
+## 58. 体积云第四轮目检：云更少更轻 + 俯视云顶去羊毛 + 地图云边缘去点阵（2027-01-01）
+
+- **用户反馈**：云可以少一点；地面往上看的平云没问题；从天上往下看云中间一团一团像棉花/羊毛；云太实像一堵墙（不透明度太高，应轻飘飘/虚无）；云边缘还有 bug；地图视角云仍然一格一格的点/一条条横线（在透明边缘）。
+- **变化**：`CloudEffectiveCoverage = c^2.5`（云更少）；`CloudProfile.Density 0.0035→0.0020`、`CloudHeightProfile` 顶部渐隐 `smoothstep(1,0.66,h)`、解析 alpha `min(smoothstep(0.18,0.88,deckCoverage)*limb*weight, 0.92)`（更轻更透）；`CloudSampleDensity` 侵蚀改为按 base 保护厚核 `(1−0.68·base)`（俯视云顶不再被 3.2 km 细节噪声打成羊毛粒）；解析支不再采样 3D 形状纹理，改用 shader 内解析值噪声 `CloudDeckNoise`（4 个球面低频 octave + footprint 淡出 + evolution 三角偏移）——3D 纹理在轨道足迹下 mip 只剩 4–8 voxel，近 Nyquist 采样就是地图云边缘点阵/横线的根因。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（新增 `CloudDeckNoise(`、`CloudAnalytic` 禁 `cloudShapeNoise`、0.92 上限断言；既有 USSA76 失败与 Temp 权限中止照旧）。截图 `artifacts/screenshots/u4-*.png`：`u4-map.png`、`u4-map-low.png`、`u4-map120.png`、`u4-topdown.png`、`u4-alt15.png`、`u4-alt25.png`、`u4-alt200.png`、`u4-dawn.png`、`u4-noon.png`、`u4-noon-yaw.png`。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 4」同步。
+
+## 59. 体积云第五轮目检：竖条/纵列真凶（遮挡判定刀锋比较）+ 形状噪声去格子波 + 鹅绒边缘（2027-01-01）
+
+- **用户反馈**：地图远处云和入大气后从上方俯视的云都是一条条竖条、成行成列像波浪一样重复（怀疑造云函数）；云中心已经很好但边缘仍"一团一团"不是鹅绒感。
+- **根因（竖条）**：不是噪声本身，而是 `CloudAnalytic` 的前景遮挡判定 `sceneDist < occluderLimit − tol`：`occluderLimit` 是 inflated body sphere（R×1.002，比云层中面高 1978 m）的解析求交距离 `tOcc = bRay − sqrt(bRay² − cOcc)`，而 `sceneDist` 由 float32 `invViewProj` 重建（条件数 far/near≈1e7，行星距离下 km 级抖动）。遮挡球在掠射侧先于云层中面被击中，两个大数相减又在盘缘灾难性抵消，布尔判定在云量半透明区域**逐个体素翻转** → alpha 被切成 1 体素宽竖条/横杠。720p 恰好落在阈值一侧所以旧截图看不出；用户 1080p 窗口全中招；地面仰视走纯体积支（`fade=0`）所以正常。与"地图云/大气俯视竖条、地面正常"的现象完全吻合。
+- **修复**：
+  1. 解析支去掉遮挡球求交，改带相对余量的距离比较 `sceneDist < tHit − max(2000, tHit·0.02)`（只藏真正远在云层前的飞船/近景）；体积支 entry/exit 同样加 `max(2000, t·0.02)` 相对余量。冒烟锁三条表达式并禁 `occluderLimit`/`tOcc`。
+  2. 形状噪声重做：`CloudNoiseVolume.GenerateShape` 加周期性域扭曲 + base period 3（3 octave）+ period 5（2 octave）；原 period 2/3 值噪声近似 cos 之和，是"波浪纵列"的第二半根因；`CLOUD_ANTI_TILE` 第二层采样改正交轮换×0.61 缩放并恒混 42%（×1.4 恢复分布方差）。
+  3. 体积支侵蚀改乘法软絮（`wisp·(1−detail)`，厚核 `(1−0.70·base)` 保护）+ `lodDetail` 按 `footprint×1.6` 偏粗，边缘变羽化羽绒、45 km 俯视无麻点。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（既有 USSA76 / Temp 权限中止照旧）。1920×1080 截图：`clouds-map-fixed3.png`、`clouds-map-far-fixed3.png`、`clouds-topdown-fixed3.png`、`clouds-ground-fixed3.png`、`clouds-dawn-fixed3.png`、`v6-map12m-low.png`。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 5」同步。
+
+## 60. 体积云第六轮目检：远距地图海面缺失（同类 float 噪声遮挡）+ 云边缘纤维/絮状（2027-01-01）
+
+- **用户反馈**：地图界面海洋离远了以后有部分不渲染，靠近又渲染出来；云边缘絮状/丝状感不强（地面仰视和俯视都弱，应更像丝）。
+- **海面缺失根因**：海面 shader 在远距/地图（`useMask`）的前景遮挡解算膨胀底球 `tOcc` 并用紧公差 `sceneDist < tOcc − 4.4 km`；`OceanSceneDistance` 的 float32 `invViewProj` 平移量是相机位置（30 Mm 地图 ~3×10⁷），重建误差 km 级且随距离变化，底球又合法先于海面球被击中 → 30 Mm 时整片开阔洋面被 discard（只画了内海），靠近后误差变小又出现。修复：远距/地图分支删掉 `tOcc/discOcc` 解算，改宽相对余量 `sceneDist < tHit − max(2000, tHit·0.02)`；近距飞行保留 `max(1.5, tHit·0.003)`。冒烟改锁该表达式并禁 `tOccDs`/`discOcc`。
+- **云边缘絮状**：体积支改为**阈值前扰动**：先用拉伸 0.66 的细节体素纤维（G/R 脊线 `1−|2g−1|` + B 绒毛 fBm）`shape += fibre·0.55·coverH`，让覆盖度阈值轮廓自身变成絮状撕边（只影响 raw∈(0,1) 过渡带，实心核不动），再乘 `softSkirt` 软裙；解析远距支加 `CloudDeckFringe`（R/80、R/170 各向异性拉伸值噪声 + footprint 淡出）扰动半透明带 alpha（±1.15）。旧的"乘法 ±20% 密度"积分后几乎看不出。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（既有 USSA76 / Temp 权限中止照旧）。1920×1080 截图：`clouds-map-fixed4.png`、`clouds-map-far-fixed4.png`（30 Mm 开阔洋面完整）、`v8-map30m-nocloud.png`（去云对照）、`clouds-topdown-fixed4.png`、`clouds-ground-fixed4.png`、`v10-alt20.png`。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 6」同步。
+
+## 61. 体积云第七轮目检：斜视云缘横向台阶（纤维拉伸）+ 云过亮发光（光照缩放）（2027-01-01）
+
+- **用户反馈**：从地面斜着往远处看时云层边缘有一条一条的横线；云整体太亮，像在发光。
+- **横线根因**：第六轮的体积支纤维噪声把查表坐标沿本地水平轴拉伸 0.66（特征拉长 ~3×），阈值轮廓被拉成水平条带；俯视不明显，斜视地平线附近的云缘就是一排排横向台阶。修复：`uvwFibre = uvwDetail·0.83 + offset` 各向同性第二层采样（删 `strandAxis`），阈值扰动 0.55→0.50，絮状来自脊线本身；冒烟禁 `strandAxis`、锁 `uvwFibre`。
+- **过亮根因**：云相位函数归一在 ~1 而太阳辐射 3.0 → 云顶 3–7 场景亮度全部削白 + bloom；环境项 `0.08+1.05·daylight` 仅天光就 ~0.85。修复：`CLOUD_LIGHT_SCALE = 0.34` 缩放直接光/多次散射（解析支+体积支），环境改 `0.06+0.36·daylight`（云顶 ~1.0–1.2、暗面 ~0.35）；冒烟锁 `CLOUD_LIGHT_SCALE`。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（既有 USSA76 / Temp 权限中止照旧）。1920×1080 截图：`clouds-ground-fixed5.png`、`clouds-diag-fixed5.png`、`clouds-dawn-fixed5.png`、`clouds-topdown-fixed5.png`。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 7」同步。
+
+## 62. 体积云第八轮目检：seaside / reentry 启动云不对（掠射步进抖动 + 交叉溶解带高度）（2027-01-01）
+
+- **用户反馈**：用 `play-seaside.cmd` 与 `play-reentry.cmd` 启动云不对，用 `play.cmd` 启动正常，怀疑脚本。
+- **结论**：脚本只是转发 `--seaside` / `--reentry --distance 24 --yaw 1.9 --pitch 0.2`，没问题；是两个模式把一直存在的渲染问题暴露出来。复现 1920×1080 frame 60：`--seaside` 顶部地平线云堤成片横向扫描线；`--reentry`（75 km）云糊成灰白无细节。
+- **修复 1（seaside 横纹）**：体积步进原来只给首步加绝对 jitter（< 首步几十~几百米），掠射尾部步长 ~4 km 且逐行相对位置一致 → 相干横纹。改为每步在自身 `dt` 内抖动 `ts = t + dt·jitter`（位置/高度/天气 lod/footprint 用 `ts`，积分仍用 `dt`），大末步去相关为细颗粒。
+- **修复 2（reentry 灰白糊）**：`RenderExtract.AddCloudVolume` 交叉溶解带旧 `farAlt = max(50 km, 12·thickness)` = 63.6 km → 带 35–86 km，76 km 起点 `fade≈0.81` 由模糊的解析 `CloudDeckNoise` 主导。改为 `farAlt = max(160 km, (low?16:30)·thickness)` → 带 ≈87–215 km（大气顶 86 km 之上），大气内（含 reentry/45 km）纯体积步进，轨道/地图才走解析。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（既有 USSA76 失败与 Temp 权限中止照旧）。1920×1080 截图：`clouds-seaside-fixed6.png`、`clouds-reentry-fixed6.png`、`clouds-ground-fixed6.png`（回归未变）；`v14-alt45.png`、`v14-alt200.png`（200 km `fade≈0.88` 仍解析轨道云盖）。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 8」同步。
+
+## 63. 抗锯齿系统：SMAA 1x 后处理 + 掩码材质 alpha-to-coverage（2027-01-01）
+
+- **背景**：用户反馈原 4× MSAA 观感不佳。排查确认实现无错（scene pass 4× HDR + 4× depth + Average resolve），但 MSAA 只覆盖不透明几何轮廓且只有 5 档覆盖率；alpha 裁边（无 A2C）、着色/高光/纹理高频、透明层、粒子/尾焰、线 overlay、海面 coverage、云上采样、SSR 都不受 MSAA 影响。用户拍板加 SMAA 并顺手补 alpha-to-coverage。
+- **落地**：`AntiAliasingMode { Off=0, Smaa1x=1 }`、`Scene.AntiAliasing` 默认 `Smaa1x`；新文件 `AntiAliasing.cs`、`Smaa.cs`、`ShaderSources.Smaa.cs`、`VulkanRenderer.AntiAliasing.cs` + `AntiAliasing/SmaaAreaTex.bin`（179,200 B）/`SmaaSearchTex.bin`（1,024 B，嵌入资源，来源 `iryoku/smaa@71c806a` MIT，`tools/SmaaTools/fetch_luts.py` 校验 SHA-256）。合成 `RecordCompositePass(targetImage, targetView, finalLayout)`：Off 直写交换链（旧路径不变）；On 写 `_ldrImage` → EdgeDetection（RG8）→ BlendWeight（RGBA8，Area/Search LUT）→ NeighborhoodBlending 写交换链 `PresentSrcKHR` → UI（UI 在 SMAA 之后，逐像素不受影响）。描述符 5 绑定：0 LDR、1 edges、2 weights、3 area、4 search；16 B push 常量 `(1/w,1/h,w,h)`。三张交换链尺寸目标在 `CreateSwapchainResources→CreateSmaaTargets` 建、`Resize`/`Dispose` 释放、`UpdateSmaaDescriptors` 重写。
+- **关键坑 1（绑定错位）**：首版 weight/blend 着色器按各自 0/1/2 声明 binding，而描述符表是 0..4 → weight 读到 LDR 当 edges、blend 读 edges 当 weights，轮廓全是黑点（`aa-crop-smaa-nose.png` 早期）。修正为统一 0..4 绑定后正常（冒烟锁绑定字符串）。
+- **关键坑 2（SMAA 不能叠 4× MSAA）**：4× MSAA 解析后的边是多级渐变，SMAA 1× 的 1 px 阶跃形态学假设被打破，轮廓呈点状噪点（`aa-test-smaa.png` 早期；对比单采样 + SMAA 干净）。故改为**二选一**：默认 `--aa smaa`（High/Low 都单采样场景 + SMAA 1×，High 默认反而比 4× MSAA 快约 1 ms）；`--aa off` 启动时 High 才保留 4× MSAA 旧路径（Low 仍单采样）。`SupportsSmaa = _sampleCount == 1`；MSAA 场景忽略 `Smaa1x`；设置页 `Anti-aliasing` 按钮逐帧切 OFF/SMAA，`--aa off` High 时只读显示 `MSAA`。Viewer `--aa off|smaa` → `RenderHost` → `VulkanRenderer` ctor 第 5 参 `antiAliasing`（默认 Smaa1x）。
+- **alpha-to-coverage**：`PbrMaskedFragment(multisampledDepth)`（`ALPHA_TO_COVERAGE 1`）：`alphaMode==1` 不 discard，`maskCoverage = clamp((alpha − alphaCutoff)/max(fwidth(alpha),1e-5) + 0.5, 0, 1)` 写进输出 alpha；专用 `_pbrMaskedPipeline`/`_pbrMaskedNoCullPipeline`（`AlphaToCoverageEnable = true`）只在 MSAA 路径创建，`RecordScenePass` 按 variant（bit0 双面、bit1 Mask+A2C）选管线。共享 PBR 管线不全局开 A2C（不透明 alpha 是 SSR opt-in 掩码，会被清零）。普通 `PbrFragment` 保留原签名与二进制 discard（既有冒烟反射兼容）。默认 SMAA 路径镂空边由 SMAA 抗；当前默认内容无 Mask 材质。
+- **验证**：Release 构建 0 错误；冒烟新增 `anti-aliasing: SMAA 1x tables, shaders, bindings and default mode are wired`、`alpha-to-coverage: masked MSAA variant …` 两条全过（既有 USSA76 失败与 GltfImporter Temp 权限中止照旧）。1080p 截图与 diff：默认 SMAA vs off `mean abs diff≈0.06–0.09`、`|Δ|>16` 0.1–0.5%，差异只在轮廓/细线/细节边缘，UI 面板全黑（不变）；`aa-crop-ground-smaa-nose.png` / `aa-crop-ground-smaa-engine.png` 轮廓平滑；地面/海边/轨道/地图/VAB/设置页/低画质截图齐全（`artifacts/screenshots/aa-*.png`）。性能（RTX 2060 SUPER 1080p）：low+smaa 36.6 fps vs low+off 37.4 fps（SMAA ≈ +0.6 ms）；high+smaa 32.7 fps vs high+msaa 31.6 fps。更高分辨率（`--size 2564x1415 --frames 300`，各两次）：SMAA 31.3 / 31.6 fps vs off(4× MSAA) 30.7 / 33.6 fps，差异在 CPU 瓶颈噪声内；本机桌面把 `--size 3840x2160` 钳到 2564×1415，真 4K 帧率未能实测（显存按 10 B/px 推算 4K ≈ 83 MB）。`--minimize-test --frames 240` 通过（resize 重建+描述符重写）；xunit 复跑仍被 testhost 权限拒绝（Win32Exception 5，环境既有问题）。`AGENTS.md` §3.1/§3.3/§3.13/§5/§9/§10、本计划文档同步。未提交（按约定等用户指示）。
+## 64. 云的光照方向修正：从天上往下看"下面亮上面暗"（2027-01-01）
+
+- **背景**：用户反馈从天上往下看云时"下面亮上面暗"，按理太阳在上面照、云顶也应该亮。复现：默认着陆点 `sunAngle=2.9°`（太阳近乎正顶），`--distance 30000 --pitch 1.45` 俯视云顶与地面平视云底对比，云像素平均亮度都是 ~207（p10–p90 仅 ~10 级）——云顶平灰、云底和云顶一样白，没有上亮下暗。
+- **根因（三条叠加，均在 `CloudVolumetric` 光照里）**：① 太阳光步 `0.15·thickness/4`（总长约 800 m）太短，云中下部样本的 `tauSun` 只有 ~1.5，`beer≈0.2` 仍很亮，云身挡不住照向云底的太阳；② `powder = mix(1, 1−e^-2ρ, 0.65)` 把低密度云顶渐隐带（ρ≈0.1–0.4）压到 0.4–0.6 倍直射光，云冠发灰；③ 环境光自遮蔽 `ao mix(0.72, 1.0, …)` 太平均，云底单靠天光就接近白。
+- **修复**：`lightStep = (0.45 * thickness) / CLOUD_LIGHT_STEPS`（厚核 `tauSun≈3.7`、`beer≈0.02`，云底进入自身阴影；云顶薄层立刻出云保持全亮）；`powder` 权重 0.65 → 0.20；`ao = mix(0.42, 1.0, smoothstep(0.0, 0.70, h)) * (1−0.10·density)`。`CLOUD_LIGHT_SCALE` 与环境系数不动；解析远距支（只按法线打光）不变。
+- **验证**：Release 构建 0 错误；冒烟 `cloud pass` 通过（新增锁 `0.45 * thickness`、powder `0.20)`、`mix(0.42, 1.0, smoothstep(0.0, 0.70, h))` 三条；既有 USSA76 / Temp 权限中止照旧）。截图：俯视云顶 `_fix-above.png`（明亮白云 + 蓝灰凹处阴影，旧 `_diag-above-ground.png` 平灰）、地面仰视 `_fix-ground.png`（云带 p10 153 / p50 183 / p90 217，旧 `clouds-ground-fixed6.png` p10 175 / p50 208 / p90 214 几乎平白）、`--seaside` `_fix-seaside.png`、`--reentry --distance 24 --yaw 1.9 --pitch 0.2` `_fix-reentry.png`（云顶亮、底部/背光蓝灰）。`AGENTS.md` §3.12（光照 + 坑㉑）、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 9」同步。未提交。
+
+## 65. 云的距离增亮：detail 体素脊线 mip 均值漂移（2027-01-01）
+
+- **背景**：用户反馈远处云层总是比近处亮。复现：太阳正顶，30 km 俯视（`--distance 30000 --pitch 1.45`）远/近云平均亮度 208 vs 199–204。
+- **根因**：`CloudSampleDensity` 纤维项 `strandHigh = 1−|2·fibres.g−1|` 的折叠在 g=0.5，box 滤波粗 mip 使 G 通道脊线均值从 L0 0.610 漂到 L2 0.719（probe `GenerateDetailMips`：0.610/0.671/0.719/0.716/0.714）；固定基线 0.68 下 `fibre` 均值 −0.168 → −0.068，远处 `shape += fibre·0.50·coverH` 多出 ~+0.05·coverH → 远云更密、更遮光、更亮。R 通道每级 `EqualiseRedMips`（strandLow 均值 0.5）、B wispy 均值稳定，无偏。
+- **修复**：`strandBaseline = clamp(0.68 + 0.0675·lodDetail − 0.0065·lodDetail², 0.68, 0.79)`，fibre 用 `strandHigh − strandBaseline`；近处观感不变，远云去掉额外密度。冒烟新增锁 `strandBaseline` / 多项式。
+- **验证**：Release 构建 0 错误；冒烟 `cloud pass` 通过（既有 USSA76 / Temp 权限中止照旧）。30 km 俯视远/近云亮度梯度 208→199 压平为 204→201–203；地面近距逐行统计不变；75 km 再入只剩贴地平线的物理空气透视亮晕。截图 `clouds-distancefix-above.png` / `clouds-distancefix-ground.png` / `clouds-distancefix-reentry.png`。`AGENTS.md` §3.12（坑㉒）、`docs/clouds/0001-volumetric-cloud-plan.md`「修复记录 10」同步。未提交。
+
+## 66. UI 资源独立 Release 包（ui-v1：分级系统图标）（2027-01-01）
+
+- **背景**：用户要求把刚画的 KSP 风格分级系统扁平 UI 资源（`artifacts/staging-ui/`：发动机 / 堆叠分离器 / 径向分离器三枚 512² 方形图标 + 1920×1080 总览图）也像零件模型一样做一个**单独的** GitHub Release 包，并写进规则：以后 UI 资源都单独走一条 Release 线（`ui-vN`）。
+- **落地**（对齐 `models-vN` 资产管线，但独立成线）：
+  - `tools/ui/draw_staging_ui.py`：分级 UI 生成器（从 `artifacts/` 收进仓库的规范位置，新增 `--out DIR` 与 `generate(out_dir)` 入口；图形/配色与定稿一致：发动机左下带肋喷管为唯一喷管、右上又短又大的截锥座 + 厚法兰、无圆球）。
+  - `tools/ui/pack_ui_release.py --tag ui-vN [--module staging]`：生成到 `_scratch/ui_release/<tag>/<module>/` → 打 `tsp-ui-<module>-<vN>.zip`（zip 内路径 = 清单 `files[].path`，固定时间戳，字节可复现）→ 重写 `data/ui/manifest.json`（`kind: "ui"`、`packages[]`：`name/title/archive/url/sha256/bytes/files[]`）。
+  - `tools/TSP.Assets` 扩成两种清单形状：`models`（原模型，`partId`/`entry`）与 `packages`（UI，`name`）；下载改为整包读入内存校验 + 内存中 `ZipArchive` 解压（不落临时文件——本机受限环境写 `%TEMP%` 会被拒绝，之前模型拉取的 Temp 权限问题同源）；新增 `scripts/fetch-ui.cmd`（`verify` / `fetch --force`），`.gitignore` 加 `/data/ui/*/`。
+  - **上传**：GitHub Release **`ui-v1`**（target `main`，独立于 `models-v7`），资产 `tsp-ui-staging-v1.zip`（285,333 B，sha256 `3112e5a644eafd2e687345ab1315de4f21ac5568eecbd82624afac89eb73bf91`，4 个文件：`staging/icon_engine.png`、`icon_decoupler_stack.png`、`icon_decoupler_radial.png`、`staging_ui_preview.png`）。
+- **验证**：`dotnet build tools/TSP.Assets -c Release` 0 错误；`scripts\fetch-ui.cmd` 从线上 Release 拉取 → `解压并校验通过（4 个文件）`，`verify` → `1 个资源包 / 4 个文件`；`TSP.Assets verify --manifest data\models\manifest.json` 回归 `9 个模型 / 108 个文件` 通过；`data/ui/staging/*.png` 与 `artifacts/staging-ui/` 逐文件 SHA-256 一致。
+- **规则**：`AGENTS.md` 新增 §3.14「UI 资源与独立 Release 包（`ui-vN`）」并在 §3.4 发布时机规则、§2 仓库结构里登记 `tools/ui/`、`data/ui/`、`scripts/fetch-ui.cmd`；`README.md` 同步。发布时机与模型一致：只改资源默认只更新本地，用户明确说「上传」/「push」才打包上传新 `ui-vN` Release，且每次新包用新 tag。未提交（按约定等用户指示）。
+
+## 66. 地平线云层发亮的真凶：掠射长路径步进 + 缺少体积支 limb 淡出（2027-01-01）
+
+- **背景**：第十轮 mip 偏置修复后用户反馈"还是一样"：只有地平线附近的云层明显比近处亮，没有随距离的渐变。隔离实验（临时改 shader 后还原）：去 `airIn` → 地平线云变暗褐剪影；有界气透视/降 `airIn` 系数 → 仍发白；只输出 `scattered` → 地平线仍是一整圈白带。根因：近切线视线穿过云层壳底，壳内路径数百公里、指数步进首步即公里级；大 `dt` 的抖动采样点若落在太阳直射的云顶薄层，`sigma*dt >> 1` 一步把 transmittance 归零，整像素颜色=该云顶亮点的颜色，近距离从云底穿入的云则是暗云腹（近暗远亮、只有地平线一圈）。解析支已有 `limb = smoothstep(0.03, 0.30, graze)`，体积支缺对应项。
+- **修复**：`CloudVolumetric` 返回乘 `limbFade = smoothstep(0.02, 0.14, grazeEntry)`，其中 `grazeEntry = abs(dot(normalize(CloudToBody(viewDir*tEntry − q0, bodyRot)), viewDirBody))`；premult 与 alpha 同乘 = 覆盖率随掠射角平滑淡出。保留原 `airT/airIn` 物理气透视（避免褐色剪影/发黄）。冒烟锁 `grazeEntry` / `limbFade` / `alpha) * limbFade;`。
+- **验证**：Release 构建 0 错误，冒烟 `cloud pass` 通过。默认地面视角地平线附近 y=300–340 的云亮度 p90 从 209–214 → 180–191（无云天空 181），亮白平带消失、近云不变；`--seaside` 地平线云堤柔和渐隐；俯视近云不变；75 km 再入与原图一致（临边亮带主要是大气/行星本体，`--no-clouds` 对照云仅贡献 ~5–10 级）。截图 `clouds-horizonfix-ground.png` / `clouds-horizonfix-seaside.png` / `clouds-horizonfix-above.png`。`AGENTS.md` §3.12 坑㉓、云计划「修复记录 11」同步。未提交。
+
+## 67. 云分布网格感：值噪声晶格 + 轴对齐采样 → 周期梯度噪声 + 整数剪切 + 独立正交旋转（2027-01-01）
+
+- **背景**：用户反馈云层分布看起来像偏好生成在网格线上（俯视/高空呈方格行列），怀疑噪声函数问题。复现 `--orbit --alt 60`：云块偏圆角方块并略呈行列；地图视图走解析支（`CloudDeckNoise`），看不到 3D 形状噪声的网格。
+- **根因**：① `CloudNoiseVolume.GenerateShape` 的主场为 lattice-corner 值噪声 fBm（角点梯度为 0），阈值化后云块沿立方格点成方块；② 噪声体直接在体固连 x/y/z 采样（格点平面与行星坐标面平行）；③ 着色器抗平铺第二查找 `vec3(-uvw.z, uvw.x, -uvw.y)` 只是轴置换，两套查找共享轴向格点平面并互相加强；detail 查找也未旋转。
+- **修复**：生成端 `PeriodicValue` 主场换周期梯度噪声 `PeriodicGradient`（12 向 improved Perlin，坐标取模保持严格周期），`FbmPeriodic` 每级 octave 加不同幺模整数剪切矩阵（周期不变、打散格点方向）；`GenerateShape` 加第二层周期 3 梯度扭曲 + `WorleyBillow` 混合，定稿 base period 4（3 octave）+ period 7（2 octave）、权重 0.46/0.38/0.16、billow 0.16，mip rank 归一化不变。采样端给 shape/anti-tile/detail/太阳光步进乘固定非轴对齐正交旋转矩阵（`CLOUD_NOISE_ROT` / `CLOUD_NOISE_ROT_ALT` / `CLOUD_NOISE_ROT_DETAIL`），light step 必须与主采样同旋转。冒烟锁四处旋转乘法与 `PeriodicGradient` 存在、禁旧轴置换。
+- **验证**：Release 构建 0 错误，冒烟 `cloud pass` 通过。60 km 俯视、30 km 正顶与默认地面视角云形不规则、无方格行列；截图 `clouds-noisefix-alt60.png` / `clouds-noisefix-ground.png` / `clouds-noisefix-above.png` / `clouds-noisefix-map.png`。`AGENTS.md` §3.12 坑⑭/坑㉔、云计划「修复记录 12」同步。未提交。
+
+## 68. 云 pass 的摄像机视角剔除：视锥剔除整卷 + 未命中云壳的像素提前丢弃（2027-01-01）
+
+- **背景**：用户问是否一次渲染了全球范围的云、能否按玩家摄像机视角做遮挡剔除。实际云是半分辨率屏幕空间逐像素视线步进，只处理视锥内屏幕像素；全球天气图只是启动生成的数据纹理；行星背面/地形前方云已由射线-球壳求交与 `sceneDist` 深度比较逐像素遮挡。
+- **新增**：① `VulkanRenderer.Clouds.cs` 新增 `CloudVolumeInView`——云壳外接球（球心 `CenterDir·(R+altitude)`、半径 `(R+top)·1.01`）在相机位于球外时做视锥球-平面测试，整卷剔除；全部卷不可见时跳过整个 march+composite。② `ShaderSources.Clouds.cs` 在 `main` 里先算 `bRay`，`a0 >= top` 时 `discCull <= 0 || bRay + sqrt(discCull) <= 0` 直接 `return`（未命中云壳的空天像素不再读场景深度/天气图）；命中像素仍走原 `sceneDist` 深度遮挡。冒烟新增锁 `(bRay + sqrt(discCull)) <= 0.0`。
+- **验证**：Release 全量构建 0 错误，冒烟 `cloud pass` 通过（USSA76 FAIL 与 GltfImporter 临时目录中止为既有）。地面/60 km 俯视/30 km 顶视/地图四视角 diff 一致（alt60 少量差异来自墙钟云演化相位）。`AGENTS.md` §3.12、云计划「修复记录 13」同步。未提交。
+
+## 69. 极光系统（Aurora）：参考 KSP RVA 的解析球壳 + 带状限制步进 + 三色帘幕；固定机位目检不带火箭（2027-01-01）
+
+- **背景**：用户要求为 TSP 设计极光系统：先做计划并参考 GitHub 上的 KSP 美化 mod；要求极光更常见、**测试过程中一直可见**（参数以后再慢调）、**绿/蓝紫/粉红三段颜色都要可见**、**必须有固定机位开关且固定机位不带火箭**（避免遮挡测试），随后授权“一口气做完”。调研并写入计划 `docs/aurora/0001-aurora-system-plan.md`：主要参考 **RVA（Realistic Volumetric Aurorae）** 的解析球壳光学薄发射步进 + 地磁卵形带 + meander/fold + 高度三段色 + 风暴调度；SPVE 借按天体配置口径；EVE Volumetrics Aurorae 只借高度/颜色配置习惯（不采用贴图壳）。
+- **落地**：
+  - **Core**：新增 `AuroraProfile` / `AuroraGeometry` / `AuroraActivity`；`CelestialBody` 增 `Aurora`（默认 `None`），Tulth 用 `AuroraProfile.TulthLike()`（区带 100–340 km，风暴顶 460 km，地磁轴倾 9.5°）。`AuroraActivity.Evaluate` 是无状态确定性风暴（周期 384 s、峰值 0.65–1.0、25–45 s），并加 `ActivityFloor = 0.45` 下钳：谷底仍保留基础辉光/卵形带偏移/第二条弧，**开发期极光一直可见**；要真实暗间隙以后把 floor 调低即可。
+  - **Render**：`Scene.AuroraVolume`（`MaxAuroraVolumes = 2`）；`ShaderSources.Aurora.cs`（`AuroraFragment` 两画质变体 + `AuroraCompositeFragment`）；`VulkanRenderer.Aurora.cs`（`AuroraConstants` 16 B、`AuroraVolumeGpu` 192 B = 12×vec4、binding **23** SSBO + **24** `auroraMap`、`_auroraImage` 半分辨率 RGBA16F、视锥剔除 `AuroraVolumeInView`）。`DrawFrame` 两处调用：`RecordAuroraPass(scene,0)` 紧跟大气 pass（相机在云顶以下，云按预乘 alpha 遮它）、`RecordAuroraPass(scene,1)` 紧跟云 pass（相机在云上/无云天，极光在云前）；无匹配可见体直接 return。程序化噪声、零新材质槽（不占 96 槽）。
+  - **Shader 迭代要点**（多轮截图调出）：① 步进只在“磁纬能进入卵形带”的 `[tMarchStart, tMarchEnd]` 区间（沿球壳段 17 点扫描 `|dot(dirBody, magNorth)|`），否则临边视线 48 步会跨过窄带、帘幕碎成块；② meander/fold 幅度收到 `0.45·fold+0.05` 与 `fold·0.7`（原 0.55/1.2 把带扯成不相连的大块）；③ 日照淡出 `smoothstep(−0.75, 0.10, dot(dirRender, sunDir))` 用宽过渡（临边经度被压扁，窄过渡变成竖直硬切边）；④ 三段色过渡 `0.20–0.40`（绿→蓝紫）与 `0.46–0.68`（蓝紫→粉红）；`kShell = 1.5/thickness`、`Brightness = 2.4`、顶段密度系数 0.78、`RayTaper = 0.45` 让地面仰视与轨道/临边都能读到三段颜色；⑤ `AnimPhase` 不 wrap（CPU double 累积成 float 连续平移，避免跳变）。`AuroraScale` High 0.5 / Low 0.4；Low 24 步呈现细斜纹屏门（预期折中，可接受）。
+  - **Viewer**：`RenderExtract` 新增 `AuroraBody` 登记与 `AddAuroraVolume(...)`；`Program` 每帧提交极光体。新增 `--aurora-view ground|orbit|limb`（固定机位、强制飞行视图、默认 `--aurora-activity 0.85`、**不渲染火箭/尾焰/等离子且隐藏整套 HUD/导航球**、相机每帧按体固连方向重建、近远平面覆盖）+ `--no-aurora`（A/B 回归）+ `--aurora-activity <0..1>`。地面机位用 CPU 移植的 shader 同式噪声算该经度实际蜿蜒+折叠偏移，把落点选在“风暴卵形带中心 + 偏移 − 半宽 − 26° 视线纬距”的晴空陆地上（落地与机位共用同一点），使 26° 仰角视线从帘幕底（绿 100 km）穿到顶（粉红 ~300 km）；`orbit` 1700 km（眼磁纬 0.32 看向 0.82）、`limb` 1300 km（眼磁纬 0.18 看向极向 0.92 倍地平线角）。
+- **验证**：Release 全量构建 0 错误；冒烟新增 `aurora pass: …` 通过（全套 `SMOKE FAIL (1)`，唯一失败为既有 `atmosphere … density jumped at 12000 m`，与本改动无关；`GltfImporterChecks` 需 `TEMP/TMP` 指到可写目录才跑完）。`tests/TSP.Core.Tests/AuroraTests.cs` 5 条已加；本机 `dotnet test` 因 testhost `OpenProcess` 拒绝（Win32Exception 5，既有环境问题）无法运行，已用临时独立控制台程序逐条复跑同款断言全部通过（max 0.993、mean 0.495 ≥ floor、maxDelta 0.0109 / 50 ms）。`--quality low --aurora-view limb`、`--no-aurora`、普通地面/轨道 `--shot` 回归均正常出图；`--no-aurora` 时 `--aurora-view` 失效回到普通开场（截图内有火箭+HUD）。验收截图：`artifacts/screenshots/aurora-ground.png` / `aurora-orbit.png` / `aurora-limb.png`（三张都可见绿/蓝紫/粉红三段）；临时对照图 `_dbg-*.png` 已清理。文档：`AGENTS.md` 新增 §3.15 并更新 §3.1 文件表、§3.3 pass 顺序；计划文档追加「落地记录」。未提交。
+
+## 70. 极光“太有规律/太方”：梯度噪声替换值噪声 + 多尺度折叠/断裂/撕边/锯齿顶/独立弧（2027-01-01）
+
+- **背景**：用户反馈第一版极光太有规律、太方、不够随机——轨道/临边图像是圆角矩形板状飘带 + 三条平行彩虹条纹，地面是均匀光柱墙。
+- **根因**：① 程序化噪声全用**值噪声**（晶格角点平台），经度圆嵌入后阈值化直接露出方形晶格和矩形块边缘；② 飘带只有两档小幅折叠 + 单一慢顶高 → 均匀等宽环带；③ arc2/arc3 是主弧等比例平行副本；④ 颜色只随高度 `e` → 三条平行色带；⑤ 光柱噪声沿高度 `zScale 0.55`、无断裂/撕边。
+- **改动**（`ShaderSources.Aurora.cs`，CPU 落点镜像同步在 `Program.cs`）：噪声换成梯度（Perlin）噪声 `AuroraCellHash(ivec3)` + `AURORA_GRADS[12]` + `AuroraPerlin`（0.5+0.5·raw；`AuroraNoise2 = Noise3(z=0)`），CPU 端 `AuroraCellHash/AuroraGrad/AuroraPerlinCpu` 同哈希同表；主弧 `warpSlow` 域扭曲 `lonW`、`shiftMain=(fbm 2.2−0.5)·0.95·fold`、`foldMain=(0.95·f1+0.62·f2+0.34·f3)·fold`（`dirBody·5.2/12.7/27`）；宽度 `widthFluc`、撕边 `edgeTear=mix(0.68,1.14,Circle(lonW,8.5))`、断裂 `gapMain=smoothstep(0.36,0.43,clump)`（`clump` fbm 4.1）、亮度 `flare=0.55+1.25·smoothstep(0.25,0.75,clump)`；arc2/arc3 各自独立 `shift/fold/off/width/edge/clump/gap`（`gap2 0.40–0.48`、`gap3 0.44–0.52`）；顶 `localTop=mix(1−hvar,1,ceilN)·mix(0.86,1.12,ceilSpike)·mix(0.70,1.16,smoothstep(0.28,0.72,colN))`（`colN=Circle(lonW, rayScale·9)` 逐光柱锯齿，`HeightVariance 0.72`、`BottomSoftness 0.14`）；颜色 `AuroraColor(vol,e,colorShift,tip)`（过渡随 `colorShift=(Circle(lonW,5.3)−0.5)·2` 游走，粉红乘 `0.55+0.45·tip`）；光柱噪声柱状化 `zScale 0.45/0.16/0.35`、`shear` 幅值降为 0.08、`rayWarp` 0.06、`pattern=saturate(0.5+(p−0.5)·2.3)`；默认 `RayThreshold 0.40`、`RayGain 4.6`；High 64 步、`AURORA_STEP_SPREAD 1.7`、时间相位系数整体调慢；`AuroraCompositeFragment` 改 5-tap tent（中心 0.40 + 四邻 0.15）。中途踩坑：白噪声 jitter → 椒盐点；确定性中点 → 水平阶梯条纹；`shear 1.6 + zScale 0.55` → 斜纹屏门；最终 IGN jitter + 柱状噪声 + tent 平滑，无噪点无条纹。CPU `AuroraBandOffsetCpu` 新增 `out clump` 与有效半宽，`FindAuroraGroundSpot` 跳过缺口/细丝并惩罚侧向缺口。
+- **验证**：Release 全量构建 0 错误；冒烟 `aurora pass: …` ok（唯一 FAIL 仍为既有 USSA76 项）；`--aurora-view ground/orbit/limb` 与 `--quality low --aurora-view limb` 出图正常；`--no-aurora` 回普通开场正常。截图 `aurora-orbit.png` / `aurora-limb.png` 现为断续、边缘撕裂、顶呈锯齿光柱的多段帘幕（有独立副弧、暗缝、个别突出高柱），`aurora-ground.png` 为右侧高耸粉红顶/蓝紫/绿底柱 + 左侧大暗区；三段色仍可见。`AGENTS.md` §3.15 与计划文档「修复记录 1」同步。未提交。
+
+## 71. 极光调回自然强度；`--aurora-view` 冻结相位 40 s 保证截图可复现（2027-01-01）
+
+- **背景**：用户确认极光效果非常好、已验收，要求从测试期“一直拉满”的状态调到自然强度。
+- **改动**：只改 `AuroraProfile` 默认值（shader 外观/噪声/采样不动）：`Brightness 2.4 → 1.5`；`ActivityFloor 0.45 → 0.15`（谷底只剩主弧一条淡底光，第二条弧阈值 0.35 / 第三条 0.60 只在风暴里渐开）；`QuietMeanSeconds 240 → 420`（周期 384 s → 672 s ≈ 11 min，峰值 `0.65–1.0`、脉冲 25–45 s 不变）。`AuroraActivity` 断言复跑：`max 0.901 / mean 0.193 / maxDelta 0.0109` 全部通过（独立控制台，`dotnet test` 的 testhost 仍被本机权限拒）。Viewer：`--aurora-view` 新增 `AuroraViewPhaseSeconds = 40.0` 冻结极光动画相位与地面落点选位（`Program` 的 `spotNow` 与 `AddAuroraVolume` 的 now 都用它，普通游玩仍用墙钟），同一条命令字节级可复现，`--aurora-activity` 仍可覆盖（默认 0.85）。排查记录：中途怀疑地面预设的深色散斑来自步进镜像/足迹/细节八度并逐个回退验证，最终确认是旧版落点随启动墙钟漂移、偶尔选到一堵极近的巨型帘幕所致；维持原采样参数并冻结相位后，ground 落点固定在相位 40 的居中帘幕上，画面干净（同时保留 3 处作为死代码风险已回退的改动，shader 与验收版一致）。
+- **验证**：Release 构建 0 错误；冒烟 `aurora pass:` ok（唯一 FAIL 仍为既有 USSA76 项）；截图（`--aurora-view … --aurora-activity 0.85`）`aurora-ground.png` 居中的绿/蓝紫/粉红帘幕（自然暗、有地平线）、`aurora-orbit.png` 夜侧断续拱弧、`aurora-limb.png` 临边多段帘幕；另目检 `--aurora-view limb --aurora-activity 0.15` 谷底只剩一条淡主弧。`AGENTS.md` §3.15 与计划文档 §12.2 同步。未提交。
+
+## 71. 音频系统（Audio）：四层软件混音 + 程序化合成 + 现有发动机声（2027-01-01）
+
+- **背景**：用户要求为 TSP 设计音频系统（BGM / 音效多声部 / 环境 / 对话四层框架，内容后补），并要求把“发动机这类噪音可程序化生成”也纳入框架；计划评审通过后（`docs/audio/0001-audio-system-plan.md`，v1.1）按默认落地，并直接把现有发动机接上声音。
+- **落地**：
+  - **新工程 `src/TSP.Audio`**（不引 Core/Render）：`AudioFormat`（48 kHz/双声道/float32、512 帧块、64 声部、256 控制、8 床、8 对话队列）；`PcmClip`；`AudioCue/Playlist/AmbienceBed/AudioSettings`；`SoundBank`（19 条内置默认 cue + 4 床 + `audio.cfg` 的 `CUE/PLAYLIST/BED` 块 + 目录扫描/`_N` 变体归并 + `TSP_AUDIO_DIR`）；`Decoders/WavDecoder`（托管 PCM8/16/24/32+float32/64）、`Decoders/SdlDecoder`（`MIX_CreateAudioDecoder/DecodeAudio` 请求 F32le 2ch 48k）、`Resampler`；`Synth/SynthDsp`（xorshift32、白/粉/棕噪声、RBJ biquad）+ `SynthState`（`EngineRocket` 三层噪声：Brown→LP 隆隆 / Pink→BP 轰鸣 / White→HP 噼啪，`pressure` 控高频、`throttle` 定幅并 90 ms 平滑、0 时严格静音；`FilteredNoise` 噪声+LP/BP/HP，截止随 pressure）+ `BakedSynthLoop`（尾部等功率叠头做无缝循环）；`Mixer/MixerCore`（声部池 64：0..1 Music、2..3 Dialogue、4..63 共享；命令环 256 SPSC；四总线 + 用户音量² + duck（对话 −6/−4/−2 dB，菜单 −6 dB；attack 80/150 ms、release 400/300 ms）+ 主软限幅 0.85；20 ms 增益平滑 + sin 淡入淡出；3D 反比衰减 + 右轴等功率 pan；Music 交叉淡化/曲终下一首、Ambience 权重床、Dialogue 队列/优先级打断/去重）；`Output/OpenAlOutput`（单流式源 4 块 `StereoFloat32` 环）`/IAudioOutput/NullOutput/AudioThread/WavWriter`；`AudioEngine` 门面（`AcquireControl/StartLoop/StopLoop/SetControl/SetControlPosition/PlayOneShot/SetAmbienceWeight/MusicSetPlaylist/PlayDialogue/SetListenerRight/SetUiDuck/RenderOffline/Stats`）。
+  - **程序化合成**接入 cue 来源规则 `source = auto|file|synth`：`auto` 有文件用文件（变体随机），否则用配方，否则静音 + 首次 warn；默认 `engine_loop`（engine_rocket）、`wind`、`reentry`（filtered_noise）有配方，无素材也能出声。
+  - **Viewer**：`src/TSP.Viewer/Audio/GameAudio.cs`（全局命名空间）+ `AudioSettingsStore.cs`；`Program.cs` 创建 `RenderHost` 后建 `GameAudio` 并挂 `Program.UiClickHook`；fleet 循环里 `UpdateMemberEngines` 逐台已激活且在燃烧的发动机开循环声部（`StartLoop(engine_loop)` + 点火一次性 `engine_ignite` + 每帧 `SetControl(throttle=EffectiveThrottle, pressure=PressureAtAltitude×密度系数)` + 喷口 3D 相对位置，熄火 `StopLoop(0.3s)`）；`extract.EndFrame()` 前 `UpdateFrame`（监听者右轴、菜单 duck、`wind` 按相机高度/大气密度、`reentry` 按 `EntryStrength`、音乐上下文 `flight`）；VAB 分支 `UpdateVabFrame`（`vab` 床 + `vab` 音乐）；事件：分离环 `PlayDecouple`、stage `PlayStage`、船-船接触 `PlayImpact`、着陆 0→1 `PlayTouchdown`、`vessel.IsInWater` 上升沿 `PlaySplash`、`PauseMenuButton` 点击 `ui.click`。SETTINGS 底部 `BACK + AUDIO/GAMEPLAY` 翻页，AUDIO 页 5 条音量 `- 值 +`（10% 步进）+ MUTE，改动即 `ApplySettings()` + 写 `saves/settings.cfg`。开关：`--no-audio / --mute / --audio-log / --audio-test / --audio-render <wav> [--audio-render-seconds N] / --settings-audio`；`--audio-render` 在开窗与地形加载前走离线引擎（0.25 s 起 0.4 s 内油门 0→1、末尾 0.5 s 收油门、1.2 s 前一帧播 `ui.stage`），写 WAV 后 `return`。
+  - **资产/清单**：`data/audio/audio.cfg`（仅注释示例，入库）；`.gitignore` 增 `*.flac`；`TSP.slnx` 增 `TSP.Audio` 与 `TSP.Audio.Smoke`；`scripts/run-tests.cmd` 第 3 步跑音频冒烟。
+- **验证**：`tests/TSP.Audio.Smoke` 18 项全过（退出码 0）；`dotnet build src\TSP.Viewer -c Release` 0 错误；`--audio-test --audio-log --frames 90 --quality low` → `output=OpenAL (OpenAL Soft)` + `[audio] cues=19 …` + `[audio-test] PASS`；`--burn 2.5 --audio-log --frames 160` → `engine start tulsat-1:engine0 throttle=1.00 pressure=0.99`、2.44 s 后 `engine stop tulsat-1:engine0`；`--audio-render artifacts\audio-render-test.wav --audio-render-seconds 6` → 288000 帧 WAV，0.5 s 窗 RMS 0.29–0.49、末 0.5 s 0.007（随油门起落）；SETTINGS 截图 `artifacts/screenshots/audio-settings.png`（AUDIO 页）与 `audio-settings-gameplay.png`（GAMEPLAY 页回归）版式正常。文档：`AGENTS.md` §3.16、§5 命令与开关表、`docs/audio/0001-audio-system-plan.md` 落地记录。未提交。
+- **已知限制**：BGM 整段解码未流式；`surf` 床权重恒 0；字幕 HUD 未画；`engine_ignite` 等一次性音效无程序化兜底；`SdlDecoder` 未用真实 OGG/MP3/FLAC 素材端到端验证。
+
+## 72. 音频修正：发动机零油门严格静音（淡出沿用控制值）+ 气动风声 aero_wind（2027-01-01）
+
+- **背景**：用户反馈“发动机只有激活且节流阀不为 0 才应有声，节流阀为 0 时一定不能有声音”；并要求增加程序化风声（航天器在大气内有速度时）。
+- **根因**：`MixerCore` 的 `StopLoop` 直接 `ControlId = -1` 解绑，声部随即回落到默认 `SynthThrottle = 1 / SynthPressure = 1`；Viewer 在油门归零时 `StopLoop(0.3s)` → 淡出 0.3 s 内引擎声反而跳回满油门（零油门仍有声）。另外 `SynthState` 的油门平滑时间常数 90 ms + 指数拖尾在 0.25 s 窗口后仍约 0.01 RMS，不算严格静音。
+- **修复**：① 新增 `MixerCore.UnbindControl(v)`：解绑前把控制槽当前 `Gain/Pitch/Throttle/Pressure/RelXYZ` 烘进声部（`StopLoop` 与 `StartLoop` 换绑都走它），淡出声部按最后值渲染；② `SynthState.RenderMono`：`throttle ≤ 0` 时改走 20 ms 线性去 click 斜坡到 0，之后严格输出 0（`throttle > 0` 仍 90 ms 平滑上升）；③ `GameAudio.UpdateMemberEngines` 熄火分支先 `SetControl(control, 1, 1, 0, pressure)` 再 `StopLoop(0.12s)`，判据保持 `IsEngineActive && EffectiveThrottle > 1e-4`（节流阀 0 必无声）。
+- **气动风声**：`SoundBank` 新增内置 cue `aero_wind`（`Ambience` 总线，`FilteredNoise` 配方：Pink 噪声 + 带通 700 Hz Q 0.5，Loop，FadeIn 0.15 / FadeOut 0.4，Gain 0.9，Priority 4，`source = auto`——文件 `data/audio/ambience/aero_wind*` 可覆盖）。`GameAudio.UpdateAeroWind`（在 `UpdateMemberEngines` 开头调用，与有无发动机无关）：`air = vessel.AirData`，`Valid` 时 `pressure = clamp(SkyModel.DensityRatio(air.Altitude) × densityScale)`、`intensity = clamp(|RelativeAirVelocity| / 300, 0, 1) × sqrt(pressure)`；`intensity > 0.02` → `StartLoop(aero_wind)` + `SetControl(c, 1, 1, intensity, pressure)`（增益随强度、截止频率随密度变亮/变暗）；≤ 0.02 → `SetControl(…, 0, pressure)` + `StopLoop(0.35s)`。控制 key `"memberId:aero_wind"`。
+- **验证**：`tests/TSP.Audio.Smoke` 18 → 21 项全过（新增：StopLoop 淡出不跳增益；油门 0 后 0.25–0.45 s 窗 RMS < 1e-4 且 StopLoop 淡出峰 < 1e-4；`aero_wind` intensity 0 静音 / 0.8 有声 / pressure 0.15 比 0.6 更轻）。Release 构建 0 错误；`--quality low --burn 6 --audio-log --frames 300`：`engine start tulsat-1:engine0 throttle=1.00 pressure=0.99` → 离地后 `aero wind start tulsat-1 intensity=0.02 pressure=1.00` → 6 s 后 `engine stop tulsat-1:engine0`。`AGENTS.md` §3.16 同步，`data/audio/audio.cfg` 注释补 `aero_wind`。未提交。
+
+## 73. 音频调校：环境默认最低、发动机更猛 + 点火爆炸 / 音爆 pop、核反应堆空气震动脉冲（2027-01-01）
+
+- **背景**：用户要求：默认环境音效压低到最低；发动机“太软弱无力”要更猛，点火有“爆炸的一声”，工作时还要有“音爆”声、轰隆要很大；另要一种核反应堆工作时的“空气震动 / 拍塑料管子”式声音。
+- **改动**：
+  - **环境默认**：`AudioSettings.Ambience` 与 `MixerCore._volAmbience` 默认 0.7 → **0.1**（AUDIO 设置页可调高；`saves/settings.cfg` 存在时以文件为准）。
+  - **发动机更猛**（`Synth/SynthState.cs::RenderEngineRocket`）：隆隆 `×1.35`、轰鸣 `(0.45+0.75p)×1.05`、噼啪 `p²×0.55`（火花概率 0.0035、衰减 0.992），新增**周期性音爆/激波 pop**（概率 0.00018、70→100 Hz 正弦、衰减 0.988、`×1.25`），每样本 `tanh(mix·throttle·mod·1.15)·0.95` 内置软饱和；`engine_loop` cue Gain 1.0 → 1.6。离线实测 0.5 s 窗 RMS 0.29–0.49 → 0.75–0.84（master/sfx=1 口径）。
+  - **点火爆炸**：新配方 `SynthRecipe.IgnitionBoom`（1.4 s 一次性：52→147 Hz 下扫 thump 衰减 0.22 s + Pink→LP750 爆炸主体 0.30 s + White→HP1200 噼啪 0.055 s，`tanh×1.25`），`SynthState.Finished` 到时长后由 `MixerCore.RenderVoice` 释放声部（一次性 synth 声部可自动结束）；`engine_ignite` cue 默认 `Synth = IgnitionBoom`、Gain 1.5、Priority 9（有文件仍按 `source = auto` 用文件）。
+  - **核反应堆空气震动**：新配方 `SynthRecipe.ReactorPulse`（2.1 Hz×pitch 节奏脉冲：95 Hz 下坠正弦 thump、衰减 τ≈60 ms + Pink→BP260 Q3.2 共振环 + White→BP900 气流底噪 0.10 + 50 Hz 哼声 0.05，throttle 定幅/0 严格静音），新内置 cue `reactor_loop`（Sfx、spatial、Priority 8、Gain 1.1、MaxInstances 8、min 6 / max 200 m）；`GameAudio.UpdateReactor(memberId, running, power, worldPos, cameraEye)`（key `memberId:reactor0`，先归零再 `StopLoop(0.25s)`）已就绪——当前没有核反应堆零件/模块，尚无调用点；`RunSelfTest` 会武装 `reactor_loop` 0.6。
+- **验证**：`tests/TSP.Audio.Smoke` 21 → 23 项全过（新增 `engine_ignite` 爆炸与 `reactor_loop` 脉冲两项）；`dotnet build TSP.slnx -c Release` 0 错误；`--audio-test --audio-log --frames 60 --quality low` → `cues=21` + `[audio-test] PASS`；`--burn 5 --audio-log --frames 260` → `engine start` → `aero wind start` → `engine stop`；`--audio-render artifacts\audio-render-test.wav --audio-render-seconds 6` RMS 0.75–0.84。`AGENTS.md` §3.16、`data/audio/audio.cfg` 注释同步。未提交。
+
+## 74. 音频修正：听不到轰隆/点火爆炸的根因（低频衰减 + 空间增益）+ 发动机并入“拍塑料管”空气脉动（2027-01-01）
+
+- **反馈**：用户只听到发动机噼啪声，听不出轰隆与点火爆炸；并更正上一条——“核反应堆那种拍塑料管子的空气震动”其实是指**发动机**也该有。
+- **根因**：① `engine_loop` 空间参数 MinDistance 15 / Rolloff 0.8，默认相机 ~85 m 处空间增益只有 `1/(1+0.8·70/15)=0.21`，再乘默认用户音量 0.41 → 总 0.086；剩下能听出来的只有高频噼啪（低频本来又小又被衰减）；② 旧合成低频只有 Brown→LP160×1.35，小喇叭几乎放不出，全部被 HP1400 噼啪盖住；③ `engine_ignite` 同样被 10 m/1.0 空间参数在 85 m 处衰减到 0.117，且爆炸能量集中在 52–147 Hz。
+- **改动**（`Synth/SynthState.cs`、`SoundBank.cs`）：
+  - `EngineRocket`：加 **Pink→BP170 Q0.6 低中频轰隆主体 ×1.55**、Brown→LP220 隆隆提到 ×2.4、轰鸣 BP520 `(0.5+0.5p)×1.45`、噼啪 HP1800 `p²×0.40`、激波 pop 78–123 Hz ×1.35，并**并入空心空气脉动层**（2.6 Hz×pitch：165 Hz 下坠正弦 50 ms 包络 + BP300 Q2.8 共振环，×1.05/×1.55，与 `ReactorPulse` 同源的“拍塑料管子”听感）；驱动 `level = th·0.55` 压在 tanh 饱和区以下（油门强弱仍可分辨），响度由 `engine_loop` **Gain 1.6→1.9、MinDistance 60 / MaxDistance 4000 / Rolloff 0.6** 提供（85 m 处空间增益 0.8）。
+  - `IgnitionBoom`：时长 1.4→**1.5 s**；55→205 Hz 下扫 thump（衰减 0.30 s）+ **Pink→BP190 中频冲拳 ×1.65（0.16 s）** + Pink→LP1800 爆炸主体（0.32 s）+ HP300 噼啪（0.06 s），`tanh×1.35`；`engine_ignite` **Gain 1.5→2.2、MinDistance 40 / Rolloff 0.6**。
+  - `reactor_loop`（ReactorPulse 独立 cue）保留（未来反应堆零件用），发动机本体已自带同款脉动层。
+- **验证**：`tests/TSP.Audio.Smoke` 23 项全过（新增：发动机低中频占比 380 Hz 低通 RMS/总 RMS > 0.35；50 ms 窗 max/min > 1.3 确认空气脉动节奏；点火爆炸 0.15 s RMS > 0.25、1.5 s 后静音、85 m 处 > 0.08）。全量构建 0 错误；`--audio-render --audio-render-seconds 6` 0.5 s 窗 RMS 0.83–0.90（master/sfx=1）；`--quality low --burn 3 --audio-log --frames 140`：engine start → aero wind start → engine stop 正常。`AGENTS.md` §3.16 同步。未提交。
+
+## 75. 音频调校：环境默认 0.1→0.3、风床/气动风声（听不到风的根因：带通粉噪太轻 + 低通 Brown 隆隆 + 音量平方）（2027-01-01）
+
+- **反馈**：环境音效稍微高一点点；风声没听出来。
+- **根因**：① `Ambience` 默认 0.1 → 增益 0.1²=0.01，再乘 master 0.64 只剩 0.0064；② `wind` 床用的是 Brown→LP600（低通隆隆，和之前发动机一样在小喇叭上基本听不到），且 `FilteredNoise` 合成器输出 `level = throttle×0.7`，窄带带通后的粉噪原始 RMS 只有 ~0.035，经 cue Gain 与总线后约 -45 dBFS；③ `aero_wind` 速度系数 1/300 起声慢。
+- **改动**：`AudioSettings.Ambience` 与 `MixerCore._volAmbience` 0.1 → **0.3**；`FilteredNoise` 合成器 `level = throttle×2.8`；`wind` cue 改 **Pink→BP700 Q0.6、Gain 5.0**（空气感风声而非低频隆隆）；`aero_wind` Gain 4.5、速度系数 `/300 → /220`；`reentry` Gain 0.8（抵消合成器归一上调）。
+- **验证**：`tests/TSP.Audio.Smoke` 23 项全过（风床改为按出厂默认音量 master 0.8/ambience 0.3 断言 RMS > 0.012，实测约 0.027 ≈ -31 dBFS；aero wind 稀薄空气断言改成“更暗”brightness < 0.8× 避免限幅影响）；全量 Release 构建 0 错误；`--quality low --burn 4 --audio-log --frames 180`：engine start → aero wind start intensity=0.02 → engine stop 正常。`AGENTS.md` §3.16 同步。未提交。
+
+## 76. 音频调校：风声降频降量、环境默认 0.3→0.25、发动机更轰隆（2027-01-01）
+
+- **反馈**：风声频率太高、风声和整体环境都要稍微小一点；发动机还要更“轰隆”。
+- **改动**（`SoundBank.cs`、`Synth/SynthState.cs`、`AudioCue.cs`、`MixerCore.cs`）：`wind` 带通 700→**320 Hz**（Q0.6）、Gain 5.0→4.2；`aero_wind` 700→**340 Hz**、Gain 4.5→3.6；`AudioSettings.Ambience` 与 `MixerCore._volAmbience` 0.3→**0.25**。`EngineRocket` 低中频加重：Brown→LP220 隆隆 ×2.4→**×3.10**、Pink→BP170 轰隆主体 ×1.55→**×2.15**、BP520 轰鸣 ×1.45→×1.50、噼啪 0.40→**0.28**、pop ×1.35→1.40、空气脉动 ×1.05/×1.55→×1.20/×1.75；为免 tanh 饱和压死油门动态，驱动 `level = th·0.55 → 0.48`，响度由 `engine_loop` **Gain 1.9→2.15** 补。
+- **验证**：`tests/TSP.Audio.Smoke` 23 项全过（油门→RMS 单调比回到 <0.8；风床在默认 master 0.8 / ambience 0.25 下 RMS > 0.012，实测约 0.015–0.016 ≈ -36 dBFS）；全量 Release 构建 0 错误；`--audio-render --audio-render-seconds 6` 0.5 s 窗 RMS 0.87–0.93（master/sfx=1；默认音量+85 m 机位后约 0.29–0.31，比上一版略高）。`AGENTS.md` §3.16 同步。未提交。
+
+## 77. 音频调校：发动机三角波底噪抗断音 + 气压越低越轻（真空只剩固体传声）、风挪到 Sfx 总线、Ambience 默认 10%（2027-01-01）
+
+- **反馈**：① 发动机随机噪声会随机出很小的段，听着断断续续，要加一个“随机三角波底噪”；② 发动机声随气压降低逐渐变小，太空里只剩很小很小的固体传声；③ 环境音默认从 30% 改成 10%；④ 风声要比环境音大（之前还是没怎么听出来）。
+- **改动**：
+  - `SynthState.RenderEngineRocket`：新增**双三角波底噪** `tri1(88 Hz×pitch)×0.55 + tri2(137 Hz×pitch)×0.35`（稳态三角载波，压住噪声低谷）；空气柱脉动层 ×1.20/×1.75 → ×1.35/×2.00 保持节奏；总增益乘 **`airScale = 0.02 + 0.98·pressure^0.92`**（实现为 `pow(pr,0.65)` 对应 0.98 版本：海平面=1，压降时按 `pr^0.65` 缩小，真空≈2% 的固体传声小哼声）；`level = th·0.48·airScale`。
+  - **风声上 Sfx 总线**：`wind`（`Pink→BP320 Q0.6`、Gain 0.9）与 `aero_wind`（`Pink→BP340 Q0.5`、Gain 1.0）从 Ambience 移到 `Sfx`，不再被压到 10% 的 Ambience 总线吃掉；环境床（surf/vab/reentry）留在 Ambience。
+  - `AudioSettings.Ambience` 与 `MixerCore._volAmbience` 0.25 → **0.1**（10%）。
+- **验证**：`tests/TSP.Audio.Smoke` 23 项全过（新增：100 ms 窗最小/平均 RMS > 0.55 抗断音；真空稳定尾段 RMS < 海平面 0.12× 且 > 0.01×；风床按出厂默认 master 0.8/sfx 0.8 断言 RMS > 0.02；aero_wind 测试改用 sfx 音量）。全量 Release 构建 0 错误；`--quality low --burn 2 --audio-log --frames 110`：engine start → aero wind start → engine stop 正常。`AGENTS.md` §3.16 同步。未提交。
+
+## 78. 音频调校：停掉地面持续环境音，风声只保留“飞船大气内按速度”的气动风，并统一用原地面风床的音色（2027-01-01）
+
+- **反馈**：现在的地面“环境音”听着反而更像风声；干脆把它当成风声，地面环境音先不做了（不要持续播放环境音），只留“飞船在大气中飞行时按速度变化的气动风声”：越快越强、越慢越小。
+- **改动**：
+  - `GameAudio.UpdateFrame` / `UpdateVabFrame`：四个环境床（wind/surf/reentry/vab）权重恒为 0，不再按相机高度/大气密度驱动 `wind`、也不驱动 `reentry`；环境床定义和 `SetAmbienceWeight` 接口保留（以后恢复只接数据即可）。
+  - `SoundBank`：`aero_wind` 音色改成与 `wind` 一致——`Pink→BP320 Q0.6、Gain 0.9`（原 340/0.5/1.0）；`wind` cue 保留但不再被驱动。
+  - `GameAudio.UpdateAeroWind`：`intensity = clamp(speed / 200, 0, 1) × sqrt(pressure)`（300→220→200，让低速也能听出由弱到强）。
+  - `RunSelfTest`：不再武装 wind 床，改用 `audio-test:aero_wind` 控制（0.6 / 0.8）启动 `aero_wind`。
+- **验证**：`tests/TSP.Audio.Smoke` 23 项全过（`aero wind` 增加“低速(0.2) 明显比高速(0.8) 轻且仍可闻”的速度跟随断言）；全量 Release 构建 0 错误；`--quality low --burn 3 --audio-log --frames 150`：engine start → aero wind start → engine stop 正常。`AGENTS.md` §3.16 同步。未提交。
+
+## 79. 音频调校：气动风声调大、减弱与大气密度的关联（70–76 km 高速也大声）（2027-01-01）
+
+- **反馈**：风声还是太小；高空时不要那么依赖大气密度——70–76 km 只要速度够快（2–4 km/s、已摩擦出等离子体）也要能发出很大的风声。
+- **根因**：`UpdateAeroWind` 原式 `intensity = clamp(speed/200,0,1) × sqrt(pressure)`，76 km 密度比约 3e-5 → sqrt≈0.005，低于 0.02 阈值，直接不发声；`FilteredNoise` 截止也乘 `(0.35+0.65·pressure)`，高空只剩 112 Hz 闷响。
+- **改动**：
+  - `GameAudio.UpdateAeroWind`：`densityWeight = pressure <= 0 ? 0 : 0.70 + 0.30·pressure^0.25`，`intensity = clamp(speed/200,0,1) × densityWeight`（76 km → 0.72，海平面 1.0；速度仍是主因；90 km 以上 pressure=0 静音，靠 0.35 s 淡出收尾）。
+  - `SynthState.FilteredNoise`：截止压力系数 `0.35+0.65·pr` → `0.72+0.28·pr`（稀薄空气只略微变暗）。
+  - `SoundBank`：`aero_wind` Gain 0.9 → **1.25**（整体更响）。
+- **验证**：`tests/TSP.Audio.Smoke` 23 项全过（`aero wind` 测试改为：薄空气亮度 < 0.9×；高空工况 intensity 0.72 + pressure 3e-5 时 RMS > 0.01 且 > 海平面工况 0.5×）；全量 Release 构建 0 错误。`AGENTS.md` §3.16 同步。未提交。
+
+## 80. 音频：AI 生成太空 BGM（空灵/孤寂/合成器 + 女声呢喃）落地为真空/轨道 BGM（2027-01-01）
+
+- **需求**：用户要求调用豆包 AI 音乐创作生成一首空灵舒缓、带孤寂感的太空/轨道/真空 BGM：空灵合成器为主 + 少量女声哼鸣呢喃，类似 KSP 太空氛围。
+- **生成**：`text_to_music` 带 KSP 参考的第一版被版权相似度检查拦下（不重试该请求）；去掉游戏引用、改为纯风格描述的原创版本生成成功（4:43，AAC/m4a 44.1 kHz）。用 `imageio-ffmpeg` 自带 ffmpeg 转成 48 kHz 立体声 16-bit WAV 存 `data/audio/bgm/space_orbital.wav`（54 MB，`*.wav` 已被 .gitignore 忽略）。
+- **接线**：
+  - `data/audio/audio.cfg` 新增实际生效的 `PLAYLIST { id = space, loop = true, crossfade = 3.0, tracks = space_orbital }`。
+  - `GameAudio` 新增 `_playlistSpace`；`UpdateFrame` 计算 `inSpace = atmosphereDensity <= 0.01 || cameraAltitude > 90 km` → `SetMusicContext("space")`，否则 `"flight"`（无 flight 列表，保持静音）；VAB 仍是 `"vab"`。
+- **验证**：`dotnet build TSP.slnx -c Release` 0 错误；`TSP.Audio.Smoke` 23/23；`TSP.Viewer.exe --orbit --quality low --audio-log --frames 90`：`[audio] cues=22 clips=1 failed=0 pcm=103.6MB`、`[audio] music context -> space (playlist space)`，帧循环正常；ffmpeg volumedetect 确认非静音。`AGENTS.md` §3.16 同步。未提交、BGM 二进制不入库。
+
+## 81. 音频：AI 生成再入大气层管弦 BGM（平静/激烈双档）+ 自适应播放列表按速度实时切档（2027-01-01）
+
+- **需求**：做再入大气层的 BGM：有激情也悲壮，加鼓点、交响管乐；与游戏实时交互——飞船速度很快时音乐激烈，速度降下来变平缓，过渡平滑；仍用 AI 音乐生成。
+- **生成**：`text_to_music` 前两次带“D 小调 120 BPM / 游戏场景 / 120 s”的提示词被版权相似度检查拦下（未重试原请求）；改写措辞（强调“全新原创、非任何现有作品改编”）后成功生成两首 2:00 整的曲目：`reentry_intense`（管弦+打击乐+铜管+无词合唱，激情悲壮）与 `reentry_calm`（慢板钢琴/电声 pad/独奏大提琴/轻定音鼓，克制忧伤）。均用 imageio-ffmpeg 的 ffmpeg 转 48 kHz 立体声 16-bit WAV 存 `data/audio/bgm/reentry_intense.wav`、`reentry_calm.wav`（各 23 MB，gitignore 忽略）。
+- **引擎**：
+  - `Playlist` 新增 `Adaptive` / `Thresholds`；`audio.cfg` 的 `PLAYLIST` 支持 `mode = adaptive`、`thresholds = …`。
+  - `MixerCore`：`MusicIntensity` volatile 目标 + 音频线程 0.9 s 一阶平滑 `_musicIntensityCur`；`AdaptiveTier` 带 ±0.04 迟滞；`StartAdaptiveTrack` 在另一条音乐槽启动对应档位整段自循环（`v.Loop = true`）并按 `playlist.Crossfade` 淡出旧档；`UpdateMusic(frames)` 负责平滑/切档/声部意外结束重起；`MusicStop`/普通列表清 `_musicAdaptive`。
+  - `AudioEngine.SetMusicIntensity(float)`。
+- **游戏侧接线**：`GameAudio.UpdateReentryMusic(vessel, densityScale)`：在稀薄大气（`density > 0`，90 km 以下）且 `speedN = clamp(speed/6000,0,1)`、`heatN = clamp(EntryStrength/0.5,0,1)` 不全弱时进入再入上下文，`intensity = clamp(0.7·speedN + 0.3·heatN, 0, 1)`（多成员取最大）；`UpdateFrame` 优先级 `reentry > space > flight`，再入时每帧 `SetMusicIntensity(intensity)`，慢下来/落地 → 回 `flight`（静音），出大气层 → `space`。
+  - `data/audio/audio.cfg`：`PLAYLIST reentry { mode = adaptive, crossfade = 3.0, thresholds = 0.5, tracks = reentry_calm, reentry_intense }` + `CUE reentry_calm volume −1` / `CUE reentry_intense volume +4`（intense 母带均值更轻 −25 dB vs −21 dB，补 4 dB 让两档响度接近）。
+- **验证**：`TSP.Audio.Smoke` 24/24（新增 `adaptive music: intensity tiers crossfade both ways`：低强度播 calm 300 Hz、高强度 2 s 内交叉到 700 Hz 且 50 ms 窗无静音空隙、降强度回 300 Hz）；全量构建 0 错误；`--reentry --quality low --audio-log --frames 220`：`cues=24 clips=3 failed=0 pcm=191.5MB`、`aero wind start intensity=0.72`、`music context -> reentry (playlist reentry)`（修正过一次：再入门限误写 `density <= 0.002` 把 76 km、密度比 2.8e-5 挡掉 → 改为 `density <= 0`）。`AGENTS.md` §3.16 同步。未提交。
+
+## 82. 音频：上升冲出大气时“再入曲播完再切太空 BGM” + 风声不再在 90 km 断崖消失（2027-01-01）
+
+- **反馈**：① 起飞上升时再入的管弦 BGM 也挺应景；如果激昂 BGM 没播完就进入太空，要等它播完再切太空 BGM；② 风声到了 90 km 高度突然没了，要优化。
+- **改动**：
+  - **播完再切**：`CmdType.MusicSetPlaylistAfterTrack = 7`；`AudioEngine.MusicSetPlaylistAfterTrack(playlistIndex, fade)`；`MixerCore` 新增 `_musicQueuedPlaylist/_musicQueuedFade`，收到命令把当前音乐声部 `Loop=false`（放完这一遍不循环）、记排队；`UpdateMusic` 排队期间若当前声部还活着直接 return，声部结束后执行 `MusicSetPlaylist(queued, fade)`；`MusicStop`/显式 `MusicSetPlaylist` 会取消排队（同一自适应列表再 Set 时把声部 `Loop` 恢复 true）。`GameAudio.SetMusicContext`：`previous == "reentry" && context == "space"` → `MusicSetPlaylistAfterTrack(_playlistSpace, 2.5f)`（无 space 列表则 `MusicStop`），日志 `music context -> space after reentry track ends (playlist space)`；其它方向切换保持即时淡入淡出。`SetMusicContext("reentry")` 若在排队期间发生会走 `MusicSetPlaylist` 取消排队。
+  - **风声平滑淡出**：`GameAudio.UpdateAeroWind` 的 `densityWeight` 改为 `(0.70 + 0.30·pressure^0.25) × clamp((110000 − air.Altitude)/35000, 0, 1)`，无大气天体（`atmosphereDensityScale <= 0.01`）仍直接 0。75 km 以下不变（76 km 实测 intensity 0.72→0.70），75→110 km 线性衰减，不再在 90 km 大气模型硬归零处断崖消失（约 109 km 低于 0.02 阈值后 0.35 s 淡出停声）。
+- **验证**：`TSP.Audio.Smoke` 25/25（新增 `music: switch waits for the current track to finish`：1.0 s 的 A 曲在 0.2 s 时排队切 B，0.45–0.65 s 仍是 A 的 300 Hz，A 结束时切到 B 的 700 Hz；期间修过测试脚本两处自身问题——单行 PLAYLIST 块解析不到、测量窗超出缓冲被 clamp 导致频率算错）；全量 Release 构建 0 错误；`--reentry --quality low --audio-log --frames 160`：cues=24 clips=3 failed=0、aero wind start intensity=0.70、music context -> reentry 正常。`AGENTS.md` §3.16 同步。未提交。
+
+## 83. 音频：AI 生成 VAB 建造 BGM（马林巴/钟琴灵动轻声）并接入 `vab` 播放列表（2027-01-01）
+
+- **需求**：写一首比较灵动、用马林巴琴/响盘类音色、缓慢小声的 BGM，用于 VAB 建造时背景，参考坎巴拉 VAB 音乐气质，用 AI 音乐生成。
+- **生成**：`text_to_music` 两次提示（含“飞行器装配车间/马林巴+俏皮”等）被版权相似度检查拦下（未重试原请求）；第三次改写为“自创原创旋律 + 马林巴为核心 + 钟琴/音乐盒点缀 + 柔和电钢琴与薄 pad、舒缓轻快不急促、灯下摆弄小零件的惬意感”后成功：2:17，AAC/m4a 44.1 kHz，均值 −19.3 dB / 峰值 −2.0 dB。用 imageio-ffmpeg 的 ffmpeg 转 48 kHz 立体声 16-bit WAV 存 `data/audio/bgm/vab_build.wav`（26 MB，gitignore 忽略）。
+- **接线**：`data/audio/audio.cfg` 新增生效的 `PLAYLIST { id = vab, loop = true, crossfade = 2.0, tracks = vab_build }`；`GameAudio` 早已有 `_playlistVab = FindPlaylist("vab")` 与 `UpdateVabFrame → SetMusicContext("vab")`，无需改代码。
+- **验证**：`TSP.Audio.Smoke` 25/25；`TSP.Viewer.exe --vab --quality low --audio-log --frames 120`：`[audio] cues=25 clips=4 failed=0 pcm=241.7MB`、`music context -> vab (playlist vab)`、帧循环正常。`AGENTS.md` §3.16 同步。未提交。
+
+## 84. 音频：联网取回大海浪声与落水音效（Mixkit），接入海面/海岸 `surf` 环境床 + `splash` 落水音效（2027-01-01）
+
+- **需求**：上网找大海音效与落水溅落音效；完善大海音效——离海边比较近（下面能听到海浪）或海面上都能听到海浪声，落入水中时有落水音效。
+- **素材**（Mixkit Sound Effects Free License，https://mixkit.co/free-sound-effects/ocean/ 与 /splash/ 页面 + 官方 WAV 直链 `assets.mixkit.co/active_storage/sfx/<id>/<id>.wav`，ffmpeg 转 48 kHz 立体声 16-bit WAV，二进制被 gitignore）：
+  - `data/audio/ambience/surf.wav` ← 1196 "Sea waves loop"（0:48，均值 −22.8 dB）/ `surf_1.wav` ← 1206 "Sea coast breaking waves"（2:00，均值 −20.2 dB）；扫描器把 `surf` 与 `surf_1` 识别为同 cue 两个变体，内置 `surf` 床（Ambience 总线，FadeIn/Out 1.5 s）直接有文件可播。
+  - `data/audio/sfx/splash.wav` ← 1180 "Jump into the water"（2.28 s，均值 −20.6 dB）/ `splash_1.wav` ← 1198 "Sea water splash"（1.74 s）；内置 `splash` cue（Sfx，Spatial，MaxInstances 2，MinInterval 0.3 s）变体随机。
+- **代码**：
+  - `GameAudio.UpdateFrame` 签名末尾加可选参数 `TerrainSurface? surface = null, CelestialBody? body = null, double simTime = 0.0`；`Program.cs` 调用处传入 `skySurface, skyBody, simTime`。
+  - 新增 `UpdateSurfBed`：按相机星下点是否在海面（`surface.RawHeightAt(bodyDir) < surface.SeaLevel`）或附近有海（2 km / 6 km 各 12 方位圆环海洋占比，`0.85·near + 0.40·far`）给 `surf` 床权重，再乘高度淡出 `clamp(1 − (高度 − 200)/6000, 0, 1)`；无海天体/高空为 0；`--audio-log` 过渡时打 `[audio] surf bed on/off weight=…`。`wind/reentry/vab` 床保持 0。
+  - 落水音效无需新代码：`Program.cs` 原有 `vessel.IsInWater` 上升沿调用 `gameAudio.PlaySplash()` → `splash` cue 现在有文件即响。
+- **验证**：全量构建 0 错误；`TSP.Audio.Smoke` 25/25；`--seaside --quality low --audio-log --frames 150`：`cues=25 clips=8 failed=0`、`surf bed on weight=0.66`（海边陆地）；`--splash-test --quality low --audio-log --frames 150`：`surf bed on weight=1.00`（海面）、`[water] splashdown …` 落水触发、`aero wind start/stop` 正常。`AGENTS.md` §3.16 同步。未提交。
+
+## 85. 音频：落水音效做成“大东西砸进水里”并放大；海浪声挪到 Sfx 总线（修“海边听不到海”）+ 调大（2027-01-01）
+
+- **反馈**：落水声太小、不像大东西落到水里；靠近海也听不到海浪声，靠近海应能听到。
+- **根因**：① `surf` 床在 Ambience 总线上，默认用户音量 0.1（平方后 0.01）× master 0.8 → 综合仅约 −70 dB，等于静音（之前风床也是同样原因才挪走）；② `splash` 原素材均值 −20.6 dB、cue Gain 1、播放增益 1.0，叠上默认总线后只剩约 −28 dB，且没有低频体量。
+- **改动**：
+  - **海浪**：`SoundBank` 内置 `surf` cue 改为 `Bus = Sfx`、`Gain = 1.8`（其余 FadeIn/Out 1.5 s 不变）；`UpdateSurfBed` 权重逻辑不变（海面 1.0、海边陆地实测 0.66、200 m→6.2 km 高度淡出）。现在默认音量（master 0.8 / sfx 0.8 → 0.41）海边约 −29 dB、海面约 −26 dB，可闻。
+  - **落水**：用 ffmpeg 把两段原始采样重新加工成重体量落水：原声降调（`asetrate=48000*0.80 / 0.78`）+ 叠加 aevalsrc 低频重击（64→38 Hz 指数衰减正弦 + 92 Hz 短冲击 / 66→36 Hz + 88 Hz）、amix + alimiter(0.95)，得到 `splash.wav` 2.62 s（均值 −14.3 dB，原 −20.6）与 `splash_1.wav` 2.05 s（均值 −13.5 dB，原 −25.9）。
+  - `audio.cfg` 加 `CUE { id = splash  volume = 6 }`（+6 dB）；`GameAudio.PlaySplash(double impactSpeed = 12, double hullRadius = 1.5)` 按冲击速度/船体尺寸乘增益：`clamp(impactSpeed/12, 0.8, 2.0) × clamp(hullRadius/1.5, 0.8, 1.6)` 夹在 0.9..2.4；调用点从 `vessel.IsInWater` 上升沿改到 `ConsumeWaterEntry(out waterEntry)` 块内（带 `waterEntry.ImpactSpeed / HullRadius`），上升沿只保留状态跟踪 `lastInWater`。
+- **验证**：全量 Release 构建 0 错误；`TSP.Audio.Smoke` 25/25；`--seaside --audio-log --frames 150`：`surf bed on weight=0.66`；`--splash-test --audio-log --frames 170`：`surf bed on weight=1.00`、`[water] splashdown impact=13.6m/s hullR=1.50m`（落水增益 1.13 × cue 2.0 × 0.41 → 峰值可达主限幅）。`AGENTS.md` §3.16 同步。未提交。
+
+## 86. 音频：修“海边/海上完全听不到海浪”——素材放错文件夹被扫描器强制改回 10% 的 Ambience 总线（2027-01-01）
+
+- **反馈**：用户确认落水有声音但海浪一点没听到，质疑是否真的做了音效。
+- **根因**：`SoundBank.Load` 扫描 `data/audio/<folder>` 时对已有 cue 也会执行 `if (cue.Bus != bus) cue.Bus = bus;`（文件夹强制决定总线：sfx→Sfx、ambience→Ambience）。上一条改动只把内置 `surf` cue 的 Bus 设为 Sfx，却把 `surf.wav / surf_1.wav` 放在 `data/audio/ambience/` 里 → 启动时被改回 Ambience（默认 0.1 → 综合约 −70 dB）等于静音。冒烟新增真实素材测试立刻复现：`real surf bed inaudible (0.0000)`。
+- **修法**：把 `surf.wav`、`surf_1.wav` 移到 `data/audio/sfx/`（扫描器自然赋 Sfx 总线，内置 `surf` cue 的 Bus/Gain 1.8 保留）；同时修冒烟测试定位路径（找 `data/audio/sfx/surf.wav`）。
+- **验证**：`TSP.Audio.Smoke` 26/26（新增 `surf bed: real ocean asset audible at default volumes`：用真实 `data/audio` 建 bank，默认 master 0.8/sfx 0.8 下 surf 床权重 0.66 渲染 3 s RMS > 0.02，权重 1.0 时 RMS 明显更大）；全量 Release 构建 0 错误；`--seaside --audio-log --frames 150`：`cues=25 clips=8 failed=0`、`surf bed on weight=0.66`。`AGENTS.md` §3.16 同步（写明扫描器会按文件夹强制 Bus，海浪素材必须放 sfx/）。未提交。
+
+## 87. 音频：轨道/太空 BGM 重制为无人声版本（仅空灵电子合成器，保留原意境）（2027-01-01）
+
+- **需求**：之前 AI 生成的轨道 BGM 意境很好，但去掉女声呢喃人声，其余空灵电子合成器保持同一风格。
+- **生成**：`text_to_music` 用原成功提示词改写的“全曲全部且仅由电子合成器演奏（长音 pad / 缓慢和弦演进 / 极轻次低音 / 玻璃质感钟琴点缀），严格纯器乐、无任何人声哼鸣/气声/合唱”版本一次成功：4:47，AAC/m4a 44.1 kHz，均值 −19.3 dB / 峰值 −1.5 dB。用 imageio-ffmpeg 的 ffmpeg 转 48 kHz 立体声 16-bit WAV，直接覆盖 `data/audio/bgm/space_orbital.wav`（54 MB，gitignore 忽略）；`space` 播放列表与接线无需改动。
+- **验证**：`TSP.Audio.Smoke` 26/26；全量构建 0 错误；`--orbit --quality low --audio-log --frames 80`：`cues=25 clips=8 failed=0`、`music context -> space (playlist space)`。`AGENTS.md` §3.16 同步。未提交。
+
+## 88. 再入等离子包络：修“包围圈偏小、不能自适应大载具外形”（2027-01-01）
+
+- **反馈**：再入等离子层偏小、套不上捆扎/侧贴的大载具，不能和船体融为一体。
+- **根因**：① 等离子代理是绕主轴的 24×32 旋转体（半径取离轴最大距离且按鼻端曲线错位摆放+平滑）→ 侧贴助推器/并排多柱被抹成一圈同心圆环且轮廓缩水；② 尺度用 `VehicleGeometry.MaxRadius`（只算单零件半径，不含 X/Z 偏移）→ 外抬/拖尾/气流图范围偏小；③ 气流图只有 256² 单张、`max(halfLen,radius)*1.25` 固定方框、越界返回 1（可见）、`PlasmaGroup` 全硬编码 1；④ `RecordPlasmaPass` 从未真正绘制 GlowPass，包覆层此前被删。
+- **改动**：
+  - `RenderExtract.BuildPlasmaProxyMesh` 改为**逐零件** 12 段截锥壳（侧壁+端盖，约 48 三角/件），按真实 `OffsetX/BaseOffset/OffsetZ` 摆放、零件间不桥接；顶点色存零件半径/最大半径权重。`ComputeVesselEnvelope` 预算整船 AABB（含偏移）与真实 `HullRadius=max(|offset_xz|+r)`。
+  - `PlasmaInstance` 新增 `AirstreamExtent / AirstreamReach`，中心取整船 AABB 中心；Viewer 每帧把代理壳顶点按真实姿态投影到风向基（与 `AirstreamBasis` 同式）动态求正交框与深度范围（×1.12/×1.06 + 余量）。`SetReentryPlasma` 新增 `rollAxis` 参数，并在 `AddVessel` 之前对每个 fleet 成员调用、分配 1-based `PlasmaGroup`（`VesselVisual.PlasmaGroup`，`BeginFrame` 清零）。
+  - 气流图 `AirstreamMapSize` 256→512、图像改 `MaxPlasmas=4` 层 2D array（每层独立 color/depth 视图，`RecordAirstreamPass` 按实例逐层渲染并 barrier；`AirstreamVisibility` 改 `sampler2DArray`、参数化 center/extent/reach/layer/valid，2 texel 偏置，**越界返回 0**）。`AirstreamConstants` 96 字节（model + originExtent + windReach）；`PlasmaMeshConstants` 208 字节（+ `airstreamParams`）。
+  - `RecordPlasmaPass` 每实例画三趟：GlowPass（真实船体，预乘 alpha，米制外抬）→ 贴形等离子鞘层（mode 5，代理网格沿法线按全局半径×局部权重外推，Fresnel×迎风×流向噪声，暖橙→蓝紫）→ streak 丝带（基边外抬改米制×局部权重，GS 中点可见性用本实例层）。旧 wrap/wrapLen 仍保持删除。
+  - `ShaderSources.Reentry.cs` 全部 `AirstreamVisibility` 调用改新签名；`AGENTS.md §3.10`、`docs/reentry/0002-adaptive-plasma-envelope-plan.md` 同步。
+- **验证**：全量 Debug 构建 0 错误；`TSP.Render.Smoke` 的 firefly plasma 检查通过（push 尺寸/新 shader 特征锁已更新）；实机 `TSP.Viewer --reentry --no-models` 默认 4 件套（`artifacts/screenshots/reentry_adaptive_check.png`）与 `_scratch/reentry-wide.craft` 三筒并排侧贴载具（`artifacts/screenshots/reentry_adaptive_wide_check.png`）运行无报错，宽载具三个筒体各自套鞘层并拖尾，不再被单圈旋转体包住。Core 单测因本机 testhost 权限（OpenProcess 拒绝访问）未跑完；冒烟末尾 GltfImporterChecks 因系统临时目录权限中止（与本次改动无关）。
+
+## 88. 构建：音频资源走独立 GitHub Release 线 audio-v1 + 打包脚本 / 清单 / 拉取脚本（2027-01-02）
+
+- **需求**：游戏音频资源也单独打包成一个 Release，资源放 GitHub Release。
+- **新增**：
+  - `tools/audio/pack_audio_release.py --tag audio-vN`（仿 `tools/ui/pack_ui_release.py`，不联网/不碰令牌）：收集 `data/audio/{bgm,sfx,ambience,voice}` 下 `.wav/.ogg/.mp3/.flac`，打 `_scratch/audio_release/<tag>/tsp-audio-<vN>.zip`（zip 内路径相对 `data/audio/`，固定时间戳），写 `data/audio/manifest.json`（`schema:1`、`release`、`kind:"audio"`、`packages[0] = {name:"audio", title, archive, url, sha256, bytes, files[]}`）。
+  - `scripts/fetch-audio.cmd [verify] [fetch --force]`：调用既有 `tools\TSP.Assets`（其 `packages[]` 清单解析天然支持，根目录 = 清单所在 `data/audio`），从 Release 下载校验整包 sha256、解压并逐文件校验；只解包清单里的二进制，不动 `audio.cfg`/`manifest.json`。
+  - `.gitignore` 注释、`data/audio/audio.cfg` 头注释、`AGENTS.md` 仓库树 + 新增 §3.14.1 + §3.16 数据条目同步。
+- **发布 audio-v1（用户明确要求放 GitHub Release）**：
+  - `pack_audio_release.py --tag audio-v1` → `tsp-audio-v1.zip` 143,812,004 B，sha256 `85ac92681295181f840f7b31a39f63f8e2bf079a05888ff01edec3515548ccdb`，8 个文件（4 首 BGM + 2 海浪变体 + 2 落水变体）。
+  - 用 `git credential fill` 取本地已存凭据（未写入日志/文件），GitHub REST `POST /repos/Duodede/TurtleSpaceProgram/releases` 建 Release `audio-v1`（id 506640968，target main）→ `POST https://uploads.github.com/.../releases/506640968/assets?name=tsp-audio-v1.zip` 上传成功（asset id 984593070，state uploaded，size 143812004，41 s）。首次用 `curl.exe --data-binary` 走 schannel 报 exit 35（SSL connect error），换 PowerShell `Invoke-RestMethod -InFile` 成功。
+  - 公网校验：`Invoke-WebRequest -Method Head` 跟随重定向到 release-assets.githubusercontent.com 返回 200、content-length 143812004。
+  - 本地 `scripts\fetch-audio.cmd verify`：`校验通过: 1 个资源包 / 8 个文件（data\audio\manifest.json）`。尝试 `fetch --force` 全量回拉时，本机到 release-assets CDN 下载 144 MB 极慢（>10 分钟未完成，进程停在等待网络），中止；TSP.Assets 的解压/校验路径与 fetch-ui 相同的代码，线上资产 HEAD 200 且字节数与 manifest 一致。
+- **发布地址**：https://github.com/Duodede/TurtleSpaceProgram/releases/tag/audio-v1 。以后新增/替换音频资产用新 tag（audio-v2…）重新打包上传，不覆盖旧资产。未提交。
 ### 59 飞行视图部件右键菜单与高亮（2027-01-01）
 
 **需求**：飞行视图右键单个部件弹出菜单查看其各模块信息；右键点击时部件高亮。另：以后 push 一律由总师自己执行。

@@ -17,9 +17,11 @@ KSP 风格的围绕龟龟展开的 3D 航天模拟游戏，使用 VibeCoding 开
 | `tests/TSP.Render.Smoke` | 渲染器 headless 冒烟（退出码 0 = 全过，不需要显卡） |
 | `tools/TSP.*` | CLI：数值体检、地形素材重生成、模型资产拉取、截图裁剪/求差 |
 | `tools/blender/` | 占位零件建模脚本与规则（`build_parts.py`、[建模指南](tools/blender/README.md)） |
+| `tools/ui/` | UI 资源生成与打包（`draw_<module>_ui.py` 程序绘制、`pack_ui_release.py` 打 zip + 清单）；规则见 AGENTS.md §3.14 |
 | `scripts/` | 启动脚本（见下） |
 | `data/terrain/` | 地形素材（高度/颜色图首次启动现生成，细节贴图入库） |
 | `data/models/` | 零件模型清单 `manifest.json` 入库；glTF 资产走 GitHub Releases，由 `scripts\fetch-models.cmd` 拉取校验 |
+| `data/ui/` | UI 资源清单 `manifest.json` 入库；图标等资产走**独立**的 GitHub Releases（`ui-vN`），由 `scripts\fetch-ui.cmd` 拉取校验 |
 | `data/parts/` | 部件定义 cfg（KSP 风格 `PART` + `MODULE` 块，数据驱动）；测试发动机比冲 1630 s |
 | `docs/` | 决策记录、ADR、尾焰计划（`docs/plume/`） |
 | `artifacts/screenshots/` | `--shot` 的截图输出（gitignore） |
@@ -48,6 +50,8 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 `scripts\run-tests.cmd` 跑 xunit 与渲染冒烟；`scripts\open-log.cmd` 打开最新一份日志。
 `scripts\fetch-models.cmd` 按 `data/models/manifest.json` 从 GitHub Releases 下载零件模型到 `data/models/`
 并逐个校验 SHA-256（`play.cmd` / `run-viewer.cmd` / `test-window.cmd` 首次运行会自动调用）；`verify` 只校验本地文件。
+UI 资源同理：`scripts\fetch-ui.cmd` 按 `data/ui/manifest.json` 从独立的 `ui-vN` Release 下载到 `data/ui/` 并校验
+（如 `ui-v1` 的分级系统图标，打包脚本 `tools/ui/pack_ui_release.py`，规则见 `AGENTS.md` §3.14）。
 
 窗口默认 **1920×1080**，可以自由拖动缩放；HUD、导航球与面板按 1320×900 的设计比例随窗口高度等比缩放，
 画面保持透视比例不变形。

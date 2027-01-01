@@ -2,11 +2,13 @@
   <Folder Name="/src/">
     <Project Path="src/TSP.Render/TSP.Render.csproj" />
     <Project Path="src/TSP.Core/TSP.Core.csproj" />
+    <Project Path="src/TSP.Audio/TSP.Audio.csproj" />
     <Project Path="src/TSP.Viewer/TSP.Viewer.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/TSP.Render.Smoke/TSP.Render.Smoke.csproj" />
     <Project Path="tests/TSP.Core.Tests/TSP.Core.Tests.csproj" />
+    <Project Path="tests/TSP.Audio.Smoke/TSP.Audio.Smoke.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/TSP.Sandbox/TSP.Sandbox.csproj" />

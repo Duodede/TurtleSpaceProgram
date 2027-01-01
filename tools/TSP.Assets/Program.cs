@@ -5,10 +5,11 @@ using System.Text.Json;
 namespace TSP.Assets;
 
 /// <summary>
-///     Fetches and verifies the model assets listed in <c>data/models/manifest.json</c>. The manifest is tracked
-///     in git; the archives live on GitHub Releases (see the "Models" release). Keeping binaries out of the
-///     repository keeps the checkout small, while the per-file SHA-256 list makes a partial or tampered
-///     download impossible to load silently.
+///     Fetches and verifies the binary asset packages listed in a manifest. Two manifest shapes are supported:
+///     <c>data/models/manifest.json</c> (top-level <c>models</c> array, entries keyed by <c>partId</c>/<c>entry</c>)
+///     and <c>data/ui/manifest.json</c> (top-level <c>packages</c> array, entries keyed by <c>name</c>). Both live in
+///     GitHub Releases (tags <c>models-vN</c> / <c>ui-vN</c>); keeping binaries out of the repository keeps the
+///     checkout small, while the per-file SHA-256 list makes a partial or tampered download impossible to load silently.
 ///     <para>
 ///         Usage:
 ///         <c>TSP.Assets verify [--manifest data/models/manifest.json]</c>
@@ -90,7 +91,7 @@ internal static class Program
 
         Console.WriteLine(
             ok
-                ? $"[assets] 校验通过: {manifest.Models.Length} 个模型 / {checkedFiles} 个文件（{manifestPath}）"
+                ? $"[assets] 校验通过: {manifest.Models.Length} {manifest.Subject} / {checkedFiles} 个文件（{manifestPath}）"
                 : $"[assets] 校验失败（{manifestPath}）"
         );
         return ok ? 0 : 1;
@@ -109,44 +110,36 @@ internal static class Program
             }
 
             Console.WriteLine($"[assets] {model.PartId}: 下载 {model.Url}");
-            string archivePath = Path.Combine(Path.GetTempPath(), $"tsp-asset-{Guid.NewGuid():N}.zip");
 
-            try
+            // 整包读进内存再校验/解压（不落临时文件：既避开 %TEMP% 权限限制，也不留残留）。
+            byte[] archive = await DownloadAsync(model.Url);
+
+            if (archive.LongLength != model.Bytes)
+                throw new InvalidOperationException(
+                    $"{model.Archive} 大小不符: 下载 {archive.LongLength} 字节，清单 {model.Bytes}"
+                );
+
+            string hash = Convert.ToHexStringLower(SHA256.HashData(archive));
+            if (!string.Equals(hash, model.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"{model.Archive} SHA-256 不符: {hash} != {model.Sha256}");
+
+            ExtractArchive(archive, manifest.Root);
+
+            foreach (AssetFile file in model.Files)
             {
-                await DownloadAsync(model.Url, archivePath);
-
-                if (new FileInfo(archivePath).Length != model.Bytes)
-                    throw new InvalidOperationException(
-                        $"{model.Archive} 大小不符: 下载 {new FileInfo(archivePath).Length} 字节，清单 {model.Bytes}"
-                    );
-
-                string hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(archivePath)));
-                if (!string.Equals(hash, model.Sha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"{model.Archive} SHA-256 不符: {hash} != {model.Sha256}");
-
-                ExtractArchive(archivePath, manifest.Root);
-
-                foreach (AssetFile file in model.Files)
-                {
-                    string? problem = CheckFile(Path.Combine(manifest.Root, file.Path), file);
-                    if (problem is not null)
-                        throw new InvalidOperationException($"解压后校验失败: {problem}");
-                }
-
-                downloaded++;
-                Console.WriteLine($"[assets] {model.PartId}: 解压并校验通过（{model.Files.Length} 个文件）");
+                string? problem = CheckFile(Path.Combine(manifest.Root, file.Path), file);
+                if (problem is not null)
+                    throw new InvalidOperationException($"解压后校验失败: {problem}");
             }
-            finally
-            {
-                if (File.Exists(archivePath))
-                    File.Delete(archivePath);
-            }
+
+            downloaded++;
+            Console.WriteLine($"[assets] {model.PartId}: 解压并校验通过（{model.Files.Length} 个文件）");
         }
 
         Console.WriteLine(
             downloaded == 0
-                ? $"[assets] 全部模型已就绪（{manifest.Models.Length} 个，无需下载）"
-                : $"[assets] 完成: 下载 {downloaded} 个模型（{manifestPath}）"
+                ? $"[assets] 全部已就绪（{manifest.Models.Length} {manifest.Subject}，无需下载）"
+                : $"[assets] 完成: 下载 {downloaded} 个资源包（{manifestPath}）"
         );
         return 0;
     }
@@ -175,12 +168,13 @@ internal static class Program
     }
 
     /// <summary>Extracts only regular files inside the destination directory (no zip-slip, no zip bombs).</summary>
-    private static void ExtractArchive(string archivePath, string destinationRoot)
+    private static void ExtractArchive(byte[] archiveBytes, string destinationRoot)
     {
         string rootFull = Path.GetFullPath(destinationRoot);
         Directory.CreateDirectory(rootFull);
 
-        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        using var stream = new MemoryStream(archiveBytes, writable: false);
+        using ZipArchive archive = new(stream, ZipArchiveMode.Read);
         foreach (ZipArchiveEntry entry in archive.Entries)
         {
             if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
@@ -195,14 +189,13 @@ internal static class Program
         }
     }
 
-    private static async Task DownloadAsync(string url, string destination)
+    private static async Task<byte[]> DownloadAsync(string url)
     {
         using HttpResponseMessage response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
         if (!response.IsSuccessStatusCode)
             throw new InvalidOperationException($"下载失败 {(int)response.StatusCode} ({response.ReasonPhrase}): {url}");
 
-        await using FileStream output = File.Create(destination);
-        await response.Content.CopyToAsync(output);
+        return await response.Content.ReadAsByteArrayAsync();
     }
 
     private static HttpClient CreateClient()
@@ -223,25 +216,48 @@ internal sealed class Manifest
 {
     public required string Root { get; init; }
 
+    /// <summary>Top-level array was <c>packages</c> (UI assets) rather than <c>models</c> (part models).</summary>
+    public required bool IsPackages { get; init; }
+
+    public string Subject => IsPackages ? "个资源包" : "个模型";
+
     public required ModelEntry[] Models { get; init; }
 
     public static Manifest Load(string manifestPath)
     {
         if (!File.Exists(manifestPath))
-            throw new FileNotFoundException($"模型清单不存在: '{manifestPath}'", manifestPath);
+            throw new FileNotFoundException($"清单不存在: '{manifestPath}'", manifestPath);
 
         string root = Path.GetFullPath(Path.GetDirectoryName(manifestPath) ?? ".");
         using JsonDocument document = JsonDocument.Parse(File.ReadAllText(manifestPath));
         JsonElement element = document.RootElement;
 
-        if (!element.TryGetProperty("models"u8, out JsonElement modelsElement) || modelsElement.ValueKind != JsonValueKind.Array)
-            throw new InvalidOperationException($"清单 '{manifestPath}' 缺少 models 数组");
+        JsonElement modelsElement;
+        bool isPackages = false;
+        if (element.TryGetProperty("models"u8, out modelsElement) && modelsElement.ValueKind == JsonValueKind.Array)
+        {
+            // 零件模型清单（data/models/manifest.json）
+        }
+        else if (element.TryGetProperty("packages"u8, out modelsElement) && modelsElement.ValueKind == JsonValueKind.Array)
+        {
+            // UI 资源清单（data/ui/manifest.json）
+            isPackages = true;
+        }
+        else
+        {
+            throw new InvalidOperationException($"清单 '{manifestPath}' 缺少 models 或 packages 数组");
+        }
 
         var models = new List<ModelEntry>();
         foreach (JsonElement model in modelsElement.EnumerateArray())
         {
-            string partId = RequireString(model, "partId"u8, manifestPath);
-            string entry = RequireString(model, "entry"u8, manifestPath);
+            // 模型条目用 partId（+ entry）；资源包条目用 name（entry 可省略）。
+            string partId = model.TryGetProperty("partId"u8, out JsonElement partIdElement) && partIdElement.ValueKind == JsonValueKind.String
+                ? partIdElement.GetString()!
+                : RequireString(model, "name"u8, manifestPath);
+            string entry = model.TryGetProperty("entry"u8, out JsonElement entryElement) && entryElement.ValueKind == JsonValueKind.String
+                ? entryElement.GetString()!
+                : "";
             string archive = RequireString(model, "archive"u8, manifestPath);
             string url = RequireString(model, "url"u8, manifestPath);
             string sha256 = RequireString(model, "sha256"u8, manifestPath);
@@ -268,7 +284,7 @@ internal sealed class Manifest
             models.Add(new ModelEntry(partId, entry, archive, url, sha256, bytes, files.ToArray(), root));
         }
 
-        return new Manifest { Root = root, Models = models.ToArray() };
+        return new Manifest { Root = root, IsPackages = isPackages, Models = models.ToArray() };
     }
 
     private static string RequireString(JsonElement element, ReadOnlySpan<byte> property, string manifestPath)
