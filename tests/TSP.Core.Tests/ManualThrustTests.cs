@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
@@ -141,5 +142,81 @@ public class ManualThrustTests
         _output.WriteLine($"烧到底：推进剂 {vessel.PropellantMass:F3} kg，burn={vessel.BurnPhase}");
         Assert.Equal(0.0, vessel.PropellantMass, 6);
         Assert.False(vessel.IsBurning, "没油了还在烧");
+    }
+
+    [Fact]
+    public void 液氢在VAB被抽走后烧光液氢就熄火且不消耗剩余液氧()
+    {
+        // 复现：VAB 里把贮箱液氢去掉大部分 → 飞行中液氢烧完后氧化剂还剩一大堆。
+        // 旧行为：IsEngineFed 只看"推进剂总量 > 0"，剩余液氧让发动机继续满推力燃烧，
+        // 而混合比消耗又因液氢为 0 实际扣不动任何东西 → 无限燃烧、氧化剂一点不耗。
+        PartDefinition tankDef = PartCatalog.Require("tsp-tank-3m");
+        double fullOxygen = 0.0;
+        foreach (ResourceAmount capacity in ResourceCatalog.CapacitiesOf(tankDef))
+        {
+            if (capacity.Type == ResourceType.LiquidOxygen)
+                fullOxygen = capacity.Mass;
+        }
+
+        const double hydrogenLoad = 14.0; // 14 kg 液氢 ≈ 98 kg 混合推进剂，几秒就烧完
+        var layout = new List<CraftPart>
+        {
+            new("tsp-control-3m", -1, PartAttachKind.Root, 0.0, 0.0, 0.0),
+            new("tsp-tank-3m", 0, PartAttachKind.StackBottom, 0.0, -4.2, 0.0,
+                Resources: new[]
+                {
+                    new ResourceAmount(ResourceType.LiquidHydrogen, hydrogenLoad),
+                    new ResourceAmount(ResourceType.LiquidOxygen, fullOxygen),
+                }),
+            new("tsp-engine-3m", 1, PartAttachKind.StackBottom, 0.0, -8.4, 0.0),
+        };
+        VesselAssembly assembly = VesselAssembly.FromLayout("low-hydrogen", layout);
+
+        StarSystem system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
+        var orbit = new Orbit(
+            new OrbitalElements(ParkingRadius, 0.0, 0.0, 0.0, 0.0, 0.0),
+            tulth.GravitationalParameter);
+        var vessel = new Vessel("low-h2", "Low H2", tulth, orbit, assembly, assembly.PropellantCapacity,
+            VesselStaging.FromAssembly(assembly));
+        vessel.AttitudePhysicsEnabled = true;
+
+        int engineIndex = 2;
+        for (int guard = 0; guard < 8 && !vessel.IsEngineActive(engineIndex) && vessel.HasNextStage; guard++)
+            vessel.ActivateNextStage();
+
+        VesselResources resources = vessel.Resources!;
+        Assert.True(vessel.IsEngineActive(engineIndex));
+        Assert.True(vessel.IsEngineFed(engineIndex));
+        Assert.Equal(hydrogenLoad, resources.AmountOf(1, ResourceType.LiquidHydrogen), 6);
+        Assert.Equal(fullOxygen, resources.AmountOf(1, ResourceType.LiquidOxygen), 6);
+        Assert.Equal(60_000.0, vessel.Thrust, 3);
+        // Δv 只能按可烧的混合比（14 kg LH2 + 84 kg LOX）算，不能把整箱 1285 kg LOX 都算成推进剂。
+        Assert.InRange(vessel.UsablePropellantMass, 97.9, 98.1);
+        Assert.True(vessel.DeltaVRemaining > 0.0);
+
+        double clock = 0.0;
+        vessel.Control.Throttle = 1.0;
+        Run(system, vessel, ref clock, 40.0, dt: 0.1);
+
+        _output.WriteLine($"液氢烧完：LH2={resources.AmountOf(1, ResourceType.LiquidHydrogen):F6} " +
+                          $"LOX={resources.AmountOf(1, ResourceType.LiquidOxygen):F3} burn={vessel.BurnPhase}");
+
+        Assert.Equal(0.0, resources.AmountOf(1, ResourceType.LiquidHydrogen), 6);
+        // 只按 1:6 烧掉与液氢配对的液氧（14 × 6 = 84 kg），其余液氧原样留在箱里。
+        Assert.InRange(resources.AmountOf(1, ResourceType.LiquidOxygen),
+            fullOxygen - 84.1, fullOxygen - 83.9);
+        Assert.False(vessel.IsEngineFed(engineIndex), "液氢已烧光，发动机不该仍供油");
+        Assert.Equal(0.0, vessel.Thrust, 6);
+        Assert.Equal(0.0, vessel.UsablePropellantMass, 6);
+        Assert.Equal(0.0, vessel.DeltaVRemaining, 6);
+        Assert.False(vessel.IsBurning, "液氢烧光后发动机还在烧");
+
+        // 继续压着油门：不产生推力，也绝不再消耗剩余液氧。
+        double oxygenAtStop = resources.AmountOf(1, ResourceType.LiquidOxygen);
+        Run(system, vessel, ref clock, 20.0, dt: 0.1);
+        Assert.Equal(0.0, vessel.Thrust, 6);
+        Assert.False(vessel.IsBurning);
+        Assert.Equal(oxygenAtStop, resources.AmountOf(1, ResourceType.LiquidOxygen), 6);
     }
 }

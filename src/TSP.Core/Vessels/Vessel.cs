@@ -89,6 +89,23 @@ public sealed partial class Vessel
     /// </summary>
     public VesselResources? Resources { get; }
 
+    /// <summary>
+    /// 按混合比实际还能烧掉的推进剂质量（kg）：各资源段分别受最紧缺组分限制后求和。
+    /// 满箱时等于 <see cref="PropellantMass" />；某组分被手动抽走/烧光后只剩另一种时降为 0
+    /// （剩下的单组分推进剂是死重，不产生 Δv，也点不着发动机）。
+    /// </summary>
+    public double UsablePropellantMass
+    {
+        get
+        {
+            if (Resources is null) return PropellantMass;
+            double total = 0.0;
+            for (int segment = 0; segment < Resources.SegmentCount; segment++)
+                total += Resources.UsablePropellantInSegment(segment);
+            return total;
+        }
+    }
+
     /// <summary>按混合比扣推进剂并同步各贮箱的资源存量（全船范围；RCS / 瞬时脉冲用）。</summary>
     private void ConsumePropellant(double requestedMass)
     {
@@ -185,7 +202,9 @@ public sealed partial class Vessel
         if (Resources is null) return true;
         int segment = Resources.SegmentOf(partIndex);
         if (segment < 0) return false;
-        return Resources.TotalAmountInSegment(segment) > 1e-9;
+        // 必须按混合比还凑得齐所有推进剂组分：只剩液氧（液氢烧光）时发动机已经失料，
+        // 不能继续给推力、也不能再去动剩下的氧化剂。
+        return Resources.UsablePropellantInSegment(segment) > 1e-9;
     }
 
     private readonly double _ratedThrust;
@@ -620,14 +639,20 @@ public sealed partial class Vessel
     /// </summary>
     public double EffectiveThrottle => ActiveThrottle;
 
-    /// <summary>剩余 Δv（m/s），齐奥尔科夫斯基公式。</summary>
-    public double DeltaVRemaining =>
-        PropellantMass > 0.0 && DryMass > 0.0
-            ? ExhaustVelocity * Math.Log(TotalMass / DryMass)
-            : 0.0;
+    /// <summary>剩余 Δv（m/s），齐奥尔科夫斯基公式；按混合比可用推进剂计算（烧不掉的单组分余料不算）。</summary>
+    public double DeltaVRemaining
+    {
+        get
+        {
+            double usable = UsablePropellantMass;
+            if (usable <= 1e-9 || DryMass <= 0.0) return 0.0;
+            double finalMass = Math.Max(DryMass, TotalMass - usable);
+            return ExhaustVelocity * Math.Log(TotalMass / finalMass);
+        }
+    }
 
     /// <summary>把剩余推进剂烧完需要的时间（s）。</summary>
-    public double BurnTimeRemaining => MassFlowRate > 0.0 ? PropellantMass / MassFlowRate : 0.0;
+    public double BurnTimeRemaining => MassFlowRate > 0.0 ? UsablePropellantMass / MassFlowRate : 0.0;
 
     public Vessel(
         string id,

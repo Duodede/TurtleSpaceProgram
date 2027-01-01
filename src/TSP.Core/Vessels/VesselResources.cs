@@ -267,6 +267,32 @@ public sealed class VesselResources
     }
 
     /// <summary>
+    /// 某个资源段里按混合比能真正烧掉的推进剂总质量（kg）：受最紧缺的组分限制。
+    /// 例：液氢烧光只剩液氧时为 0（发动机必须停机）；各组分按 1:6 平衡时等于 <see cref="TotalAmountInSegment" />。
+    /// </summary>
+    public double UsablePropellantInSegment(int segment)
+    {
+        if (segment < 0)
+            return 0.0;
+
+        double usable = double.PositiveInfinity;
+        bool any = false;
+        for (int r = 0; r < ResourceCatalog.Count; r++)
+        {
+            double share = ResourceCatalog.PropellantMassFraction((ResourceType)r);
+            if (share <= 0.0) continue;
+            any = true;
+            double amount = 0.0;
+            for (int i = 0; i < _partCount; i++)
+                if (_segment[i] == segment)
+                    amount += _amount[i, r];
+            usable = Math.Min(usable, amount / share);
+        }
+
+        return any && !double.IsPositiveInfinity(usable) ? usable : 0.0;
+    }
+
+    /// <summary>
     /// 按混合比消耗全船 <paramref name="requestedMass" /> kg 推进剂（各资源同时按比例扣除，
     /// 每个资源内部按各贮箱当前存量比例分摊）。返回实际消耗的总质量；任一资源不足时按最紧缺者等比缩小。
     /// </summary>

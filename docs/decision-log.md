@@ -4714,3 +4714,20 @@ VAB 模型里完全看不出变化。
 **验证**：修复后同一合成拖拽日志：X/Y/Z 三轴、抓尖端或箭杆、沿轴或水平拖动，误差 `|err| = 0.0 px`
 （水平拖 8 帧后仅 0.6 px 透视横向漂移）；旋转三环拖拽材料点与光标射线共线误差 `perp = 0.00 px`。
 临时测试已移除；`--vab-tools-test` PASS、`--vab-test` PASS、Core `VabBuildToolsTests` 17/17、默认 `bin/Release` 重建。
+
+### 75 修复：VAB 抽走液氢后烧光液氢仍继续燃烧且不耗氧化剂（2027-01-02）
+
+**反馈**：在 VAB 里把液氢去掉大部分再飞行，剩余液氢烧完后发动机仍能燃烧，而且不消耗氧化剂。
+
+**根因**：`Vessel.IsEngineFed` 只判"该资源段推进剂总量 > 1e-9"（`TotalAmountInSegment`）。
+VAB 自定义装填让液氢远少于液氧，液氢烧到 0 后段里还剩大量液氧 → 发动机仍判有料、`Thrust` 照给满推力；
+而 `VesselResources.ConsumeCore` 按 1:6 混合比取 `maxBurn = min(available_r / share_r)`，液氢为 0 → `burn = 0`，
+一点推进剂都不扣（包括液氧）→ 无限燃烧。满箱时两组分同时耗尽（残渣清账）看不出这个问题。
+
+**修复**：
+- `VesselResources.UsablePropellantInSegment(segment)`：按混合比可烧的推进剂质量 = `min_r(amount_r / share_r)`（受最紧缺组分限制；只剩液氧时为 0）。
+- `Vessel.IsEngineFed` 改用 `UsablePropellantInSegment(segment) > 1e-9`：任一组分耗尽即失料，不再产生推力/流量/羽流（各使用点已按 `Thrust`、`IsEngineFed` 门控）。
+- `Vessel.UsablePropellantMass`（各段可用之和）供 `DeltaVRemaining`（`ve·ln(m/(m−usable))`）与 `BurnTimeRemaining` 使用：剩余单组分氧化剂是死重，不再算成可用 Δv。
+- 回归测试 `ManualThrustTests.液氢在VAB被抽走后烧光液氢就熄火且不消耗剩余液氧`：14 kg LH2 + 满箱 LOX，烧 40 s 后 LH2=0、LOX 只少了 84 kg（1:6）、`Thrust==0`、`!IsBurning`、`DeltaVRemaining==0`；继续满油门 20 s 液氧不再变化。
+
+**验证**：Core 452/452 通过；默认 `bin/Release` 重建。

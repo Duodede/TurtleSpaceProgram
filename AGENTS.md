@@ -1191,7 +1191,7 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       菜单：`PartInspector` 带 `Resources`（`PartResourceState`：Type/Amount/Capacity），Viewer `DrawResourceBar` 在 `[TANK]`
       模块下画推进剂进度条（LH2 浅蓝 / LOX 深蓝，条上居中写 `LH2 214.3 / 214.3 kg`），在 `[BATTERY]` 下画电能条（黄色，`EC 500.0 / 500.0`）。
       **分离器资源隔离**：`VesselResources.BuildSegments` 用并查集按 `DecouplerModule` 切资源段（分离环本身 `SegmentOf = -1`；
-      父/子经过分离环不连通）；`ConsumeInSegment` 只扣该段的推进剂；`Vessel.IsEngineFed(partIndex)` 判所在段是否还有油，
+      父/子经过分离环不连通）；`ConsumeInSegment` 只扣该段的推进剂；`Vessel.IsEngineFed(partIndex)` 判所在段**按混合比是否还凑得齐所有推进剂组分**（`UsablePropellantInSegment = min_r(amount_r/share_r)`；只判总量会让液氢烧光后靠剩余液氧"无限燃烧"且不扣任何推进剂，decision-log §75），
       `Thrust`/`ExhaustVelocity`/`MassFlowRate`/`AccumulateEngineThrust`/gimbal arm/Viewer 羽流 全部按 `IsEngineFed` 过滤
       （没油那段的发动机停推、不喷）；`ConsumeEnginePropellant` 按激活且供油的发动机推力权重分到各段取油（新增引擎燃烧
       路径必须用它，别用全局 `ConsumePropellant`；后者只留给 RCS / `ApplyImpulse`）。`VesselSeparation.Split(..., VesselResources?)`
