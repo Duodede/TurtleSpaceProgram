@@ -355,7 +355,7 @@ solver plume ladder（仅 PlumeStyle.Solver）
 - 点火瞬态是纯函数：`EngineIgnition.Evaluate(secondsSinceLightUp)` → `EngineIgnitionState`
   （`Throttle/ChamberScale/Combustion/ShockPhase`）。填充 60 ms、额定 250 ms、18 Hz 振铃、
   起动激波 120 ms 扫过全场；程序每帧按 `IgnitionTime` 求值写回，渲染器只读。
-- 上限 `Scene.MaxPlumes` = 8。
+- 上限 `Scene.MaxPlumes` = 50（2027-01-01 按总师要求由 8→16→50）。
 - **发动机亮起（Viewer 侧）**：喷管内部放一个自发光内钟罩（`BuildEngineGlowMesh`，半径按 `tools/blender/build_parts.py`
   的喷管内壁内缩 40–60 mm，只在燃烧/点火时绘制，`Material.Emissive` 每帧按 `throttle × Ignition.Combustion` 写）。
   **这组亮度（`EngineGlowColor=(1.35,1.75,2.35)` × `EngineGlowIntensity=2.4`）是调好的第一版，别再随意调低**。
@@ -931,7 +931,7 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       把每台推力作用在各自安装点，`r × F` 产生绕**湿质心**的力矩（当前无 gimbal，方向恒为 +Y；未来挂 gimbal 会共用偏转）。
       自由飞行与 Bepu 求解器（力矩并入 `SetControlTorque`）都走这一条；`SolverThrustForce` 与
       `PhysicsStep` 的推力方向用合力方向。渲染 `SetVesselPlume` 每台发动机一个羽流 + 喷口内壁发光
-      （`Scene.MaxPlumes=8` 上限），用 `Vessel.EffectiveThrottle`（节点点火=1，手动看油门）。
+      （`Scene.MaxPlumes=50` 上限），用 `Vessel.EffectiveThrottle`（节点点火=1，手动看油门）。
       气动按"柱"处理自制载具：`VehicleGeometry.Columns` 把同一 X/Z 轴线的零件归为一柱（侧贴助推器各自成柱），
       `ReferenceArea`/底部投影/迎风台阶/波阻都逐柱求和；`PartGeometry` 带 `OffsetX/OffsetZ/HasEngine`，
       横流按零件三维偏移与完整 ω×r 算力矩；`AxialOrder/TopPartIndex/BottomPartIndex` 供热与旧接口，
@@ -1027,6 +1027,63 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
     - **镜头过渡**：`ActivateVessel` 在 `flightView && hasLastFrameCamera` 时记录 `lastFrameCamera.Eye - lastFrameVesselWorld`
       （必须相对旧船取，直接减新船当前世界位置会把轨道帧间位移算进去）并在主循环用 `ViewerCamera.Interpolate` 做 0.65 s
       smoothstep；`lastFrameCamera/lastFrameVesselWorld` 每帧在相机算完后存。
+    - **VAB 建造工具（2027-01-01）**：`VabCraft` 新增 `SymmetryCount`(1..10)/`SetSymmetryCount`、`CustomSymmetryCenter`/`SymmetryCenter`/
+      `SetSymmetryCenterToPart`/`SetSymmetryCenterToRoot`、`SurfaceAngleSnapDegrees`(默认 15，0=free，`SetSurfaceAngleSnapDegrees`；
+      `TrySurfaceSnap` 里绕目标轴四舍五入步长)、`GetPartResources`/`SetPartResource`（Node.ResourceLoads 按 ResourceType 存装填量，
+      全满时归 null；`ExportLayout`/`CraftPart.Resources` 写 `lh2/lox/ec` 键，`FromLayout` 读回；`PartInstance.ResourceLoads` →
+      `VesselResources` 按部件自定义装填，`Vessel.PropellantMass = Resources.TotalAmount`）、`SelectedPart`/`SelectPart`/`TranslateSelected`/
+      `RotateSelectedYaw`（带房间边界钳制；includeConnected=false 时旋转绕父轴，根绕对称轴）、`CarriedFromScene`/`DeleteCarried`
+      （不还原直接删子树）。`ConfirmCarry` 按 copies 旋转复制整棵携带子树（越界/节点被占 → 整组拒绝保持携带）。
+      **对称组（`Node.SymmetryGroup/Index/Count`）**：同组节点是同部件的 N 份副本。`ConfirmCarry` 份数：贴对称组成员 → 用父组份数并对齐到
+      每个父副本（子组与父组序号对应，堆叠/侧贴都同步生成）；否则用 `_carrySymmetryCount`（从对称组拿起）或当前 `SymmetryCount`；
+      旋转后与主件重合（轴线堆叠）退化单件不建组。`TryPickUpPart` 拿组内任一份 → 整组（各自子树）移出场景并快照，
+      `_carrySymmetryCount=N`，`GetCarriedSymmetryGhosts` 预览其余副本；取消整组还原 / 删除整组删除。
+      `TranslateSelected`/`RotateSelected`/`SetPartResource`/`MovePartStage` 按 `GetSymmetryGroup(selected)` 整组同步；`IsSelectedGroupMember` 供整组高亮。
+      ⚠️ 2027-01-02 一度误改为"只动选中件"，被总师立即否决（对称组必须能一起动，见 decision-log §70/§71）——勿再删对称变换。
+      **部件姿态（2027-01-01）**：`Node.Orientation`（`Quat`，Identity=竖直）、`VabPartPlacement.Rotation`+`EffectiveRotation`+
+      `CenterPoint`/`BottomPoint`；对称副本生成时姿态带方位朝向 `YawQuat(angle)*carried.Orientation`（`YawQuat(a)=Quat.FromAxisAngle(UnitY,-a)`
+      与旋转同向）；`RaycastDetailed` 把射线转进部件局部系求圆柱（倾斜也能点中）；边界用 `HalfExtents`（倾斜圆柱 AABB）+`OrientedFits`；
+      `ExportLayout`/`FromLayout`/`VesselCraftFile` 存 `rot = x y z w`（Identity 不写，读回 default 保持记录相等）。
+      **对称组持久化（2027-01-01）**：`CraftPart` 带 `SymmetryGroup/SymmetryIndex/SymmetryCount`，craft 写 `symGroup/symIndex/symCount`
+      （非对称件不写）；`VabCraft.LoadCraft` 保留 `_nextSymmetryGroup`。旧存档没有这些键 → `FromLayout` 走
+      `InferLegacySymmetryGroups` 按几何重建：同 PartId/连接方式/高度/到根轴半径、角度均匀（±0.05 rad）的环成组，
+      父件须同一或本身同组（镜像子件环）。⚠️ 否则载入后 MOVE/ROTATE 只动一份、同组副本留在原位，看起来就是"重影"。
+      `RotateSelected(VabAxis, angle, includeConnected)` 是**绕选中件自身几何中心改姿态**（部件会真正倾斜）：主轴 X/Z 右手正向、Y 取 −Y
+      与轴环同向；`includeConnected` 子树绕该中心刚性转并同步姿态；对称组用共轭 `R_y(δ)·旋转·R_y(−δ)` 乘到各自姿态、位置各自绕自身中心，
+      旋转后姿态保持 `Qsym(δ)·主副本姿态`。`TranslateSelected` 把位移换算到选中副本局部系（`δ_k=θ_k−θ0` 绕对称轴），每份副本按方位角
+      旋转位移（`R_y(δ_k)·delta`），边界统一 `tMax` 收缩。**不要**把同一世界位移/同一世界轴旋转直接套给所有副本（对称环会歪/中心甩离轴）。
+      Viewer `VabUi`：顶部工具条（SYM± / ANGLE 循环 0,5,15,30,45 / CENTER ROOT/PART + PICK / MOVE / ROTATE / WITH PARTS）、
+      右下删除区（`DeleteZone`）、部件右键资源菜单（`BuildPartMenu` 布局 + 条内拖动改装填）。**平移/旋转是三轴手柄**（不是抓在手上拖）：
+      `Program.TryBuildVabGizmo` 把选中部件（**移动与旋转都取部件自身几何中心** `Cx,Cy,Cz`）投影成 `VabGizmoView`——MOVE 是 X/Y/Z 三根箭头
+      （`AxisEnds/AxisValid`），ROTATE 是三个 44 段轴环（`Rings`）；`HitVabGizmo` 屏幕距离命中（线 11px / 环 8.5px × scale）。
+      `VabSession.GizmoAxis(-1/0/1/2)/GizmoRotate/GizmoLastValue`：MOVE 用 `TryVabAxisParam`（射线与轴线最近点参数差）→
+      `TranslateSelected(axisDir*delta)`；ROTATE 用 `TryVabAxisAngle`（射线与垂直该轴平面交点角度差）→ `RotateSelected((VabAxis)axis, delta)`。
+      点部件只选中不拖、点空白保持选中（拖空白是转视角）；`VabUi.DrawGizmo` 画箭头/轴环/轴字母（X 红 Y 绿 Z 蓝，悬停/拖动变亮）；
+      手柄在建好 `VabCameraNow` 之后重建，拖动后箭头跟着部件走。**旋转环中心 = 选中部件自身几何中心**（与移动箭头同一中心），
+      Core `RotateSelected` 绕该中心改姿态；不要再改回父部件中心当支点（总师反馈"中心对不准"）。
+      拖拽起始前必须 `TryVabAxisParam`（denom < 0.03*a 视为视线平行失败）或 `TryVabAxisAngle` 成功才进 `GizmoAxis`。
+      ⚠️ **MOVE 拖拽的轴心必须在按下那一帧固定**（`VabSession.GizmoPivotX/Y/Z` + `GizmoStartParam/GizmoAppliedParam/GizmoHasPivot`）；
+      每帧用部件当前位置重算轴心会让 `param` 与位移互相追逐、部件在两点间逐帧乒乓（"两个透明同类物"的真相，decision-log §72）。
+      拖动期间还要用按下帧冻结的手柄尺寸 `VabSession.GizmoSize`（`TryBuildVabGizmo(..., fixedSize)`）：否则部件沿轴靠近/远离相机时
+      箭头长度重算、抓点漂离光标（decision-log §73）。
+      ⚠️ `GizmoAppliedParam` 记录的是**已施加位移（m）**，按下帧必须置 **0**；填成 `startParam` 会让按下帧立刻把部件
+      反向跳 startParam（抓箭头尖端 ≈ 4.7 m ≈ 144 px 的固定偏移，decision-log §74）。
+      **相机拖拽与工具互斥**：`OnMouseButton` 按下只在 `!menuOpen && !IsCarrying && !VabPointerOverUi && !VabPointerHitsGizmo &&
+      !VabPointerHitsPart` 才令 `dragging=true`（`VabPointerOverUi` 覆盖竖栏/顶栏/工具条/分级/删除区/资源菜单）；`OnCursorPos`
+      另加 `vab.GizmoAxis < 0` 才算相机轨道。曾因手柄箭头伸在空白处，一拖箭头相机就一起转、旋转环角度乱跳。
+      **VAB 光照**：要均匀——`VabAmbient=0.72` 为主（房间材质 0.58/0.60/0.63）、主光挪到 y≈92 强度 ~900（**别再放 112 贴天花板**，
+      会把天花板打爆）、建造区 4 盏短距工作灯（650–800，range 34–36）；`VabExposure=0.50`。竖栏图标补光必须放 `_vabLights[5]/[6]`
+      （相机空间固定）且压过房间光；VAB 放置件与图标共用低金属度材质副本（无 IBL 时原高金属度材质背光全黑）。
+      `AddVabPart(..., orientation)` 用 `Quat` 旋转模型基（up=`orientation.Rotate(UnitY)`、forward=`orientation.Rotate(UnitZ)`，位置传
+      `BottomPoint`）；携带件也带姿态；**不要画对称副本虚影预览**（不透明副本会被当成平移时的"重影"，Program 已去掉该绘制）。
+      `--vab-tools-test` 自检（帧 18 绕 Z 旋转一次验证倾斜）。
+      **飞行侧姿态沿用**：`CraftPart.Rotation → PartInstance.Orientation/EffectiveOrientation/Axis`；`VesselAssembly.FromLayoutCore`
+      最低点/`Length` 用 `VerticalHalfExtent`；`EngineMount.Orientation/ThrustAxis`（喷口 = 中心 − 轴×半长，推力沿 `ThrustAxis`，
+      `Vessel.AccumulateEngineThrust` 与 `RenderExtract.SetVesselPlume` 同口径）；`BuildMeshes` 程序化网格按姿态旋转再平移到轴底基准点；
+      `PartCompoundShape` 各形状 pose 带姿态（凸包 `hullCenter` 与级间段圆环偏移也要旋转）；`InertiaTensor.FromAssembly` 自身惯量
+      `It·1+(Ia−It)·a aᵀ`；`LandingGear` 环心沿轴取站、圆环在垂直平面（姿态 u/v）；`VesselSeparation.BuildHalf/AppendPreservedInterstages`
+      透传姿态；`RenderExtract.RegisterVessel` 存 `PartLocalMatrices[i]=ModelMatrix(partBase, up, forward)`（glTF `placement=PartLocalMatrices[i]*model`）。
+      **尾焰上限**：`Scene.MaxPlumes = 50`（原 8→16，按总师要求 50；不足时后续发动机被截断无尾焰/无喷口辉光，推力本身不受影响）。
     - **部件右键菜单 / 高亮（2027-01-01）**：Core `PartPicker.Pick(assembly, originLocal, directionLocal, out distance)` 在船体局部坐标里与每个零件轴向圆柱（半径 = max(直径,顶径)/2、长 = Length，含端盖）求交取最近；Viewer `PickPartAtScreen` 用与 `ModelMatrix` 同一套姿态轴（y=shipAxis、z=去掉 y 分量的 rollAxis、x=y×z）把相机射线转进局部系。飞行视图（`ImGui.GetIO().WantCaptureMouse == false`）右键命中当前受控船部件 → `partMenuIndex/partMenuVesselId/partMenuPos`，`DrawPartMenu` 用 `PartInspector.Inspect(assembly, index, vessel)`（Core，字段文本 ASCII）画面板；右键空白/左键点外面/Close/切船/切地图/暂停菜单都清空。高亮走 `RenderExtract.AddVessel(..., highlightedPart)`：该部件所有子网格改用 `_highlightMaterial`（亮黄 BaseColor + Emissive，覆盖原材质/贴图，`LastHighlightedPart` 记录 primary 船实际高亮下标供自检），非主船/非飞行视图传 -1。`--part-menu-test` 自检。
     - **资源系统（2027-01-01）**：旧设计只有飞船上的单一 `PropellantMass` 标量（贮箱只汇总容量），没有按部件/按资源状态；
       现在 `Parts/ResourceSystem.cs` 定义 `ResourceType.LiquidHydrogen/LiquidOxygen` 与 `ResourceCatalog`（液氢:液氧 = 1:6，

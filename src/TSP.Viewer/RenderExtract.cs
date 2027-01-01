@@ -127,7 +127,7 @@ internal sealed class RenderExtract
     // 车间是一间 96×72×135 m 的无贴图盒子，只用顶点色区分地面/墙/顶；灯光用室内点光而非太阳，
     // 这样不触发太阳级联阴影，也不会因为天花板把整个房间投进阴影而全黑。
     // 3 盏室内点光 + 2 盏跟着相机走的竖栏图标补光（AddVabSidebarIcons 写入 [3]/[4]）。
-    private readonly Light[] _vabLights = new Light[5];
+    private readonly Light[] _vabLights = new Light[7];
     private readonly Material _vabRoomMaterial;
     private readonly int _vabRoomMesh;
 
@@ -149,8 +149,8 @@ internal sealed class RenderExtract
     /// <summary>VAB 预览用自动级间段罩（空心圆柱）的网格缓存，按 厘米 尺寸分档。</summary>
     private readonly Dictionary<(int Outer, int Inner, int Length), int> _vabInterstageMeshes = new();
 
-    private const float VabExposure = 0.42f;
-    private const float VabAmbient = 0.20f;
+    private const float VabExposure = 0.50f;
+    private const float VabAmbient = 0.72f;
 
     private readonly LineOverlay _lines = new();
 
@@ -293,9 +293,12 @@ internal sealed class RenderExtract
         partMaterial.DoubleSided = true;
         _partMaterial = partMaterial;
 
+        // 高亮材质：亮黄自发光 + 不透明（AlphaMode = Opaque 显式写明）。之前只走 Dielectric 工厂，
+        // 若材质结构体缺省 AlphaMode 非 Opaque 会被当成透明混合/不写深度，移动时旧像素残留成"透明黄重影"。
         Material highlightMaterial = Material.Dielectric(new float3(1.0f, 0.78f, 0.22f), 0.35f);
         highlightMaterial.Emissive = new float3(0.85f, 0.50f, 0.08f);
         highlightMaterial.DoubleSided = true;
+        highlightMaterial.AlphaMode = AlphaMode.Opaque;
         _highlightMaterial = highlightMaterial;
 
         Material terrainMaterial = Material.Dielectric(new float3(1, 1, 1), 0.96f);
@@ -317,7 +320,7 @@ internal sealed class RenderExtract
         glowMaterial.DoubleSided = true;
         _engineGlowBaseMaterial = glowMaterial;
 
-        Material vabRoomMaterial = Material.Dielectric(new float3(1.0f, 1.0f, 1.0f), 0.92f);
+        Material vabRoomMaterial = Material.Dielectric(new float3(0.58f, 0.60f, 0.63f), 0.92f);
         vabRoomMaterial.DoubleSided = true;
         _vabRoomMaterial = vabRoomMaterial;
         _vabRoomMesh = _renderer.AddMesh(BuildVabRoomMesh());
@@ -497,6 +500,7 @@ internal sealed class RenderExtract
         {
             PartVisuals = new PartLodVisual?[parts.Length],
             PartOffsetArray = new float3[parts.Length],
+            PartLocalMatrices = new float4x4[parts.Length],
             PartLodLevels = new int[parts.Length],
         };
 
@@ -507,7 +511,17 @@ internal sealed class RenderExtract
         {
             PartInstance instance = assembly.Parts[i];
             visual.PartMeshes[i] = -1;
-            visual.PartOffsetArray[i] = new float3((float)instance.OffsetX, (float)instance.BaseOffset, (float)instance.OffsetZ);
+            // 飞行渲染与 VAB 一致：带姿态的部件按自己的基础点 + 姿态旋转摆放（glTF 走 PartLocalMatrices，
+            // 无模型的程序化网格已在 VesselAssembly.BuildMeshes 里旋转过）。
+            Quat partOrientation = instance.EffectiveOrientation;
+            Double3 partAxis = partOrientation.Rotate(Double3.UnitY);
+            Double3 partBasePoint = instance.Position - (partAxis * (instance.Definition.Length * 0.5));
+            var partBase = new float3((float)partBasePoint.X, (float)partBasePoint.Y, (float)partBasePoint.Z);
+            visual.PartOffsetArray[i] = partBase;
+            Double3 partForward = partOrientation.Rotate(Double3.UnitZ);
+            visual.PartLocalMatrices[i] = ModelMatrix(partBase, 1f,
+                new float3((float)partAxis.X, (float)partAxis.Y, (float)partAxis.Z),
+                new float3((float)partForward.X, (float)partForward.Y, (float)partForward.Z));
             visual.PartVisuals[i] = null;
             visual.PartLodLevels[i] = -1;
 
@@ -813,11 +827,13 @@ internal sealed class RenderExtract
                     SceneObject item = model.Objects[j];
                     RenderMesh mesh = model.Meshes[item.MeshIndex];
                     int handle = _renderer.AddMesh(mesh);
-                    submeshes[j] = new PartSubmesh(handle, item.Material, item.Model);
 
+                    // VAB 内没有 IBL/反射探针，高金属度材质在室内点光下背光面会发黑；
+                    // 压低金属度、抬高粗糙度让零件在车间里各方向都看得清（飞行渲染仍用原材质）。
                     Material iconMaterial = item.Material;
                     iconMaterial.Metallic *= 0.15f;
                     iconMaterial.Roughness = MathF.Max(iconMaterial.Roughness, 0.45f);
+                    submeshes[j] = new PartSubmesh(handle, iconMaterial, item.Model);
                     iconSubmeshes[j] = new PartSubmesh(handle, iconMaterial, item.Model);
                 }
 
@@ -884,40 +900,61 @@ internal sealed class RenderExtract
     /// <summary>排队 VAB 房间（96×72×135 m 无贴图盒子）并设置室内点光；坐标相对相机。</summary>
     public void AddVabRoom(Double3 eye)
     {
-        _vabLights[0] = Light.Point(ToLocal(new Double3(6.0, 108.0, 4.0), eye),
-            new float3(1.0f, 0.96f, 0.90f), 24000f, 320f);
-        _vabLights[1] = Light.Point(ToLocal(new Double3(-27.0, 78.0, 24.0), eye),
-            new float3(0.86f, 0.92f, 1.0f), 5200f, 200f);
-        _vabLights[2] = Light.Point(ToLocal(new Double3(27.0, 72.0, -22.0), eye),
-            new float3(1.0f, 0.93f, 0.84f), 5200f, 200f);
-        // 图标补光默认关掉；AddVabSidebarIcons 在本帧画竖栏图标时才会点亮 [3]/[4]。
+        // 打光要均匀：大面积环境光把整个房间（含天花板）抬到统一的中等亮度，不再让顶灯贴着天花板把它打爆；
+        // 主光挪到房间中段、强度压低，只在零件和墙面上加一点方向感；建造区再围四盏小范围工作灯给零件塑形。
+        _vabLights[0] = Light.Point(ToLocal(new Double3(0.0, 92.0, 8.0), eye),
+            new float3(1.0f, 0.98f, 0.94f), 900f, 150f);
+        _vabLights[1] = Light.Point(ToLocal(new Double3(-13.0, 73.0, 12.0), eye),
+            new float3(0.90f, 0.94f, 1.0f), 800f, 36f);
+        _vabLights[2] = Light.Point(ToLocal(new Double3(13.0, 71.0, -12.0), eye),
+            new float3(1.0f, 0.94f, 0.88f), 800f, 36f);
+        _vabLights[3] = Light.Point(ToLocal(new Double3(12.0, 72.0, 13.0), eye),
+            new float3(1.0f, 0.97f, 0.93f), 650f, 34f);
+        _vabLights[4] = Light.Point(ToLocal(new Double3(-12.0, 70.0, -13.0), eye),
+            new float3(0.90f, 0.95f, 1.0f), 650f, 34f);
+
+        // 图标补光默认关掉；AddVabSidebarIcons 在本帧画竖栏图标时才会点亮 [5]/[6]。
         // 注意必须用 Point 类型的零强度灯：default(Light) 的 Type 是 Directional，会被渲染器当成
         // 太阳方向光去做级联阴影（零方向归一化直接除零）。
-        _vabLights[3] = Light.Point(default, default, 0f, 1f);
-        _vabLights[4] = Light.Point(default, default, 0f, 1f);
+        _vabLights[5] = Light.Point(default, default, 0f, 1f);
+        _vabLights[6] = Light.Point(default, default, 0f, 1f);
 
         AddObject(_vabRoomMesh, _vabRoomMaterial,
             ModelMatrix(ToLocal(Double3.Zero, eye), 1f, float3.UnitY, float3.UnitZ));
     }
 
-    /// <summary>排队一个 VAB 部件（底面中心在 <paramref name="baseWorld"/>，部件轴 +Y 竖直向上）。</summary>
-    public void AddVabPart(string partId, Double3 baseWorld, Double3 eye)
+    /// <summary>
+    /// 排队一个 VAB 部件（<paramref name="baseWorld"/> 是部件局部底面中心；<paramref name="orientation"/> 为姿态，
+    /// Identity 时部件轴 +Y 竖直向上，绕 X/Z 旋转后模型跟着倾斜）。
+    /// </summary>
+    public void AddVabPart(string partId, Double3 baseWorld, Double3 eye, bool highlighted = false,
+        Quat orientation = default)
     {
-        float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1f, float3.UnitY, float3.UnitZ);
+        Quat rotation = orientation.LengthSquared > 1e-12 ? orientation.Normalized : Quat.Identity;
+        float3 up = ToLocalDir(rotation.Rotate(Double3.UnitY));
+        float3 forward = ToLocalDir(rotation.Rotate(Double3.UnitZ));
+        if (up.Z * up.Z + up.X * up.X + up.Y * up.Y < 0.5f)
+        {
+            up = float3.UnitY;
+            forward = float3.UnitZ;
+        }
+
+        float4x4 model = ModelMatrix(ToLocal(baseWorld, eye), 1f, up, forward);
 
         if (_vabPartVisuals.TryGetValue(partId, out PartVisual? visual))
         {
             foreach (PartSubmesh submesh in visual.Submeshes)
             {
                 if (_objectCount >= _objects.Length) return;
-                AddObject(submesh.Handle, submesh.Material, submesh.Transform * model);
+                AddObject(submesh.Handle, highlighted ? _highlightMaterial : submesh.Material,
+                    submesh.Transform * model);
             }
 
             return;
         }
 
         if (_vabPartMeshes.TryGetValue(partId, out int handle) && _objectCount < _objects.Length)
-            AddObject(handle, _partMaterial, model);
+            AddObject(handle, highlighted ? _highlightMaterial : _partMaterial, model);
     }
 
     /// <summary>VAB 预览：画自动级间段罩（内部空心的薄壁圆柱，底面中心在 baseWorld）。</summary>
@@ -1044,14 +1081,16 @@ internal sealed class RenderExtract
             float midX = iconMidX / slots.Length;
             float midY = iconMidY / slots.Length;
 
-            const float iconLightRange = 2.2f;
-            Double3 keyWorld = CameraSpaceToWorld(camera, midX + 0.5, midY + 0.5, depth - 0.45);
-            _vabLights[3] = Light.Point(
-                ToLocal(keyWorld, camera.Eye), new float3(1.0f, 0.97f, 0.92f), 26f, iconLightRange);
+            // 图标光照必须压过房间灯并随相机固定在相机空间里，否则镜头一转、房间灯相对图标模型方向变化，
+            // 预览零件的光影就会随视角变化（总师报的 bug）。强度拉高、范围收在图标盒子附近。
+            const float iconLightRange = 1.9f;
+            Double3 keyWorld = CameraSpaceToWorld(camera, midX + 0.55, midY + 0.5, depth - 0.42);
+            _vabLights[5] = Light.Point(
+                ToLocal(keyWorld, camera.Eye), new float3(1.0f, 0.97f, 0.92f), 38f, iconLightRange);
 
-            Double3 fillWorld = CameraSpaceToWorld(camera, midX - 0.5, midY - 0.35, depth - 0.35);
-            _vabLights[4] = Light.Point(
-                ToLocal(fillWorld, camera.Eye), new float3(0.80f, 0.88f, 1.0f), 11f, iconLightRange);
+            Double3 fillWorld = CameraSpaceToWorld(camera, midX - 0.55, midY - 0.35, depth - 0.32);
+            _vabLights[6] = Light.Point(
+                ToLocal(fillWorld, camera.Eye), new float3(0.80f, 0.88f, 1.0f), 16f, iconLightRange);
         }
     }
 
@@ -1295,7 +1334,7 @@ internal sealed class RenderExtract
         {
             if (vessel.PartVisuals[i] is { } lod)
             {
-                float4x4 placement = float4x4.CreateTranslation(vessel.PartOffsetArray[i].X, vessel.PartOffsetArray[i].Y, vessel.PartOffsetArray[i].Z) * model;
+                float4x4 placement = vessel.PartLocalMatrices[i] * model;
                 float partHeat = i < partTemperatures.Length ? (float)partTemperatures[i] : 0f;
 
                 // 相机在渲染空间原点；零件中心跟着 placement 变换得到相机相对位置，按距离选 LOD 档位。
@@ -1420,6 +1459,7 @@ internal sealed class RenderExtract
         public int[] PartMeshes { get; }
         public PartLodVisual?[] PartVisuals { get; set; }
         public float3[] PartOffsetArray { get; set; }
+        public float4x4[] PartLocalMatrices { get; set; } = [];
         public int[] PartLodLevels { get; set; }
         public int PartMeshCount;
         public int PlasmaProxyHandle = -1;
@@ -1641,8 +1681,8 @@ internal sealed class RenderExtract
 
                 Double3 nozzleWorld = baseWorld + orientation.Rotate(engine.NozzlePosition);
 
-                // 带矢量喷管的发动机按当前偏转方向喷（排气方向 = −推力方向），固定发动机沿船体 −Y。
-                Double3 thrustBody = engine.HasGimbal ? vessel.Gimbal.ThrustDirection : Double3.UnitY;
+                // 带矢量喷管的发动机按当前偏转方向喷（排气方向 = −推力方向），固定发动机沿自己的安装轴。
+                Double3 thrustBody = engine.HasGimbal ? vessel.Gimbal.ThrustDirection : engine.ThrustAxis;
                 Double3 thrustWorld = orientation.Rotate(thrustBody);
                 Double3 exhaustWorld = -thrustWorld;
 

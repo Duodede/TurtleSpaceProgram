@@ -712,8 +712,9 @@ public sealed partial class Vessel
         Body = body;
         Orbit = orbit;
         DryMass = dryMass;
-        PropellantMass = propellantMass;
         Resources = assembly is not null ? new VesselResources(assembly, propellantMass) : null;
+        // 有配件级资源装填时以资源账本为准（VAB 里把某个贮箱设成少装/空箱，整船推进剂随之减少）。
+        PropellantMass = Resources is not null ? Resources.TotalAmount : propellantMass;
         _ratedThrust = thrust;
         _ratedExhaustVelocity = exhaustVelocity;
         Staging = staging;
@@ -1724,7 +1725,8 @@ public sealed partial class Vessel
             if (!IsEngineFed(engine.PartIndex))
                 continue;
 
-            Double3 direction = engine.HasGimbal ? gimbalDirection : Double3.UnitY;
+            // 固定发动机沿自己的安装轴推（倾斜安装时不再硬编码船体 +Y）。
+            Double3 direction = engine.HasGimbal ? gimbalDirection : engine.ThrustAxis;
             Double3 force = direction * (engine.Thrust * throttle);
             Double3 arm = engine.Position - centerOfMass;
             bodyForce += force;

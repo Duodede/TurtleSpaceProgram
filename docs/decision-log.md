@@ -4149,3 +4149,233 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
   （`ec PASS part=0 name=Tulsat Control 3m ec=500.0/500.0`）；截图 `artifacts/screenshots/part_menu_v2.png` 目检：菜单紧凑、
   进度条变矮、`Details` / `parameters` 折叠、底部 `Pin` / `Close`。
 - 回归：`--sep-test`（two-stage）split/drift PASS；默认 `bin/Release` 已重建。
+
+### 63 VAB 建造工具七项 + 灯光/图标修正（2027-01-01）
+
+**需求**：① 对称建造 1–10（默认根轴、可自选中心）；② 侧贴角度吸附（默认 15°，可关/5/30/45）；③ 零件右键菜单改携带资源量；
+④ 平移旋转（单个/连同连接部件）；⑤ 拖动到删除区删除已放部件；⑥ 修竖栏预览图标光影随视角变化；⑦ VAB 顶部灯太亮，优化打光。
+
+**实现**：
+- **对称**：`VabCraft` 增 `SymmetryCount`（1..10）、`SymmetryCenter`（默认根轴；`SetSymmetryCenterToPart` / `SetSymmetryCenterToRoot`）；
+  `ConfirmCarry` 在 `Surface` 且 N>1 时把整棵携带子树绕对称轴按 2πk/N 旋转复制（越界副本跳过，父节点同目标、携带各自资源装填）。
+- **侧贴角度**：`SurfaceAngleSnapDegrees` 默认 15；`TrySurfaceSnap` 把命中方位角按步长四舍五入（0 = 不限制）；顶栏 `ANGLE` 循环 0/5/15/30/45。
+- **资源装填**：`VabCraft.Node.ResourceLoads`（默认 null = 满箱）；`GetPartResources/SetPartResource` 钳 0..容量，全满归 null；
+  `CraftPart.Resources` / `VesselCraftFile` 写读 `lh2/lox/ec` 键；`PartInstance.ResourceLoads` 传给 `VesselResources`（有装填清单的部件按清单，
+  否则沿用均匀填充/电能满箱）；`Vessel` 构造后 `PropellantMass = Resources.TotalAmount`（VAB 少装会真的少油）。
+- **平移/旋转**：`SelectPart` + `TranslateSelected(dx,dy,dz, includeConnected)`（整体钳在房间内）；`RotateSelectedYaw(angle, includeConnected)`
+  （连子树绕自身轴、单个绕父轴/对称轴，旋转后超界则拒绝）。Viewer 顶栏 `MOVE`/`ROTATE` + `WITH PARTS|SINGLE`，点击选部件高亮并拖拽
+  （平移用相机朝向平面求交得增量，旋转用鼠标水平位移 ×0.01 rad）。
+- **拖动删除**：`CarriedFromScene` / `DeleteCarried`（TryPickUpPart 已把子树移出场景，不还原即删除）；右下 `DROP TO DELETE` 区，
+  松手在区内即删（右键/ESC 仍取消还原）。
+- **竖栏图标光影**：根因是图标模型固定在相机空间而房间点光固定在世界、且 `_vabLights[3]/[4]` 之前强度低；现在图标补光移到
+  `_vabLights[5]/[6]`（相机空间固定，强度 38/16 压过房间光），房间工作灯范围 28–30 离镜头远，转动视角时图标明暗稳定。
+- **打光**：顶灯 24000→3200；建造区周围 4 盏小范围点光（±12m，范围 28–30）照零件；墙材质从 1.0 压到 0.46、ambient 0.18、exposure 0.46；
+  VAB 放置件改用与图标相同的低金属度/高粗糙度材质副本（无 IBL 时高金属度背光面发黑）。
+- Viewer 状态：`VabSession.Tool/PickCenterMode/PartMenuIndex/ResourceDragPart/ToolDragging`；ESC 分层退出（定中心→工具→携带→菜单）；
+  `--vab-tools-test` 自检（对称4份+资源改写+菜单+Move 选中）。
+
+**验证**：
+- Core 全量 **428/428**（排除 2 条既有失败；新增 `VabBuildToolsTests` 6 项：4 份对称环形半径/角度、自选对称中心、30° 吸附与 free 对比、
+  资源装填改写+导出重建+craft 往返+恢复满箱清除覆盖、平移/旋转单个与含子树、拖动删除/取消还原/新件丢弃）。
+- `--vab --vab-tools-test --frames 24 --shot ... --shot-frame 20`：`[vab-tools-test] PASS ... parts=5 symmetric=True resourceEdited=True`；
+  截图 `artifacts/screenshots/vab_tools_final.png`：工具条、环形 4 台发动机、选中高亮、Tank 资源菜单（LH2 100/214.3、LOX 500/1285.7）、
+  右下删除区、暗调房间（无过曝）。
+- 回归：`--vab --vab-test` PASS；Core 既有测试全过。
+
+### 64 VAB 反馈修正：均匀打光 / 对称组联动 / 三轴手柄（2027-01-01）
+
+**反馈**：① 说的是 VAB 顶层太亮而不是整体太亮，打光要均匀不能这么暗；② 对称建造的副本互不联动（拿走一份其余要消失、放到新位置
+要同步改变、在对称部件上加子件且对称数 >1 要同步生成）；③ 平移旋转要有三个轴控制，不要抓在手上直接拖。
+
+**实现**：
+- **打光（`RenderExtract`）**：`VabAmbient` 0.18→0.72、`VabExposure` 0.46→0.50、房间材质 0.46→(0.58,0.60,0.63)；
+  顶灯从 (0,112) 3200 改成 (0,92,8) 900/range150（不再贴近天花板）、建造区 4 盏 650–800 短距灯（range 34–36）。
+  结果：顶/墙/地统一中灰无热斑，零件有柔和高光不再发暗。
+- **对称组联动（Core `VabCraft`）**：`Node` 增 `SymmetryGroup/Index/Count`；`GetSymmetryGroup/IsSymmetricPart/IsSelectedGroupMember`、
+  `CarrySymmetryCount/GetCarriedSymmetryGhosts`。`ConfirmCarry` 统一生成 copies：贴对称组父件 → 份数=父组份数并按父组成员角度对齐
+  （子组与父组序号对应）；否则用携带来源份数或 `SymmetryCount`；旋转重合（轴线堆叠）退化单件。越界/节点占用整组拒绝不半放。
+  `TryPickUpPart` 拿组内任一份 → 整组（各自子树）移出场景并快照；取消整组还原、删除整组删除。`TranslateSelected`/`RotateSelected`/
+  `SetPartResource`/`MovePartStage` 整组同步。`RotateSelected(VabAxis, angle, includeConnected)` 支持 XYZ 三轴（Y 是原 yaw）。
+- **三轴手柄（Viewer）**：`VabGizmoView` + `TryBuildVabGizmo`（投影 X/Y/Z 箭头或 3 个轴环，长度随相机距离缩放）、`HitVabGizmo`、
+  `TryVabAxisParam`（射线-轴线最近点参数）、`TryVabAxisAngle`（射线与垂直轴平面交点角度）；`VabSession.GizmoAxis/GizmoRotate/GizmoLastValue`。
+  MOVE 拖箭头只沿该世界轴平移、ROTATE 拖环绕该轴旋转；点部件只选中（整组高亮），不再拖动部件本体。`VabUi.DrawGizmo` 画手柄。
+  携带对称组时画其余副本预览；`--vab-tools-test` 增 `groupSynced/movedAll/gizmoBuilt` 断言，帧 16 切 ROTATE 供截图。
+
+**验证**：
+- Core 全量 **433/433**（排除 2 条既有失败；`VabBuildToolsTests` 新增 5 项：对称组拿取/取消/删除/重新放置、对称部件上加子件同步生成并整组拿起、
+  资源/平移/旋转整组同步、X/Z 轴旋转、轴线堆叠不复制）。
+- `--vab --vab-tools-test`：`PASS ... groupSynced=True movedAll=True gizmoBuilt=True`；截图 `vab_gizmo_rotate.png`（三轴环 + 整组黄高亮）、
+  `vab_light1.png`（移动箭头）、`vab_light2.png`（均匀打光下的完整火箭）。
+- 回归：`--vab --vab-test` PASS。
+
+### 65 修复：三轴手柄与相机转视角冲突 / 旋转支点（2027-01-01）
+
+**反馈**：旋转和平移的问题很大，且平移/旋转工具与转视角控制冲突。
+
+**根因**：VAB 相机轨道挂在 GLFW 左键按下回调上，只排除了竖栏、顶栏和部件命中；三轴手柄的箭头通常伸在空白处，
+按下箭头时 `dragging=true` → 拖手柄的同一串鼠标移动同时驱动 `vab.Camera.Orbit`，相机一动，手柄支点/投影/轴线跟着变，
+平移变成乱跳、旋转环角度乱转。另一问题是旋转支点默认取选中件自身中心（WITH PARTS），单件/无子件时绕自身轴转在只存位置的
+VAB 模型里完全看不出变化。
+
+**修复**：
+- **输入互斥**：新增 `VabPointerOverUi`（竖栏/顶栏/工具条/分级/删除区/资源菜单）与 `VabPointerHitsGizmo`；`OnMouseButton` 按下仅在
+  空白画布才 `dragging=true`；`OnCursorPos` 另加 `vab.GizmoAxis < 0`。工具模式下点空白不再清选中（转视角不丢手柄）；仅点部件切换选中。
+- **拖拽起始校验**：`TryVabAxisParam` 加 `denom < 0.03*a` 判失败（视线近乎平行轴线时忽略）；点手柄若求不出起始参数/角度就不进入拖拽，
+  避免首帧跳变。
+- **旋转支点**：Core `RotateSelected` 与 Viewer `TryBuildVabGizmo` 统一把支点定为父部件中心（根件为对称轴）；`includeConnected`
+  只决定是否带子树。径向挂件拖 Y 环绕父轴转，子树拖 X/Z 环绕父中心倾斜布局，都能看到位移。
+
+**验证**：Core 全量 **433/433**；`--vab --vab-tools-test` PASS（`groupSynced/movedAll/gizmoBuilt`）；`--vab --vab-test` PASS；
+截图 `artifacts/screenshots/vab_gizmo_rotate2.png`（旋转环已画在父件/根轴中心）。默认 `bin/Release` 已重建。
+
+### 66 修复：对称组的平移/旋转必须保持对称性（2027-01-01）
+
+**反馈**：平移时所有对称副本一起朝同一个方向平移（环被打歪）；旋转时旋转中心偏离不知道该在哪、行为无法描述。
+
+**根因**：`TranslateSelected` 对整组用的是同一个世界位移；`RotateSelected` 对每份副本用同一个世界轴绕各自父中心转。两者都只在
+副本位于轴上时成立，径向挂件一多就破坏绕对称轴的旋转对称（四份一起平移 → 环变成歪的；绕 X/Z → 四份朝同一侧倒）。
+
+**修复（Core `VabCraft`，纯变换层，不需要改操作接口）**：
+- **平移**：取对称轴 `(axisX,axisZ)` 与选中副本身份角 `θ0`；每份副本 `δ_k = θ_k − θ0`，位移旋转 `R_y(δ_k)·delta`
+  （选中副本 δ=0 仍是原位移；径向向外拖 → 四份各自沿自身径向张开；切向拖 → 整圈同步绕轴挪；Y → 一起升降）。
+  边界用所有副本共同的 `tMax` 缩放（`AxisMoveLimit` 线性约束），对称不破。
+- **旋转**：共轭映射 `R_y(δ_k) · Rotate(绕主副本父中心, axis, angle) · R_y(−δ_k)`：先在主副本局部系做轴对齐旋转再映射回副本自己的
+  方位角。绕 X/Z 时四份各自沿自己的径向面倾斜、绕 Y 四份一起绕轴转；支点（父中心/根=对称轴）随副本映射，对称中心不会离开对称轴。
+  任一副本越界整组不生效。`RotateSelectedYaw` 仍是 Y 包装。
+
+**验证**：
+- Core 全量 **434/434**（排除 2 条既有失败；`VabBuildToolsTests` 新增 `对称组绕X轴旋转仍围绕对称轴对称`，并改写对称组平移断言：
+  径向向外 0.4 m 后四份半径都 +0.4、相邻角仍 90°，选中副本沿世界 −X 位移 0.4）。
+- `--vab --vab-tools-test` PASS（`groupSynced/movedAll=True` 改为按对称半径判据）、`--vab --vab-test` PASS；默认 `bin/Release` 已重建。
+
+### 67 旋转工具改为绕选中件中心改变姿态（2027-01-01）
+
+**反馈**：所有部件旋转后姿态还是正着没有倾斜；旋转工具的中心对不准。
+
+**修复**：
+- **姿态进入 VAB 模型**：`Node.Orientation`/`VabPartPlacement.Rotation`（`Quat`）；渲染 `RenderExtract.AddVabPart(..., orientation)` 用四元数
+  旋转模型基（部件会倾斜）；`RaycastDetailed` 把射线转进部件局部系；边界检查改倾斜圆柱 AABB（`HalfExtents`/`OrientedFits`）；
+  对称副本生成/拿起/预览都带姿态（副本带 `YawQuat(δ)` 方位朝向）；`CraftPart.Rotation` + craft 文件 `rot = x y z w` 持久化
+  （Identity 不写，读回 default 保持记录相等）。
+- **旋转语义**：`RotateSelected` 绕**选中部件自身几何中心**旋转并改姿态（X/Z 右手正向、Y 取 −Y 与轴环同向）；`includeConnected`
+  子树绕该中心刚性转并同步姿态；对称组用共轭 `R_y(δ)·旋转·R_y(−δ)` 乘姿态，各副本绕自身中心转，对称中心留在轴上。
+- **手柄中心**：`TryBuildVabGizmo` 的旋转支点改回选中部件几何中心（与移动箭头同一中心）；移除了之前"旋转支点=父中心"导致的对不准。
+- 飞行装配体（`VesselAssembly`/物理）暂未消费姿态（见 README 说明）。
+
+**验证**：
+- Core 全量 **435/435**（排除 2 条既有失败；`VabBuildToolsTests` 13 项：新增 `对称组绕X轴旋转时各副本绕自身中心倾斜且保持对称`、
+  `旋转姿态随craft保存恢复`；更新 SINGLE 旋转断言为原位改姿态、对称组 Y 旋转姿态=Qsym(δ)·主副本姿态、径向平移半径 +0.4）。
+- `--vab --vab-tools-test --frames 24 --shot vab_gizmo_tilt.png --shot-frame 21`：`tilt True q=(0,0,0.2955,0.9553)`（绕 Z 倾斜 0.6 rad），
+  截图可见四台发动机明显倾斜、旋转三环中心落在选中发动机中心；`--vab-test` PASS；默认 `bin/Release` 已重建。
+
+### 68 飞行姿态与 VAB 一致 + 尾焰上限 + 平移重影（2027-01-01）
+
+**反馈**：① 飞行时期也应和 VAB 一致、有正常的倾斜；② 九台发动机的火箭会有一台点火无尾焰（不确定推力是否存在）；
+③ 部件平移时有重影。
+
+**修复**：
+- **飞行姿态**：`PartInstance.Orientation`（`CraftPart.Rotation` 传入）；`VesselAssembly.FromLayoutCore` 最低点/`Length` 用
+  `VerticalHalfExtent`；`EngineMount.Orientation/ThrustAxis`（喷口 = 中心 − 轴×半长），`Vessel.AccumulateEngineThrust` 与
+  `RenderExtract.SetVesselPlume` 沿 `ThrustAxis`；`BuildMeshes` 程序化网格按姿态旋转；`PartCompoundShape` 每件 pose 与凸包/级间段
+  偏移按姿态旋转；`InertiaTensor.FromAssembly` 自身惯量随姿态旋转；`LandingGear` 接触环随姿态；`VesselSeparation` 分离重建
+  透传姿态；`RenderExtract.RegisterVessel` 存 `PartLocalMatrices`（glTF 逐件姿态矩阵），无模型兜底网格已旋转。
+- **尾焰**：`Scene.MaxPlumes` 8 → 16。`SetVesselPlume` 按激活且供油的发动机逐台生成，原来循环到 8 台 `break`，第 9 台既无尾焰也无
+  喷口辉光（推力 `Vessel.Thrust`/`AccumulateEngineThrust` 本就包含全部发动机）。
+- **重影**：携带对称组时 Program 会额外把其余副本按全不透明普通材质画出来（`GetCarriedSymmetryGhosts`），看起来就是重影；
+  去掉该预览绘制（Core API 保留），拿起对称件只画手持的主件，放下去整组一起出现。
+
+**验证**：
+- Core 全量 **437/437**（排除 2 条既有失败；`VabBuildToolsTests` 增 `倾斜部件的装配体推力轴喷口与网格都跟着转`、
+  `分离重建保留部件姿态`）。
+- 飞行截图 `artifacts/screenshots/flight_tilt.png` + 裁剪 `flight_tilt_crop.png` 对照 VAB `vab_tilt_craft.png`：倾斜发动机在飞行中同样歪斜；
+  九发动机 `--orbit --craft artifacts/nine-engines.craft --burn 3` 截图 `nine_engines.png`（全部点燃，日志 `burn=Burning`）。
+- `--vab --vab-tools-test` PASS（含 `tilt True`）、`--vab --vab-test` PASS；默认 `bin/Release` 已重建。
+
+### 69 尾焰上限 50 + 载入 craft 丢失对称组（残留"重影"根因，2027-01-01）
+
+**反馈**：① 尾焰上限改到 50；② 重影问题仍有一点（补充确认：MOVE 箭头平移与 ROTATE 轴环旋转时，旧位置/旁边仍有副本、旋转出现重叠副本）。
+
+**修复**：
+- **尾焰**：`Scene.MaxPlumes` 16 → 50（`SetVesselPlume`/PlumeSim/Waterfall/描述符池全部按该常量缩放）。
+- **残留重影根因**：对称组只存在于 VAB 内存里，`ExportLayout`/`VesselCraftFile` 没写组信息，`FromLayout`/`LoadCraft` 也不恢复。
+  从存档 LOAD（或 `--vab --craft`）后 8 臂/4 发的对称件全是独立件：用 MOVE 箭头只挪选中的一份、其余留在原位（像旧位置残留副本），
+  ROTATE 只转一份、子树绕自身中心甩进邻臂（重叠副本）。修复：
+  - `CraftPart` 增 `SymmetryGroup/SymmetryIndex/SymmetryCount`（默认 0/0/1），craft 写 `symGroup/symIndex/symCount`（非对称件不写）；
+    `ExportLayout` 写出、`FromLayout` 恢复并设置 `_nextSymmetryGroup`、`LoadCraft` 透传 `_nextSymmetryGroup`。
+  - 旧存档无这些键：`InferLegacySymmetryGroups` 按几何重建——同 PartId/Attach/高度/到根轴半径（round 0.01）、
+    角度均匀间隔（±0.05 rad）的 N 件成组；父件须同一个或父件本身同属一个已识别组（镜像子件环，如发动机上的头锥环、
+    侧贴贮箱下的发动机环）。实测 `saves/tulsat-1.craft`（40 件）恢复出 8 个侧贴贮箱、8 个头锥、8 台环发动机三组。
+
+**验证**：
+- Core 全量 **439/439**（排除 2 条既有失败；新增 `对称组随craft保存并在载入后恢复联动`、`旧版craft没有对称字段时按几何重建对称环`）。
+- 临时脚本对 `saves/tulsat-1.craft` 载入后打印分组：parts 9–16、17–24、26–33 各 group=8，中心发动机 25 不分组。
+- 默认 `bin/Release` 重建；`--orbit --craft artifacts/nine-engines.craft --burn 3` 运行正常（`burn=Burning`、截图 `nine_engines50.png`）。
+
+### 70 （已回滚）曾误判重影来自"手柄带动对称兄弟"（2027-01-02）
+
+- 误判：把 `TranslateSelected`/`RotateSelected` 改成只动选中件、不动对称兄弟；总师指出对称组必须能一起动，该改动已在 §71 回滚。
+
+### 71 对称组联动回滚 + 高亮材质锁定不透明（2027-01-02）
+
+- **回滚 §70**：`VabCraft.TranslateSelected`/`RotateSelected` 恢复按 `GetSymmetryGroup(selected)` 的对称保持变换
+  （局部系位移 `R_y(δ_k)·delta` + 共轭旋转 `R_y(δ)·R·R_y(−δ)`）；`IsSelectedGroupMember` 整组高亮恢复；
+  `Program` 高亮与 `--vab-tools-test` 的 `movedAll` 恢复；相关 Core 测试恢复（439 项不变）。
+- **`_highlightMaterial` 显式 `AlphaMode = AlphaMode.Opaque`**：高亮件必须走不透明 PBR 管线（深度写入、不进 Blend 通道），
+  防止它被当作透明混合面/不写深度而留下"透明黄影子"。
+- 代码取证：VAB 每帧只 `AddVabObject` 一次（40 件 → 185 对象，含房间与图标），无重复 draw；VAB 关掉 SSR/平面反射/探针/粒子/尾焰/线条，
+  渲染器无时间累积；`Dielectric` 工厂默认 opaque。若仍看到影子，请以高亮件拖动时的截图为证。
+
+### 72 MOVE 手柄拖动"传送"根因：轴心跟随部件导致参数追逐振荡（2027-01-02）
+
+**反馈**：低画质下截图截不到，录屏后逐帧看才发现——被选中高亮的对称件在**两个位置之间高速来回传送**（录屏受帧率限制才看得到），像是"两个透明黄色同类物"。
+
+**根因（代码取证 + 数值复现）**：
+- MOVE 拖拽每帧调用 `TryBuildVabGizmo(..., out dragPivot, ...)` 取**部件当前中心**当轴心，再用 `TryVabAxisParam(eye, ray, dragPivot, axis, out param)` 求抓取参数，`delta = param - GizmoLastValue` 施加增量后 `GizmoLastValue = param`。
+- 部件一旦移动，轴心也跟着移动：同一鼠标射线下 `param` 立刻退回到接近起始值，下一帧又得到大 delta —— **参数与位移互相追逐**。数值模拟（默认 VAB 相机 yaw 0.55 / pitch 0.16 / Y 轴，鼠标每帧移动 30 px）：`pos` 序列 0.918 → 0.909 → 1.818 → 1.800 → 2.701 → 2.675 …；鼠标停住时更是 1.83 → 0 → 1.83 → 0 的**逐帧乒乓**（±1.83 m）——正是"两个位置反复闪烁"。
+- 高亮用料把整组染成淡黄，两个位置交替出现被看成"两个透明同类物"。
+
+**修复**（`VabSession` + `Program.cs`）：
+- 按下手柄时把**部件中心固定为抓取轴心**存进 `GizmoPivotX/Y/Z`（`GizmoHasPivot`），拖动全程不更新；同时记下起始参数 `GizmoStartParam` 与已施加量 `GizmoAppliedParam`。
+- 每帧 `target = param - GizmoStartParam`（累计位移），`delta = target - GizmoAppliedParam`，`TranslateSelected(...)` 成功后 `GizmoAppliedParam = target` —— 用固定轴心求参数，避免逐帧累加漂移。
+- `GizmoAxis` 归零/切工具时同步 `GizmoHasPivot = false`（8 处重置点全部覆盖）。ROTATE 仍用部件中心（原地旋转，中心不动）。
+- 临时 `--vab-move-sim` 模拟（40→30 件存档，固定轴心累计模式）：px 每帧 +24 → target 1.582/3.103/4.566/… 单调增长，`part9.X` 同步单调；已移除该调试开关。
+
+**验证**：`--vab --vab-tools-test` PASS（`movedAll=True`、`tilt True`）；Core `VabBuildToolsTests` 17/17；默认 `bin/Release` 重建。
+
+### 73 MOVE/ROTATE 手柄拖动不跟光标：拖拽期间冻结手柄尺寸（2027-01-02）
+
+**反馈**：闪烁重影已解决；手柄拖动时仍不跟随光标。
+
+**根因**：`TryBuildVabGizmo` 的手柄长度 `size = clamp(到相机距离 × 0.16, 1, 24)` 每帧按部件**当前位置**重算。
+拖动时部件沿轴靠近/远离相机 → 距离变化 → 箭头长度在拖动中自己伸缩，抓点（按下时的尖端）相对光标漂移。
+数值验证（默认相机距离 26 m、每帧 40 px）：原实现 7 帧后尖端偏 25 px，且每帧递增；冻结尺寸后 X/Y/Z 三轴偏差均为 0.00 px。
+
+**修复**：
+- `VabSession.GizmoSize` 在按下那一帧存下 `gizmoSize`；`TryBuildVabGizmo(..., double fixedSize = 0.0)` 用冻结尺寸；
+  `GizmoHasPivot` 有效期间（拖动中）拖拽测量与每帧绘制手柄都用 `GizmoSize`，松开/切工具/重置 `GizmoAxis` 时一起失效。
+- 面板显示放大再还原时的手柄尺寸在拖动结束下一帧恢复按距离计算。
+
+**验证**：`--vab --vab-tools-test` PASS（`movedAll=True`、`tilt True`）；Core `VabBuildToolsTests` 17/17。
+默认 `bin/Release` 当次因总师运行中的 Viewer 占用 exe 未覆盖（代码已在 `artifacts/chkP` 构建验证），关掉后需重跑 `scripts\build.cmd`。
+
+### 74 手柄偏移真正根因：累计位移初值填成了 startParam（2027-01-02）
+
+**反馈**：§73 之后手柄仍不跟随光标、有明显偏移。
+
+**取证（合成鼠标走真实代码路径）**：临时 `--vab-drag-test` 用合成鼠标在画面里按下箭头尖端、逐帧沿轴推进，
+直接读 `GizmoStartParam / GizmoAppliedParam / 绘制手柄 / 投影`。按下帧日志：
+`start=4.724 applied=0.000`（应为 0）→ 部件中心立刻从 X=0 跳到 X=-4.72（抓箭头尖端 = 4.72 m ≈ 144 px），
+之后每帧都带着这个偏移（`err=-144.3` → `-162.3 px` 随透视略增）。
+
+**根因**：§72 把 MOVE 拖拽改成累计位移时，按下帧写成
+`GizmoAppliedParam = GizmoLastValue`（= startParam 参数值），而每帧算的是
+`delta = (param - startParam) - GizmoAppliedParam`。按下帧 `param == startParam`，
+`delta = -startParam` → 部件被反向平移 startParam（抓得越靠外跳得越远，看起来就是手柄永远偏一大截）。
+正确初值应是 **位移 0**。
+
+**修复**：`GizmoAppliedParam = 0.0`（`Program.cs` 按下分支，注释写明单位是米、不是参数值）。
+手柄尺寸冻结（§73）保留：两者是两个独立问题。
+
+**验证**：修复后同一合成拖拽日志：X/Y/Z 三轴、抓尖端或箭杆、沿轴或水平拖动，误差 `|err| = 0.0 px`
+（水平拖 8 帧后仅 0.6 px 透视横向漂移）；旋转三环拖拽材料点与光标射线共线误差 `perp = 0.00 px`。
+临时测试已移除；`--vab-tools-test` PASS、`--vab-test` PASS、Core `VabBuildToolsTests` 17/17、默认 `bin/Release` 重建。

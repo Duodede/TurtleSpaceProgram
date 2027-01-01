@@ -48,6 +48,10 @@ public static class LandingGear
         {
             PartInstance instance = assembly.Parts[i];
             PartDefinition part = instance.Definition;
+            Quat orientation = instance.EffectiveOrientation;
+            Double3 axis = orientation.Rotate(Double3.UnitY);
+            Double3 u = orientation.Rotate(Double3.UnitX);
+            Double3 v = orientation.Rotate(Double3.UnitZ);
 
             for (int ring = 0; ring < RingsPerPart; ring++)
             {
@@ -56,29 +60,24 @@ public static class LandingGear
                 // 零件可能是倒锥（发动机），半径沿轴向线性变化。
                 double radius = part.Diameter * 0.5 +
                                 (part.TopDiameter * 0.5 - part.Diameter * 0.5) * t;
+                if (radius <= 1e-6) continue;
 
-                double y = instance.BaseOffset + part.Length * t - centerOfMass;
-                AddRing(points, y, radius, RingPoints, instance.OffsetX - centerOfMassX,
-                    instance.OffsetZ - centerOfMassZ);
+                // 环心沿部件自身轴线取站；圆环在垂直于轴线的平面（u/v）里，倾斜部件也能正确贴地。
+                Double3 ringCenter = instance.Position + (axis * ((t - 0.5) * part.Length));
+                for (int k = 0; k < RingPoints; k++)
+                {
+                    double angle = System.Math.Tau * k / RingPoints;
+                    Double3 point = ringCenter
+                                    + (u * (System.Math.Cos(angle) * radius))
+                                    + (v * (System.Math.Sin(angle) * radius));
+                    points.Add(new Double3(
+                        point.X - centerOfMassX,
+                        point.Y - centerOfMass,
+                        point.Z - centerOfMassZ));
+                }
             }
         }
 
         return points.ToArray();
-    }
-
-    private static void AddRing(List<Double3> points, double y, double radius, int count,
-        double centerX, double centerZ)
-    {
-        // 半径为零的“尖顶”不需要采样点；否则会堆出一圈重合点。
-        if (radius <= 1e-6) return;
-
-        for (int i = 0; i < count; i++)
-        {
-            double angle = System.Math.Tau * i / count;
-            points.Add(new Double3(
-                centerX + (System.Math.Cos(angle) * radius),
-                y,
-                centerZ + (System.Math.Sin(angle) * radius)));
-        }
     }
 }

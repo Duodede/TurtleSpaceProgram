@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Brutal.ImGuiApi;
 using Brutal.Numerics;
 using TSP.Core.Editor;
+using TSP.Core.Numerics;
 using TSP.Core.Parts;
 
 namespace TSP.Viewer;
@@ -11,12 +12,64 @@ namespace TSP.Viewer;
 /// VAB 一帧里的会话状态：已放部件、镜头、菜单与"携带部件"的鼠标手势。
 /// 部件放置语义与镜头数学都在 TSP.Core.Editor（可 headless 单测）；这里只把它们和窗口输入接起来。
 /// </summary>
+internal enum VabToolMode
+{
+    None,
+    Move,
+    Rotate,
+}
+
 internal sealed class VabSession
 {
     public readonly VabCraft Craft = new();
     public readonly VabOrbitCamera Camera = new();
 
     public bool MenuOpen;
+
+    /// <summary>当前建造工具：无 / 平移 / 旋转。</summary>
+    public VabToolMode Tool = VabToolMode.None;
+
+    /// <summary>平移/旋转是否连同所选的子树（连接部件）一起。</summary>
+    public bool IncludeConnected = true;
+
+    /// <summary>等待玩家点击一个部件来设定对称中心。</summary>
+    public bool PickCenterMode;
+
+    /// <summary>部件右键资源菜单（打开中的部件下标；-1 关闭）。</summary>
+    public int PartMenuIndex = -1;
+    public float2 PartMenuPos;
+
+    /// <summary>正在拖动资源条编辑（-1 没有）。</summary>
+    public int ResourceDragPart = -1;
+    public ResourceType ResourceDragType;
+
+    /// <summary>三轴手柄拖拽状态：-1 = 未拖动；0/1/2 = 正在拖 X/Y/Z 轴；GizmoRotate 区分旋转环。</summary>
+    public int GizmoAxis = -1;
+    public bool GizmoRotate;
+    public double GizmoLastValue;
+
+    /// <summary>
+    /// MOVE 拖拽的固定抓取原点（按下那一帧的轴心）与该帧的参数。拖动中**不要**用部件当前位置重算轴心：
+    /// 轴心每帧跟着部件走会让参数与位移互相追逐（部件在抓点两侧来回跳）。
+    /// 每帧用 "当前参数 − 起始参数" 作为**累计位移**（从按下时的位置算起），浮点不累加漂移。
+    /// `GizmoAppliedParam` 已施加的**位移**（单位 m，按下时必须是 0，不是参数值——填成 startParam
+    /// 会让按下帧立刻把部件往反方向跳 startParam，抓箭头尖端就是几个米的偏移）。
+    /// </summary>
+    public double GizmoPivotX;
+    public double GizmoPivotY;
+    public double GizmoPivotZ;
+    public double GizmoStartParam;
+    public double GizmoAppliedParam;
+    public bool GizmoHasPivot;
+
+    /// <summary>拖动期间冻结的手柄尺寸：否则部件沿轴靠近/远离相机时箭头长度重算，抓点会漂离光标。</summary>
+    public double GizmoSize;
+
+    public void ClosePartMenu()
+    {
+        PartMenuIndex = -1;
+        ResourceDragPart = -1;
+    }
 
     /// <summary>触发"携带"的那次鼠标左键是否仍按着（用于区分"拖进画面松手放置"和"点选后再点画面"）。</summary>
     public bool CarryPressHeld;
@@ -45,6 +98,19 @@ internal sealed class VabSession
         Craft.CancelCarry();
         CarryPressHeld = false;
     }
+}
+
+/// <summary>VAB 选中部件的三轴手柄（屏幕坐标）：移动是三根带箭头的轴，旋转是三个轴环。</summary>
+internal sealed class VabGizmoView
+{
+    public bool Visible;
+    public bool Rotate;
+    public float2 Origin;
+    public readonly float2[] AxisEnds = new float2[3];
+    public readonly bool[] AxisValid = new bool[3];
+    public readonly float2[][] Rings = new float2[3][];
+    public int HoverAxis = -1;
+    public int ActiveAxis = -1;
 }
 
 /// <summary>
@@ -197,6 +263,272 @@ internal static class VabUi
         || HitSaveButton(mouse, width, scale)
         || HitLoadButton(mouse, width, scale);
 
+    private static void DrawToolbar(
+        ImDrawListPtr background,
+        ImDrawListPtr foreground,
+        ImFontPtr font,
+        float2 mouse,
+        int width,
+        int height,
+        float scale,
+        VabSession session)
+    {
+        VabToolbarLayout layout = BuildToolbar(width, height, scale);
+        bool busy = session.Craft.IsCarrying || session.MenuOpen;
+
+        void Button(ImDrawListPtr dl, VabRect rect, string label, bool active, bool enabled = true)
+        {
+            bool hovered = enabled && rect.Contains(mouse);
+            ImColor8 fill = !enabled
+                ? new ImColor8(20, 25, 34, 190)
+                : active
+                    ? new ImColor8(38, 102, 152, 245)
+                    : hovered ? new ImColor8(36, 54, 78, 245) : new ImColor8(21, 30, 45, 232);
+            ImColor8 border = !enabled
+                ? new ImColor8(42, 52, 68, 180)
+                : active
+                    ? new ImColor8(128, 212, 255, 255)
+                    : hovered ? new ImColor8(124, 170, 224, 250) : new ImColor8(64, 86, 116, 230);
+            ImColor8 textColor = !enabled
+                ? new ImColor8(92, 104, 122, 200)
+                : active ? new ImColor8(238, 250, 255, 255) : new ImColor8(206, 220, 238, 255);
+            dl.AddRectFilled(rect.Min, rect.Max, fill, 3f * scale);
+            dl.AddRect(rect.Min, rect.Max, border, 3f * scale);
+            DrawCenteredText(dl, font, label, 11.5f * scale, rect.Min, rect.Max, textColor);
+        }
+
+        // 工具条底板
+        float x0 = layout.SymMinus.Min.X - (5f * scale);
+        float x1 = layout.WithConnected.Max.X + (5f * scale);
+        background.AddRectFilled(new float2(x0, 8f * scale), new float2(x1, 46f * scale),
+            new ImColor8(11, 16, 25, 220), 4f * scale);
+
+        Button(foreground, layout.SymMinus, "-", false, !busy);
+        DrawCenteredText(foreground, font, $"SYM {session.Craft.SymmetryCount}", 12f * scale,
+            layout.SymLabel.Min, layout.SymLabel.Max, new ImColor8(228, 238, 252, 255));
+        Button(foreground, layout.SymPlus, "+", false, !busy);
+
+        string angleLabel = session.Craft.SurfaceAngleSnapDegrees <= 0.0
+            ? "ANGLE FREE"
+            : $"ANGLE {session.Craft.SurfaceAngleSnapDegrees:0}";
+        Button(foreground, layout.Angle, angleLabel, false, !busy);
+
+        bool customCenter = session.Craft.CustomSymmetryCenter;
+        Button(foreground, layout.Center, customCenter ? "CENTER PART" : "CENTER ROOT", customCenter, !busy);
+        Button(foreground, layout.Pick, session.PickCenterMode ? "PICK*" : "PICK", session.PickCenterMode, !busy);
+
+        Button(foreground, layout.Move, "MOVE", session.Tool == VabToolMode.Move, !busy);
+        Button(foreground, layout.Rotate, "ROTATE", session.Tool == VabToolMode.Rotate, !busy);
+        Button(foreground, layout.WithConnected, session.IncludeConnected ? "WITH PARTS" : "SINGLE", session.IncludeConnected, !busy);
+
+        if (session.PickCenterMode)
+        {
+            foreground.AddText(font, 12f * scale,
+                new float2(layout.SymMinus.Min.X, 50f * scale),
+                new ImColor8(255, 214, 140, 245), "Click a placed part to set the symmetry axis (Esc cancels)");
+        }
+        else if (session.Tool != VabToolMode.None && !session.Craft.IsCarrying)
+        {
+            string tip = session.Tool == VabToolMode.Move
+                ? "MOVE: click a part, then drag the X / Y / Z arrow"
+                : "ROTATE: click a part, then drag the X / Y / Z ring";
+            foreground.AddText(font, 12f * scale,
+                new float2(layout.SymMinus.Min.X, 50f * scale),
+                new ImColor8(170, 210, 240, 235), tip + (session.IncludeConnected ? " (with attached)" : " (single)"));
+        }
+    }
+
+    private static void DrawDeleteZone(
+        ImDrawListPtr dl,
+        ImFontPtr font,
+        float2 mouse,
+        int width,
+        int height,
+        float scale,
+        VabSession session)
+    {
+        VabRect zone = DeleteZone(width, height, scale);
+        bool active = session.Craft.IsCarrying;
+        bool dropArmed = active && session.Craft.CarriedFromScene;
+        bool hovered = dropArmed && zone.Contains(mouse);
+        if (!active)
+        {
+            dl.AddRectFilled(zone.Min, zone.Max, new ImColor8(18, 22, 30, 150), 4f * scale);
+            dl.AddRect(zone.Min, zone.Max, new ImColor8(66, 76, 92, 170), 2f * scale);
+            DrawCenteredText(dl, font, "DROP TO DELETE", 11f * scale, zone, new ImColor8(112, 124, 142, 190));
+            return;
+        }
+
+        ImColor8 fill = !dropArmed ? new ImColor8(24, 28, 36, 200)
+            : hovered ? new ImColor8(132, 38, 44, 245) : new ImColor8(74, 28, 34, 225);
+        ImColor8 border = !dropArmed ? new ImColor8(82, 92, 110, 210)
+            : hovered ? new ImColor8(255, 150, 150, 255) : new ImColor8(190, 90, 96, 240);
+        dl.AddRectFilled(zone.Min, zone.Max, fill, 4f * scale);
+        dl.AddRect(zone.Min, zone.Max, border, 2.5f * scale);
+        string label = dropArmed ? (hovered ? "RELEASE TO DELETE" : "DRAG HERE TO DELETE") : "NEW PART - RIGHT-CLICK CANCEL";
+        DrawCenteredText(dl, font, label, 10.5f * scale, zone,
+            dropArmed ? new ImColor8(255, 224, 224, 255) : new ImColor8(150, 160, 176, 220));
+    }
+
+    private static void DrawGizmo(ImDrawListPtr dl, ImFontPtr font, VabGizmoView gizmo, float scale)
+    {
+        if (!gizmo.Visible) return;
+
+        static ImColor8 BaseColor(int axis) => axis switch
+        {
+            0 => new ImColor8(240, 88, 88, 245),
+            1 => new ImColor8(92, 216, 118, 245),
+            _ => new ImColor8(92, 150, 250, 245),
+        };
+
+        static ImColor8 HotColor(int axis) => axis switch
+        {
+            0 => new ImColor8(255, 150, 150, 255),
+            1 => new ImColor8(160, 255, 186, 255),
+            _ => new ImColor8(160, 205, 255, 255),
+        };
+
+        int active = gizmo.ActiveAxis;
+        int hover = active >= 0 ? active : gizmo.HoverAxis;
+
+        if (gizmo.Rotate)
+        {
+            for (int axis = 0; axis < 3; axis++)
+            {
+                float2[]? ring = gizmo.Rings[axis];
+                if (ring is null || ring.Length < 2) continue;
+                bool hot = hover == axis;
+                ImColor8 color = hot ? HotColor(axis) : BaseColor(axis);
+                float thickness = (hot ? 3.2f : 2.0f) * scale;
+                for (int i = 0; i < ring.Length - 1; i++)
+                    dl.AddLine(ring[i], ring[i + 1], color, thickness);
+            }
+        }
+        else
+        {
+            for (int axis = 0; axis < 3; axis++)
+            {
+                if (!gizmo.AxisValid[axis]) continue;
+                float2 origin = gizmo.Origin;
+                float2 end = gizmo.AxisEnds[axis];
+                bool hot = hover == axis;
+                ImColor8 color = hot ? HotColor(axis) : BaseColor(axis);
+                float thickness = (hot ? 3.6f : 2.6f) * scale;
+                dl.AddLine(origin, end, color, thickness);
+
+                float2 delta = end - origin;
+                float length = MathF.Sqrt((delta.X * delta.X) + (delta.Y * delta.Y));
+                if (length > 1e-3f)
+                {
+                    float2 dir = delta / length;
+                    float2 perp = new(-dir.Y, dir.X);
+                    float2 baseCenter = end - (dir * (12f * scale));
+                    float2 p1 = baseCenter + (perp * (5.5f * scale));
+                    float2 p2 = baseCenter - (perp * (5.5f * scale));
+                    dl.AddTriangleFilled(end, p1, p2, color);
+                }
+
+                string label = axis switch { 0 => "X", 1 => "Y", _ => "Z" };
+                float2 labelPos = end + (delta / MathF.Max(length, 1e-3f) * (14f * scale))
+                                  - new float2(4f * scale, 8f * scale);
+                dl.AddText(font, 13f * scale, labelPos, color, label);
+            }
+        }
+
+        dl.AddCircleFilled(gizmo.Origin, 4f * scale, new ImColor8(246, 248, 252, 255));
+    }
+
+    private static void DrawPartMenu(
+        ImDrawListPtr dl,
+        ImFontPtr font,
+        int width,
+        int height,
+        float scale,
+        VabSession session,
+        IReadOnlyList<PartDefinition> parts)
+    {
+        VabPartMenuLayout layout = BuildPartMenu(
+            session.Craft, session.PartMenuIndex, session.PartMenuPos, width, height, scale);
+        dl.AddRectFilled(layout.Panel.Min, layout.Panel.Max, new ImColor8(13, 18, 28, 245), 4f * scale);
+        dl.AddRect(layout.Panel.Min, layout.Panel.Max, new ImColor8(84, 112, 150, 240), 2f * scale);
+
+        VabPartPlacement placement = session.Craft.Parts[session.PartMenuIndex];
+        string title = placement.PartId;
+        foreach (PartDefinition part in parts)
+        {
+            if (part.Id == placement.PartId)
+            {
+                title = part.DisplayName.StartsWith("Tulsat ", StringComparison.Ordinal)
+                    ? part.DisplayName["Tulsat ".Length..]
+                    : part.DisplayName;
+                break;
+            }
+        }
+
+        dl.AddText(font, 13f * scale,
+            new float2(layout.Panel.Min.X + (10f * scale), layout.Panel.Min.Y + (8f * scale)),
+            new ImColor8(238, 246, 255, 255), title);
+        dl.AddText(font, 10.5f * scale,
+            new float2(layout.Panel.Min.X + (10f * scale), layout.Panel.Min.Y + (26f * scale)),
+            new ImColor8(136, 156, 184, 255), "RIGHT-CLICK PART MENU  -  drag bars to set load");
+
+        if (layout.Rows.Count == 0)
+        {
+            dl.AddText(font, 12f * scale,
+                new float2(layout.Panel.Min.X + (10f * scale), layout.Panel.Min.Y + (48f * scale)),
+                new ImColor8(150, 166, 190, 255), "No resources on this part");
+        }
+
+        float2 mouse = ImGui.GetIO().MousePos;
+        foreach ((ResourceType type, VabRect bar, double amount, double capacity) in layout.Rows)
+        {
+            DrawPartMenuResourceBar(dl, font, bar, type, amount, capacity, scale,
+                session.ResourceDragPart == session.PartMenuIndex && session.ResourceDragType == type, mouse);
+        }
+
+        bool closeHovered = layout.Close.Contains(mouse);
+        dl.AddRectFilled(layout.Close.Min, layout.Close.Max,
+            closeHovered ? new ImColor8(86, 46, 52, 245) : new ImColor8(28, 36, 52, 240), 3f * scale);
+        dl.AddRect(layout.Close.Min, layout.Close.Max,
+            closeHovered ? new ImColor8(240, 140, 148, 255) : new ImColor8(76, 94, 122, 230), 2f * scale);
+        DrawCenteredText(dl, font, "CLOSE", 12f * scale, layout.Close.Min, layout.Close.Max,
+            new ImColor8(232, 240, 252, 255));
+    }
+
+    private static void DrawPartMenuResourceBar(
+        ImDrawListPtr dl,
+        ImFontPtr font,
+        VabRect bar,
+        ResourceType type,
+        double amount,
+        double capacity,
+        float scale,
+        bool editing,
+        float2 mouse)
+    {
+        float fraction = capacity > 0.0 ? (float)Math.Clamp(amount / capacity, 0.0, 1.0) : 0f;
+        dl.AddRectFilled(bar.Min, bar.Max, new ImColor8(22, 30, 44, 245), 3f * scale);
+        if (fraction > 0f)
+        {
+            ImColor8 fill = type switch
+            {
+                ResourceType.LiquidHydrogen => new ImColor8(80, 170, 240, 245),
+                ResourceType.LiquidOxygen => new ImColor8(70, 110, 225, 245),
+                ResourceType.ElectricCharge => new ImColor8(235, 196, 70, 245),
+                _ => new ImColor8(120, 200, 160, 245),
+            };
+            dl.AddRectFilled(bar.Min, new float2(bar.Min.X + (bar.Width * fraction), bar.Max.Y), fill, 3f * scale);
+        }
+
+        dl.AddRect(bar.Min, bar.Max,
+            editing ? new ImColor8(255, 224, 150, 255) : new ImColor8(104, 132, 170, 240), 2f * scale);
+
+        ResourceDefinition definition = ResourceCatalog.Get(type);
+        string unit = ResourceCatalog.IsPropellant(type) ? " kg" : "";
+        string text = $"{definition.Symbol}   {amount:F1} / {capacity:F1}{unit}";
+        DrawCenteredText(dl, font, text, 11.5f * scale, bar.Min, bar.Max, new ImColor8(246, 250, 255, 255));
+    }
+
     public static (float2 Min, float2 Max) MenuButtonRect(int index, int width, int height, float scale)
     {
         float panelX = (width - (MenuPanelWidth * scale)) * 0.5f;
@@ -212,13 +544,119 @@ internal static class VabUi
         return mouse.X >= min.X && mouse.X <= max.X && mouse.Y >= min.Y && mouse.Y <= max.Y;
     }
 
+    internal readonly record struct VabRect(float2 Min, float2 Max)
+    {
+        public bool Contains(float2 p) => p.X >= Min.X && p.X <= Max.X && p.Y >= Min.Y && p.Y <= Max.Y;
+        public float Width => Max.X - Min.X;
+        public float Height => Max.Y - Min.Y;
+    }
+
+    /// <summary>VAB 顶部建造工具条（对称数量 / 侧贴角度 / 对称中心 / 平移旋转工具 / 包含子树）的屏幕布局。</summary>
+    internal sealed class VabToolbarLayout
+    {
+        public VabRect SymMinus, SymLabel, SymPlus, Angle, Center, Pick, Move, Rotate, WithConnected;
+    }
+
+    internal static VabToolbarLayout BuildToolbar(int width, int height, float scale)
+    {
+        float x = SidebarWidth(scale) + (14f * scale);
+        float y = 12f * scale;
+        float h = 28f * scale;
+        float gap = 5f * scale;
+
+        VabRect Next(float w)
+        {
+            var rect = new VabRect(new float2(x, y), new float2(x + (w * scale), y + h));
+            x += (w * scale) + gap;
+            return rect;
+        }
+
+        return new VabToolbarLayout
+        {
+            SymMinus = Next(22f),
+            SymLabel = Next(58f),
+            SymPlus = Next(22f),
+            Angle = Next(96f),
+            Center = Next(122f),
+            Pick = Next(48f),
+            Move = Next(62f),
+            Rotate = Next(74f),
+            WithConnected = Next(108f),
+        };
+    }
+
+    internal static bool IsOverToolbar(float2 mouse, int width, int height, float scale)
+    {
+        VabToolbarLayout layout = BuildToolbar(width, height, scale);
+        return layout.SymMinus.Contains(mouse) || layout.SymLabel.Contains(mouse) || layout.SymPlus.Contains(mouse)
+               || layout.Angle.Contains(mouse) || layout.Center.Contains(mouse) || layout.Pick.Contains(mouse)
+               || layout.Move.Contains(mouse) || layout.Rotate.Contains(mouse) || layout.WithConnected.Contains(mouse);
+    }
+
+    internal static VabRect DeleteZone(int width, int height, float scale)
+    {
+        float x1 = width - (20f * scale);
+        float y1 = height - (52f * scale);
+        float w = 176f * scale;
+        float h = 58f * scale;
+        return new VabRect(new float2(x1 - w, y1 - h), new float2(x1, y1));
+    }
+
+    internal static bool IsOverDeleteZone(float2 mouse, int width, int height, float scale) =>
+        DeleteZone(width, height, scale).Contains(mouse);
+
+    internal sealed class VabPartMenuLayout
+    {
+        public VabRect Panel;
+        public VabRect Close;
+        public readonly List<(ResourceType Type, VabRect Bar, double Amount, double Capacity)> Rows = new();
+    }
+
+    internal static VabPartMenuLayout BuildPartMenu(
+        VabCraft craft, int partIndex, float2 menuPos, int width, int height, float scale)
+    {
+        IReadOnlyList<VabPartResourceState> resources = craft.GetPartResources(partIndex);
+        float panelW = 286f * scale;
+        float pad = 10f * scale;
+        float headerH = 40f * scale;
+        float rowH = 24f * scale;
+        float rowGap = 5f * scale;
+        float closeH = 26f * scale;
+        float contentH = resources.Count == 0 ? (20f * scale) : ((resources.Count * rowH) + ((resources.Count - 1) * rowGap));
+        float panelH = pad + headerH + contentH + (8f * scale) + closeH + pad;
+
+        float x = Math.Clamp(menuPos.X + (14f * scale), 4f, MathF.Max(4f, width - panelW - 4f));
+        float y = Math.Clamp(menuPos.Y + (14f * scale), 4f, MathF.Max(4f, height - panelH - 4f));
+        var panel = new VabRect(new float2(x, y), new float2(x + panelW, y + panelH));
+        var layout = new VabPartMenuLayout
+        {
+            Panel = panel,
+            Close = new VabRect(
+                new float2(x + pad, panel.Max.Y - pad - closeH),
+                new float2(x + pad + (78f * scale), panel.Max.Y - pad)),
+        };
+
+        float rowY = y + pad + headerH;
+        foreach (VabPartResourceState resource in resources)
+        {
+            var bar = new VabRect(
+                new float2(x + pad, rowY),
+                new float2(panel.Max.X - pad, rowY + rowH));
+            layout.Rows.Add((resource.Type, bar, resource.Amount, resource.Capacity));
+            rowY += rowH + rowGap;
+        }
+
+        return layout;
+    }
+
     /// <summary>画整帧 VAB UI：竖向部件栏、退出按钮、底部操作提示；菜单打开时只画菜单遮罩。</summary>
     public static void Draw(
         int width,
         int height,
         float scale,
         VabSession session,
-        IReadOnlyList<PartDefinition> parts)
+        IReadOnlyList<PartDefinition> parts,
+        VabGizmoView? gizmo = null)
     {
         if (session.MenuOpen)
         {
@@ -233,8 +671,15 @@ internal static class VabUi
 
         DrawSidebar(background, mouse, width, height, scale, session, parts, font);
         DrawTopButtons(foreground, mouse, width, scale, font);
+        DrawToolbar(background, foreground, font, mouse, width, height, scale, session);
+        DrawDeleteZone(foreground, font, mouse, width, height, scale, session);
+        if (gizmo is { Visible: true })
+            DrawGizmo(foreground, font, gizmo, scale);
         DrawStaging(background, font, mouse, width, scale, session.Craft.GetStageGroups());
         DrawHints(foreground, width, height, scale, font);
+        if (session.PartMenuIndex >= 0 && session.Craft.Count > 0
+            && session.PartMenuIndex < session.Craft.Count)
+            DrawPartMenu(foreground, font, width, height, scale, session, parts);
     }
 
     private static void DrawSidebar(
@@ -388,7 +833,7 @@ internal static class VabUi
         float x0 = sidebarW + (20f * scale);
         float x1 = width - (20f * scale);
         dl.AddRectFilled(new float2(x0, y - (7f * scale)), new float2(x1, y + (23f * scale)), new ImColor8(8, 12, 19, 185));
-        string hint = "Drag empty space: orbit    Wheel: up / down    Shift+Wheel: zoom    Caps: stack    Side: surface";
+        string hint = "Drag empty: orbit   Wheel: up/down   Shift+Wheel: zoom   Caps: stack   Side: surface   Right-click part: resources   Drag to bin: delete";
         float2 size = font.CalcTextSizeA(13f * scale, float.MaxValue, 0f, hint);
         float2 pos = new(
             x0 + ((x1 - x0 - size.X) * 0.5f),
@@ -628,6 +1073,14 @@ internal static class VabUi
         dl.AddRect(min, max, hovered ? new ImColor8(120, 186, 255, 255) : new ImColor8(62, 82, 112, 255), 3f * scale);
         DrawCenteredText(dl, font, label, 19f * scale, min, max, new ImColor8(238, 245, 255, 255));
     }
+
+    private static void DrawCenteredText(
+        ImDrawListPtr dl,
+        ImFontPtr font,
+        string text,
+        float fontSize,
+        VabRect rect,
+        ImColor8 color) => DrawCenteredText(dl, font, text, fontSize, rect.Min, rect.Max, color);
 
     private static void DrawCenteredText(
         ImDrawListPtr dl,

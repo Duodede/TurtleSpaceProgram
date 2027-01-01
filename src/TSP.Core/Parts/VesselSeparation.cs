@@ -335,7 +335,9 @@ public static class VesselSeparation
                 instance.OffsetX,
                 instance.Position.Y,
                 instance.OffsetZ,
-                instance.Stage));
+                instance.Stage,
+                null,
+                instance.EffectiveOrientation));
         }
 
         newToOld = ordered.ToArray();
@@ -371,7 +373,9 @@ public static class VesselSeparation
                 newParent,
                 PartAttachKind.StackTop,
                 new Double3(old.OffsetX, old.Position.Y - minBottom, old.OffsetZ),
-                stage: -1));
+                stage: -1,
+                resourceLoads: null,
+                orientation: old.EffectiveOrientation));
             result.Add(i);
         }
 

@@ -15,10 +15,24 @@ public readonly record struct VabPartPlacement(
     double BaseY,
     double Z,
     int ParentIndex = -1,
-    PartAttachKind Attach = PartAttachKind.Root)
+    PartAttachKind Attach = PartAttachKind.Root,
+    Quat Rotation = default)
 {
+    /// <summary>部件姿态（单位四元数；未旋转时为 <see cref="Quat.Identity" />）。</summary>
+    public Quat EffectiveRotation => Rotation.LengthSquared > 1e-12 ? Rotation : Quat.Identity;
+
     public double CenterY(PartDefinition definition) => BaseY + (definition.Length * 0.5);
+
+    /// <summary>部件几何中心（房间坐标；旋转绕的就是这个点）。</summary>
+    public Double3 CenterPoint(PartDefinition definition) => new(X, CenterY(definition), Z);
+
+    /// <summary>旋转后部件局部底面中心的位置（模型原点）。</summary>
+    public Double3 BottomPoint(PartDefinition definition) =>
+        CenterPoint(definition) - (EffectiveRotation.Rotate(Double3.UnitY) * (definition.Length * 0.5));
 }
+
+/// <summary>VAB 部件右键菜单里的资源条：当前装填量 / 容量（kg 或 EC）。</summary>
+public readonly record struct VabPartResourceState(ResourceType Type, double Amount, double Capacity);
 
 /// <summary>VAB 车间里自动级间段罩的摆放预览（房间坐标，底面中心在 BaseY）。</summary>
 public readonly record struct VabInterstagePlacement(
@@ -34,6 +48,14 @@ public enum VabHitRegion
     Side,
     TopCap,
     BottomCap,
+}
+
+/// <summary>VAB 平移/旋转工具的轴（世界坐标轴，也是三轴手柄的三根轴）。</summary>
+public enum VabAxis
+{
+    X = 0,
+    Y = 1,
+    Z = 2,
 }
 
 /// <summary>射线拾取到的一个部件：命中的部件下标、命中点与命中的表面区域。</summary>
@@ -71,6 +93,10 @@ public sealed class VabStageGroup
 /// </summary>
 public sealed class VabCraft
 {
+    public const int MinSymmetry = 1;
+    public const int MaxSymmetry = 10;
+    public const double DefaultSurfaceAngleSnapDegrees = 15.0;
+
     private sealed class Node
     {
         public string PartId = string.Empty;
@@ -83,6 +109,21 @@ public sealed class VabCraft
         /// <summary>分级级号（显式值；-1 = 按树自动推导）。</summary>
         public int Stage = -1;
 
+        /// <summary>各资源自定义装填量（下标 = ResourceType；null = 全部按容量加满）。</summary>
+        public double[]? ResourceLoads;
+
+        /// <summary>对称组编号（0 = 不属于任何对称组）：同组节点是同一个部件围绕对称轴的 N 份副本。</summary>
+        public int SymmetryGroup;
+
+        /// <summary>在对称组里的副本序号（0..SymmetryCount-1，与父对称组的序号对齐）。</summary>
+        public int SymmetryIndex;
+
+        /// <summary>对称组份数（非对称件为 1）。</summary>
+        public int SymmetryCount = 1;
+
+        /// <summary>部件姿态（世界朝向；局部 +Y = 部件轴，Identity = 竖直正放）。</summary>
+        public Quat Orientation = Quat.Identity;
+
         public double Radius(PartDefinition definition) => Math.Max(definition.Diameter, definition.TopDiameter) * 0.5;
 
         public Node Clone() => new()
@@ -94,6 +135,11 @@ public sealed class VabCraft
             Cy = Cy,
             Cz = Cz,
             Stage = Stage,
+            ResourceLoads = ResourceLoads is null ? null : (double[])ResourceLoads.Clone(),
+            SymmetryGroup = SymmetryGroup,
+            SymmetryIndex = SymmetryIndex,
+            SymmetryCount = SymmetryCount,
+            Orientation = Orientation,
         };
     }
 
@@ -107,6 +153,16 @@ public sealed class VabCraft
     private int _carryAttachParent = -1;    // 在 _parts 里的父部件下标
     private PartAttachKind _carryAttachKind = PartAttachKind.Root;
     private bool _carrySnapped;
+    // 从对称组里拿起的部件：重新放置时要恢复的对称份数（1 = 非对称拿取）。
+    private int _carrySymmetryCount = 1;
+
+    private int _symmetryCount = 1;
+    private int _nextSymmetryGroup = 1;
+    private bool _customSymmetryCenter;
+    private double _symmetryCenterX;
+    private double _symmetryCenterZ;
+    private double _surfaceAngleSnapDegrees = DefaultSurfaceAngleSnapDegrees;
+    private int _selectedPart = -1;
 
     private List<VabPartPlacement>? _partsView;
     private List<VabPartPlacement>? _carryView;
@@ -123,6 +179,239 @@ public sealed class VabCraft
     public int Count => _parts.Count;
 
     public bool IsEmpty => _parts.Count == 0;
+
+    /// <summary>对称建造数量（1 = 关闭；1..10，围绕对称轴每 2π/N 复制一份）。</summary>
+    public int SymmetryCount => _symmetryCount;
+
+    /// <summary>侧贴时绕目标轴的角度吸附步长（度）；0 = 不限制。</summary>
+    public double SurfaceAngleSnapDegrees => _surfaceAngleSnapDegrees;
+
+    /// <summary>当前选中的部件下标（-1 = 无；供平移/旋转工具用）。</summary>
+    public int SelectedPart => _selectedPart >= 0 && _selectedPart < _parts.Count ? _selectedPart : -1;
+
+    /// <summary>当前携带的部件是不是从场景里拿起来的（true：可拖到删除区删除整棵子树；false：从竖栏新拿的）。</summary>
+    public bool CarriedFromScene => IsCarrying && _carryOriginal is not null;
+
+    /// <summary>对称中心（房间 XZ）：默认取根部件轴线，自选时用 SetSymmetryCenter 指定的点。</summary>
+    public (double X, double Z) SymmetryCenter
+    {
+        get
+        {
+            if (_customSymmetryCenter)
+                return (_symmetryCenterX, _symmetryCenterZ);
+            int root = FindRootIndex();
+            return root >= 0 ? (_parts[root].Cx, _parts[root].Cz) : (0.0, 0.0);
+        }
+    }
+
+    public bool CustomSymmetryCenter => _customSymmetryCenter;
+
+    public void SetSymmetryCount(int count) => _symmetryCount = Math.Clamp(count, MinSymmetry, MaxSymmetry);
+
+    public void SetSurfaceAngleSnapDegrees(double degrees) =>
+        _surfaceAngleSnapDegrees = degrees <= 0.0 ? 0.0 : Math.Min(degrees, 180.0);
+
+    /// <summary>对称中心恢复为根部件轴线。</summary>
+    public void SetSymmetryCenterToRoot()
+    {
+        _customSymmetryCenter = false;
+        _symmetryCenterX = 0.0;
+        _symmetryCenterZ = 0.0;
+    }
+
+    /// <summary>把对称中心设到某个已放部件的轴线上。</summary>
+    public bool SetSymmetryCenterToPart(int partIndex)
+    {
+        if (partIndex < 0 || partIndex >= _parts.Count) return false;
+        _customSymmetryCenter = true;
+        _symmetryCenterX = _parts[partIndex].Cx;
+        _symmetryCenterZ = _parts[partIndex].Cz;
+        return true;
+    }
+
+    /// <summary>直接指定对称中心（房间 XZ）。</summary>
+    public void SetSymmetryCenter(double x, double z)
+    {
+        _customSymmetryCenter = true;
+        _symmetryCenterX = x;
+        _symmetryCenterZ = z;
+    }
+
+    private int FindRootIndex()
+    {
+        for (int i = 0; i < _parts.Count; i++)
+            if (_parts[i].Parent < 0)
+                return i;
+        return -1;
+    }
+
+    public void SelectPart(int partIndex)
+    {
+        _selectedPart = partIndex >= 0 && partIndex < _parts.Count ? partIndex : -1;
+    }
+
+    public void ClearSelection() => _selectedPart = -1;
+
+    /// <summary>携带中部件要恢复的对称份数（从对称组拿起时为 N，普通拿取为 1）。</summary>
+    public int CarrySymmetryCount => IsCarrying ? _carrySymmetryCount : 1;
+
+    /// <summary>该部件是否属于一个多副本对称组。</summary>
+    public bool IsSymmetricPart(int partIndex) =>
+        partIndex >= 0 && partIndex < _parts.Count
+        && _parts[partIndex].SymmetryGroup != 0 && _parts[partIndex].SymmetryCount > 1;
+
+    /// <summary>该部件所在对称组的全部部件下标（按 SymmetryIndex 升序；非对称件只含自己）。</summary>
+    public IReadOnlyList<int> GetSymmetryGroup(int partIndex)
+    {
+        if (partIndex < 0 || partIndex >= _parts.Count)
+            return Array.Empty<int>();
+        Node node = _parts[partIndex];
+        if (node.SymmetryGroup == 0 || node.SymmetryCount <= 1)
+            return new[] { partIndex };
+
+        var members = new List<int>(node.SymmetryCount);
+        for (int i = 0; i < _parts.Count; i++)
+            if (_parts[i].SymmetryGroup == node.SymmetryGroup)
+                members.Add(i);
+        members.Sort((a, b) => _parts[a].SymmetryIndex.CompareTo(_parts[b].SymmetryIndex));
+        return members;
+    }
+
+    /// <summary>该部件是否属于当前选中的对称组（高亮用，选中组里任一成员时整组都亮）。</summary>
+    public bool IsSelectedGroupMember(int partIndex)
+    {
+        int selected = SelectedPart;
+        if (selected < 0) return false;
+        if (partIndex == selected) return true;
+        Node sel = _parts[selected];
+        Node node = _parts[partIndex];
+        return sel.SymmetryGroup != 0 && node.SymmetryGroup == sel.SymmetryGroup;
+    }
+
+    /// <summary>
+    /// 携带中的对称组其余副本的预览位置（绕当前对称轴按 2πk/N 旋转），给界面画半透明虚影；
+    /// 非对称携带返回空。
+    /// </summary>
+    public IReadOnlyList<VabPartPlacement> GetCarriedSymmetryGhosts()
+    {
+        if (!IsCarrying || _carrySymmetryCount <= 1 || _carryNodes is not { Count: > 0 } nodes)
+            return Array.Empty<VabPartPlacement>();
+
+        (double axisX, double axisZ) = SymmetryCenter;
+        var result = new List<VabPartPlacement>();
+        for (int copy = 1; copy < _carrySymmetryCount; copy++)
+        {
+            double angle = (2.0 * Math.PI * copy) / _carrySymmetryCount;
+            double cos = Math.Cos(angle);
+            double sin = Math.Sin(angle);
+            for (int k = 0; k < nodes.Count; k++)
+            {
+                Node carried = nodes[k];
+                double px = _carryCenterX + carried.Cx - axisX;
+                double pz = _carryCenterZ + carried.Cz - axisZ;
+                double rx = axisX + (px * cos) - (pz * sin);
+                double rz = axisZ + (px * sin) + (pz * cos);
+                double cy = _carryCenterY + carried.Cy;
+                PartDefinition definition = RequireDefinition(carried.PartId);
+                Quat ghostRotation = (YawQuat(angle) * carried.Orientation).Normalized;
+                result.Add(new VabPartPlacement(
+                    carried.PartId,
+                    rx,
+                    cy - (definition.Length * 0.5),
+                    rz,
+                    carried.Parent,
+                    carried.Parent < 0 ? PartAttachKind.Root : carried.Attach,
+                    ghostRotation));
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>部件右键菜单：该部件当前各资源装填量与容量。</summary>
+    public IReadOnlyList<VabPartResourceState> GetPartResources(int partIndex)
+    {
+        if (partIndex < 0 || partIndex >= _parts.Count)
+            return Array.Empty<VabPartResourceState>();
+
+        Node node = _parts[partIndex];
+        PartDefinition definition = RequireDefinition(node.PartId);
+        IReadOnlyList<ResourceAmount> capacities = ResourceCatalog.CapacitiesOf(definition);
+        if (capacities.Count == 0)
+            return Array.Empty<VabPartResourceState>();
+
+        var result = new List<VabPartResourceState>(capacities.Count);
+        foreach (ResourceAmount capacity in capacities)
+        {
+            double amount = node.ResourceLoads is { } loads
+                ? Math.Clamp(loads[(int)capacity.Type], 0.0, capacity.Mass)
+                : capacity.Mass;
+            result.Add(new VabPartResourceState(capacity.Type, amount, capacity.Mass));
+        }
+
+        return result;
+    }
+
+    /// <summary>设置某部件某资源的装填量（钳到 0..容量）；全部回到满箱时清除自定义覆盖。</summary>
+    public bool SetPartResource(int partIndex, ResourceType type, double amount)
+    {
+        if (partIndex < 0 || partIndex >= _parts.Count)
+            return false;
+
+        // 对称组同步：改一份副本的装填量，整组一起变。
+        bool changed = false;
+        foreach (int member in GetSymmetryGroup(partIndex))
+            changed |= SetPartResourceSingle(member, type, amount);
+        InvalidateViews();
+        return changed;
+    }
+
+    private bool SetPartResourceSingle(int partIndex, ResourceType type, double amount)
+    {
+        Node node = _parts[partIndex];
+        PartDefinition definition = RequireDefinition(node.PartId);
+        IReadOnlyList<ResourceAmount> capacities = ResourceCatalog.CapacitiesOf(definition);
+        double capacity = 0.0;
+        foreach (ResourceAmount entry in capacities)
+        {
+            if (entry.Type == type)
+            {
+                capacity = entry.Mass;
+                break;
+            }
+        }
+
+        if (capacity <= 0.0)
+            return false;
+
+        double clamped = Math.Clamp(amount, 0.0, capacity);
+        node.ResourceLoads ??= FullLoads(capacities);
+        if (Math.Abs(node.ResourceLoads[(int)type] - clamped) < 1e-9)
+            return false;
+        node.ResourceLoads[(int)type] = clamped;
+        NormalizeLoads(node, capacities);
+        return true;
+    }
+
+    private static double[] FullLoads(IReadOnlyList<ResourceAmount> capacities)
+    {
+        var loads = new double[ResourceCatalog.Count];
+        foreach (ResourceAmount entry in capacities)
+            loads[(int)entry.Type] = entry.Mass;
+        return loads;
+    }
+
+    private static void NormalizeLoads(Node node, IReadOnlyList<ResourceAmount> capacities)
+    {
+        if (node.ResourceLoads is null) return;
+        foreach (ResourceAmount entry in capacities)
+        {
+            if (Math.Abs(node.ResourceLoads[(int)entry.Type] - entry.Mass) > 1e-9)
+                return;
+        }
+
+        node.ResourceLoads = null;
+    }
 
     public string? CarriedPartId => _carryNodes is { Count: > 0 } ? _carryNodes[0].PartId : null;
 
@@ -194,24 +483,32 @@ public sealed class VabCraft
         if (IsCarrying) CancelCarry();
         if (index < 0 || index >= _parts.Count) return false;
 
-        // 收集子树（BFS：父一定排在子前面）。
-        var subtree = new List<int> { index };
-        for (int cursor = 0; cursor < subtree.Count; cursor++)
-        {
-            int parent = subtree[cursor];
-            for (int i = 0; i < _parts.Count; i++)
-            {
-                if (_parts[i].Parent == parent && !subtree.Contains(i))
-                    subtree.Add(i);
-            }
-        }
-
+        // 主件子树（被点中的那一份）连同它带起来的子件，进入携带。
+        List<int> subtree = CollectSubtree(index);
         var oldToLocal = new Dictionary<int, int>(subtree.Count);
         for (int k = 0; k < subtree.Count; k++)
             oldToLocal[subtree[k]] = k;
 
         Node pickupRoot = _parts[index];
+        int groupCount = 1;
+        if (pickupRoot.SymmetryGroup != 0 && pickupRoot.SymmetryCount > 1)
+        {
+            IReadOnlyList<int> group = GetSymmetryGroup(index);
+            groupCount = group.Count;
+        }
+
+        // 对称组：点击任一副本时整组（及其各自子树）一起离开场景——其余副本不留在原地，
+        // 重新放置时按新的主件位置同步生成（取消则整组原样还原）。
+        IReadOnlyList<int> groupMembers = groupCount > 1 ? GetSymmetryGroup(index) : new[] { index };
+        var removed = new HashSet<int>();
+        foreach (int member in groupMembers)
+        {
+            foreach (int descendant in CollectSubtree(member))
+                removed.Add(descendant);
+        }
+
         _carryOriginal = CloneList(_parts);
+        _carrySymmetryCount = groupCount;
 
         _carryNodes = new List<Node>(subtree.Count);
         foreach (int oldIndex in subtree)
@@ -227,12 +524,13 @@ public sealed class VabCraft
                 Cy = node.Cy - pickupRoot.Cy,
                 Cz = node.Cz - pickupRoot.Cz,
                 Stage = node.Stage,
+                ResourceLoads = node.ResourceLoads is null ? null : (double[])node.ResourceLoads.Clone(),
+                Orientation = node.Orientation,
             });
         }
 
-        // 从场景里移除子树并重建剩余列表的父下标。
-        var removed = new HashSet<int>(subtree);
-        var remaining = new List<Node>(_parts.Count - subtree.Count);
+        // 从场景里移除整组（含子树）并重建剩余列表的父下标。
+        var remaining = new List<Node>(_parts.Count - removed.Count);
         var oldToNew = new Dictionary<int, int>(_parts.Count);
         for (int i = 0; i < _parts.Count; i++)
         {
@@ -258,11 +556,12 @@ public sealed class VabCraft
             : -1;
         _carryAttachKind = PartAttachKind.Root;
         _carrySnapped = false;
+        _selectedPart = -1;
         InvalidateViews();
         return true;
     }
 
-    /// <summary>
+        /// <summary>
     /// 把携带的子树吸附到第 <paramref name="targetIndex"/> 个已放部件的堆叠节点上。
     /// <paramref name="preferAbove"/> 先试顶部节点（在它上面），否则先试底部节点；节点被占用或出房间时改试另一个。
     /// </summary>
@@ -329,31 +628,161 @@ public sealed class VabCraft
     {
         if (_carryNodes is not { Count: > 0 } nodes || !_carrySnapped) return null;
 
-        int baseIndex = _parts.Count;
-        for (int k = 0; k < nodes.Count; k++)
+        (double axisX, double axisZ) = SymmetryCenter;
+
+        // 对称份数与对齐方式：
+        //   · 贴到对称组里的某个部件上 → 份数取父组份数，每份对齐到父组对应成员（父组第 k 份上的子件是子组第 k 份）；
+        //   · 否则取携带来源的对称份数（从对称组拿起）或当前顶栏 SYM 数。
+        int copies = 1;
+        bool alignToParent = false;
+        List<int> parentGroup = new List<int>();
+        if (_carryAttachParent >= 0 && _carryAttachParent < _parts.Count)
         {
-            Node carried = nodes[k];
-            var node = new Node
+            Node attachParent = _parts[_carryAttachParent];
+            if (attachParent.SymmetryGroup != 0 && attachParent.SymmetryCount > 1)
             {
-                PartId = carried.PartId,
-                Cx = _carryCenterX + carried.Cx,
-                Cy = _carryCenterY + carried.Cy,
-                Cz = _carryCenterZ + carried.Cz,
-                Stage = carried.Stage,
-            };
-
-            if (k == 0)
-            {
-                node.Parent = _carryAttachParent;
-                node.Attach = _carryAttachKind;
+                parentGroup = new List<int>(GetSymmetryGroup(_carryAttachParent));
+                copies = parentGroup.Count;
+                alignToParent = copies > 1;
             }
-            else
+        }
+
+        if (!alignToParent)
+        {
+            if (_carrySymmetryCount > 1) copies = _carrySymmetryCount;
+            else if (_symmetryCount > 1) copies = _symmetryCount;
+        }
+
+        // 每份副本：绕对称轴的转角、根部件父下标、对称序号。
+        var specs = new List<(double Angle, int RootParent, int SymmetryIndex)>();
+        if (copies > 1 && alignToParent)
+        {
+            double hitAngle = ParentAxisAngle(_carryAttachParent, axisX, axisZ);
+            foreach (int member in parentGroup)
             {
-                node.Parent = baseIndex + carried.Parent;
-                node.Attach = carried.Attach;
+                double delta = member == _carryAttachParent
+                    ? 0.0
+                    : NormalizeAngle(ParentAxisAngle(member, axisX, axisZ) - hitAngle);
+                specs.Add((delta, member, _parts[member].SymmetryIndex));
             }
 
-            _parts.Add(node);
+            // 主件（转角 0）放到第一位。
+            int primaryIndex = specs.FindIndex(sp => sp.RootParent == _carryAttachParent);
+            if (primaryIndex > 0)
+            {
+                var primary = specs[primaryIndex];
+                specs.RemoveAt(primaryIndex);
+                specs.Insert(0, primary);
+            }
+        }
+        else if (copies > 1)
+        {
+            for (int k = 0; k < copies; k++)
+                specs.Add(((2.0 * Math.PI * k) / copies, _carryAttachParent, k));
+
+            // 围绕对称轴旋转后与主件重合（例如沿轴线堆叠）：无法形成对称，退化为单件。
+            for (int k = 1; k < specs.Count; k++)
+            {
+                RotateAroundAxis(_carryCenterX, _carryCenterZ, axisX, axisZ, specs[k].Angle,
+                    out double rx, out double rz);
+                double dx = rx - _carryCenterX;
+                double dz = rz - _carryCenterZ;
+                if ((dx * dx) + (dz * dz) < 1e-8)
+                {
+                    specs.Clear();
+                    specs.Add((0.0, _carryAttachParent, 0));
+                    copies = 1;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            specs.Add((0.0, _carryAttachParent, 0));
+        }
+
+        // 校验每一份都放得下（房间边界 + 堆叠节点未被占用）；任何一份放不下就整组拒绝，保持携带状态。
+        PartDefinition rootDefinition = RequireDefinition(nodes[0].PartId);
+        for (int sp = 0; sp < specs.Count; sp++)
+        {
+            (double angle, int rootParent, _) = specs[sp];
+            for (int k = 0; k < nodes.Count; k++)
+            {
+                Node carried = nodes[k];
+                RotateAroundAxis(_carryCenterX + carried.Cx, _carryCenterZ + carried.Cz, axisX, axisZ, angle,
+                    out double rx, out double rz);
+                PartDefinition definition = RequireDefinition(carried.PartId);
+                double radius = carried.Radius(definition);
+                double cy = _carryCenterY + carried.Cy;
+                Quat worldOrientation = (YawQuat(angle) * carried.Orientation).Normalized;
+                if (!OrientedFits(rx, cy, rz, definition, radius, worldOrientation))
+                    return null;
+            }
+
+            if (rootParent >= 0 && rootParent < _parts.Count
+                && _carryAttachKind is PartAttachKind.StackTop or PartAttachKind.StackBottom)
+            {
+                RotateAroundAxis(_carryCenterX, _carryCenterZ, axisX, axisZ, angle, out double rxRoot, out double rzRoot);
+                Node parent = _parts[rootParent];
+                PartDefinition parentDefinition = RequireDefinition(parent.PartId);
+                double nodeY = _carryAttachKind == PartAttachKind.StackTop
+                    ? parent.Cy + (parentDefinition.Length * 0.5)
+                    : parent.Cy - (parentDefinition.Length * 0.5);
+                if (IsNodeOccupied(nodeY, rxRoot, rzRoot, ignoreIndex: rootParent))
+                    return null;
+            }
+        }
+
+        // 提交：主件 + 其余对称副本。
+        bool symmetric = copies > 1;
+        int[] groupIds = new int[nodes.Count];
+        if (symmetric)
+        {
+            for (int k = 0; k < nodes.Count; k++)
+                groupIds[k] = _nextSymmetryGroup++;
+        }
+
+        int baseIndex = _parts.Count;
+        for (int sp = 0; sp < specs.Count; sp++)
+        {
+            (double angle, int rootParent, int symmetryIndex) = specs[sp];
+            int copyStart = _parts.Count;
+            for (int k = 0; k < nodes.Count; k++)
+            {
+                Node carried = nodes[k];
+                RotateAroundAxis(_carryCenterX + carried.Cx, _carryCenterZ + carried.Cz, axisX, axisZ, angle,
+                    out double rx, out double rz);
+                var node = new Node
+                {
+                    PartId = carried.PartId,
+                    Cx = rx,
+                    Cy = _carryCenterY + carried.Cy,
+                    Cz = rz,
+                    Stage = carried.Stage,
+                    ResourceLoads = carried.ResourceLoads is null ? null : (double[])carried.ResourceLoads.Clone(),
+                    Orientation = (YawQuat(angle) * carried.Orientation).Normalized,
+                };
+
+                if (k == 0)
+                {
+                    node.Parent = rootParent;
+                    node.Attach = _carryAttachKind;
+                }
+                else
+                {
+                    node.Parent = copyStart + carried.Parent;
+                    node.Attach = carried.Attach;
+                }
+
+                if (symmetric)
+                {
+                    node.SymmetryGroup = groupIds[k];
+                    node.SymmetryIndex = symmetryIndex;
+                    node.SymmetryCount = copies;
+                }
+
+                _parts.Add(node);
+            }
         }
 
         VabPartPlacement rootPlacement = ToPlacement(_parts[baseIndex], baseIndex);
@@ -362,7 +791,35 @@ public sealed class VabCraft
         return rootPlacement;
     }
 
-    /// <summary>取消携带：从场景拿起的子树整棵放回原位；从竖栏拿的新件直接丢弃。</summary>
+    /// <summary>某父件相对对称轴的方位角（在轴线上视为 0）。</summary>
+    private double ParentAxisAngle(int parentIndex, double axisX, double axisZ)
+    {
+        Node parent = _parts[parentIndex];
+        double dx = parent.Cx - axisX;
+        double dz = parent.Cz - axisZ;
+        return (dx * dx) + (dz * dz) < 1e-12 ? 0.0 : Math.Atan2(dz, dx);
+    }
+
+    private static double NormalizeAngle(double angle)
+    {
+        while (angle > Math.PI) angle -= 2.0 * Math.PI;
+        while (angle < -Math.PI) angle += 2.0 * Math.PI;
+        return angle;
+    }
+
+    /// <summary>把 (x,z) 绕轴 (axisX,axisZ) 旋转 angle（+X 转向 +Z，与侧贴/对称同向）。</summary>
+    private static void RotateAroundAxis(double x, double z, double axisX, double axisZ, double angle,
+        out double rotatedX, out double rotatedZ)
+    {
+        double cos = Math.Cos(angle);
+        double sin = Math.Sin(angle);
+        double dx = x - axisX;
+        double dz = z - axisZ;
+        rotatedX = axisX + (dx * cos) - (dz * sin);
+        rotatedZ = axisZ + (dx * sin) + (dz * cos);
+    }
+
+        /// <summary>取消携带：从场景拿起的子树整棵放回原位；从竖栏拿的新件直接丢弃。</summary>
     public void CancelCarry()
     {
         if (!IsCarrying) return;
@@ -375,6 +832,229 @@ public sealed class VabCraft
 
         ClearCarry();
         InvalidateViews();
+    }
+
+    /// <summary>把携带中的部件丢弃：从场景拿起的子树直接删除（不还原），竖栏新件等同取消。</summary>
+    public bool DeleteCarried()
+    {
+        if (!IsCarrying) return false;
+        ClearCarry();
+        _selectedPart = -1;
+        InvalidateViews();
+        return true;
+    }
+
+    /// <summary>
+    /// 平移选中的部件。对称组按**对称性保持**方式平移：位移先换算到选中副本的局部坐标系
+    /// （相对对称轴的径向 / 切向 / 竖直），再按每份副本绕对称轴的方位角旋转到各自坐标系；
+    /// 而不是所有副本朝同一个世界方向平移把环打歪。单件（非对称组）就是普通平移。
+    /// <paramref name="includeConnected" /> = true 时各副本带上自己的子树一起动。
+    /// 边界按统一比例收缩（保持对称）；完全挪不动返回 false。
+    /// </summary>
+    public bool TranslateSelected(double dx, double dy, double dz, bool includeConnected)
+    {
+        int selected = SelectedPart;
+        if (selected < 0) return false;
+
+        IReadOnlyList<int> roots = GetSymmetryGroup(selected);
+        bool symmetric = roots.Count > 1;
+        (double axisX, double axisZ) = SymmetryCenter;
+        double theta0 = symmetric ? AxisAngleOf(_parts[selected], axisX, axisZ) : 0.0;
+
+        var members = new List<(List<int> Indices, double DX, double DY, double DZ)>(roots.Count);
+        foreach (int root in roots)
+        {
+            double deltaAngle = symmetric ? AxisAngleOf(_parts[root], axisX, axisZ) - theta0 : 0.0;
+            double cos = Math.Cos(deltaAngle);
+            double sin = Math.Sin(deltaAngle);
+            double mdx = (dx * cos) - (dz * sin);
+            double mdz = (dx * sin) + (dz * cos);
+            List<int> indices = includeConnected ? CollectSubtree(root) : new List<int> { root };
+            members.Add((indices, mdx, dy, mdz));
+        }
+
+        double tMax = 1.0;
+        double margin = VabRoom.WallMargin;
+        var seen = new HashSet<int>();
+        foreach ((List<int> indices, double mdx, double mdy, double mdz) in members)
+        {
+            foreach (int index in indices)
+            {
+                if (!seen.Add(index)) continue;
+                Node node = _parts[index];
+                PartDefinition definition = RequireDefinition(node.PartId);
+                double radius = node.Radius(definition);
+                (double ex, double ey, double ez) = HalfExtents(definition, radius, node.Orientation);
+                double maxX = VabRoom.HalfWidth - margin - ex;
+                double maxZ = VabRoom.HalfDepth - margin - ez;
+                double minCenterY = margin + ey;
+                double maxCenterY = VabRoom.Height - margin - ey;
+                tMax = Math.Min(tMax, AxisMoveLimit(node.Cx, mdx, -maxX, maxX));
+                tMax = Math.Min(tMax, AxisMoveLimit(node.Cz, mdz, -maxZ, maxZ));
+                tMax = Math.Min(tMax, AxisMoveLimit(node.Cy, mdy, minCenterY, maxCenterY));
+            }
+        }
+
+        if (tMax <= 1e-12) return false;
+        if (tMax > 1.0) tMax = 1.0;
+
+        bool moved = false;
+        seen.Clear();
+        foreach ((List<int> indices, double mdx0, double mdy0, double mdz0) in members)
+        {
+            double mdx = mdx0 * tMax;
+            double mdy = mdy0 * tMax;
+            double mdz = mdz0 * tMax;
+            if (Math.Abs(mdx) + Math.Abs(mdy) + Math.Abs(mdz) < 1e-12) continue;
+            foreach (int index in indices)
+            {
+                if (!seen.Add(index)) continue;
+                Node node = _parts[index];
+                node.Cx += mdx;
+                node.Cy += mdy;
+                node.Cz += mdz;
+                moved = true;
+            }
+        }
+
+        if (!moved) return false;
+        InvalidateViews();
+        return true;
+    }
+
+    public bool RotateSelectedYaw(double angleRadians, bool includeConnected) =>
+        RotateSelected(VabAxis.Y, angleRadians, includeConnected);
+
+    /// <summary>
+    /// 绕选中部件**自身中心**旋转（真正改变姿态，部件会倾斜而不是一直正着）：
+    /// <paramref name="includeConnected" /> = true 时子树一起刚性绕该中心转（子件位置 + 姿态都跟着）；
+    /// false 时只转选中部件本身。
+    /// 对称组按共轭 <c>R_y(δ)·旋转·R_y(−δ)</c> 各自绕自己的中心转（δ 为该副本绕对称轴的方位角），
+    /// 对称中心始终留在对称轴上。旋转后任何部件超出房间则整组不生效。
+    /// </summary>
+    public bool RotateSelected(VabAxis axis, double angleRadians, bool includeConnected)
+    {
+        int selected = SelectedPart;
+        if (selected < 0 || Math.Abs(angleRadians) < 1e-9) return false;
+
+        IReadOnlyList<int> roots = GetSymmetryGroup(selected);
+        bool symmetric = roots.Count > 1;
+        (double axisX, double axisZ) = SymmetryCenter;
+        double theta0 = symmetric ? AxisAngleOf(_parts[selected], axisX, axisZ) : 0.0;
+
+        // 世界轴旋转：X/Z 用右手正向；Y 取 −Y 使正角度与轴环拖拽（+X 转向 +Z）同向。
+        Double3 worldAxis = axis switch
+        {
+            VabAxis.X => Double3.UnitX,
+            VabAxis.Y => -Double3.UnitY,
+            _ => Double3.UnitZ,
+        };
+        Quat baseRotation = Quat.FromAxisAngle(worldAxis, angleRadians);
+
+        var seen = new HashSet<int>();
+        var updates = new List<(int Index, double X, double Y, double Z, Quat Orientation)>();
+        foreach (int root in roots)
+        {
+            Node rootNode = _parts[root];
+            double deltaAngle = symmetric ? AxisAngleOf(rootNode, axisX, axisZ) - theta0 : 0.0;
+            Quat yaw = YawQuat(deltaAngle);
+            Quat memberRotation = (yaw * baseRotation * yaw.Conjugate).Normalized;
+
+            List<int> indices = includeConnected ? CollectSubtree(root) : new List<int> { root };
+            double pivotX = rootNode.Cx;
+            double pivotY = rootNode.Cy;
+            double pivotZ = rootNode.Cz;
+
+            foreach (int index in indices)
+            {
+                if (!seen.Add(index)) continue;
+                Node node = _parts[index];
+                Double3 offset = new(node.Cx - pivotX, node.Cy - pivotY, node.Cz - pivotZ);
+                Double3 rotatedOffset = memberRotation.Rotate(offset);
+                double nx = pivotX + rotatedOffset.X;
+                double ny = pivotY + rotatedOffset.Y;
+                double nz = pivotZ + rotatedOffset.Z;
+                Quat newOrientation = (memberRotation * node.Orientation).Normalized;
+
+                PartDefinition definition = RequireDefinition(node.PartId);
+                double radius = node.Radius(definition);
+                if (!OrientedFits(nx, ny, nz, definition, radius, newOrientation))
+                    return false;
+                updates.Add((index, nx, ny, nz, newOrientation));
+            }
+        }
+
+        foreach ((int index, double x, double y, double z, Quat orientation) in updates)
+        {
+            Node node = _parts[index];
+            node.Cx = x;
+            node.Cy = y;
+            node.Cz = z;
+            node.Orientation = orientation;
+        }
+
+        InvalidateViews();
+        return true;
+    }
+
+    /// <summary>某部件相对对称轴的方位角（在轴线上视为 0）。</summary>
+    private static double AxisAngleOf(Node node, double axisX, double axisZ)
+    {
+        double dx = node.Cx - axisX;
+        double dz = node.Cz - axisZ;
+        return (dx * dx) + (dz * dz) < 1e-12 ? 0.0 : Math.Atan2(dz, dx);
+    }
+
+    /// <summary>绕竖轴转 angle（+X 转向 +Z，与对称复制/轴环拖拽同向）的四元数。</summary>
+    private static Quat YawQuat(double angle) => Quat.FromAxisAngle(Double3.UnitY, -angle);
+
+    /// <summary>倾斜圆柱在房间轴向上的保守半尺寸（AABB 近似，用于边界检查）。</summary>
+    private static (double Ex, double Ey, double Ez) HalfExtents(PartDefinition definition, double radius,
+        Quat orientation)
+    {
+        Quat q = orientation.LengthSquared > 1e-12 ? orientation : Quat.Identity;
+        Double3 up = q.Rotate(Double3.UnitY);
+        double h = definition.Length * 0.5;
+        double sx = Math.Sqrt(Math.Max(0.0, 1.0 - (up.X * up.X)));
+        double sy = Math.Sqrt(Math.Max(0.0, 1.0 - (up.Y * up.Y)));
+        double sz = Math.Sqrt(Math.Max(0.0, 1.0 - (up.Z * up.Z)));
+        return (Math.Abs(up.X) * h + (radius * sx), Math.Abs(up.Y) * h + (radius * sy),
+            Math.Abs(up.Z) * h + (radius * sz));
+    }
+
+    private static bool OrientedFits(double cx, double cy, double cz, PartDefinition definition, double radius,
+        Quat orientation)
+    {
+        (double ex, double ey, double ez) = HalfExtents(definition, radius, orientation);
+        double margin = VabRoom.WallMargin;
+        return Math.Abs(cx) + ex <= VabRoom.HalfWidth - margin
+            && Math.Abs(cz) + ez <= VabRoom.HalfDepth - margin
+            && cy - ey >= margin
+            && cy + ey <= VabRoom.Height - margin;
+    }
+
+    /// <summary>沿单轴位移的边界缩放上限：当前位置 + t*delta 保持在 [min,max] 内的最大 t（≥0）。</summary>
+    private static double AxisMoveLimit(double position, double delta, double min, double max)
+    {
+        if (delta > 1e-12) return Math.Max(0.0, (max - position) / delta);
+        if (delta < -1e-12) return Math.Max(0.0, (min - position) / delta);
+        return double.PositiveInfinity;
+    }
+
+    private List<int> CollectSubtree(int rootIndex)
+    {
+        var result = new List<int> { rootIndex };
+        for (int cursor = 0; cursor < result.Count; cursor++)
+        {
+            int parent = result[cursor];
+            for (int i = 0; i < _parts.Count; i++)
+            {
+                if (_parts[i].Parent == parent && !result.Contains(i))
+                    result.Add(i);
+            }
+        }
+
+        return result;
     }
 
     /// <summary>直接在房间某点放一个根部件（钳进可用范围）。用于空场景首件、调试与测试。</summary>
@@ -531,8 +1211,19 @@ public sealed class VabCraft
 
         if (to >= groups.Count)
             groups.Add(new List<int>());
-        groups[from].Remove(partIndex);
-        groups[to].Add(partIndex);
+        // 对称组同步：同一组里处在同一级的动作件一起移动。
+        IReadOnlyList<int> moving = GetSymmetryGroup(partIndex);
+        var movingSet = new HashSet<int>();
+        foreach (int index in moving)
+        {
+            if (_parts[index].Stage == from)
+                movingSet.Add(index);
+        }
+
+        if (movingSet.Count == 0) movingSet.Add(partIndex);
+        groups[from].RemoveAll(i => movingSet.Contains(i));
+        foreach (int index in movingSet)
+            groups[to].Add(index);
 
         // 空级删除（保持相对顺序），然后把级号重排成连续 0..k-1。
         groups.RemoveAll(g => g.Count == 0);
@@ -573,16 +1264,23 @@ public sealed class VabCraft
             Node node = _parts[i];
             PartDefinition definition = RequireDefinition(node.PartId);
             double radius = Math.Max(definition.Diameter, definition.TopDiameter) * 0.5;
-            if (!RayCylinder(origin, direction, node.Cx, node.Cy - (definition.Length * 0.5), node.Cz,
-                    radius, definition.Length, out double t, out double x, out double y, out double z,
+            var center = new Double3(node.Cx, node.Cy, node.Cz);
+            Quat rotation = node.Orientation.LengthSquared > 1e-12 ? node.Orientation : Quat.Identity;
+            Quat inverse = rotation.Conjugate;
+            // 把射线转进部件局部系（部件轴 = 局部 +Y、中心在原点）再与竖直圆柱求交，倾斜部件也能点中。
+            Double3 localOrigin = inverse.Rotate(origin - center);
+            Double3 localDirection = inverse.Rotate(direction);
+            if (!RayCylinder(localOrigin, localDirection, 0.0, -(definition.Length * 0.5), 0.0,
+                    radius, definition.Length, out double t, out double lx, out double ly, out double lz,
                     out VabHitRegion region) || t >= bestT)
             {
                 continue;
             }
 
+            Double3 worldHit = center + rotation.Rotate(new Double3(lx, ly, lz));
             bestT = t;
             found = true;
-            hit = new VabRayHit(i, x, y, z, region, t);
+            hit = new VabRayHit(i, worldHit.X, worldHit.Y, worldHit.Z, region, t);
         }
 
         return found;
@@ -622,6 +1320,20 @@ public sealed class VabCraft
         for (int i = 0; i < _parts.Count; i++)
         {
             Node node = _parts[i];
+            IReadOnlyList<ResourceAmount>? resources = null;
+            if (node.ResourceLoads is { } loads)
+            {
+                IReadOnlyList<ResourceAmount> capacities = ResourceCatalog.CapacitiesOf(RequireDefinition(node.PartId));
+                var list = new List<ResourceAmount>(capacities.Count);
+                foreach (ResourceAmount capacity in capacities)
+                {
+                    double amount = Math.Clamp(loads[(int)capacity.Type], 0.0, capacity.Mass);
+                    list.Add(new ResourceAmount(capacity.Type, amount));
+                }
+
+                if (list.Count > 0) resources = list;
+            }
+
             layout.Add(new CraftPart(
                 node.PartId,
                 node.Parent,
@@ -629,7 +1341,12 @@ public sealed class VabCraft
                 node.Cx - root.Cx,
                 node.Cy - root.Cy,
                 node.Cz - root.Cz,
-                node.Stage));
+                node.Stage,
+                resources,
+                node.Orientation,
+                node.SymmetryCount > 1 ? node.SymmetryGroup : 0,
+                node.SymmetryCount > 1 ? node.SymmetryIndex : 0,
+                node.SymmetryCount > 1 ? node.SymmetryCount : 1));
         }
 
         return layout;
@@ -660,12 +1377,27 @@ public sealed class VabCraft
         double rootCx = 0.0;
         double rootCy = VabRoom.Height * 0.5;
         double rootCz = 0.0;
+        bool hasExplicitSymmetry = false;
+        int maxGroupId = 0;
 
         for (int i = 0; i < layout.Count; i++)
         {
             CraftPart entry = layout[i];
-            RequireDefinition(entry.PartId);
-            craft._parts.Add(new Node
+            PartDefinition definition = RequireDefinition(entry.PartId);
+            double[]? loads = null;
+            IReadOnlyList<ResourceAmount> capacities = ResourceCatalog.CapacitiesOf(definition);
+            if (entry.Resources is { Count: > 0 } resources && capacities.Count > 0)
+            {
+                loads = FullLoads(capacities);
+                foreach (ResourceAmount entryResource in resources)
+                {
+                    double capacity = FindCapacity(capacities, entryResource.Type);
+                    if (capacity > 0.0)
+                        loads[(int)entryResource.Type] = Math.Clamp(entryResource.Mass, 0.0, capacity);
+                }
+            }
+
+            var node = new Node
             {
                 PartId = entry.PartId,
                 Parent = entry.Parent,
@@ -674,10 +1406,125 @@ public sealed class VabCraft
                 Cy = rootCy + entry.Y,
                 Cz = rootCz + entry.Z,
                 Stage = entry.Stage,
-            });
+                ResourceLoads = loads,
+                Orientation = entry.Rotation.LengthSquared > 1e-12 ? entry.Rotation.Normalized : Quat.Identity,
+            };
+            if (entry.IsSymmetryMember && entry.SymmetryIndex >= 0 && entry.SymmetryIndex < entry.SymmetryCount)
+            {
+                node.SymmetryGroup = entry.SymmetryGroup;
+                node.SymmetryIndex = entry.SymmetryIndex;
+                node.SymmetryCount = entry.SymmetryCount;
+                hasExplicitSymmetry = true;
+                maxGroupId = Math.Max(maxGroupId, entry.SymmetryGroup);
+            }
+            if (node.ResourceLoads is not null)
+                NormalizeLoads(node, capacities);
+            craft._parts.Add(node);
         }
 
+        if (hasExplicitSymmetry)
+            craft._nextSymmetryGroup = maxGroupId + 1;
+        else
+            craft._nextSymmetryGroup = InferLegacySymmetryGroups(craft._parts);
+
         return craft;
+    }
+
+    /// <summary>
+    /// 旧版 craft 文件没有对称组字段（那时保存/载入会丢分组，再平移/旋转就只动一份、看起来像"重影"）：
+    /// 载入时按几何重建——同 PartId、同连接方式、同一高度、到根轴等半径、角度均匀分布的一组部件视为对称组；
+    /// 它们要么挂在同一个父件上（同父环），要么父件本身同属一个对称组（镜像子件环）。
+    /// 只在布局里完全没有对称组信息时调用；返回下一个可用的组号。
+    /// </summary>
+    private static int InferLegacySymmetryGroups(List<Node> nodes)
+    {
+        int nextGroup = 1;
+        Node? root = nodes.Find(n => n.Parent < 0);
+        if (root is null || nodes.Count < 3) return nextGroup;
+
+        double axisX = root.Cx;
+        double axisZ = root.Cz;
+        var buckets = new Dictionary<(string PartId, PartAttachKind Attach, double Y, double Radius), List<int>>();
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            Node node = nodes[i];
+            if (node.Parent < 0) continue;
+            double dx = node.Cx - axisX;
+            double dz = node.Cz - axisZ;
+            double radius = Math.Sqrt((dx * dx) + (dz * dz));
+            if (radius < 0.05) continue; // 轴线上的部件不是对称环
+            var key = (node.PartId, node.Attach, Math.Round(node.Cy, 2), Math.Round(radius, 2));
+            if (!buckets.TryGetValue(key, out List<int>? list))
+                buckets[key] = list = new List<int>();
+            list.Add(i);
+        }
+
+        // 镜像子件环依赖父件环先分组：反复扫描，直到没有新组产生。
+        bool assignedAny = true;
+        while (assignedAny)
+        {
+            assignedAny = false;
+            foreach (List<int> members in buckets.Values)
+            {
+                if (members.Count < 2) continue;
+                if (members.Exists(index => nodes[index].SymmetryGroup != 0)) continue;
+
+                // 父件一致性：同一个父件，或者父件们同属一个已识别对称组。
+                int commonParent = nodes[members[0]].Parent;
+                bool sameParent = true;
+                int parentGroup = -1;
+                foreach (int index in members)
+                {
+                    Node node = nodes[index];
+                    if (node.Parent != commonParent) sameParent = false;
+                    if (node.Parent < 0 || node.Parent >= nodes.Count) { sameParent = false; continue; }
+                    int group = nodes[node.Parent].SymmetryGroup;
+                    if (parentGroup < 0) parentGroup = group;
+                    else if (parentGroup != group) parentGroup = -2;
+                }
+
+                if (!sameParent && parentGroup <= 0) continue;
+
+                // 按绕根轴的方位角排序，检查角间隔均匀（2π/N）。
+                int count = members.Count;
+                var angled = new List<(double Angle, int Index)>(count);
+                foreach (int index in members)
+                {
+                    Node node = nodes[index];
+                    double angle = Math.Atan2(node.Cz - axisZ, node.Cx - axisX);
+                    angled.Add((angle, index));
+                }
+
+                angled.Sort((a, b) => a.Angle.CompareTo(b.Angle));
+                double idealGap = (2.0 * Math.PI) / count;
+                bool uniform = true;
+                for (int i = 0; i < count; i++)
+                {
+                    double current = angled[i].Angle;
+                    double next = i + 1 < count ? angled[(i + 1) % count].Angle : angled[0].Angle + (2.0 * Math.PI);
+                    if (Math.Abs((next - current) - idealGap) > 0.05)
+                    {
+                        uniform = false;
+                        break;
+                    }
+                }
+
+                if (!uniform) continue;
+
+                int groupId = nextGroup++;
+                for (int i = 0; i < count; i++)
+                {
+                    Node node = nodes[angled[i].Index];
+                    node.SymmetryGroup = groupId;
+                    node.SymmetryIndex = i;
+                    node.SymmetryCount = count;
+                }
+
+                assignedAny = true;
+            }
+        }
+
+        return nextGroup;
     }
 
     /// <summary>把场景保存成 craft 文件（cfg 文本格式，见 <see cref="VesselCraftFile" />）。</summary>
@@ -698,7 +1545,9 @@ public sealed class VabCraft
         VabCraft loaded = FromLayout(layout);
         _parts.Clear();
         _parts.AddRange(loaded._parts);
+        _nextSymmetryGroup = loaded._nextSymmetryGroup;
         ClearCarry();
+        _selectedPart = -1;
         InvalidateViews();
     }
 
@@ -706,6 +1555,7 @@ public sealed class VabCraft
     {
         _parts.Clear();
         ClearCarry();
+        _selectedPart = -1;
         InvalidateViews();
     }
 
@@ -721,8 +1571,10 @@ public sealed class VabCraft
         if (hit.Region == VabHitRegion.BottomCap)
             return TryStackWithFallback(hit.Index, preferAbove: false);
 
-        double baseY = target.Cy - (targetDefinition.Length * 0.5);
-        double u = (hit.Y - baseY) / Math.Max(targetDefinition.Length, 1e-9);
+        Quat targetInverse = target.Orientation.Conjugate;
+        Double3 localHit = targetInverse.Rotate(
+            new Double3(hit.X, hit.Y, hit.Z) - new Double3(target.Cx, target.Cy, target.Cz));
+        double u = (localHit.Y / Math.Max(targetDefinition.Length, 1e-9)) + 0.5;
         if (u >= 0.80)
             return TryStackWithFallback(hit.Index, preferAbove: true);
         if (u <= 0.20)
@@ -835,6 +1687,16 @@ public sealed class VabCraft
             dz /= length;
         }
 
+        // 侧贴角度吸附：绕目标轴按步长取整（0 = 不限制；默认 15°）。
+        if (_surfaceAngleSnapDegrees > 0.0)
+        {
+            double step = _surfaceAngleSnapDegrees * Math.PI / 180.0;
+            double angle = Math.Atan2(dz, dx);
+            angle = Math.Round(angle / step) * step;
+            dx = Math.Cos(angle);
+            dz = Math.Sin(angle);
+        }
+
         double offset = parentRadius + childRadius + 0.02;
         double rootCenterX = target.Cx + (dx * offset);
         double rootCenterZ = target.Cz + (dz * offset);
@@ -945,6 +1807,7 @@ public sealed class VabCraft
         _carryAttachParent = -1;
         _carryAttachKind = PartAttachKind.Root;
         _carrySnapped = false;
+        _carrySymmetryCount = 1;
         _carryView = null;
     }
 
@@ -952,6 +1815,14 @@ public sealed class VabCraft
     {
         _partsView = null;
         _carryView = null;
+    }
+
+    private static double FindCapacity(IReadOnlyList<ResourceAmount> capacities, ResourceType type)
+    {
+        foreach (ResourceAmount entry in capacities)
+            if (entry.Type == type)
+                return entry.Mass;
+        return 0.0;
     }
 
     private static List<Node> CloneList(List<Node> source)
@@ -971,7 +1842,8 @@ public sealed class VabCraft
             node.Cy - (definition.Length * 0.5),
             node.Cz,
             node.Parent,
-            node.Parent < 0 ? PartAttachKind.Root : node.Attach);
+            node.Parent < 0 ? PartAttachKind.Root : node.Attach,
+            node.Orientation);
     }
 
     /// <summary>
@@ -995,7 +1867,8 @@ public sealed class VabCraft
                 cy - (definition.Length * 0.5),
                 cz,
                 node.Parent,
-                node.Parent < 0 ? PartAttachKind.Root : node.Attach));
+                node.Parent < 0 ? PartAttachKind.Root : node.Attach,
+                node.Orientation));
         }
 
         return view;

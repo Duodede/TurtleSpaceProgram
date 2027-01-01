@@ -19,6 +19,12 @@ internal static class PartCompoundShape
     /// <summary>级间段空心罩的碰撞环分成多少块切向盒子。</summary>
     private const int InterstageSegments = 12;
 
+    private static System.Numerics.Quaternion ToBepuQuaternion(in Quat orientation)
+    {
+        Quat q = orientation.LengthSquared > 1e-12 ? orientation.Normalized : Quat.Identity;
+        return new System.Numerics.Quaternion((float)q.X, (float)q.Y, (float)q.Z, (float)q.W);
+    }
+
     public static TypedIndex Build(
         BufferPool pool,
         Shapes shapes,
@@ -60,9 +66,11 @@ internal static class PartCompoundShape
                     weight += (float)(prop * (share / totalCapacity));
                 }
 
+                Quat orientation = instance.EffectiveOrientation;
+                System.Numerics.Quaternion bepuRotation = ToBepuQuaternion(orientation);
                 var pose = new RigidPose(
                     new Vector3(offsetX, centerY, offsetZ),
-                    Quaternion.Identity);
+                    bepuRotation);
 
                 if (part.Shape == PartShape.Interstage)
                 {
@@ -86,9 +94,13 @@ internal static class PartCompoundShape
                             float cx = MathF.Cos(angle) * midRadius;
                             float cz = MathF.Sin(angle) * midRadius;
                             var box = new Box(wallThickness, length, tangentialWidth);
+                            // 圆环按零件姿态倾斜：局部偏移先旋转到船体系，盒子姿态 = 零件姿态 ⊗ 切向盒子朝向。
+                            Double3 localOffset = orientation.Rotate(new Double3(cx, 0.0, cz));
+                            Quat boxOrientation = orientation * Quat.FromAxisAngle(Double3.UnitY, -angle);
                             var boxPose = new RigidPose(
-                                new Vector3(offsetX + cx, centerY, offsetZ + cz),
-                                Quaternion.CreateFromAxisAngle(Vector3.UnitY, -angle));
+                                new Vector3(offsetX + (float)localOffset.X, centerY + (float)localOffset.Y,
+                                    offsetZ + (float)localOffset.Z),
+                                ToBepuQuaternion(boxOrientation));
                             builder.Add(box, boxPose, segmentWeight);
                         }
                     }
@@ -117,9 +129,12 @@ internal static class PartCompoundShape
                     // 必须把 hullCenter 加回 pose，否则碰撞体会比真实零件高/低几十厘米
                     // （截锥体积质心偏下，默认装配最低点会抬高约 0.37 m → 船整体陷进地面）。
                     var hull = new ConvexHull(points.ToArray(), pool, out Vector3 hullCenter);
+                    // hullCenter 是零件局部坐标（零件中心为原点）：按姿态旋转后再加到船体系中心。
+                    Double3 hullOffset = orientation.Rotate(new Double3(hullCenter.X, hullCenter.Y, hullCenter.Z));
                     var hullPose = new RigidPose(
-                        new Vector3(offsetX + hullCenter.X, centerY + hullCenter.Y, offsetZ + hullCenter.Z),
-                        Quaternion.Identity);
+                        new Vector3(offsetX + (float)hullOffset.X, centerY + (float)hullOffset.Y,
+                            offsetZ + (float)hullOffset.Z),
+                        bepuRotation);
                     builder.Add(hull, hullPose, weight);
                 }
             }

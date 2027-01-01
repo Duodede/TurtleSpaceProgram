@@ -198,13 +198,24 @@ public readonly struct InertiaTensor
             double dy = instance.CenterOffset - centerY;
             double dz = instance.OffsetZ - centerZ;
 
-            ixx += ownTransverse + (mass * ((dy * dy) + (dz * dz)));
-            iyy += ownAxial + (mass * ((dx * dx) + (dz * dz)));
-            izz += ownTransverse + (mass * ((dx * dx) + (dy * dy)));
+            // 自身惯量张量按部件姿态旋转：I = It·1 + (Ia − It)·a aᵀ（a = 姿态后的局部 +Y）。
+            Quat orientation = instance.EffectiveOrientation;
+            Double3 axis = orientation.Rotate(Double3.UnitY);
+            double axialDelta = ownAxial - ownTransverse;
+            double ownXX = ownTransverse + (axialDelta * axis.X * axis.X);
+            double ownYY = ownTransverse + (axialDelta * axis.Y * axis.Y);
+            double ownZZ = ownTransverse + (axialDelta * axis.Z * axis.Z);
+            double ownXY = axialDelta * axis.X * axis.Y;
+            double ownXZ = axialDelta * axis.X * axis.Z;
+            double ownYZ = axialDelta * axis.Y * axis.Z;
 
-            ixy -= mass * dx * dy;
-            ixz -= mass * dx * dz;
-            iyz -= mass * dy * dz;
+            ixx += ownXX + (mass * ((dy * dy) + (dz * dz)));
+            iyy += ownYY + (mass * ((dx * dx) + (dz * dz)));
+            izz += ownZZ + (mass * ((dx * dx) + (dy * dy)));
+
+            ixy += ownXY - (mass * dx * dy);
+            ixz += ownXZ - (mass * dx * dz);
+            iyz += ownYZ - (mass * dy * dz);
         }
 
         return new InertiaTensor(ixx, iyy, izz, ixy, ixz, iyz);

@@ -501,7 +501,7 @@ public sealed class Scene
     public float ScreenSpaceReflectionStrength { get; set; } = 0.65f;
 
     /// <summary>Maximum number of engines drawn per frame.</summary>
-    public const int MaxPlumes = 8;
+    public const int MaxPlumes = 50;
 
     /// <summary>
     ///     Rocket plumes: emission (blackbody colour, pressure-dependent shape, Mach diamonds, turbulence) plus a

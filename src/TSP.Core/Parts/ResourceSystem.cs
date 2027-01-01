@@ -87,6 +87,31 @@ public static class ResourceCatalog
     /// <summary>是否推进剂资源（按混合比消耗、计入 PropellantMass）；电等非推进剂资源为 false。</summary>
     public static bool IsPropellant(ResourceType type) => PropellantMassFraction(type) > 0.0;
 
+    /// <summary>某零件定义自带的资源容量（贮箱的液氢/液氧 + 电池/控制舱的电能；容量为 0 的资源不列出）。</summary>
+    public static IReadOnlyList<ResourceAmount> CapacitiesOf(PartDefinition definition)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+        var totals = new double[Count];
+        foreach (PartModule module in definition.Modules)
+        {
+            if (module is TankModule tank)
+            {
+                foreach (ResourceAmount entry in tank.Propellant)
+                    totals[(int)entry.Type] += entry.Mass;
+            }
+            else if (module is BatteryModule battery)
+            {
+                totals[(int)ResourceType.ElectricCharge] += battery.Capacity;
+            }
+        }
+
+        var result = new List<ResourceAmount>(Count);
+        for (int r = 0; r < Count; r++)
+            if (totals[r] > 0.0)
+                result.Add(new ResourceAmount((ResourceType)r, totals[r]));
+        return result;
+    }
+
     public static bool TryParseConfigKey(string key, out ResourceType type)
     {
         foreach (ResourceDefinition definition in All)

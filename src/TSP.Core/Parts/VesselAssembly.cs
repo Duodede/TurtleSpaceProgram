@@ -27,14 +27,31 @@ public readonly struct PartInstance
     /// <summary>分级级号（0 = 最先触发）；非分级动作部件为 -1。由布局/树的默认规则或显式指定决定。</summary>
     public readonly int Stage;
 
-    public PartInstance(PartDefinition definition, int parentIndex, PartAttachKind attach, Double3 position, int stage = -1)
+    /// <summary>
+    /// 该部件自定义的初始资源装填量（VAB 右键菜单设置；null = 按全船总加注量均匀填充/默认加满）。
+    /// </summary>
+    public readonly IReadOnlyList<ResourceAmount>? ResourceLoads;
+
+    /// <summary>部件姿态（船体坐标；Identity = 左轴 +Y 竖直向上）。</summary>
+    public readonly Quat Orientation;
+
+    public PartInstance(PartDefinition definition, int parentIndex, PartAttachKind attach, Double3 position, int stage = -1,
+        IReadOnlyList<ResourceAmount>? resourceLoads = null, Quat orientation = default)
     {
         Definition = definition;
         ParentIndex = parentIndex;
         Attach = attach;
         Position = position;
         Stage = stage;
+        ResourceLoads = resourceLoads;
+        Orientation = orientation;
     }
+
+    /// <summary>有效姿态（零值按 Identity）。</summary>
+    public Quat EffectiveOrientation => Orientation.LengthSquared > 1e-12 ? Orientation.Normalized : Quat.Identity;
+
+    /// <summary>部件轴在世界/船体坐标里的方向（姿态后的局部 +Y）。</summary>
+    public Double3 Axis => EffectiveOrientation.Rotate(Double3.UnitY);
 
     /// <summary>几何中心距装配体原点的高度（m）。</summary>
     public double CenterOffset => Position.Y;
@@ -75,6 +92,12 @@ public readonly struct EngineMount
     public readonly double NozzleAreaRatio;
     public readonly double PlumeLength;
 
+    /// <summary>发动机安装姿态（船体坐标）。</summary>
+    public readonly Quat Orientation;
+
+    /// <summary>推力方向（船体坐标，= 姿态旋转后的局部 +Y；倾斜安装的发动机沿自己的轴向推）。</summary>
+    public readonly Double3 ThrustAxis;
+
     public EngineMount(
         int partIndex,
         double partLength,
@@ -88,7 +111,8 @@ public readonly struct EngineMount
         double gimbalResponse,
         double nozzleExitRadius,
         double nozzleAreaRatio,
-        double plumeLength)
+        double plumeLength,
+        Quat orientation = default)
     {
         PartIndex = partIndex;
         PartLength = partLength;
@@ -103,6 +127,8 @@ public readonly struct EngineMount
         NozzleExitRadius = nozzleExitRadius;
         NozzleAreaRatio = nozzleAreaRatio;
         PlumeLength = plumeLength;
+        Orientation = orientation.LengthSquared > 1e-12 ? orientation.Normalized : Quat.Identity;
+        ThrustAxis = Orientation.Rotate(Double3.UnitY);
     }
 }
 
@@ -255,7 +281,7 @@ public sealed class VesselAssembly
             CraftPart entry = layout[i];
             PartDefinition definition = PartCatalog.Require(entry.PartId);
             definitions[i] = definition;
-            minBottom = Math.Min(minBottom, entry.Y - (definition.Length * 0.5));
+            minBottom = Math.Min(minBottom, entry.Y - VerticalHalfExtent(definition, entry.EffectiveRotation));
         }
 
         // 分级级号：旧存档/未指定（Stage<0）时按树自动推导；显式指定则以显式值为准。
@@ -270,7 +296,8 @@ public sealed class VesselAssembly
             CraftPart entry = layout[i];
             PartDefinition definition = definitions[i];
             var position = new Double3(entry.X, entry.Y - minBottom, entry.Z);
-            assembly._parts.Add(new PartInstance(definition, entry.Parent, entry.Attach, position, partStages[i]));
+            assembly._parts.Add(new PartInstance(definition, entry.Parent, entry.Attach, position, partStages[i],
+                entry.Resources, entry.EffectiveRotation));
             assembly._modules.AddRange(definition.Modules);
         }
 
@@ -374,7 +401,8 @@ public sealed class VesselAssembly
             moment += m * instance.CenterOffset;
             momentX += m * instance.OffsetX;
             momentZ += m * instance.OffsetZ;
-            top = Math.Max(top, instance.BaseOffset + instance.Definition.Length);
+            top = Math.Max(top,
+                instance.CenterOffset + VerticalHalfExtent(instance.Definition, instance.EffectiveOrientation));
         }
 
         Length = top;
@@ -404,11 +432,13 @@ public sealed class VesselAssembly
             {
                 if (module is not EngineModule engine) continue;
 
+                Quat orientation = instance.EffectiveOrientation;
+                Double3 axis = orientation.Rotate(Double3.UnitY);
                 _engines.Add(new EngineMount(
                     i,
                     definition.Length,
                     instance.Position,
-                    new Double3(instance.OffsetX, instance.BaseOffset, instance.OffsetZ),
+                    instance.Position - (axis * (definition.Length * 0.5)),
                     engine.Thrust,
                     engine.ExhaustVelocity,
                     gimbal is not null && gimbal.Range > 0.0,
@@ -417,7 +447,8 @@ public sealed class VesselAssembly
                     gimbal?.Response ?? 0.0,
                     engine.NozzleExitRadius,
                     engine.NozzleAreaRatio,
-                    engine.PlumeLength));
+                    engine.PlumeLength,
+                    orientation));
             }
         }
 
@@ -472,19 +503,47 @@ public sealed class VesselAssembly
                     part.Color);
             }
 
-            meshes[i] = Translate(mesh, new Float3((float)instance.OffsetX, (float)instance.BaseOffset, (float)instance.OffsetZ));
+            Quat orientation = instance.EffectiveOrientation;
+            Double3 axis = orientation.Rotate(Double3.UnitY);
+            Double3 basePoint = instance.Position - (axis * (part.Length * 0.5));
+            meshes[i] = RotateAndTranslate(mesh, orientation,
+                new Float3((float)basePoint.X, (float)basePoint.Y, (float)basePoint.Z));
         }
 
         return meshes;
     }
 
-    private static MeshData Translate(MeshData mesh, Float3 offset)
+    /// <summary>零件竖直高度方向的保守半尺寸（倾斜零件按外接 AABB 计，Identity 时等于 Length/2）。</summary>
+    public static double VerticalHalfExtent(PartDefinition definition, Quat orientation)
     {
+        Quat q = orientation.LengthSquared > 1e-12 ? orientation.Normalized : Quat.Identity;
+        Double3 up = q.Rotate(Double3.UnitY);
+        double h = definition.Length * 0.5;
+        double radius = Math.Max(definition.Diameter, definition.TopDiameter) * 0.5;
+        double sin = Math.Sqrt(Math.Max(0.0, 1.0 - (up.Y * up.Y)));
+        return (Math.Abs(up.Y) * h) + (radius * sin);
+    }
+
+    private static MeshData RotateAndTranslate(MeshData mesh, Quat orientation, Float3 offset)
+    {
+        bool identity = Math.Abs(orientation.W - 1.0) < 1e-12
+            && Math.Abs(orientation.X) + Math.Abs(orientation.Y) + Math.Abs(orientation.Z) < 1e-12;
         var vertices = new MeshVertex[mesh.Vertices.Length];
         for (int i = 0; i < vertices.Length; i++)
         {
             MeshVertex v = mesh.Vertices[i];
-            vertices[i] = new MeshVertex(v.Position + offset, v.Normal, v.Color);
+            if (identity)
+            {
+                vertices[i] = new MeshVertex(v.Position + offset, v.Normal, v.Color);
+                continue;
+            }
+
+            Double3 p = orientation.Rotate(new Double3(v.Position.X, v.Position.Y, v.Position.Z));
+            Double3 n = orientation.Rotate(new Double3(v.Normal.X, v.Normal.Y, v.Normal.Z));
+            vertices[i] = new MeshVertex(
+                new Float3((float)p.X + offset.X, (float)p.Y + offset.Y, (float)p.Z + offset.Z),
+                new Float3((float)n.X, (float)n.Y, (float)n.Z),
+                v.Color);
         }
 
         return new MeshData(vertices, mesh.Indices);

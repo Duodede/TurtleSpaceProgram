@@ -724,7 +724,9 @@ static unsafe void Run()
     // --vab-launch-test：放好整船 → 保存 craft → 走 LAUNCH 流程切到飞行视图（无人值守验证）。
     bool vabLaunchTest = launchArgs.Contains("--vab-launch-test");
     bool vabSideDemo = launchArgs.Contains("--vab-side-demo");
-    bool vabActive = launchArgs.Contains("--vab") || vabDemo || vabTest || vabMenuStart || vabLaunchTest || vabSideDemo;
+    bool vabToolsTest = launchArgs.Contains("--vab-tools-test");
+    bool vabActive = launchArgs.Contains("--vab") || vabDemo || vabTest || vabMenuStart || vabLaunchTest || vabSideDemo
+        || vabToolsTest;
     var vab = new VabSession { MenuOpen = vabMenuStart };
     const string VabCraftPath = "saves/tulsat-1.craft";
 
@@ -742,6 +744,36 @@ static unsafe void Run()
         ViewerCamera cam = VabCameraNow();
         return TryVabMouseRay(new float2((float)mx, (float)my), cam, host.Width, host.Height, out Double3 dir)
             && vab.Craft.Raycast(cam.Eye, dir, out _, out _);
+    }
+
+    // VAB 里鼠标是否压在任何界面面板上（竖栏 / 顶栏按钮 / 建造工具条 / 分级面板 / 删除区 / 资源菜单）：
+    // 在这些地方按下左键只走 UI 点击，绝不能同时拖相机。
+    bool VabPointerOverUi(double mx, double my)
+    {
+        var pointer = new float2((float)mx, (float)my);
+        float scale = host.UiScale;
+        if (VabUi.IsOverSidebar(pointer.X, pointer.Y, host.Height, scale)) return true;
+        if (VabUi.IsOverTopButtons(pointer, host.Width, scale)) return true;
+        if (VabUi.IsOverToolbar(pointer, host.Width, host.Height, scale)) return true;
+        if (VabUi.IsOverStaging(pointer, host.Width, scale, vab.Craft.GetStageGroups())) return true;
+        if (vab.Craft.IsCarrying && VabUi.IsOverDeleteZone(pointer, host.Width, host.Height, scale)) return true;
+        if (vab.PartMenuIndex >= 0 && vab.PartMenuIndex < vab.Craft.Count)
+        {
+            VabUi.VabPartMenuLayout menu = VabUi.BuildPartMenu(
+                vab.Craft, vab.PartMenuIndex, vab.PartMenuPos, host.Width, host.Height, scale);
+            if (menu.Panel.Contains(pointer)) return true;
+        }
+
+        return false;
+    }
+
+    // VAB 里鼠标是否压在三轴手柄上：按下时交给手柄拖拽，相机不参与。
+    bool VabPointerHitsGizmo(double mx, double my)
+    {
+        if (vab.Tool == VabToolMode.None || vab.Craft.IsCarrying) return false;
+        ViewerCamera cam = VabCameraNow();
+        return TryBuildVabGizmo(vab, vab.Craft, cam, host.Width, host.Height, out _, out _, out VabGizmoView gizmo)
+            && HitVabGizmo(gizmo, new float2((float)mx, (float)my), host.UiScale) >= 0;
     }
 
     double lastTime = Glfw.Time;
@@ -804,20 +836,34 @@ static unsafe void Run()
         if (key is GlfwKey.LeftShift or GlfwKey.RightShift)
             shiftDown = down;
 
-        // VAB 模式只响应 ESC（携带中先取消携带，否则开关 VAB 菜单）；其它键不驱动飞行器。
+        // VAB 模式只响应 ESC（依次退出：定中心拾取 → 工具 → 携带 → VAB 菜单）；其它键不驱动飞行器。
         if (vabActive)
         {
             if (pressed && key == GlfwKey.Escape)
             {
-                if (vab.Craft.IsCarrying)
+                if (vab.PickCenterMode)
+                {
+                    vab.PickCenterMode = false;
+                    vab.Status = "Center pick cancelled";
+                }
+                else if (vab.Craft.IsCarrying)
                 {
                     vab.CancelCarry();
+                    vab.ClosePartMenu();
                     Log.Info("[vab] carry cancelled");
+                }
+                else if (vab.Tool != VabToolMode.None)
+                {
+                    vab.Tool = VabToolMode.None;
+                    vab.GizmoAxis = -1;
+                    vab.GizmoHasPivot = false;
+                    vab.Craft.ClearSelection();
                 }
                 else
                 {
                     vab.MenuOpen = !vab.MenuOpen;
                     vab.CancelCarry();
+                    vab.ClosePartMenu();
                     Log.Info(vab.MenuOpen ? "[vab] menu open" : "[vab] menu closed");
                 }
             }
@@ -1009,11 +1055,10 @@ static unsafe void Run()
             {
                 if (action == GlfwButtonAction.Press)
                 {
-                    var pointer = new float2((float)lastX, (float)lastY);
-                    bool overSidebar = VabUi.IsOverSidebar(pointer.X, pointer.Y, host.Height, host.UiScale);
-                    bool overButtons = VabUi.IsOverTopButtons(pointer, host.Width, host.UiScale);
-                    // 点中已放部件 = 拿起来调整位置，不能同时开始拖相机。
-                    dragging = !vab.MenuOpen && !vab.Craft.IsCarrying && !overSidebar && !overButtons
+                    // 只有按在空白画布上才开始拖相机：UI 面板、三轴手柄、已放部件、携带中、菜单打开都不转视角。
+                    dragging = !vab.MenuOpen && !vab.Craft.IsCarrying
+                        && !VabPointerOverUi(lastX, lastY)
+                        && !VabPointerHitsGizmo(lastX, lastY)
                         && !VabPointerHitsPart(lastX, lastY);
                 }
                 else if (action == GlfwButtonAction.Release)
@@ -1039,8 +1084,8 @@ static unsafe void Run()
     {
         if (vabActive)
         {
-            // VAB：拖动空白处绕房间中心竖轴旋转；拿着部件或菜单打开时不转镜头。
-            if (dragging && !vab.MenuOpen && !vab.Craft.IsCarrying)
+            // VAB：拖动空白处绕房间中心竖轴旋转；拿着部件、拖三轴手柄、菜单打开时不转镜头。
+            if (dragging && !vab.MenuOpen && !vab.Craft.IsCarrying && vab.GizmoAxis < 0)
                 vab.Camera.Orbit(pos.X - lastX, pos.Y - lastY);
 
             lastX = pos.X;
@@ -2119,6 +2164,7 @@ static unsafe void Run()
     }
 
     bool vabTestDone = false;
+    bool vabToolsTestDone = false;
 
     // ── 主循环 ──────────────────────────────────────────────
     // aspect 与 fovY 是相机、线投影与 ImGui HUD 共用的两个量；aspect 每帧按当前交换链尺寸重算，
@@ -2611,6 +2657,7 @@ static unsafe void Run()
                 bool clicked = ImGui.IsMouseClicked(ImGuiMouseButton.Left);
                 bool mouseDown = ImGui.IsMouseDown(ImGuiMouseButton.Left);
                 bool rightClicked = ImGui.IsMouseClicked(ImGuiMouseButton.Right);
+
                 bool requestExit = false;
                 bool launchRequested = false;
 
@@ -2725,6 +2772,87 @@ static unsafe void Run()
                     }
                 }
 
+                if (vabToolsTest && !vabToolsTestDone && Log.Frame == 12)
+                {
+                    vabToolsTestDone = true;
+                    vab.Craft.Clear();
+                    vab.ClosePartMenu();
+                    vab.Craft.SetSymmetryCount(4);
+                    vab.Craft.SetSurfaceAngleSnapDegrees(15.0);
+
+                    PartDefinition tankDef = PartCatalog.Require("tsp-tank-3m");
+                    PartDefinition engineDef = PartCatalog.Require("tsp-engine-3m");
+                    vab.OnSidebarPartPressed(tankDef);
+                    vab.OnSidebarPartPressed(engineDef);
+                    bool snapped = vab.Craft.TrySnapCarryByRay(
+                        new Double3(10.0, VabRoom.Height * 0.5, 0.0), new Double3(-1.0, 0.0, 0.0), out int hitIndex);
+                    bool placed = snapped && vab.Craft.ConfirmCarry() is not null;
+                    double radius = 1.5 + 1.5 + 0.02;
+                    bool symmetric = vab.Craft.Count == 5;
+                    if (symmetric)
+                    {
+                        for (int i = 1; i <= 4 && symmetric; i++)
+                        {
+                            VabPartPlacement p = vab.Craft.Parts[i];
+                            double r = Math.Sqrt((p.X * p.X) + (p.Z * p.Z));
+                            if (Math.Abs(r - radius) > 0.02) symmetric = false;
+                        }
+                    }
+
+                    bool resourceEdited = vab.Craft.SetPartResource(0, ResourceType.LiquidHydrogen, 100.0)
+                        && vab.Craft.SetPartResource(0, ResourceType.LiquidOxygen, 500.0);
+                    vab.PartMenuIndex = 0;
+                    vab.PartMenuPos = new float2(340f, 110f);
+                    vab.Tool = VabToolMode.Move;
+                    vab.IncludeConnected = true;
+                    vab.Craft.SelectPart(1);
+
+                    // 对称组联动：四个副本同组；平移选中副本（在 +Z 径向）时四份一起沿各自径向外移 0.5 m
+                    // （对称性保持：四份半径都 +0.5、角间距仍 90°），再挪回去。
+                    bool groupSynced = vab.Craft.GetSymmetryGroup(1).Count == 4
+                        && vab.Craft.IsSymmetricPart(4);
+                    vab.Craft.SelectPart(2);
+                    bool movedAll = vab.Craft.TranslateSelected(0.0, 0.0, 0.5, includeConnected: true);
+                    for (int i = 0; i < 4; i++)
+                    {
+                        VabPartPlacement movedPart = vab.Craft.Parts[i + 1];
+                        double movedRadius = Math.Sqrt((movedPart.X * movedPart.X) + (movedPart.Z * movedPart.Z));
+                        movedAll &= Math.Abs(movedRadius - radius - 0.5) < 1e-4;
+                    }
+
+                    vab.Craft.TranslateSelected(0.0, 0.0, -0.5, includeConnected: true);
+                    vab.Craft.SelectPart(1);
+
+                    // 三轴手柄：选中后能投影出 X/Y/Z 三根轴（移动）或三个环（旋转）。
+                    ViewerCamera gizmoCamera = VabCameraNow();
+                    bool gizmoBuilt = TryBuildVabGizmo(vab, vab.Craft, gizmoCamera, host.Width, host.Height,
+                        out _, out _, out VabGizmoView gizmoCheck) && gizmoCheck.Visible
+                        && gizmoCheck.AxisValid[0] && gizmoCheck.AxisValid[1] && gizmoCheck.AxisValid[2];
+
+                    bool pass = snapped && hitIndex == 0 && placed && symmetric && resourceEdited
+                        && vab.Craft.SymmetryCount == 4 && vab.Craft.SelectedPart == 1
+                        && groupSynced && movedAll && gizmoBuilt;
+                    Log.Info($"[vab-tools-test] {(pass ? "PASS" : "FAIL")} snapped={snapped} placed={placed} " +
+                             $"parts={vab.Craft.Count} symmetric={symmetric} resourceEdited={resourceEdited} " +
+                             $"menu={vab.PartMenuIndex} tool={vab.Tool} selected={vab.Craft.SelectedPart} " +
+                             $"groupSynced={groupSynced} movedAll={movedAll} gizmoBuilt={gizmoBuilt}");
+                }
+                else if (vabToolsTest && vabToolsTestDone && Log.Frame == 16 && vab.Tool == VabToolMode.Move)
+                {
+                    // 截图用：切到 ROTATE 并收起资源菜单，展示旋转三轴环（对准选中件中心）与仅选中件高亮。
+                    vab.Tool = VabToolMode.Rotate;
+                    vab.GizmoAxis = -1;
+                    vab.GizmoHasPivot = false;
+                    vab.ClosePartMenu();
+                    vab.Craft.SelectPart(1);
+                }
+                else if (vabToolsTest && vabToolsTestDone && Log.Frame == 18 && vab.Tool == VabToolMode.Rotate)
+                {
+                    // 自检：绕 Z 轴旋转选中件，验证姿态真的改变（部件倾斜，而不是保持竖直）。
+                    bool tilted = vab.Craft.RotateSelected(VabAxis.Z, 0.6, includeConnected: false);
+                    Log.Info($"[vab-tools-test] tilt {tilted} q={vab.Craft.Parts[1].EffectiveRotation}");
+                }
+
                 if (vabLaunchTest && Log.Frame == 30)
                 {
                     // 无人值守：保存 craft 并走 LAUNCH 流程切到飞行（后续帧截图/日志验证在飞船上）。
@@ -2732,6 +2860,7 @@ static unsafe void Run()
                     Log.Info($"[vab-launch-test] frame30 saved={vab.Status} launch={launchRequested} parts={vab.Craft.Count}");
                 }
 
+                VabGizmoView? vabGizmo = null;
                 if (vab.MenuOpen)
                 {
                     vab.CarryPressHeld = false;
@@ -2745,12 +2874,26 @@ static unsafe void Run()
                 }
                 else
                 {
+                    if (vab.PartMenuIndex >= vab.Craft.Count)
+                        vab.ClosePartMenu();
+                    if (vab.ResourceDragPart >= 0 && !mouseDown)
+                        vab.ResourceDragPart = -1;
+
+                    VabUi.VabToolbarLayout toolbar = VabUi.BuildToolbar(host.Width, host.Height, uiScale);
                     bool overSidebar = VabUi.IsOverSidebar(mouse.X, mouse.Y, host.Height, uiScale);
                     bool overButtons = VabUi.IsOverTopButtons(mouse, host.Width, uiScale);
                     bool overExit = VabUi.HitExitButton(mouse, host.Width, uiScale);
+                    bool overToolbar = VabUi.IsOverToolbar(mouse, host.Width, host.Height, uiScale);
                     IReadOnlyList<VabStageGroup> vabStageGroups = vab.Craft.GetStageGroups();
                     bool overStaging = VabUi.IsOverStaging(mouse, host.Width, uiScale, vabStageGroups);
-                    bool overCanvas = !overSidebar && !overButtons && !overStaging;
+                    VabUi.VabPartMenuLayout? partMenu = vab.PartMenuIndex >= 0 && vab.PartMenuIndex < vab.Craft.Count
+                        ? VabUi.BuildPartMenu(vab.Craft, vab.PartMenuIndex, vab.PartMenuPos, host.Width, host.Height, uiScale)
+                        : null;
+                    bool overPartMenu = partMenu is not null && partMenu.Panel.Contains(mouse);
+                    bool overDeleteZone = vab.Craft.IsCarrying
+                        && VabUi.IsOverDeleteZone(mouse, host.Width, host.Height, uiScale);
+                    bool overCanvas = !overSidebar && !overButtons && !overStaging && !overToolbar
+                        && !overPartMenu && !overDeleteZone;
 
                     if (clicked && overExit)
                     {
@@ -2763,6 +2906,11 @@ static unsafe void Run()
                             try
                             {
                                 vab.Craft.LoadCraft(VabCraftPath);
+                                vab.ClosePartMenu();
+                                vab.PickCenterMode = false;
+                                vab.Tool = VabToolMode.None;
+                                vab.GizmoAxis = -1;
+                                vab.GizmoHasPivot = false;
                                 vab.Status = $"Loaded {VabCraftPath}";
                                 Log.Info($"[vab] loaded parts={vab.Craft.Count} path={VabCraftPath}");
                             }
@@ -2796,17 +2944,149 @@ static unsafe void Run()
                                      $"groups={vab.Craft.GetStageGroups().Count}");
                         }
                     }
+                    else if (clicked && overToolbar && !vab.Craft.IsCarrying)
+                    {
+                        if (toolbar.SymMinus.Contains(mouse))
+                        {
+                            vab.Craft.SetSymmetryCount(vab.Craft.SymmetryCount - 1);
+                            vab.Status = $"Symmetry x{vab.Craft.SymmetryCount}";
+                        }
+                        else if (toolbar.SymPlus.Contains(mouse))
+                        {
+                            vab.Craft.SetSymmetryCount(vab.Craft.SymmetryCount + 1);
+                            vab.Status = $"Symmetry x{vab.Craft.SymmetryCount}";
+                        }
+                        else if (toolbar.Angle.Contains(mouse))
+                        {
+                            double current = vab.Craft.SurfaceAngleSnapDegrees;
+                            double[] options = { 0.0, 5.0, 15.0, 30.0, 45.0 };
+                            int next = 0;
+                            for (int i = 0; i < options.Length; i++)
+                            {
+                                if (Math.Abs(options[i] - current) < 0.01)
+                                {
+                                    next = (i + 1) % options.Length;
+                                    break;
+                                }
+                            }
+
+                            vab.Craft.SetSurfaceAngleSnapDegrees(options[next]);
+                            vab.Status = vab.Craft.SurfaceAngleSnapDegrees <= 0.0
+                                ? "Side angle snap: free"
+                                : $"Side angle snap: {vab.Craft.SurfaceAngleSnapDegrees:0} deg";
+                        }
+                        else if (toolbar.Center.Contains(mouse))
+                        {
+                            vab.Craft.SetSymmetryCenterToRoot();
+                            vab.PickCenterMode = false;
+                            vab.Status = "Symmetry axis: root";
+                        }
+                        else if (toolbar.Pick.Contains(mouse))
+                        {
+                            vab.PickCenterMode = !vab.PickCenterMode;
+                            if (vab.PickCenterMode)
+                            {
+                                vab.Tool = VabToolMode.None;
+                                vab.GizmoAxis = -1;
+                                vab.GizmoHasPivot = false;
+                                vab.Craft.ClearSelection();
+                            }
+                        }
+                        else if (toolbar.Move.Contains(mouse))
+                        {
+                            vab.Tool = vab.Tool == VabToolMode.Move ? VabToolMode.None : VabToolMode.Move;
+                            vab.GizmoAxis = -1;
+                            vab.GizmoHasPivot = false;
+                            vab.Craft.ClearSelection();
+                            vab.Status = $"Tool: {vab.Tool}";
+                        }
+                        else if (toolbar.Rotate.Contains(mouse))
+                        {
+                            vab.Tool = vab.Tool == VabToolMode.Rotate ? VabToolMode.None : VabToolMode.Rotate;
+                            vab.GizmoAxis = -1;
+                            vab.GizmoHasPivot = false;
+                            vab.Craft.ClearSelection();
+                            vab.Status = $"Tool: {vab.Tool}";
+                        }
+                        else if (toolbar.WithConnected.Contains(mouse))
+                        {
+                            vab.IncludeConnected = !vab.IncludeConnected;
+                            vab.Status = vab.IncludeConnected ? "Move/rotate: with attached parts" : "Move/rotate: single part";
+                        }
+                    }
                     else if (clicked && overSidebar)
                     {
                         int item = VabUi.HitSidebarItem(mouse, vabParts.Count, uiScale);
                         if (item >= 0)
+                        {
+                            vab.ClosePartMenu();
+                            vab.ResourceDragPart = -1;
+                            vab.PickCenterMode = false;
+                            vab.Tool = VabToolMode.None;
+                            vab.GizmoAxis = -1;
+                            vab.GizmoHasPivot = false;
+                            vab.Craft.ClearSelection();
                             vab.OnSidebarPartPressed(vabParts[item]);
+                        }
                     }
 
                     if (!requestExit && !launchRequested)
                     {
                         ViewerCamera pickCamera = VabCameraNow();
                         bool hasRay = TryVabMouseRay(mouse, pickCamera, host.Width, host.Height, out Double3 rayDir);
+
+                        // ── 三轴手柄：选中部件的 X/Y/Z 箭头（移动）或轴环（旋转）──
+                        Double3 gizmoPivot = default;
+                        double gizmoSize = 0.0;
+                        VabGizmoView? gizmoForHit = null;
+                        if (TryBuildVabGizmo(vab, vab.Craft, pickCamera, host.Width, host.Height,
+                                out gizmoPivot, out gizmoSize, out VabGizmoView builtGizmo))
+                        {
+                            gizmoForHit = builtGizmo;
+                        }
+
+                        int gizmoHover = -1;
+                        if (gizmoForHit is not null && vab.GizmoAxis < 0 && overCanvas && !vab.Craft.IsCarrying)
+                            gizmoHover = HitVabGizmo(gizmoForHit, mouse, uiScale);
+
+                        // 部件右键菜单：拖资源条改装填量；点面板外关闭菜单（并照常处理画布点击）。
+                        if (partMenu is not null)
+                        {
+                            if (vab.ResourceDragPart == vab.PartMenuIndex && vab.ResourceDragPart >= 0 && mouseDown)
+                            {
+                                foreach ((ResourceType type, VabUi.VabRect bar, _, double capacity) in partMenu.Rows)
+                                {
+                                    if (type != vab.ResourceDragType || bar.Width <= 0f) continue;
+                                    float fraction = Math.Clamp((mouse.X - bar.Min.X) / bar.Width, 0f, 1f);
+                                    vab.Craft.SetPartResource(vab.ResourceDragPart, type, fraction * capacity);
+                                    break;
+                                }
+                            }
+
+                            if (clicked)
+                            {
+                                if (partMenu.Close.Contains(mouse))
+                                {
+                                    vab.ClosePartMenu();
+                                }
+                                else if (overPartMenu)
+                                {
+                                    foreach ((ResourceType type, VabUi.VabRect bar, _, double capacity) in partMenu.Rows)
+                                    {
+                                        if (!bar.Contains(mouse) || bar.Width <= 0f) continue;
+                                        vab.ResourceDragPart = vab.PartMenuIndex;
+                                        vab.ResourceDragType = type;
+                                        float fraction = Math.Clamp((mouse.X - bar.Min.X) / bar.Width, 0f, 1f);
+                                        vab.Craft.SetPartResource(vab.PartMenuIndex, type, fraction * capacity);
+                                        break;
+                                    }
+                                }
+                                else
+                                {
+                                    vab.ClosePartMenu();
+                                }
+                            }
+                        }
 
                         // 携带中：鼠标射线指向已放部件 → 吸附到它的顶部/底部节点；没指到 → 自由预览跟随鼠标。
                         if (vab.Craft.IsCarrying && overCanvas && hasRay)
@@ -2819,42 +3099,220 @@ static unsafe void Run()
                             }
                         }
 
-                        // 画布左键：携带中 → 吸附状态下确认放置；空手 → 点中已放部件就拿起来调整位置。
+                        // 画布左键
                         if (clicked && overCanvas)
                         {
-                            if (vab.Craft.IsCarrying)
+                            if (vab.PickCenterMode)
+                            {
+                                if (hasRay && vab.Craft.Raycast(pickCamera.Eye, rayDir, out int centerHit, out _)
+                                    && vab.Craft.SetSymmetryCenterToPart(centerHit))
+                                {
+                                    vab.PickCenterMode = false;
+                                    vab.Status = $"Symmetry axis: part {centerHit + 1}";
+                                    Log.Info($"[vab] symmetry center = part {centerHit}");
+                                }
+                            }
+                            else if (vab.Craft.IsCarrying)
                             {
                                 if (vab.Craft.ConfirmCarry() is not null)
                                     vab.CarryPressHeld = false;
                             }
+                            else if (vab.Tool != VabToolMode.None && gizmoHover >= 0)
+                            {
+                                // 点在手柄上：开始拖这根轴（不是直接拿起部件）。只有能求出起始参数/角度才进入拖拽，
+                                // 轴与视线近乎平行时直接忽略这次按下，避免下一帧算出巨大的跳变。
+                                Double3 axisDir = gizmoHover switch
+                                {
+                                    0 => Double3.UnitX,
+                                    1 => Double3.UnitY,
+                                    _ => Double3.UnitZ,
+                                };
+                                bool gizmoRotate = vab.Tool == VabToolMode.Rotate;
+                                bool started = false;
+                                if (hasRay)
+                                {
+                                    if (gizmoRotate)
+                                    {
+                                        if (TryVabAxisAngle(pickCamera, rayDir, gizmoPivot, gizmoHover, out double startAngle))
+                                        {
+                                            vab.GizmoRotate = true;
+                                            vab.GizmoLastValue = startAngle;
+                                            started = true;
+                                        }
+                                    }
+                                    else if (TryVabAxisParam(pickCamera, rayDir, gizmoPivot, axisDir, out double startParam))
+                                    {
+                                        vab.GizmoRotate = false;
+                                        vab.GizmoLastValue = startParam;
+                                        started = true;
+                                    }
+                                }
+
+                                if (started)
+                                {
+                                    vab.GizmoAxis = gizmoHover;
+                                    // MOVE 拖动固定抓取轴心：按下这一帧的部件中心。之后每帧都用它算参数，
+                                    // 不能每帧拿移动后的部件中心重算（否则部件会在抓点两侧来回跳）。
+                                    vab.GizmoPivotX = gizmoPivot.X;
+                                    vab.GizmoPivotY = gizmoPivot.Y;
+                                    vab.GizmoPivotZ = gizmoPivot.Z;
+                                    vab.GizmoSize = gizmoSize;
+                                    vab.GizmoStartParam = vab.GizmoLastValue;
+                                    // 已施加的位移从 0 开始（之前错填成 startParam：按下帧就立刻把部件往反方向
+                                    // 跳了 startParam，抓着箭头尖端起步就是 4~5 m 的平移，手柄永远偏一大截）。
+                                    vab.GizmoAppliedParam = 0.0;
+                                    vab.GizmoHasPivot = true;
+                                    vab.Status = $"Gizmo {vab.GizmoAxis} axis";
+                                }
+                            }
+                            else if (vab.Tool != VabToolMode.None)
+                            {
+                                // 工具模式下点部件只切换选中；点空白保持当前选中（左键拖空白是转视角，不能顺手把选中清掉）。
+                                if (hasRay && vab.Craft.Raycast(pickCamera.Eye, rayDir, out int selectHit, out _))
+                                {
+                                    vab.Craft.SelectPart(selectHit);
+                                    vab.Status = $"Selected part {selectHit + 1}";
+                                }
+                            }
                             else if (hasRay && vab.Craft.Raycast(pickCamera.Eye, rayDir, out int hitIndex, out _))
                             {
+                                vab.ClosePartMenu();
                                 vab.TryPickUp(hitIndex);
                             }
                         }
 
-                        // 从竖栏/部件上按下并拖到画面后松手：吸附上了才放置，否则保持携带。
+                        // 三轴手柄拖动：沿轴线平移 / 绕轴环旋转（松开即结束）。
+                        if (vab.GizmoAxis >= 0)
+                        {
+                            if (!mouseDown || vab.Craft.IsCarrying || vab.Craft.SelectedPart < 0)
+                            {
+                                vab.GizmoAxis = -1;
+                                vab.GizmoHasPivot = false;
+                            }
+                            else if (hasRay && TryBuildVabGizmo(vab, vab.Craft, pickCamera, host.Width, host.Height,
+                                         out Double3 dragPivotCurrent, out _, out _,
+                                         vab.GizmoHasPivot ? vab.GizmoSize : 0.0))
+                            {
+                                // MOVE 用按下时固定的轴心；ROTATE 仍用部件中心（旋转是原地姿态变化，中心不动）。
+                                Double3 dragPivot = vab.GizmoHasPivot
+                                    ? new Double3(vab.GizmoPivotX, vab.GizmoPivotY, vab.GizmoPivotZ)
+                                    : dragPivotCurrent;
+                                int axis = vab.GizmoAxis;
+                                if (vab.GizmoRotate)
+                                {
+                                    if (TryVabAxisAngle(pickCamera, rayDir, dragPivot, axis, out double angle))
+                                    {
+                                        double delta = NormalizeVabAngle(angle - vab.GizmoLastValue);
+                                        if (Math.Abs(delta) > 1e-6)
+                                        {
+                                            if (vab.Craft.RotateSelected((VabAxis)axis, delta, vab.IncludeConnected))
+                                                vab.GizmoLastValue = angle;
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    Double3 axisDir = axis switch
+                                    {
+                                        0 => Double3.UnitX,
+                                        1 => Double3.UnitY,
+                                        _ => Double3.UnitZ,
+                                    };
+                                    if (TryVabAxisParam(pickCamera, rayDir, dragPivot, axisDir, out double param))
+                                    {
+                                        // 累计位移：当前参数相对按下时参数的差；再减去已施加的量，只挪增量。
+                                        double target = param - vab.GizmoStartParam;
+                                        double delta = target - vab.GizmoAppliedParam;
+                                        if (Math.Abs(delta) > 1e-7)
+                                        {
+                                            if (vab.Craft.TranslateSelected(axisDir.X * delta, axisDir.Y * delta,
+                                                    axisDir.Z * delta, vab.IncludeConnected))
+                                            {
+                                                vab.GizmoAppliedParam = target;
+                                                vab.GizmoLastValue = param;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 从竖栏/部件上按下并拖到画面后松手：吸附上了才放置；拖到删除区则删除（子树一起）。
                         if (vab.Craft.IsCarrying && vab.CarryPressHeld && !mouseDown)
                         {
-                            if (overCanvas && vab.Craft.CarrySnapped)
+                            if (overDeleteZone)
+                            {
+                                bool fromScene = vab.Craft.CarriedFromScene;
+                                vab.Craft.DeleteCarried();
+                                vab.ClosePartMenu();
+                                vab.Status = fromScene ? "Part deleted" : "Part discarded";
+                                Log.Info($"[vab] delete carried fromScene={fromScene} remaining={vab.Craft.Count}");
+                            }
+                            else if (overCanvas && vab.Craft.CarrySnapped)
+                            {
                                 vab.Craft.ConfirmCarry();
+                            }
+
                             vab.CarryPressHeld = false;
                         }
 
-                        if (vab.Craft.IsCarrying && rightClicked)
-                            vab.CancelCarry();
+                        // 右键：携带中取消携带；否则对部件打开资源菜单。
+                        if (rightClicked)
+                        {
+                            if (vab.Craft.IsCarrying)
+                            {
+                                vab.CancelCarry();
+                                vab.ClosePartMenu();
+                            }
+                            else if (hasRay && overCanvas)
+                            {
+                                if (vab.Craft.Raycast(pickCamera.Eye, rayDir, out int menuHit, out _))
+                                {
+                                    vab.PartMenuIndex = menuHit;
+                                    vab.PartMenuPos = mouse;
+                                    vab.ResourceDragPart = -1;
+                                }
+                                else
+                                {
+                                    vab.ClosePartMenu();
+                                }
+                            }
+                            else if (!overPartMenu)
+                            {
+                                vab.ClosePartMenu();
+                            }
+                        }
                     }
                 }
 
                 ViewerCamera vabCamera = VabCameraNow();
 
-                VabUi.Draw(host.Width, host.Height, uiScale, vab, vabParts);
+                // 最终绘制用的三轴手柄（拖动后部件位置已更新，重新投影一次让箭头跟着走）。
+                if (!vab.MenuOpen && TryBuildVabGizmo(vab, vab.Craft, vabCamera, host.Width, host.Height,
+                        out _, out _, out VabGizmoView drawGizmo,
+                        vab.GizmoHasPivot ? vab.GizmoSize : 0.0))
+                {
+                    drawGizmo.ActiveAxis = vab.GizmoAxis;
+                    drawGizmo.HoverAxis = vab.GizmoAxis >= 0
+                        ? vab.GizmoAxis
+                        : (vab.Craft.IsCarrying ? -1 : HitVabGizmo(drawGizmo, ImGui.GetIO().MousePos, uiScale));
+                    vabGizmo = drawGizmo;
+                }
+
+                VabUi.Draw(host.Width, host.Height, uiScale, vab, vabParts, vabGizmo);
 
                 extract.BeginVabFrame(vabCamera, fovY, near: 0.05, far: 300.0);
                 extract.AddVabRoom(vabCamera.Eye);
 
-                foreach (VabPartPlacement placed in vab.Craft.Parts)
-                    extract.AddVabPart(placed.PartId, new Double3(placed.X, placed.BaseY, placed.Z), vabCamera.Eye);
+                for (int placedIndex = 0; placedIndex < vab.Craft.Count; placedIndex++)
+                {
+                    VabPartPlacement placed = vab.Craft.Parts[placedIndex];
+                    bool highlighted = (vab.Tool != VabToolMode.None && vab.Craft.IsSelectedGroupMember(placedIndex))
+                                       || vab.PartMenuIndex == placedIndex;
+                    PartDefinition placedDefinition = PartCatalog.Require(placed.PartId);
+                    extract.AddVabPart(placed.PartId, placed.BottomPoint(placedDefinition),
+                        vabCamera.Eye, highlighted, placed.EffectiveRotation);
+                }
 
                 // 自动级间段罩（套在"正下方是分离环"的发动机外面）：与飞行装配体同一套生成规则。
                 foreach (VabInterstagePlacement shroud in vab.Craft.GetInterstages())
@@ -2867,7 +3325,12 @@ static unsafe void Run()
                 if (vab.Craft.IsCarrying)
                 {
                     foreach (VabPartPlacement carried in vab.Craft.CarriedParts)
-                        extract.AddVabPart(carried.PartId, new Double3(carried.X, carried.BaseY, carried.Z), vabCamera.Eye);
+                    {
+                        PartDefinition carriedDefinition = PartCatalog.Require(carried.PartId);
+                        extract.AddVabPart(carried.PartId, carried.BottomPoint(carriedDefinition), vabCamera.Eye,
+                            false, carried.EffectiveRotation);
+                    }
+
                 }
 
                 if (!vab.MenuOpen)
@@ -7168,6 +7631,201 @@ static bool TryVabPlaneHit(in ViewerCamera camera, in Double3 direction, Double3
 
     hit = camera.Eye + (direction * t);
     return true;
+}
+
+/// <summary>把 VAB 世界坐标投影到屏幕像素（左上为原点）。</summary>
+static bool TryProjectVabPoint(in ViewerCamera camera, Double3 world, int width, int height, out float2 screen)
+{
+    screen = default;
+    if (width <= 0 || height <= 0) return false;
+    float aspect = width / (float)height;
+    if (!LineOverlay.Project(world, camera, aspect, out float2 ndc)) return false;
+    screen = new float2(((ndc.X * 0.5f) + 0.5f) * width, ((ndc.Y * 0.5f) + 0.5f) * height);
+    return true;
+}
+
+/// <summary>
+/// 构建选中部件的三轴手柄（屏幕坐标）：移动 = 三根带箭头的轴（长度随距离缩放保持屏幕尺寸稳定）；
+/// 旋转 = 绕 X/Y/Z 轴的三个圆环。没有选中部件或没开工具时返回 false。
+/// </summary>
+static bool TryBuildVabGizmo(
+    VabSession session,
+    VabCraft craft,
+    in ViewerCamera camera,
+    int width,
+    int height,
+    out Double3 pivot,
+    out double size,
+    out VabGizmoView view,
+    double fixedSize = 0.0)
+{
+    pivot = default;
+    size = 0.0;
+    view = new VabGizmoView();
+    if (session.Tool == VabToolMode.None || craft.IsCarrying) return false;
+    int selected = craft.SelectedPart;
+    if (selected < 0 || selected >= craft.Count) return false;
+
+    VabPartPlacement placement = craft.Parts[selected];
+    PartDefinition definition = PartCatalog.Require(placement.PartId);
+    var center = new Double3(placement.X, placement.BaseY + (definition.Length * 0.5), placement.Z);
+    // 平移箭头和旋转轴环都画在选中部件自身的几何中心：旋转就是绕这个中心改变姿态（原位倾斜），中心对准部件。
+    Double3 pivotPoint = center;
+
+    double distance = (center - camera.Eye).Length;
+    if (distance < 1e-3) return false;
+    // 拖动期间用按下时冻结的尺寸（fixedSize）：尺寸随距离变化会让箭头抓点漂离光标。
+    size = fixedSize > 1e-3 ? fixedSize : Math.Clamp(distance * 0.16, 1.0, 24.0);
+    if (!TryProjectVabPoint(camera, pivotPoint, width, height, out float2 origin)) return false;
+
+    view.Visible = true;
+    view.Rotate = session.Tool == VabToolMode.Rotate;
+    view.Origin = origin;
+
+    if (view.Rotate)
+    {
+        const int segments = 44;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            Double3 u = axis == 0 ? Double3.UnitY : Double3.UnitX;
+            Double3 w = axis == 2 ? Double3.UnitY : Double3.UnitZ;
+            var points = new float2[segments + 1];
+            bool ok = true;
+            for (int i = 0; i <= segments; i++)
+            {
+                double angle = (2.0 * Math.PI * i) / segments;
+                Double3 p = pivotPoint + (((u * Math.Cos(angle)) + (w * Math.Sin(angle))) * size);
+                if (!TryProjectVabPoint(camera, p, width, height, out points[i]))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+
+            view.Rings[axis] = ok ? points : null!;
+        }
+    }
+    else
+    {
+        Double3[] axes = { Double3.UnitX, Double3.UnitY, Double3.UnitZ };
+        for (int axis = 0; axis < 3; axis++)
+        {
+            if (TryProjectVabPoint(camera, pivotPoint + (axes[axis] * (size * 1.15)), width, height,
+                    out float2 end))
+            {
+                view.AxisEnds[axis] = end;
+                view.AxisValid[axis] = true;
+            }
+        }
+    }
+
+    pivot = pivotPoint;
+    return true;
+}
+
+static float VabPointSegmentDistance(float2 p, float2 a, float2 b)
+{
+    float2 ab = b - a;
+    float len2 = (ab.X * ab.X) + (ab.Y * ab.Y);
+    float t = len2 > 1e-12f
+        ? Math.Clamp((((p.X - a.X) * ab.X) + ((p.Y - a.Y) * ab.Y)) / len2, 0f, 1f)
+        : 0f;
+    float2 q = a + (ab * t);
+    float dx = p.X - q.X;
+    float dy = p.Y - q.Y;
+    return MathF.Sqrt((dx * dx) + (dy * dy));
+}
+
+static int HitVabGizmo(VabGizmoView view, float2 mouse, float scale)
+{
+    if (!view.Visible) return -1;
+    int best = -1;
+    float bestDistance = float.MaxValue;
+
+    if (view.Rotate)
+    {
+        float threshold = 8.5f * scale;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            float2[]? ring = view.Rings[axis];
+            if (ring is null) continue;
+            for (int i = 0; i < ring.Length - 1; i++)
+            {
+                float d = VabPointSegmentDistance(mouse, ring[i], ring[i + 1]);
+                if (d < threshold && d < bestDistance)
+                {
+                    bestDistance = d;
+                    best = axis;
+                }
+            }
+        }
+    }
+    else
+    {
+        float threshold = 11f * scale;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            if (!view.AxisValid[axis]) continue;
+            float d = VabPointSegmentDistance(mouse, view.Origin, view.AxisEnds[axis]);
+            if (d < threshold && d < bestDistance)
+            {
+                bestDistance = d;
+                best = axis;
+            }
+        }
+    }
+
+    return best;
+}
+
+/// <summary>鼠标射线与过 pivot 的轴线的最近点参数（沿 axisDir 的距离）。</summary>
+static bool TryVabAxisParam(in ViewerCamera camera, Double3 rayDir, Double3 pivot, Double3 axisDir, out double param)
+{
+    param = 0.0;
+    Double3 w0 = camera.Eye - pivot;
+    double a = Double3.Dot(rayDir, rayDir);
+    double b = Double3.Dot(rayDir, axisDir);
+    double d = Double3.Dot(rayDir, w0);
+    double e = Double3.Dot(axisDir, w0);
+    double denom = a - (b * b);
+    // 视线近乎平行于轴线时（sin²θ 很小）参数极不稳定，直接判失败让调用方忽略这次拖拽。
+    if (denom < 0.03 * a) return false;
+    param = ((a * e) - (b * d)) / denom;
+    return true;
+}
+
+static bool TryVabRayPlane(in ViewerCamera camera, Double3 rayDir, Double3 point, Double3 normal, out Double3 hit)
+{
+    hit = default;
+    double denom = Double3.Dot(rayDir, normal);
+    if (Math.Abs(denom) < 1e-9) return false;
+    double t = Double3.Dot(point - camera.Eye, normal) / denom;
+    if (t <= 0.0) return false;
+    hit = camera.Eye + (rayDir * t);
+    return true;
+}
+
+/// <summary>鼠标射线与过 pivot、垂直于指定轴的平面的交点，在该平面内的角度（与 VabCraft 旋转公式同向）。</summary>
+static bool TryVabAxisAngle(in ViewerCamera camera, Double3 rayDir, Double3 pivot, int axis, out double angle)
+{
+    angle = 0.0;
+    Double3 normal = axis switch { 0 => Double3.UnitX, 1 => Double3.UnitY, _ => Double3.UnitZ };
+    if (!TryVabRayPlane(camera, rayDir, pivot, normal, out Double3 hit)) return false;
+    Double3 u = axis == 0 ? Double3.UnitY : Double3.UnitX;
+    Double3 w = axis == 2 ? Double3.UnitY : Double3.UnitZ;
+    Double3 v = hit - pivot;
+    double x = Double3.Dot(v, u);
+    double y = Double3.Dot(v, w);
+    if ((x * x) + (y * y) < 1e-12) return false;
+    angle = Math.Atan2(y, x);
+    return true;
+}
+
+static double NormalizeVabAngle(double angle)
+{
+    while (angle > Math.PI) angle -= 2.0 * Math.PI;
+    while (angle < -Math.PI) angle += 2.0 * Math.PI;
+    return angle;
 }
 
 readonly struct ViewerCamera

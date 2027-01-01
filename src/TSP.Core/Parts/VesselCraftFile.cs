@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using TSP.Core.Data;
+using TSP.Core.Numerics;
 
 namespace TSP.Core.Parts;
 
@@ -34,7 +35,19 @@ public readonly record struct CraftPart(
     double X,
     double Y,
     double Z,
-    int Stage = -1);
+    int Stage = -1,
+    IReadOnlyList<ResourceAmount>? Resources = null,
+    Quat Rotation = default,
+    int SymmetryGroup = 0,
+    int SymmetryIndex = 0,
+    int SymmetryCount = 1)
+{
+    /// <summary>部件姿态（单位四元数；零值按 Identity 处理）。</summary>
+    public Quat EffectiveRotation => Rotation.LengthSquared > 1e-12 ? Rotation : Quat.Identity;
+
+    /// <summary>是否带对称组信息（SymmetryCount &gt; 1 且组号非零）。</summary>
+    public bool IsSymmetryMember => SymmetryCount > 1 && SymmetryGroup != 0;
+}
 
 /// <summary>
 /// 载具 craft 存档（KSP 风格 cfg 文本）：<c>SHIP { name = ... PART { part = ... parent = ... attach = ... x y z } }</c>。
@@ -62,6 +75,27 @@ public static class VesselCraftFile
             node.Set("z", part.Z.ToString("0.######", CultureInfo.InvariantCulture));
             if (part.Stage >= 0)
                 node.Set("stage", part.Stage);
+            if (part.Rotation.LengthSquared > 1e-12)
+            {
+                Quat rotation = part.Rotation;
+                node.Set("rot", string.Create(CultureInfo.InvariantCulture,
+                    $"{rotation.X:0.#######} {rotation.Y:0.#######} {rotation.Z:0.#######} {rotation.W:0.#######}"));
+            }
+            if (part.IsSymmetryMember)
+            {
+                node.Set("symGroup", part.SymmetryGroup);
+                node.Set("symIndex", part.SymmetryIndex);
+                node.Set("symCount", part.SymmetryCount);
+            }
+            if (part.Resources is { Count: > 0 } resources)
+            {
+                foreach (ResourceAmount amount in resources)
+                {
+                    string key = ResourceCatalog.Get(amount.Type).Id;
+                    node.Set(key, amount.Mass.ToString("0.######", CultureInfo.InvariantCulture));
+                }
+            }
+
             ship.Add(node);
         }
 
@@ -90,6 +124,49 @@ public static class VesselCraftFile
             if (!Enum.TryParse(attachText, ignoreCase: true, out PartAttachKind attach))
                 throw new InvalidDataException($"'{path}' 的 PART '{partId}' 有未知 attach='{attachText}'。");
 
+            List<ResourceAmount>? resources = null;
+            foreach (ResourceDefinition definition in ResourceCatalog.All)
+            {
+                string? text = node.GetString(definition.Id) ?? node.GetString(definition.ConfigKey);
+                if (text is null) continue;
+                if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double mass))
+                    throw new InvalidDataException($"'{path}' 的 PART '{partId}' 资源 {definition.Id}='{text}' 不是有效数值。");
+                resources ??= new List<ResourceAmount>();
+                resources.Add(new ResourceAmount(definition.Type, Math.Max(0.0, mass)));
+            }
+
+            Quat rotation = default;
+            string? rotationText = node.GetString("rot");
+            if (!string.IsNullOrWhiteSpace(rotationText))
+            {
+                string[] parts4 = rotationText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts4.Length != 4
+                    || !double.TryParse(parts4[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double rx)
+                    || !double.TryParse(parts4[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double ry)
+                    || !double.TryParse(parts4[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double rz)
+                    || !double.TryParse(parts4[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double rw))
+                {
+                    throw new InvalidDataException($"'{path}' 的 PART '{partId}' rot='{rotationText}' 不是有效四元数。");
+                }
+
+                var parsed = new Quat(rx, ry, rz, rw).Normalized;
+                // 单位姿态还原成 default（与未写 rot 键的 CraftPart 记录相等语义一致；EffectiveRotation 仍视为 Identity）。
+                bool isIdentity = Math.Abs(parsed.W) > 1.0 - 1e-9
+                    && Math.Abs(parsed.X) < 1e-9 && Math.Abs(parsed.Y) < 1e-9 && Math.Abs(parsed.Z) < 1e-9;
+                rotation = isIdentity ? default : parsed;
+            }
+
+            int symGroup = node.GetInt("symGroup", 0);
+            int symIndex = node.GetInt("symIndex", 0);
+            int symCount = node.GetInt("symCount", 1);
+            bool hasSymmetry = symCount > 1 && symGroup != 0;
+            if (!hasSymmetry)
+            {
+                symGroup = 0;
+                symIndex = 0;
+                symCount = 1;
+            }
+
             parts.Add(new CraftPart(
                 partId,
                 parent,
@@ -97,7 +174,12 @@ public static class VesselCraftFile
                 node.GetDouble("x", 0.0),
                 node.GetDouble("y", 0.0),
                 node.GetDouble("z", 0.0),
-                node.GetInt("stage", -1)));
+                node.GetInt("stage", -1),
+                resources,
+                rotation,
+                symGroup,
+                symIndex,
+                symCount));
         }
 
         return (name, parts);

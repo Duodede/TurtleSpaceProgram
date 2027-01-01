@@ -75,12 +75,31 @@ public sealed class VesselResources
 
         for (int i = 0; i < _partCount; i++)
         {
+            IReadOnlyList<ResourceAmount>? loads = assembly.Parts[i].ResourceLoads;
             for (int r = 0; r < resourceCount; r++)
             {
                 var type = (ResourceType)r;
-                double amount = ResourceCatalog.IsPropellant(type)
-                    ? _capacity[i, r] * fillFraction
-                    : _capacity[i, r];
+                double amount;
+                if (loads is not null)
+                {
+                    // VAB 指定了该部件装多少：按清单取值（未列出的资源视为 0）。
+                    amount = 0.0;
+                    foreach (ResourceAmount load in loads)
+                    {
+                        if (load.Type != type) continue;
+                        amount = Math.Clamp(load.Mass, 0.0, _capacity[i, r]);
+                        break;
+                    }
+                }
+                else if (ResourceCatalog.IsPropellant(type))
+                {
+                    amount = _capacity[i, r] * fillFraction;
+                }
+                else
+                {
+                    amount = _capacity[i, r];
+                }
+
                 _amount[i, r] = amount;
                 _totalAmount[r] += amount;
             }
