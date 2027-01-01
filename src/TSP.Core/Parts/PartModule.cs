@@ -137,19 +137,56 @@ public sealed class EngineModule : PartModule
     }
 }
 
-/// <summary>贮箱：只声明容量，不关心装的是什么。</summary>
+/// <summary>贮箱：声明各资源的容量（kg），不关心装的是什么。</summary>
 public sealed class TankModule : PartModule
 {
+    private readonly ResourceAmount[] _propellant;
+
+    /// <summary>只给总容量（kg）时按液氢液氧混合比 1:6 拆分各资源容量（兼容旧调用）。</summary>
     public TankModule(double capacity)
+        : this(capacity, DefaultHydrolox(capacity))
+    {
+    }
+
+    /// <summary>按资源声明容量：<paramref name="propellant" /> 各资源容量之和必须等于 <paramref name="capacity" />。</summary>
+    public TankModule(double capacity, IReadOnlyList<ResourceAmount> propellant)
     {
         if (capacity < 0.0) throw new ArgumentOutOfRangeException(nameof(capacity));
+        ArgumentNullException.ThrowIfNull(propellant);
+
+        double sum = 0.0;
+        foreach (ResourceAmount entry in propellant)
+        {
+            if (entry.Mass < 0.0) throw new ArgumentOutOfRangeException(nameof(propellant));
+            sum += entry.Mass;
+        }
+
+        if (Math.Abs(sum - capacity) > Math.Max(1e-6, capacity * 1e-6))
+        {
+            throw new ArgumentException(
+                $"贮箱各资源容量之和 {sum:F3} kg 与总容量 {capacity:F3} kg 不一致。",
+                nameof(propellant));
+        }
+
         Capacity = capacity;
+        _propellant = new ResourceAmount[propellant.Count];
+        for (int i = 0; i < propellant.Count; i++)
+            _propellant[i] = propellant[i];
     }
 
     public override string Name => "tank";
 
-    /// <summary>可装推进剂质量（kg）。</summary>
+    /// <summary>可装推进剂总质量（所有资源容量之和，kg）。</summary>
     public double Capacity { get; }
+
+    /// <summary>各资源容量（液氢 / 液氧，kg）。</summary>
+    public IReadOnlyList<ResourceAmount> Propellant => _propellant;
+
+    private static ResourceAmount[] DefaultHydrolox(double capacity) =>
+    [
+        new ResourceAmount(ResourceType.LiquidHydrogen, capacity * ResourceCatalog.HydroloxFuelFraction),
+        new ResourceAmount(ResourceType.LiquidOxygen, capacity * ResourceCatalog.HydroloxOxidizerFraction),
+    ];
 
     public override void Accumulate(ref AssemblyStats stats) => stats.PropellantCapacity += Capacity;
 }

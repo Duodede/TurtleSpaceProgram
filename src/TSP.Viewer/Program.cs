@@ -532,6 +532,10 @@ static unsafe void Run()
     bool targetTest = Environment.GetCommandLineArgs().Contains("--target-test");
     int targetTestPhase = 0;
 
+    // --part-menu-test：飞行视图部件右键自检（屏幕像素反投影拾取部件 / 信息面板模块字段 / 高亮）。
+    bool partMenuTest = Environment.GetCommandLineArgs().Contains("--part-menu-test");
+    int partMenuTestPhase = 0;
+
     // --fleet-close <米>：把 Tunar Relay 放到 Tulsat-1 旁边（目检两艘船同屏可见）。
     // --collision-test：把 Tunar Relay 放到 Tulsat-1 正后方 20 m、以 6 m/s 相对速度撞上来，
     // 验证碰撞检测/冲量/分离；日志 [collision] 与 [collision-test] PASS。
@@ -1681,6 +1685,15 @@ static unsafe void Run()
     FleetMember? pendingVesselSwitch = null;
     var vesselMapMarkers = new List<VesselMapMarker>(8);
 
+    // 飞行视图右键菜单：右键某部件打开信息面板并高亮该部件（只对当前受控船生效）。
+    // 面板可拖动（ImGui 记住窗口位置，partMenuNeedsPos 只在刚打开时把窗口搬到鼠标旁）、
+    // 可固定（pinned：点外面不关闭）；细节字段用可折叠标题，默认收起。
+    int partMenuIndex = -1;
+    float2 partMenuPos = default;
+    string? partMenuVesselId = null;
+    bool partMenuPinned = false;
+    bool partMenuNeedsPos = false;
+
     // 目标（TARGET 相对坐标系 + 地图右键菜单）：同一时刻最多一个目标——航天器或天体。
     FleetMember? targetMember = null;
     CelestialBody? targetBody = null;
@@ -1705,6 +1718,11 @@ static unsafe void Run()
 
         if (ReferenceEquals(targetMember, target))
             targetMember = null;
+
+        partMenuIndex = -1;
+        partMenuVesselId = null;
+        partMenuPinned = false;
+        partMenuNeedsPos = false;
 
         // 分离或切换受控船时记录当前镜头：接下来 0.65 s 内从旧视角平滑滑到新船（别硬切）。
         if (flightView && hasLastFrameCamera)
@@ -1920,7 +1938,7 @@ static unsafe void Run()
 
             Vessel oldVessel = target.Vessel;
             VesselAssembly oldAssembly = target.Assembly;
-            SeparationResult? split = VesselSeparation.Split(oldAssembly, oldVessel.PropellantMass, currentIndex);
+            SeparationResult? split = VesselSeparation.Split(oldAssembly, oldVessel.PropellantMass, currentIndex, oldVessel.Resources);
             if (split is null)
                 continue;
 
@@ -4387,8 +4405,12 @@ static unsafe void Run()
                     Double3 memberBase = memberWorld
                         - memberVessel.Attitude.Orientation.Rotate(memberVessel.CenterOfMassLocal);
 
+                    int highlightedPart = flightView && isActive && partMenuVesselId == member.Id
+                        && partMenuIndex >= 0 && partMenuIndex < member.Assembly.Parts.Count
+                        ? partMenuIndex
+                        : -1;
                     extract.AddVessel(member.Id, memberBase, camera.Eye, memberAxis, memberRoll,
-                        memberVessel.Thermal.TemperatureK, primary: isActive);
+                        memberVessel.Thermal.TemperatureK, primary: isActive, highlightedPart: highlightedPart);
 
                     // 尾焰环境气压按该船所在天体的参考球面高度与其表面大气密度（Tunar 无大气恒为 0）。
                     double memberRadius = ReferenceEquals(memberVessel.Body, terrainBody)
@@ -4418,9 +4440,151 @@ static unsafe void Run()
             Log.Stage("imgui panel");
             host.BeginUiFrame();
 
+            if (partMenuTest)
+            {
+                VesselAssembly? testAssembly = activeMember.Assembly;
+                if (partMenuTestPhase == 0 && Log.Frame >= 12 && flightView && testAssembly is not null)
+                {
+                    partMenuTestPhase = 1;
+                    Double3 baseWorld = vesselWorld - vessel.Attitude.Orientation.Rotate(vessel.CenterOfMassLocal);
+                    Double3 y = shipAxis.LengthSquared > 1e-12 ? shipAxis.Normalized : Double3.UnitY;
+                    Double3 z = shipRollAxis - (y * Double3.Dot(shipRollAxis, y));
+                    z = z.LengthSquared > 1e-12 ? z.Normalized : y;
+                    Double3 x = Double3.Cross(y, z);
+
+                    int matched = 0;
+                    int tested = 0;
+                    int chosen = -1;
+                    float2 chosenScreen = default;
+                    int chosenModules = 0;
+                    for (int i = 0; i < testAssembly.Parts.Count; i++)
+                    {
+                        PartInstance instance = testAssembly.Parts[i];
+                        Double3 centerWorld = baseWorld
+                            + (x * instance.Position.X) + (y * instance.Position.Y) + (z * instance.Position.Z);
+                        if (!LineOverlay.Project(centerWorld, camera, aspect, out float2 ndc))
+                            continue;
+
+                        float2 screen = new(
+                            ((ndc.X * 0.5f) + 0.5f) * host.Width,
+                            ((ndc.Y * 0.5f) + 0.5f) * host.Height);
+                        if (screen.X < 0f || screen.X >= host.Width || screen.Y < 0f || screen.Y >= host.Height)
+                            continue;
+
+                        tested++;
+                        int picked = PickPartAtScreen(testAssembly, camera, aspect, screen, host.Width, host.Height,
+                            baseWorld, shipAxis, shipRollAxis, out _);
+                        bool same = picked == i;
+                        if (same)
+                        {
+                            matched++;
+                            PartInspection inspection = PartInspector.Inspect(testAssembly, i, vessel);
+                            if (chosen < 0 || (chosenModules == 0 && inspection.Modules.Count > 0))
+                            {
+                                chosen = i;
+                                chosenScreen = screen;
+                                chosenModules = inspection.Modules.Count;
+                            }
+                        }
+
+                        if (Log.Frame == 12 || tested <= 3)
+                            Log.Info($"[part-menu-test] part[{i}] {instance.Definition.Id} at=({screen.X:F0},{screen.Y:F0}) " +
+                                     $"picked={picked} {(same ? "ok" : "other-part")}");
+                    }
+
+                    bool pickPass = tested > 0 && matched > 0 && chosen >= 0;
+                    Log.Info($"[part-menu-test] pick {(pickPass ? "PASS" : "FAIL")} matched={matched}/{tested} " +
+                             $"chosen={chosen}:{(chosen >= 0 ? testAssembly.Parts[chosen].Definition.DisplayName : "none")} " +
+                             $"modules={chosenModules}");
+                    if (pickPass)
+                    {
+                        partMenuIndex = chosen;
+                        partMenuVesselId = activeMember.Id;
+                        partMenuPos = chosenScreen;
+                        partMenuNeedsPos = true;
+                    }
+                }
+                else if (partMenuTestPhase == 1 && Log.Frame >= 20)
+                {
+                    partMenuTestPhase = 2;
+                    bool open = partMenuIndex >= 0 && partMenuVesselId == activeMember.Id;
+                    PartInspection? inspection = open && testAssembly is not null
+                        ? PartInspector.Inspect(testAssembly, partMenuIndex, vessel)
+                        : null;
+                    bool hasTank = inspection?.Modules.Any(m => m.Title == PartInspector.TankTitle) == true;
+                    bool resourcesOk = !hasTank || (inspection!.Resources.Count == 2
+                        && inspection.Resources.Sum(r => r.Amount) <= vessel.PropellantMass + 1e-3
+                        && inspection.Resources.All(r => r.Capacity > 0.0
+                            && r.Amount > 0.0 && r.Amount <= r.Capacity + 1e-6));
+                    bool pass = open && inspection is not null && inspection.Modules.Count > 0 && resourcesOk;
+                    string resourceText = inspection is null
+                        ? "none"
+                        : string.Join(",", inspection.Resources.Select(r =>
+                            $"{ResourceCatalog.Get(r.Type).Symbol}={Num(r.Amount, "F1")}/{Num(r.Capacity, "F1")}kg"));
+                    Log.Info($"[part-menu-test] menu {(pass ? "PASS" : "FAIL")} open={open} part={partMenuIndex} " +
+                             $"name={inspection?.DisplayName ?? "none"} modules={inspection?.Modules.Count ?? 0} " +
+                             $"title={inspection?.Modules[0].Title ?? "none"} resources=[{resourceText}]");
+                }
+                else if (partMenuTestPhase == 2 && Log.Frame >= 30)
+                {
+                    bool highlighted = partMenuIndex >= 0 && partMenuVesselId == activeMember.Id
+                                       && extract.LastHighlightedPart == partMenuIndex;
+                    Log.Info($"[part-menu-test] highlight {(highlighted ? "PASS" : "FAIL")} " +
+                             $"selected={partMenuIndex} extract={extract.LastHighlightedPart}");
+
+                    // 再切到带电能资源的部件（控制舱 / 电池），验证 EC 进度条数据路径。
+                    int ecPart = -1;
+                    if (testAssembly is not null)
+                    {
+                        for (int i = 0; i < testAssembly.Parts.Count; i++)
+                        {
+                            PartInspection candidate = PartInspector.Inspect(testAssembly, i, vessel);
+                            if (candidate.Resources.Any(r => r.Type == ResourceType.ElectricCharge && r.Capacity > 0.0))
+                            {
+                                ecPart = i;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (ecPart >= 0)
+                    {
+                        partMenuIndex = ecPart;
+                        partMenuVesselId = activeMember.Id;
+                        partMenuTestPhase = 3;
+                    }
+                    else
+                    {
+                        partMenuTestPhase = 4;
+                        Log.Info("[part-menu-test] ec FAIL no part with electric charge");
+                        partMenuIndex = -1;
+                        partMenuVesselId = null;
+                    }
+                }
+                else if (partMenuTestPhase == 3 && Log.Frame >= 36)
+                {
+                    partMenuTestPhase = 4;
+                    PartInspection? ecInfo = testAssembly is not null && partMenuIndex >= 0
+                        ? PartInspector.Inspect(testAssembly, partMenuIndex, vessel)
+                        : null;
+                    PartResourceState? ec = ecInfo?.Resources.FirstOrDefault(r => r.Type == ResourceType.ElectricCharge);
+                    bool ecPass = ecInfo is not null && ecInfo.Resources.Any(r => r.Type == ResourceType.ElectricCharge
+                        && r.Capacity > 0.0 && r.Amount > 0.0);
+                    Log.Info($"[part-menu-test] ec {(ecPass ? "PASS" : "FAIL")} part={partMenuIndex} " +
+                             $"name={ecInfo?.DisplayName ?? "none"} " +
+                             $"ec={(ec is { } state ? $"{Num(state.Amount, "F1")}/{Num(state.Capacity, "F1")}" : "none")}");
+                    partMenuIndex = -1;
+                    partMenuVesselId = null;
+                }
+            }
+
             if (menuOpen)
             {
                 vesselMenuMember = null;
+                partMenuIndex = -1;
+                partMenuVesselId = null;
+                partMenuPinned = false;
+                partMenuNeedsPos = false;
                 // ESC 菜单：暂停界面取代面板/HUD/导航球（HUD 用 foreground draw list，不隐藏会盖住菜单）。
                 Log.Stage("pause menu");
                 bool enterVab = false;
@@ -4452,6 +4616,10 @@ static unsafe void Run()
                 // 地图视图：航天器标记的悬停/点击弹出菜单（菜单内 Control 切换受控船）。
                 if (!flightView)
                 {
+                    partMenuIndex = -1;
+                    partMenuVesselId = null;
+                    partMenuPinned = false;
+                    partMenuNeedsPos = false;
                     bool clickedVesselMarker = false;
                     FleetMember? controlRequest = DrawVesselMapOverlay(
                         vesselMapMarkers, activeMember, host.Width, host.Height, uiScale,
@@ -4485,6 +4653,64 @@ static unsafe void Run()
                 {
                     vesselMenuMember = null;
                     bodyMenuBody = null;
+
+                    // 飞行视图右键部件菜单：右键拾取当前受控船的单个部件，打开信息面板并在渲染里高亮该部件。
+                    VesselAssembly? activeAssembly = activeMember.Assembly;
+                    if (activeAssembly is null || partMenuVesselId != activeMember.Id
+                        || partMenuIndex >= activeAssembly.Parts.Count)
+                    {
+                        partMenuIndex = -1;
+                        partMenuVesselId = null;
+                    }
+
+                    float2 mousePos = ImGui.GetIO().MousePos;
+                    bool mouseFreeNow = !ImGui.GetIO().WantCaptureMouse;
+                    if (activeAssembly is not null && mouseFreeNow)
+                    {
+                        if (ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+                        {
+                            Double3 pickBase = vesselWorld - vessel.Attitude.Orientation.Rotate(vessel.CenterOfMassLocal);
+                            int picked = PickPartAtScreen(activeAssembly, camera, aspect, mousePos,
+                                host.Width, host.Height, pickBase, shipAxis, shipRollAxis, out _);
+                            if (picked >= 0)
+                            {
+                                partMenuIndex = picked;
+                                partMenuVesselId = activeMember.Id;
+                                if (!partMenuPinned)
+                                {
+                                    partMenuPos = mousePos;
+                                    partMenuNeedsPos = true;
+                                }
+                            }
+                            else if (!partMenuPinned)
+                            {
+                                partMenuIndex = -1;
+                                partMenuVesselId = null;
+                                partMenuNeedsPos = false;
+                            }
+                        }
+                        else if (ImGui.IsMouseClicked(ImGuiMouseButton.Left) && partMenuIndex >= 0 && !partMenuPinned)
+                        {
+                            // 左键点菜单外空白（点菜单窗口本身会被 ImGui 捕获 → mouseFreeNow = false）关闭面板；
+                            // 固定（pinned）状态下点外面不关闭，只有 Close / 切船 / 切视图 / 暂停才关。
+                            partMenuIndex = -1;
+                            partMenuVesselId = null;
+                            partMenuNeedsPos = false;
+                        }
+                    }
+
+                    if (partMenuIndex >= 0 && activeAssembly is not null && partMenuVesselId == activeMember.Id)
+                    {
+                        if (DrawPartMenu(activeAssembly, vessel, partMenuIndex, ref partMenuPos, ref partMenuPinned,
+                                partMenuNeedsPos, host.Width, host.Height, uiScale))
+                        {
+                            partMenuIndex = -1;
+                            partMenuVesselId = null;
+                            partMenuPinned = false;
+                            partMenuNeedsPos = false;
+                        }
+                        partMenuNeedsPos = false;
+                    }
                 }
 
                 // 高度/速度读数与导航球在飞行视图和地图视图都显示：地图上也要看姿态与速度。
@@ -6278,6 +6504,250 @@ static FleetMember? DrawVesselMapOverlay(
 
     return controlRequested;
 }
+
+/// <summary>部件菜单里的资源进度条：暗色槽 + 按比例填充 + 条上居中数值（LH2 214.3 / 214.3 kg）。</summary>
+static void DrawResourceBar(PartResourceState resource, float width, float height, float scale)
+{
+    ImDrawListPtr list = ImGui.GetWindowDrawList();
+    ImFontPtr font = ImGui.GetFont();
+    float2 min = ImGui.GetCursorScreenPos();
+    float2 max = new(min.X + width, min.Y + height);
+    float fraction = resource.Capacity > 0.0
+        ? (float)Math.Clamp(resource.Amount / resource.Capacity, 0.0, 1.0)
+        : 0f;
+
+    list.AddRectFilled(min, max, new ImColor8(20, 28, 42, 235), 3f * scale);
+    if (fraction > 0f)
+    {
+        ImColor8 fill = resource.Type switch
+        {
+            ResourceType.LiquidHydrogen => new ImColor8(80, 170, 240, 255),
+            ResourceType.LiquidOxygen => new ImColor8(70, 110, 225, 255),
+            ResourceType.ElectricCharge => new ImColor8(235, 196, 70, 255),
+            _ => new ImColor8(120, 200, 160, 255),
+        };
+        list.AddRectFilled(min, new float2(min.X + (width * fraction), max.Y), fill, 3f * scale);
+    }
+
+    list.AddRect(min, max, new ImColor8(96, 124, 160, 230), 3f * scale);
+
+    ResourceDefinition definition = ResourceCatalog.Get(resource.Type);
+    string unit = ResourceCatalog.IsPropellant(resource.Type) ? " kg" : "";
+    string text = $"{definition.Symbol}   {Num(resource.Amount, "F1")} / {Num(resource.Capacity, "F1")}{unit}";
+    float fontSize = 11.5f * scale;
+    float2 extent = font.CalcTextSizeA(fontSize, float.MaxValue, 0f, text);
+    list.AddText(
+        font,
+        fontSize,
+        new float2(min.X + ((width - extent.X) * 0.5f), min.Y + ((height - extent.Y) * 0.5f)),
+        new ImColor8(246, 250, 255, 255),
+        text);
+
+    ImGui.Dummy(new float2(width, height + (3f * scale)));
+}
+
+/// <summary>
+/// 鼠标射线在船体局部坐标里拾取单个部件（与渲染用同一套姿态轴构造：y = shipAxis，
+/// z = 去除了 y 分量的 rollAxis，x = y × z）。返回命中的部件下标，没命中 -1。
+/// </summary>
+static int PickPartAtScreen(
+    VesselAssembly assembly,
+    in ViewerCamera camera,
+    float aspect,
+    float2 mouse,
+    int width,
+    int height,
+    Double3 baseWorld,
+    Double3 shipAxis,
+    Double3 shipRollAxis,
+    out double distance)
+{
+    distance = double.PositiveInfinity;
+    if (width <= 0 || height <= 0) return -1;
+
+    double nx = ((mouse.X / width) * 2.0) - 1.0;
+    double ny = ((mouse.Y / height) * 2.0) - 1.0;
+    Double3 dir = (camera.Forward
+        + camera.Right * (nx * aspect / camera.Focal)
+        + camera.Up * (-ny / camera.Focal)).Normalized;
+
+    Double3 y = shipAxis;
+    y = y.LengthSquared > 1e-12 ? y.Normalized : Double3.UnitY;
+    Double3 z = rollAxisMinus(shipRollAxis, y);
+    Double3 x = Double3.Cross(y, z);
+
+    Double3 relative = camera.Eye - baseWorld;
+    var originLocal = new Double3(
+        Double3.Dot(relative, x),
+        Double3.Dot(relative, y),
+        Double3.Dot(relative, z));
+    var directionLocal = new Double3(
+        Double3.Dot(dir, x),
+        Double3.Dot(dir, y),
+        Double3.Dot(dir, z));
+
+    return PartPicker.Pick(assembly, originLocal, directionLocal, out distance);
+
+    static Double3 rollAxisMinus(Double3 roll, Double3 up)
+    {
+        Double3 projected = roll - (up * Double3.Dot(roll, up));
+        if (projected.LengthSquared > 1e-12)
+            return projected.Normalized;
+        Double3 reference = Math.Abs(up.Y) > 0.9 ? Double3.UnitX : Double3.UnitY;
+        Double3 fallback = reference - (up * Double3.Dot(reference, up));
+        return fallback.Normalized;
+    }
+}
+
+/// <summary>
+/// 飞行视图的部件右键信息面板：可拖动（ImGui 记住窗口位置，刚打开时 placeAtMenuPos 把窗口放到鼠标旁）、
+/// 可固定（pinned 时点外面不关闭）；基础几何与模块细节用可折叠标题，默认收起，资源进度条与关键状态常驻。
+/// 返回 true 表示玩家点了 Close（调用方关闭面板）。
+/// </summary>
+static bool DrawPartMenu(VesselAssembly assembly, Vessel vessel, int partIndex, ref float2 menuPos, ref bool pinned,
+    bool placeAtMenuPos, int width, int height, float scale)
+{
+    PartInspection info = PartInspector.Inspect(assembly, partIndex, vessel);
+    if (placeAtMenuPos)
+    {
+        float2 popupPos = new(
+            Math.Clamp(menuPos.X + (14f * scale), 4f, MathF.Max(4f, width - (360f * scale))),
+            Math.Clamp(menuPos.Y + (14f * scale), 4f, MathF.Max(4f, height - (440f * scale))));
+        ImGui.SetNextWindowPos(popupPos, ImGuiCond.Always);
+    }
+
+    ImGui.SetNextWindowBgAlpha(0.95f);
+    // 不加 NoMove：窗口本体可拖动（标题栏隐藏后 ImGui 允许拖空白区）。
+    var flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoResize |
+                ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.AlwaysAutoResize;
+
+    bool close = false;
+    if (ImGui.Begin("##part_menu"u8, flags))
+    {
+        menuPos = ImGui.GetWindowPos();
+
+        // 拖动条：整行标题作为拖动手柄（NoMove 时靠它手动搬窗口），拖完位置留在 menuPos。
+        float2 dragOrigin = ImGui.GetCursorScreenPos();
+        float2 available = ImGui.GetContentRegionAvail();
+        float2 dragSize = new(MathF.Max(available.X, 200f * scale), 24f * scale);
+        ImGui.InvisibleButton("##part_drag"u8, dragSize);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Drag to move"u8);
+        if (ImGui.IsItemActive())
+        {
+            float2 delta = ImGui.GetIO().MouseDelta;
+            if (Math.Abs(delta.X) > 0f || Math.Abs(delta.Y) > 0f)
+            {
+                menuPos += delta;
+                ImGui.SetWindowPos(menuPos, ImGuiCond.Always);
+            }
+        }
+
+        ImFontPtr titleFontRef = ImGui.GetFont();
+        string titleText = pinned ? $"{info.DisplayName}   (pinned)" : info.DisplayName;
+        float titleFontSize = 15f * scale;
+        float2 titleExtent = titleFontRef.CalcTextSizeA(titleFontSize, float.MaxValue, 0f, titleText);
+        ImGui.GetWindowDrawList().AddText(
+            titleFontRef,
+            titleFontSize,
+            new float2(dragOrigin.X + (4f * scale), dragOrigin.Y + ((dragSize.Y - titleExtent.Y) * 0.5f)),
+            new ImColor8(244, 248, 255, 255),
+            titleText);
+
+        ImGui.Text($"part {partIndex + 1}/{assembly.Parts.Count}  {info.ShapeName}  [{info.PartId}]");
+        ImGui.Separator();
+
+        ImGui.Text($"Dry mass   {Num(info.DryMass, "F0")} kg");
+        if (Math.Abs(info.TopDiameter - info.Diameter) < 1e-6)
+            ImGui.Text($"Diameter   {Num(info.Diameter, "F2")} m");
+        else
+            ImGui.Text($"Diameter   {Num(info.Diameter, "F2")} / {Num(info.TopDiameter, "F2")} m");
+        ImGui.Text($"Length     {Num(info.Length, "F2")} m");
+
+        // 不太重要的位置/层级/装配细节默认收起。
+        if (ImGui.CollapsingHeader("Details"u8))
+        {
+            if (info.InnerDiameter > 0.0)
+                ImGui.Text($"Inner dia  {Num(info.InnerDiameter, "F2")} m");
+            ImGui.Text($"Center Y   {Num(info.CenterHeight, "F2")} m");
+            if (Math.Abs(info.OffsetX) > 1e-9 || Math.Abs(info.OffsetZ) > 1e-9)
+                ImGui.Text($"Offset X/Z {Num(info.OffsetX, "F2")} / {Num(info.OffsetZ, "F2")} m");
+            ImGui.Text($"Parent     {(info.ParentIndex >= 0 ? $"#{info.ParentIndex + 1}" : "root")}");
+            ImGui.Text($"Stage      {(info.Stage >= 0 ? info.Stage.ToString(CultureInfo.InvariantCulture) : "-")}");
+        }
+
+        if (info.Modules.Count == 0)
+        {
+            ImGui.Separator();
+            ImGui.Text("(no modules)");
+        }
+
+        for (int moduleIndex = 0; moduleIndex < info.Modules.Count; moduleIndex++)
+        {
+            PartModuleDescription module = info.Modules[moduleIndex];
+            ImGui.Separator();
+            ImGui.Text($"[{module.Title}]");
+
+            // 关键运行态直接显示（发动机是否激活/供油、分离环是否已触发）。
+            bool hasDetails = false;
+            foreach (PartModuleField field in module.Fields)
+            {
+                if (IsPartStatusField(field.Label))
+                    ImGui.Text($"{field.Label}: {field.Value}");
+                else
+                    hasDetails = true;
+            }
+
+            // 贮箱（液氢/液氧）与电池/控制舱（电能）：按资源画进度条（条上写当前值 / 容量）。
+            if (info.Resources.Count > 0)
+            {
+                bool propellantModule = module.Title == PartInspector.TankTitle;
+                bool batteryModule = module.Title == PartInspector.BatteryTitle;
+                if (propellantModule || batteryModule)
+                {
+                    foreach (PartResourceState resource in info.Resources)
+                    {
+                        bool isPropellant = ResourceCatalog.IsPropellant(resource.Type);
+                        if (propellantModule != isPropellant) continue;
+                        DrawResourceBar(resource, 300f * scale, 15f * scale, scale);
+                    }
+                }
+            }
+
+            if (!hasDetails)
+                continue;
+
+            // 参数细节默认收起，点标题展开（按模块类型记展开状态，切部件时同类型模块保持一致）。
+            ImGui.PushID(module.Title.GetHashCode(StringComparison.Ordinal));
+            if (ImGui.CollapsingHeader("parameters"u8))
+            {
+                foreach (PartModuleField field in module.Fields)
+                {
+                    if (IsPartStatusField(field.Label)) continue;
+                    ImGui.Text($"{field.Label}: {field.Value}");
+                }
+            }
+
+            ImGui.PopID();
+        }
+
+        ImGui.Separator();
+        if (ImGui.Button(pinned ? "Unpin"u8 : "Pin"u8))
+            pinned = !pinned;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Keep this panel open when clicking outside"u8);
+        ImGui.SameLine();
+        if (ImGui.Button("Close"u8))
+            close = true;
+    }
+
+    ImGui.End();
+    return close;
+}
+
+/// <summary>部件菜单里常驻显示的关键运行态字段（其余参数折叠在 parameters 下）。</summary>
+static bool IsPartStatusField(string label) =>
+    label is "Active" or "Fueled (this stage)" or "Fired";
 
 /// <summary>把屏幕像素位置反投影成相机射线，返回射线击中的最近天体（屏幕空间球面命中）。</summary>
 static CelestialBody? PickBodyAtScreen(

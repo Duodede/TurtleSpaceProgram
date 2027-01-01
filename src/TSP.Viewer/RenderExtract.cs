@@ -158,6 +158,9 @@ internal sealed class RenderExtract
 
     private readonly Material _partMaterial;
 
+    /// <summary>飞行视图右键选中的部件高亮材质（亮黄自发光；覆盖原材质与贴图，保证一眼可见）。</summary>
+    private readonly Material _highlightMaterial;
+
     private readonly Material _terrainMaterial;
 
     /// <summary>Base material for the nozzle-interior glow; Emissive is overwritten with the throttle each frame.</summary>
@@ -289,6 +292,11 @@ internal sealed class RenderExtract
         Material partMaterial = Material.Dielectric(new float3(1, 1, 1), 0.55f);
         partMaterial.DoubleSided = true;
         _partMaterial = partMaterial;
+
+        Material highlightMaterial = Material.Dielectric(new float3(1.0f, 0.78f, 0.22f), 0.35f);
+        highlightMaterial.Emissive = new float3(0.85f, 0.50f, 0.08f);
+        highlightMaterial.DoubleSided = true;
+        _highlightMaterial = highlightMaterial;
 
         Material terrainMaterial = Material.Dielectric(new float3(1, 1, 1), 0.96f);
         terrainMaterial.DoubleSided = false;
@@ -1255,13 +1263,18 @@ internal sealed class RenderExtract
         };
     }
 
+    /// <summary>最近一次 <see cref="AddVessel" />（primary 船）实际用高亮材质绘制的部件下标；-1 = 无。</summary>
+    public int LastHighlightedPart { get; private set; } = -1;
+
     /// <summary>
     ///     Queues one vessel (keyed by <paramref name="vesselId" />). <paramref name="shipAxis" /> is the
     ///     body +Y (thrust axis) and <paramref name="rollAxis" /> the body +Z, both in world space.
     ///     Only the <paramref name="primary" /> (controlled) vessel drives the shadow cascades.
+    ///     <paramref name="highlightedPart" /> is the part index drawn with the highlight material (-1 = none);
+    ///     contains the vessel's own part index (assembly index), matching <see cref="TSP.Core.Parts.VesselAssembly.Parts" />.
     /// </summary>
     public void AddVessel(string vesselId, Double3 baseWorld, Double3 eye, Double3 shipAxis, Double3 rollAxis,
-        ReadOnlySpan<double> partTemperatures = default, bool primary = true)
+        ReadOnlySpan<double> partTemperatures = default, bool primary = true, int highlightedPart = -1)
     {
         if (!_vessels.TryGetValue(vesselId, out VesselVisual? vessel))
             return;
@@ -1275,6 +1288,7 @@ internal sealed class RenderExtract
             Double3 shadowWorld = baseWorld + (shipAxis * (vessel.Length * 0.5));
             _scene.ShadowCenter = ToLocal(shadowWorld, eye);
             _scene.ShadowRadiusFar = ShadowRadiusFar;
+            LastHighlightedPart = highlightedPart;
         }
 
         for (int i = 0; i < vessel.PartMeshCount; i++)
@@ -1298,19 +1312,22 @@ internal sealed class RenderExtract
                     );
                 }
 
+                bool highlighted = i == highlightedPart;
                 foreach (PartSubmesh submesh in lod.Levels[level])
                 {
                     if (_objectCount >= _objects.Length)
                         return;
 
-                    AddObject(submesh.Handle, submesh.Material, submesh.Transform * placement, surfaceTemperatureK: partHeat,
+                    AddObject(submesh.Handle, highlighted ? _highlightMaterial : submesh.Material,
+                        submesh.Transform * placement, surfaceTemperatureK: highlighted ? 0f : partHeat,
                         plasmaGroup: 1);
                 }
             }
             else if (vessel.PartMeshes[i] >= 0 && _objectCount < _objects.Length)
             {
-                AddObject(vessel.PartMeshes[i], _partMaterial, model,
-                    surfaceTemperatureK: i < partTemperatures.Length ? (float)partTemperatures[i] : 0f,
+                bool highlighted = i == highlightedPart;
+                AddObject(vessel.PartMeshes[i], highlighted ? _highlightMaterial : _partMaterial, model,
+                    surfaceTemperatureK: highlighted ? 0f : i < partTemperatures.Length ? (float)partTemperatures[i] : 0f,
                     plasmaGroup: 1);
             }
         }
@@ -1618,8 +1635,8 @@ internal sealed class RenderExtract
                 if (plumeCount >= Scene.MaxPlumes)
                     break;
 
-                // 分级门控：还没激活这一级发动机的发动机不喷羽流/不亮喷口内壁。
-                if (!vessel.IsEngineActive(engine.PartIndex))
+                // 分级门控 + 资源段门控：还没激活或所在段没推进剂的发动机不喷羽流/不亮喷口内壁。
+                if (!vessel.IsEngineActive(engine.PartIndex) || !vessel.IsEngineFed(engine.PartIndex))
                     continue;
 
                 Double3 nozzleWorld = baseWorld + orientation.Rotate(engine.NozzlePosition);

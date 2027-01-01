@@ -1027,6 +1027,32 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
     - **镜头过渡**：`ActivateVessel` 在 `flightView && hasLastFrameCamera` 时记录 `lastFrameCamera.Eye - lastFrameVesselWorld`
       （必须相对旧船取，直接减新船当前世界位置会把轨道帧间位移算进去）并在主循环用 `ViewerCamera.Interpolate` 做 0.65 s
       smoothstep；`lastFrameCamera/lastFrameVesselWorld` 每帧在相机算完后存。
+    - **部件右键菜单 / 高亮（2027-01-01）**：Core `PartPicker.Pick(assembly, originLocal, directionLocal, out distance)` 在船体局部坐标里与每个零件轴向圆柱（半径 = max(直径,顶径)/2、长 = Length，含端盖）求交取最近；Viewer `PickPartAtScreen` 用与 `ModelMatrix` 同一套姿态轴（y=shipAxis、z=去掉 y 分量的 rollAxis、x=y×z）把相机射线转进局部系。飞行视图（`ImGui.GetIO().WantCaptureMouse == false`）右键命中当前受控船部件 → `partMenuIndex/partMenuVesselId/partMenuPos`，`DrawPartMenu` 用 `PartInspector.Inspect(assembly, index, vessel)`（Core，字段文本 ASCII）画面板；右键空白/左键点外面/Close/切船/切地图/暂停菜单都清空。高亮走 `RenderExtract.AddVessel(..., highlightedPart)`：该部件所有子网格改用 `_highlightMaterial`（亮黄 BaseColor + Emissive，覆盖原材质/贴图，`LastHighlightedPart` 记录 primary 船实际高亮下标供自检），非主船/非飞行视图传 -1。`--part-menu-test` 自检。
+    - **资源系统（2027-01-01）**：旧设计只有飞船上的单一 `PropellantMass` 标量（贮箱只汇总容量），没有按部件/按资源状态；
+      现在 `Parts/ResourceSystem.cs` 定义 `ResourceType.LiquidHydrogen/LiquidOxygen` 与 `ResourceCatalog`（液氢:液氧 = 1:6，
+      `ResourceDefinition.ConfigKey` = `liquidHydrogen`/`liquidOxygen`）；`TankModule` 持有各资源容量（cfg 显式键优先，
+      未写按 1:6 拆 `capacity`，两者之和必须等于 `capacity`）。`Vessels/VesselResources.cs` 持有每部件每资源容量/存量：
+      构造时按总加注量均匀填充（部分加注保持 1:6），`Consume` 按混合比并从各贮箱按存量比例扣减，最后 <1e-6 kg 清账；
+      `Vessel.Resources` 由构造函数建立，`ConsumePropellant` 统一扣推进剂并把 `PropellantMass` 直接同步为
+      `Resources.TotalAmount`（**勿再逐次做 PropellantMass-=实测值**，浮点残差 3e-9 会让引擎卡在 Burning、烧完不关机）。
+      菜单：`PartInspector` 带 `Resources`（`PartResourceState`：Type/Amount/Capacity），Viewer `DrawResourceBar` 在 `[TANK]`
+      模块下画推进剂进度条（LH2 浅蓝 / LOX 深蓝，条上居中写 `LH2 214.3 / 214.3 kg`），在 `[BATTERY]` 下画电能条（黄色，`EC 500.0 / 500.0`）。
+      **分离器资源隔离**：`VesselResources.BuildSegments` 用并查集按 `DecouplerModule` 切资源段（分离环本身 `SegmentOf = -1`；
+      父/子经过分离环不连通）；`ConsumeInSegment` 只扣该段的推进剂；`Vessel.IsEngineFed(partIndex)` 判所在段是否还有油，
+      `Thrust`/`ExhaustVelocity`/`MassFlowRate`/`AccumulateEngineThrust`/gimbal arm/Viewer 羽流 全部按 `IsEngineFed` 过滤
+      （没油那段的发动机停推、不喷）；`ConsumeEnginePropellant` 按激活且供油的发动机推力权重分到各段取油（新增引擎燃烧
+      路径必须用它，别用全局 `ConsumePropellant`；后者只留给 RCS / `ApplyImpulse`）。`VesselSeparation.Split(..., VesselResources?)`
+      传旧船账本时按各部件实际存量分两半推进剂（不传仍按容量比例，旧测试用）。**电能**：`ResourceType.ElectricCharge`
+      （ConfigKey `electricCharge`）；`BatteryModule.capacity` 计入 `VesselResources`（初始加满、不计入 `TotalAmount`/`PropellantMass`）；
+      `control.cfg` 加了内置 `battery` 500 EC；`DrawResourceBar` 对非推进剂资源不写单位 kg；进度条高 15 px（`15f*scale`，字号 11.5）别调回 22。
+      **动量轮耗电**：`IntegrateAttitude` 里 `ReactionWheels.Spin` 后调 `DrainReactionWheelElectricCharge`：按
+      `|wheelTorque|/(wheelMax·√3)` 负载 × `Assembly.Modules` 里所有 `ReactionWheelModule.PowerDraw` 之和 ×
+      `Vessel.ReactionWheelEcPerWattSecond = 1e-4` × dt 调 `VesselResources.ConsumeElectricCharge`（满力矩 400W ≈ 0.04 EC/s，不动不耗；
+      目前只扣电，不因 EC=0 禁用轮子）。**部件菜单交互**：`DrawPartMenu(..., ref menuPos, ref pinned, placeAtMenuPos, ...)`——
+      标题是 `InvisibleButton` 拖动手柄（`NoMove` 下手动 `SetWindowPos`，位置写回 `menuPos`），`placeAtMenuPos` 只在刚打开时把窗口放到鼠标旁
+      （`partMenuNeedsPos`）；`Pin` 后点外面不关闭（`partMenuPinned`，切船/切地图/暂停/Close 清掉）；`Details` 与各模块 `parameters`
+      用 `CollapsingHeader`（`PushID(module.Title.GetHashCode(StringComparison.Ordinal))` 跨部件记住展开态），`Active`/`Fueled (this stage)`/`Fired`
+      状态字段常驻。
     - **目标参考系 / 地图右键菜单**：`targetMember`/`targetBody` 互斥；`speedFrame` 0=SURFACE 1=ORBIT 2=TARGET
       （无目标时 DrawHud 自动回退，点击速度读数按 2/3 种循环）；TARGET 相对速度 = 船绝对世界速度 − 目标绝对世界速度，
       导航球速度标记同步用该向量；**SAS 参考系必须与速度口径同步**：`speedFrame==2 && HasTarget` → `SasFrame=Target` 且

@@ -4040,3 +4040,112 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
 - 水花：粒子池容量 160→320，发射 48–200 颗，粒径 0.34–1.06 m，上喷速度 `(3.0+0.68·impact)`、外扩 `(1.8+0.42·impact)`，alpha 0.92；保留 additive。
 - 关闭水体折射：`OceanMesh` 删除 `refract()` 屏幕空间偏移与深度校验采样，直接按 `screenUv` 取 `sceneColor`，光程用 `viewDir` 的径向投影 `path=min(waterDepth/max(-dot(viewDir,radial),0.25),80)`。
 - 验证：Release 构建 0 错误；截图 `artifacts/screenshots/fx2-92.png`（大泡沫斑+密集水花）、`fx2-96.png`（水花散开）、`fx2-112.png`（泡沫斑已消失，只剩飘散水珠）。
+
+### 59 飞行视图部件右键菜单与高亮（2027-01-01）
+
+**需求**：飞行视图右键单个部件弹出菜单查看其各模块信息；右键点击时部件高亮。另：以后 push 一律由总师自己执行。
+
+**实现**：
+- Core `PartPicker`：射线在船体局部坐标里与每个零件轴向圆柱（外接圆半径 max(底径,顶径)/2、长 Length，含上下端盖）求交取最近；
+  `PartInspector` 输出 `PartInspection`（基础信息 + 每模块 `PartModuleDescription` 字段列表，文本 ASCII 供默认 ImGui 字体），
+  传入 `Vessel` 时追加运行态（发动机 Active、分离环 Fired）。
+- Viewer `PickPartAtScreen`：与 `RenderExtract.ModelMatrix` 同一套姿态轴（y=shipAxis、z=roll 去 y 分量、x=y×z）把鼠标射线转到
+  装配体局部系（原点 = `vesselWorld − Orientation·CenterOfMassLocal`）；飞行视图右键命中 → 状态
+  `partMenuIndex/partMenuVesselId/partMenuPos`，左键点外面/右键空白/Close/切船/切地图/暂停菜单清空。`DrawPartMenu` 面板显示
+  部件名、序号/形状/Id、干质量·直径·长度·中心高·侧贴偏移·父件·级号，以及每个模块 `[TITLE]` 下的字段。
+- 高亮：`RenderExtract.AddVessel(..., highlightedPart)` 把该部件所有子网格（glTF 子网格或程序化网格）的材料换成
+  `_highlightMaterial`（亮黄 BaseColor + Emissive，覆盖原贴图；同时把热致发光置 0），只对主船/飞行视图生效；
+  `LastHighlightedPart` 记录实际高亮下标供自检。由于拾取在 ImGui 阶段、渲染在提取阶段，高亮从下一帧开始显示。
+- 自检：`--part-menu-test`（投影各部件中心 → `PickPartAtScreen` 反查命中自身、面板含模块字段、`extract.LastHighlightedPart == 选中`）。
+
+**验证**：
+- Core 全量 **414/414**（排除 2 条既有失败；新增 `PartInspectTests` 6 项：侧面/轴向/未命中/侧贴偏移拾取、模块字段、
+  运行态 Active/Fired）。
+- `--orbit --craft saves/tulsat-1.craft --part-menu-test --frames 40`：`pick PASS matched=5/15 chosen=1 Tulsat Tank 3m modules=2`、
+  `menu PASS ... title=TANK`、`highlight PASS selected=1 extract=1`；截图 `artifacts/screenshots/part_menu.png` 目检：选中贮箱
+  高亮为亮黄色，右侧面板列出 PART/TANK/THERMAL 字段。
+
+### 60 资源系统与贮箱液氢/液氧进度条（2027-01-01）
+
+**现状调查（回答"目前资源系统怎么设计"）**：此前没有资源系统——`Vessel` 只有一个 `PropellantMass` 标量，
+`TankModule` 只往 `AssemblyStats.PropellantCapacity` 汇总总容量；既没有资源种类，也没有每部件存量，所以菜单里贮箱只能显示总容量。
+推进剂在 7 处（地面/碰撞域/自由飞行/脉冲/节点/手动/RCS）直接做 `PropellantMass = max(0, PropellantMass - burned)`。
+
+**实现**：
+- `Parts/ResourceSystem.cs`：`ResourceType`（LiquidHydrogen/LiquidOxygen）、`ResourceAmount`、`ResourceDefinition`（Id/Symbol/
+  DisplayName/ConfigKey）、`ResourceCatalog`（混合比 `HydroloxOxidizerToFuel = 6.0`，质量占比 LH2 1/7、LOX 6/7）。
+- `TankModule` 新构造 `(capacity, IReadOnlyList<ResourceAmount>)`，旧 `(capacity)` 按 1:6 默认拆分；`Propellant` 暴露各资源容量。
+  `PartCatalog` 解析 `tank` 时读取 cfg 中 `liquidHydrogen`/`liquidOxygen`（按 `ResourceCatalog.ConfigKey` 匹配）并要求总和等于
+  `capacity`；`data/parts/tank.cfg` 写明 214.285714285714 / 1285.714285714286 kg。
+- `Vessels/VesselResources.cs`：每部件每资源容量与存量；构造按总加注量比例均匀填充（部分加注/分离后都保持 1:6），
+  `Consume(requested)` 按混合比扣减、每资源内部按各贮箱存量比例分摊，最后 <1 mg 清账避免残渣；`GetPartResources(partIndex)` 给菜单。
+- `Vessel.Resources`（无装配体的旧测试船为 null）；新增 `ConsumePropellant` 替换全部 7 处直接扣减，并把
+  `PropellantMass = Resources.TotalAmount` 作为唯一真值（逐次减实测值会留 ~3e-9 kg 残差，使发动机耗尽后仍卡在 Burning）。
+- 菜单：`PartInspection.Resources`（`PartResourceState`）；Viewer `DrawResourceBar` 在 `[TANK]` 下画进度条（LH2 浅蓝/LOX 深蓝，
+  暗槽 + 按比例填充 + 条上居中 `LH2 214.3 / 214.3 kg`），燃烧后随资源账本实时下降。`--part-menu-test` 校验贮箱选中时 2 条资源
+  且数值合法。
+
+**验证**：
+- Core 全量 **417/417**（排除 2 条既有失败；`PartInspectTests` 新增 3 项：贮箱配置 1:6 拆分、混合比消耗与部分加注/多箱同比例、
+  `ApplyImpulse` 后 `PropellantMass == Resources.TotalAmount` 且比例保持；修复 `ManualThrustTests.推进剂烧完会自动关机`）。
+- `--orbit --craft saves/tulsat-1.craft --part-menu-test --frames 40`：`pick PASS`、`menu PASS ... resources=[LH2=214.3/214.3kg,LOX=1285.7/1285.7kg]`、
+  `highlight PASS`；截图 `artifacts/screenshots/part_menu_res.png` 目检两条进度条与数值。
+- 回归：`--stage-test` PASS、`--sep-test` split/drift PASS；默认 `bin/Release` 已重建。
+
+### 61 分离器资源隔离 + 电能资源（2027-01-01）
+
+**反馈**：右键菜单发现分离器没起作用——分离环上下推进剂仍可互相抽取；分离器应隔离上下资源、抽取不得穿过分离器。
+另外电能也应是一种资源，加到控制模块与电池上。
+
+**实现**：
+- **资源段隔离**：`VesselResources.BuildSegments` 用并查集按带 `DecouplerModule` 的部件切段（非分离件只与"父不是分离件"
+  的父件连通；分离环自己 `SegmentOf = -1`），上/下与侧挂助推器各自成段。`TotalAmountInSegment` / `ConsumeInSegment(seg, kg)`
+  只操作本段；`GetPartResources` 不变。
+- **发动机供油门控**：`Vessel.IsEngineFed(partIndex)` 查该部件所在段是否还有推进剂（`Resources == null` 的旧船恒 true）。
+  `Thrust`/`ExhaustVelocity`/`MassFlowRate`/`AccumulateEngineThrust`/gimbal 力臂/Viewer `SetVesselPlume` 全部跳过未供油发动机；
+  引擎燃烧改调 `ConsumeEnginePropellant`（按激活且供油的发动机额定推力权重，用 `ConsumeInSegment` 从各自段扣；
+  没有装配体时退回全局 `ConsumePropellant`）。RCS 与 `ApplyImpulse` 保持全局 `ConsumePropellant`。
+  某段烧干后即使另一段还有油，`Thrust` 也会归零/下降，`FinishBurn` 的 `Thrust<=0`/`MassFlowRate<=0` 分支正常关机。
+  
+**电能**：`ResourceType.ElectricCharge`（id `ec`、符号 `EC`、cfg 键 `electricCharge`），`ResourceCatalog.IsPropellant` 区分；
+  `VesselResources` 构造时把 `BatteryModule.Capacity` 记到对应部件 EC 容量并初始加满，`TotalAmount` / `TotalCapacity`
+  只统计推进剂（EC 不进入 `PropellantMass` 与质量）；`control.cfg` 新增内置 `battery` 500 EC（电池部件仍 3600 EC）。
+  `DrawPartMenu` 在 `[BATTERY]` 模块下画黄色进度条（`EC 500.0 / 500.0`，无 kg 单位）；`PartInspector` 对发动机追加
+  `Fueled (this stage)` 字段。EC 消耗（反作用轮 `powerDraw`）暂未接入，仍只存储与显示。
+- **分离带走实际资源**：`VesselSeparation.Split` 增加可选 `VesselResources? resources` 参数；Viewer 传入 `oldVessel.Resources`，
+  两半推进剂按旧船各部件实际存量（分离器两侧本已隔离）汇总并钳到各自容量；不传时保持旧的容量比例分配（兼容旧测试）。
+
+**验证**：
+- Core 全量 **421/421**（排除 2 条既有失败；`PartInspectTests` 新增 4 项：分离器分段与跨段不串、上段没油时上发动机停推而下发动机照常、
+  控制舱 500 EC / 电池 3600 EC 不计入推进剂、分离按实际段存量 0/1500 分配）。
+- `--orbit --craft saves/tulsat-1.craft --part-menu-test --frames 48`：`pick PASS`、`menu PASS`、`highlight PASS`、
+  `ec PASS part=0 name=Tulsat Control 3m ec=500.0/500.0`；截图 `artifacts/screenshots/part_menu_ec.png`（控制舱高亮 +
+  `[BATTERY]` 黄色 EC 条）。
+- 回归：`--sep-test`（two-stage）split/drift PASS（1500/1500 kg）、`--stage-test` PASS；默认 `bin/Release` 已重建。
+
+### 62 动量轮微量耗电 + 部件菜单可拖动/固定/折叠（2027-01-01）
+
+**反馈**：控制模块自带动量轮在动作时应极少量扣电；进度条高度太大占空间；右键菜单应可拖动、可固定，默认收起不重要的详细信息、点击展开。
+
+**实现**：
+- **动量轮耗电**：`VesselResources.ConsumeElectricCharge` 按各电池/控制舱当前 EC 存量比例扣除；`IntegrateAttitude` 在
+  `ReactionWheels.Spin` 之后按 `load = clamp(|wheelTorque| / (wheelMax·√3), 0, 1)` × 舰上所有 `ReactionWheelModule.PowerDraw`
+  之和 × `Vessel.ReactionWheelEcPerWattSecond = 1e-4` × dt 扣 EC（满力矩 400 W ≈ 0.04 EC/s；轮子不出力不扣）。目前只扣电、
+  EC 归零不禁用姿控（避免改变既有姿态测试与玩法）。
+- **进度条变矮**：`DrawResourceBar` 高度 22→15 px（调用处 `15f*scale`）、字号 13→11.5、圆角 4→3、间距 5→3 px；
+  `ImGui.Dummy` 占位高度同步缩小。
+- **部件菜单交互**：`DrawPartMenu` 签名改为 `(..., ref menuPos, ref pinned, placeAtMenuPos, ...)`。移除内置移动（保留 `NoMove`），
+  标题行改成 `ImGui.InvisibleButton` 拖动手柄：激活时把 `GetIO().MouseDelta` 累加到 `menuPos` 并 `SetWindowPos`（悬停提示 `Drag to move`），
+  标题文字用 window drawlist 叠画；`partMenuNeedsPos` 只在右键打开（或切换未固定的选中部件）时为 true，把窗口放到鼠标旁，之后不再强设位置。
+  `Pin/Unpin` 切换 `partMenuPinned`：固定后点外面/右键空白不关闭（只有 `Close`、切船、切地图、暂停菜单清空）；标题显示 `(pinned)`。
+- **折叠细节**：常驻显示干质量/直径/长度 + 各模块状态行（`Active`、`Fueled (this stage)`、`Fired`）+ 贮箱/电池资源进度条；
+  `Details`（内径、中心高、侧偏、父件、级号）与每个模块的 `parameters`（其余参数）默认收起，用 `CollapsingHeader` 点击展开；
+  模块 `parameters` 的 ID 用 `module.Title` 哈希（`PushID`），跨部件记住同类型模块的展开状态。
+
+**验证**：
+- Core 全量 **422/422**（排除 2 条既有失败；`PartInspectTests` 新增 `动量轮动作时极少量扣电且不动不耗`：2 s 满杆 0 < 扣电 < 1 EC，
+  松开输入后 EC 不变）。
+- `--orbit --craft saves/tulsat-1.craft --part-menu-test --frames 48`：pick/menu/highlight/ec 全 PASS
+  （`ec PASS part=0 name=Tulsat Control 3m ec=500.0/500.0`）；截图 `artifacts/screenshots/part_menu_v2.png` 目检：菜单紧凑、
+  进度条变矮、`Details` / `parameters` 折叠、底部 `Pin` / `Close`。
+- 回归：`--sep-test`（two-stage）split/drift PASS；默认 `bin/Release` 已重建。

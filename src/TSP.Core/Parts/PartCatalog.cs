@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using TSP.Core.Data;
 
@@ -205,7 +206,30 @@ public static class PartCatalog
                     node.GetDouble("response", 12.0));
 
             case "tank":
-                return new TankModule(RequireDouble(node, "capacity", moduleContext));
+            {
+                double capacity = RequireDouble(node, "capacity", moduleContext);
+
+                // 可选：按资源声明容量（cfg 里写 liquidHydrogen = ... / liquidOxygen = ...）。
+                // 不写时按液氢液氧 1:6 拆总容量，兼容旧 cfg 与测试里 new TankModule(capacity) 的用法。
+                var entries = new List<ResourceAmount>();
+                foreach (KeyValuePair<string, string> pair in node.Values)
+                {
+                    if (!ResourceCatalog.TryParseConfigKey(pair.Key, out ResourceType type))
+                        continue;
+                    if (!double.TryParse(pair.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double mass) ||
+                        mass < 0.0)
+                    {
+                        throw new InvalidDataException(
+                            $"{moduleContext} 的资源 {pair.Key}='{pair.Value}' 不是有效的非负质量（kg）。");
+                    }
+
+                    entries.Add(new ResourceAmount(type, mass));
+                }
+
+                return entries.Count > 0
+                    ? new TankModule(capacity, entries)
+                    : new TankModule(capacity);
+            }
 
             case "command":
                 return new CommandModule(node.GetBool("crewed", true));

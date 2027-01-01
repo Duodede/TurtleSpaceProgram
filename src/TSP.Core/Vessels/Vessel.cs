@@ -80,8 +80,113 @@ public sealed partial class Vessel
     /// <summary>干质量（kg）。</summary>
     public double DryMass { get; }
 
-    /// <summary>剩余推进剂质量（kg）。</summary>
+    /// <summary>剩余推进剂质量（kg；所有推进剂资源之和）。</summary>
     public double PropellantMass { get; private set; }
+
+    /// <summary>
+    /// 各部件、各推进剂资源（液氢 / 液氧）的容量与存量；旧构造（无装配体）的测试船为 null。
+    /// <see cref="PropellantMass" /> 始终等于 <see cref="VesselResources.TotalAmount" />。
+    /// </summary>
+    public VesselResources? Resources { get; }
+
+    /// <summary>按混合比扣推进剂并同步各贮箱的资源存量（全船范围；RCS / 瞬时脉冲用）。</summary>
+    private void ConsumePropellant(double requestedMass)
+    {
+        if (requestedMass <= 0.0 || PropellantMass <= 0.0)
+            return;
+
+        double requested = Math.Min(requestedMass, PropellantMass);
+        if (Resources is not null)
+        {
+            Resources.Consume(requested);
+            // 以资源账本为唯一真值，避免逐次减法把浮点残差留在标量里（残渣会让引擎卡在 Burning）。
+            PropellantMass = Resources.TotalAmount;
+        }
+        else
+        {
+            PropellantMass = Math.Max(0.0, PropellantMass - requested);
+        }
+    }
+
+    /// <summary>
+    /// 发动机燃烧扣推进剂：按激活发动机的推力权重，只从各自所在资源段（分离环隔开的区域）抽取，
+    /// 推进剂不会穿过分离器。没有装配体/发动机时退回全船消耗。
+    /// </summary>
+    private void ConsumeEnginePropellant(double requestedMass)
+    {
+        if (requestedMass <= 0.0 || PropellantMass <= 0.0)
+            return;
+
+        VesselAssembly? assembly = Assembly;
+        if (Resources is null || assembly is null || assembly.Engines.Count == 0)
+        {
+            ConsumePropellant(requestedMass);
+            return;
+        }
+
+        double totalWeight = 0.0;
+        foreach (EngineMount engine in assembly.Engines)
+        {
+            if (!IsEngineActive(engine.PartIndex) || !IsEngineFed(engine.PartIndex))
+                continue;
+            totalWeight += engine.Thrust;
+        }
+
+        if (totalWeight <= 0.0)
+            return;
+
+        double requested = Math.Min(requestedMass, PropellantMass);
+        for (int segment = 0; segment < Resources.SegmentCount; segment++)
+        {
+            double weight = 0.0;
+            foreach (EngineMount engine in assembly.Engines)
+            {
+                if (!IsEngineActive(engine.PartIndex) || !IsEngineFed(engine.PartIndex))
+                    continue;
+                if (Resources.SegmentOf(engine.PartIndex) == segment)
+                    weight += engine.Thrust;
+            }
+
+            if (weight <= 0.0) continue;
+            double share = requested * (weight / totalWeight);
+            Resources.ConsumeInSegment(segment, share);
+        }
+
+        PropellantMass = Resources.TotalAmount;
+    }
+
+    /// <summary>反作用轮每瓦秒折算成多少 EC（极小量，仅用于"动作时轻微耗电"；不改姿控能力）。</summary>
+    public const double ReactionWheelEcPerWattSecond = 1e-4;
+
+    private void DrainReactionWheelElectricCharge(Double3 wheelTorque, double dt)
+    {
+        if (Resources is null || Assembly is null || dt <= 0.0 || wheelTorque.LengthSquared <= 1e-18)
+            return;
+
+        double wheelMax = Assembly.ReactionWheelTorque;
+        if (wheelMax <= 0.0)
+            return;
+
+        double load = Math.Clamp(wheelTorque.Length / (wheelMax * Math.Sqrt(3.0)), 0.0, 1.0);
+        double power = 0.0;
+        foreach (PartModule module in Assembly.Modules)
+            if (module is ReactionWheelModule wheel)
+                power += wheel.PowerDraw;
+
+        if (power <= 0.0)
+            return;
+
+        Resources.ConsumeElectricCharge(power * load * ReactionWheelEcPerWattSecond * dt);
+    }
+
+    /// <summary>某部件上的发动机所在资源段是否还有推进剂（分离器两侧互相隔离）。</summary>
+    public bool IsEngineFed(int partIndex)
+    {
+        if (Resources is null) return true;
+        int segment = Resources.SegmentOf(partIndex);
+        if (segment < 0) return false;
+        return Resources.TotalAmountInSegment(segment) > 1e-9;
+    }
 
     private readonly double _ratedThrust;
     private readonly double _ratedExhaustVelocity;
@@ -100,7 +205,7 @@ public sealed partial class Vessel
 
             double thrust = 0.0;
             foreach (EngineMount engine in Assembly.Engines)
-                if (Staging.IsEngineActive(engine.PartIndex))
+                if (Staging.IsEngineActive(engine.PartIndex) && IsEngineFed(engine.PartIndex))
                     thrust += engine.Thrust;
             return thrust;
         }
@@ -118,7 +223,7 @@ public sealed partial class Vessel
             double flow = 0.0;
             foreach (EngineMount engine in Assembly.Engines)
             {
-                if (!Staging.IsEngineActive(engine.PartIndex)) continue;
+                if (!Staging.IsEngineActive(engine.PartIndex) || !IsEngineFed(engine.PartIndex)) continue;
                 thrust += engine.Thrust;
                 if (engine.ExhaustVelocity > 0.0)
                     flow += engine.Thrust / engine.ExhaustVelocity;
@@ -499,7 +604,8 @@ public sealed partial class Vessel
 
             double flow = 0.0;
             foreach (EngineMount engine in Assembly.Engines)
-                if (Staging.IsEngineActive(engine.PartIndex) && engine.ExhaustVelocity > 0.0)
+                if (Staging.IsEngineActive(engine.PartIndex) && IsEngineFed(engine.PartIndex)
+                    && engine.ExhaustVelocity > 0.0)
                     flow += engine.Thrust / engine.ExhaustVelocity;
             return flow;
         }
@@ -607,6 +713,7 @@ public sealed partial class Vessel
         Orbit = orbit;
         DryMass = dryMass;
         PropellantMass = propellantMass;
+        Resources = assembly is not null ? new VesselResources(assembly, propellantMass) : null;
         _ratedThrust = thrust;
         _ratedExhaustVelocity = exhaustVelocity;
         Staging = staging;
@@ -1137,6 +1244,10 @@ public sealed partial class Vessel
         wheels.Spin(wheelTorque, dt);
         ReactionWheels = wheels;
 
+        // 反作用轮动作时极少量耗电：按力矩占比 × 模块满功率功耗 × 极小换算系数扣 EC
+        // （满力矩 400 W ≈ 0.04 EC/s；只在轮子真的出力时扣，不动就不耗）。
+        DrainReactionWheelElectricCharge(wheelTorque, dt);
+
         // ── RCS：补足轮子给不出的部分 ──
         Double3 rcsTorque = AttitudeController.ClampPerAxis(demand - wheelTorque, rcsAvailable);
 
@@ -1144,7 +1255,7 @@ public sealed partial class Vessel
         {
             double load = rcsTorque.Length / (withRcs.RcsTorque * Math.Sqrt(3.0));
             double propellantUsed = withRcs.RcsMassFlow * Math.Clamp(load, 0.0, 1.0) * dt;
-            PropellantMass = Math.Max(0.0, PropellantMass - propellantUsed);
+            ConsumePropellant(propellantUsed);
             RefreshMassDependentState();
         }
 
@@ -1167,6 +1278,7 @@ public sealed partial class Vessel
                 {
                     if (!engine.HasGimbal) continue;
                     if (Staging is not null && !Staging.IsEngineActive(engine.PartIndex)) continue;
+                    if (!IsEngineFed(engine.PartIndex)) continue;
                     armTorque += engine.Thrust * (com.Y - engine.Position.Y);
                 }
 
@@ -1517,7 +1629,7 @@ public sealed partial class Vessel
                     }
                 }
 
-                PropellantMass = Math.Max(0.0, PropellantMass - burned);
+                ConsumeEnginePropellant(burned);
                 BurnRemainingDeltaV = Math.Max(0.0, BurnRemainingDeltaV - dvThisTick);
                 BurnElapsedTime += dt;
 
@@ -1606,8 +1718,10 @@ public sealed partial class Vessel
 
         foreach (EngineMount engine in assembly.Engines)
         {
-            // 分级门控：还没激活这一级发动机的发动机不产生推力/力矩。
+            // 分级门控 + 资源段门控：还没激活或所在段没推进剂的发动机不产生推力/力矩。
             if (Staging is not null && !Staging.IsEngineActive(engine.PartIndex))
+                continue;
+            if (!IsEngineFed(engine.PartIndex))
                 continue;
 
             Double3 direction = engine.HasGimbal ? gimbalDirection : Double3.UnitY;
@@ -2256,7 +2370,7 @@ public sealed partial class Vessel
 
         _clock += dt;
 
-        PropellantMass = Math.Max(0.0, PropellantMass - burned);
+        ConsumeEnginePropellant(burned);
         RefreshMassDependentState();
 
         double usedDv = dvCapacity;
@@ -2487,7 +2601,7 @@ public sealed partial class Vessel
                         dvThisTick = Math.Max(BurnRemainingDeltaV, 0.0);
                     }
 
-                    PropellantMass = Math.Max(0.0, PropellantMass - burned);
+                    ConsumeEnginePropellant(burned);
                     BurnRemainingDeltaV = Math.Max(0.0, BurnRemainingDeltaV - dvThisTick);
                     BurnElapsedTime += dt;
 
@@ -2631,7 +2745,7 @@ public sealed partial class Vessel
                     AccumulateEngineThrust(throttle, out _, out Double3 engineTorqueBody);
                     torqueWorld += Attitude.ToWorld(engineTorqueBody);
 
-                    PropellantMass = Math.Max(0.0, PropellantMass - burned);
+                    ConsumeEnginePropellant(burned);
                     BurnRemainingDeltaV -= dvCapacity;
                     BurnElapsedTime += dt;
 
@@ -3074,7 +3188,7 @@ public sealed partial class Vessel
         double burned = TotalMass - massAfter;
 
         Orbit = PredictImpulse(time, deltaV);
-        PropellantMass = Math.Max(0.0, PropellantMass - burned);
+        ConsumePropellant(burned);
     }
 
     /// <summary>沿当前速度方向加减速（magnitude 为负表示逆行减速）。</summary>

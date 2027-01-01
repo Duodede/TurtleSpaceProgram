@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using TSP.Core.Numerics;
 using TSP.Core.Physics;
+using TSP.Core.Vessels;
 
 namespace TSP.Core.Parts;
 
@@ -104,7 +105,12 @@ public static class VesselSeparation
     /// <summary>
     /// 在 <paramref name="decouplerPartIndex" /> 处拆分装配体；没有可脱出的部件（或该部件不是分离环）时返回 null。
     /// </summary>
-    public static SeparationResult? Split(VesselAssembly assembly, double propellantMass, int decouplerPartIndex)
+    /// <param name="resources">
+    /// 可选：旧船的资源账本。给了就按**实际各部件存量**分配两半的推进剂（分离器两侧资源本就隔离，
+    /// 上段烧剩多少就带走多少）；不给时按两半贮箱容量比例分配（旧行为，测试用）。
+    /// </param>
+    public static SeparationResult? Split(VesselAssembly assembly, double propellantMass, int decouplerPartIndex,
+        VesselResources? resources = null)
     {
         ArgumentNullException.ThrowIfNull(assembly);
         IReadOnlyList<PartInstance> parts = assembly.Parts;
@@ -193,14 +199,35 @@ public static class VesselSeparation
         remainingOldIndices = AppendPreservedInterstages(assembly, remainingMask, remaining, remainingOldIndices, remainingMinBottom);
         detachedOldIndices = AppendPreservedInterstages(assembly, detachedMask, detached, detachedOldIndices, detachedMinBottom);
 
-        // 推进剂按贮箱容量比例分配。
+        // 推进剂分配：有资源账本时按各部件实际存量（分离器两侧资源已隔离，各带各的油）；
+        // 否则按两半贮箱容量比例分配（旧行为）。
         double remainingCapacity = remaining.PropellantCapacity;
         double detachedCapacity = detached.PropellantCapacity;
-        double totalCapacity = remainingCapacity + detachedCapacity;
-        double remainingPropellant = totalCapacity > 0.0
-            ? Math.Clamp(propellantMass * remainingCapacity / totalCapacity, 0.0, remainingCapacity)
-            : 0.0;
-        double detachedPropellant = Math.Clamp(propellantMass - remainingPropellant, 0.0, detachedCapacity);
+        double remainingPropellant;
+        double detachedPropellant;
+        if (resources is not null)
+        {
+            double remainingSum = 0.0;
+            double detachedSum = 0.0;
+            for (int i = 0; i < count; i++)
+            {
+                if (i == decouplerPartIndex) continue;
+                double amount = resources.PropellantAmountOf(i);
+                if (detachedMask[i]) detachedSum += amount;
+                else remainingSum += amount;
+            }
+
+            remainingPropellant = Math.Clamp(remainingSum, 0.0, remainingCapacity);
+            detachedPropellant = Math.Clamp(detachedSum, 0.0, detachedCapacity);
+        }
+        else
+        {
+            double totalCapacity = remainingCapacity + detachedCapacity;
+            remainingPropellant = totalCapacity > 0.0
+                ? Math.Clamp(propellantMass * remainingCapacity / totalCapacity, 0.0, remainingCapacity)
+                : 0.0;
+            detachedPropellant = Math.Clamp(propellantMass - remainingPropellant, 0.0, detachedCapacity);
+        }
 
         // 分离方向：从剩余半湿质心指向脱出半湿质心（旧装配体局部坐标）。
         Double3 remainingComOld = MassProperties.FromAssembly(remaining, remainingPropellant).CenterOfMassLocal

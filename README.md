@@ -83,6 +83,7 @@ scripts\test-window.cmd           # 开窗跑 240 帧自动关闭（开窗冒烟
 | `--sep-test` | 调试用：分离环自检（配 `--orbit --craft data/crafts/two-stage.craft --frames 90`：触发含分离环的级后拆成两艘、优先控制有控制模块的上半级、两半按分离速度远离，日志 `[sep]` 与 `[sep-test] split/drift PASS`） |
 | `--sep-test-wait-collision` | 与 `--sep-test` 同用：等宽相触发碰撞域（两船已挨在一起）后再触发分级，验证分离出的两半不会被碰撞粘住（可配 `--collision-test` 快速复现） |
 | `--target-test` | 调试用：目标参考系与地图右键菜单自检（设定航天器/天体目标、TARGET 相对速度、天体屏幕拾取、清目标后回退 ORBIT，配 `--orbit --frames 60`，日志应有 `[target-test] ... PASS`） |
+| `--part-menu-test` | 调试用：飞行视图部件右键自检（投影各部件中心→`PickPartAtScreen` 反查应命中自身、面板含模块字段与贮箱液氢/液氧进度条数据、渲染高亮下标与选中一致，配 `--orbit --craft saves/tulsat-1.craft --frames 40`，日志 `[part-menu-test] pick/menu/highlight PASS`） |
 | `--fleet-close <米>` | 调试用：把 Tunar Relay 放到 Tulsat-1 径向偏开指定距离的同轨道上（两船同屏可见；场景自动按轨道起步） |
 | `--collision-test` | 调试用：按真实船体轴向长度留 8 m 间隙、以 6 m/s 轴向接近（逐零件复合碰撞体），日志 `[collision] begin/impact/release` 与 `[collision-test] impact PASS` / `after PASS`（配 `--frames 240`；配 `--craft <文件>` 时 Tunar Relay 复用同一装配体） |
 | `--collision-test-side` | 调试用：两船沿船体侧向（侧挂助推器方向）错开到外侧零件刚好接触、芯级留空，以 3 m/s 横向靠拢，验证侧挂零件各自碰撞箱（配 `--craft` + `--frames 300`） |
@@ -113,6 +114,25 @@ VAB（`ESC → ENTER VAB`）：车间是 96 m × 72 m × 135 m 的无贴图空�
 同一时刻只有一艘受控（键盘、油门、SAS、时间加速只作用于当前受控船；其余船按同一游戏时间推进解析轨道）。
 地图视图中每艘船都有标签与标记，左键或右键点击标记在鼠标旁弹出菜单，菜单内 `Control` 切换受控船、`Set Target / Clear Target`
 设定或清除目标；右键点击星球弹出天体菜单（`Set Target / Clear Target`、`Focus`）；点击空白处或 `Close` 关闭。
+**飞行视图右键点单个部件**：该部件高亮为亮黄色，鼠标旁弹出部件信息面板——基础信息（干质量、直径、长度、中心高度、
+侧贴偏移、父部件、级号）与各模块信息（`[ENGINE]` 推力/比冲/排气速度/流量/喷口/面积比/羽流长度/是否激活，
+`[TANK]` 容量与**液氢/液氧资源进度条**（条上写 `LH2 214.3 / 214.3 kg`、`LOX 1285.7 / 1285.7 kg`，燃烧后实时下降），
+`[COMMAND]` 是否载人，`[REACTION WHEEL]` 力矩/动量/功耗，`[BATTERY]` 电能进度条 `EC 500.0 / 500.0`，
+`[DECOUPLER]` 弹射力/是否已触发，`[THERMAL]` 吸收率/发射率/热容/耐温/烧蚀参数等）。
+面板**可拖动**（拖标题行）、**可固定**（`Pin`：点外面不关闭，再点 `Unpin` 或 `Close` 解除）、
+默认**收起细节**（`Details` 存位置/偏移/父件/级号，各模块 `parameters` 存性能参数；发动机 `Active`/`Fueled`、
+分离环 `Fired` 等运行态与资源进度条常驻）。右键另一个部件切换选中；未固定时右键空白或左键点菜单外关闭。
+
+资源系统：贮箱装 **液氢 + 液氧**（质量比 1:6，`tank.cfg` 的 `liquidHydrogen` / `liquidOxygen` 显式声明容量，
+未写时按 1:6 拆 `capacity`）；`VesselResources` 按部件/资源记录容量与存量，初始按总加注量均匀填充、
+消耗时按混合比并从各贮箱按存量比例抽取；发动机/RCS 的推进剂总质量 `PropellantMass` 等于各资源之和，
+物理性能与旧单一标量口径一致。
+**分离器隔离**：带 `decoupler` 模块的部件把零件树切成互不相通的资源段（分离环本身不属于任何段）；发动机只能抽取
+所在段的推进剂（该段没油时这台发动机不产生推力/羽流，其它段照常），分离时两半按各自资源段的**实际存量**带走推进剂。
+**电能（EC）**：控制模块内置 `battery`（500 EC），电池部件 3600 EC；`VesselResources` 按部件记录容量与存量（初始加满、
+不计入船质量 `PropellantMass`），部件菜单 `[BATTERY]` 下显示黄色 EC 进度条与 `EC 500.0 / 500.0` 数值。
+**反作用轮动作时极少量扣电**：按施加力矩占最大力矩的比例 × `reaction-wheel` 模块 `powerDraw` ×
+`Vessel.ReactionWheelEcPerWattSecond = 1e-4` 扣 EC（满力矩 400 W ≈ 0.04 EC/s，不动不耗）；目前 EC 只记账/显示，耗尽不会禁用轮子。
 设定目标后 HUD 速度读数可点击切到 **TARGET** 口径（相对目标的绝对速度差，导航球速度标记同步），地图上目标标 `[T]`。
 
 船与船之间有碰撞：**每个零件各自有碰撞体**（圆柱/扁圆柱/截锥凸包，与地面 Bepu 接触共用 `PartCompoundShape`，不做整船胶囊/包围盒近似）。
