@@ -244,6 +244,15 @@ public struct WaterSurface
 
     /// <summary>Shoreline foam strength (0 disables).</summary>
     public float FoamStrength;
+
+    /// <summary>
+    ///     Rotation (rad, around +Y) taking render-frame directions into the body-fixed frame:
+    ///     <c>bodyDir = RotY(-BodyRotation) * renderDir</c> (same convention as <see cref="CloudVolume.BodyRotation" />).
+    ///     The raw height map and ocean mask are body-fixed; the map view renders with frameRotation = 0 while the
+    ///     planet spins, so the coastline trim must rotate the radial before sampling — otherwise it opens holes
+    ///     on the ocean sphere and lets the grey rocky seabed of the background body sphere show through.
+    /// </summary>
+    public float BodyRotation;
 }
 
 /// <summary>
@@ -307,6 +316,105 @@ public struct Light
 }
 
 /// <summary>
+///     One planet's volumetric cloud deck for this frame, camera-relative render space. The renderer knows only
+///     a sphere-centred shell (reference radius + camera altitude), the weather-map slot and scalar look / march
+///     parameters; "planet" stays in the extractor. See docs/clouds/0001-volumetric-cloud-plan.md §5.1.
+/// </summary>
+public struct CloudVolume
+{
+    /// <summary>Unit vector from the camera towards the planet centre (render space).</summary>
+    public float3 CenterDir;
+
+    /// <summary>Unit vector from the planet centre towards the camera (== -CenterDir).</summary>
+    public float3 PlanetUp;
+
+    /// <summary>Reference sphere radius R (the terrain mean radius / sea level, m).</summary>
+    public float Radius;
+
+    /// <summary>Camera height above R: |eye - centre| - R (computed in double, m).</summary>
+    public float Altitude;
+
+    /// <summary>Radius of the viewer's opaque body sphere (body.Radius * 1.002) for the analytic far / map trim; 0 = none.</summary>
+    public float OccluderRadius;
+
+    /// <summary>Rotation (rad, around +Y) taking render-frame directions into the body-fixed frame: bodyDir = RotY(-BodyRotation) * renderDir.</summary>
+    public float BodyRotation;
+
+    /// <summary>Cloud deck bottom above R (m).</summary>
+    public float BottomAltitude;
+
+    /// <summary>Cloud deck top above R (m).</summary>
+    public float TopAltitude;
+
+    /// <summary>Slot in the renderer's texture table holding the equirectangular weather map; -1 = skip.</summary>
+    public int WeatherTexture;
+
+    /// <summary>Coverage gain applied to the weather map's R channel (0 disables).</summary>
+    public float Coverage;
+
+    /// <summary>Detail-erosion depth, 0..1.</summary>
+    public float Erosion;
+
+    /// <summary>Anvil / tower height-coverage bias, 0..1.</summary>
+    public float AnvilBias;
+
+    /// <summary>Weather-map uv offset: u wrapped into [0, 1), v = 0.</summary>
+    public float2 WeatherOffset;
+
+    /// <summary>Shape-noise translation offset in tile units (wind drift), already wrapped into [0, 1).</summary>
+    public float3 ShapeOffset;
+
+    /// <summary>Detail-noise translation offset in tile units, already wrapped into [0, 1).</summary>
+    public float3 DetailOffset;
+
+    /// <summary>Shape-noise radial scroll phase in tile units [0, 1) (0 freezes the shape).</summary>
+    public float ShapeEvolution;
+
+    /// <summary>Detail-noise radial scroll phase in tile units [0, 1).</summary>
+    public float DetailEvolution;
+
+    /// <summary>Cloud albedo tint (linear).</summary>
+    public float3 Albedo;
+
+    /// <summary>Sky / shadow ambient tint.</summary>
+    public float3 AmbientTint;
+
+    /// <summary>Extinction scale (1/m).</summary>
+    public float Density;
+
+    /// <summary>Shape-noise tile period (m).</summary>
+    public float ShapeTiling;
+
+    /// <summary>Detail-noise tile period (m).</summary>
+    public float DetailTiling;
+
+    /// <summary>Henyey-Greenstein forward lobe.</summary>
+    public float ForwardScatter;
+
+    /// <summary>Henyey-Greenstein back lobe.</summary>
+    public float BackScatter;
+
+    /// <summary>Weight of the multiple-scattering approximation term.</summary>
+    public float MultiScatter;
+
+    /// <summary>Unused (kept for the 192-byte GPU layout): the march covers the whole shell segment, no distance cap.</summary>
+    public float MaxMarchDistance;
+
+    /// <summary>Reference altitude (m above R) of the volumetric &lt;-&gt; analytic cross-dissolve band; see <see cref="Fade" />.</summary>
+    public float FarAltitude;
+
+    /// <summary>Informational only (extractor's analytic hint); the shader blends both representations by <see cref="Fade" />.</summary>
+    public int Mode;
+
+    /// <summary>
+    ///     0..1 weight of the analytic weather-map deck in the cross-dissolve; the volumetric march gets
+    ///     (1 - Fade). 0 in the atmosphere, 1 in the map view, per-pixel blended in between so the orbital to
+    ///     atmospheric transition is continuous.
+    /// </summary>
+    public float Fade;
+}
+
+/// <summary>
 ///     Everything the renderer needs for a frame. Flat arrays on purpose: no scene graph, per AGENTS.md.
 /// </summary>
 public sealed class Scene
@@ -342,8 +450,9 @@ public sealed class Scene
     /// <summary>
     ///     Height of the camera above the planet's mean surface, metres. Drives the atmospheric density along the
     ///     view ray: at 0 the column is sea level, and as the camera climbs the scattering thins continuously with
-    ///     <see cref="SkyModel.DensityRatio" /> instead of switching modes at an altitude threshold. Ignored when
-    ///     <see cref="Sky" /> is not <see cref="SkyMode.Atmosphere" />.
+    ///     <see cref="SkyModel.DensityRatio" /> instead of switching modes at an altitude threshold. Used whenever
+    ///     <see cref="SkyDensityScale" /> &gt; 0, in every background mode (the map view keeps
+    ///     <see cref="SkyMode.None" /> for its chart background but still integrates the planet's atmosphere).
     /// </summary>
     public float SkyAltitude { get; set; }
 
@@ -353,7 +462,8 @@ public sealed class Scene
     /// <summary>
     ///     Surface atmosphere density multiplier: 1 for a breathable planet like Tulth, 0 for an airless body
     ///     (Tunar) or a scene that wants space. Scales the density column, not an alpha blend, so the sky fades
-    ///     with pressure and the star field shows through the remaining air rather than replacing it.
+    ///     with pressure and the star field shows through the remaining air rather than replacing it. Independent
+    ///     of <see cref="Sky" />: 0 turns the atmosphere pass (and the ocean / cloud aerial perspective) off.
     /// </summary>
     public float SkyDensityScale { get; set; } = 1.0f;
 
@@ -408,6 +518,12 @@ public sealed class Scene
 
     /// <summary>Width of the soft knee below the threshold, in luminance units.</summary>
     public float BloomKnee { get; set; } = 0.5f;
+
+    /// <summary>
+    ///     Post-processing anti-aliasing applied to the tone-mapped image (after the composite pass, before the
+    ///     UI overlay). Defaults to SMAA 1x; set <see cref="AntiAliasingMode.Off" /> for the raw path.
+    /// </summary>
+    public AntiAliasingMode AntiAliasing { get; set; } = AntiAliasingMode.Smaa1x;
 
     /// <summary>
     ///     Enables the first point light's shadow. Off by default because it costs a six-face depth pass;
@@ -545,6 +661,19 @@ public sealed class Scene
 
     /// <summary>How many entries of <see cref="WaterDisturbances" /> are live.</summary>
     public int WaterDisturbanceCount { get; set; }
+
+    /// <summary>Maximum number of volumetric cloud decks drawn per frame.</summary>
+    public const int MaxCloudVolumes = 4;
+
+    /// <summary>
+    ///     Volumetric cloud decks (one per cloud-bearing body), drawn by a full-screen analytic shell pass right
+    ///     after the ocean pass and before the additive particle / plume passes. Each entry is a sphere-centred
+    ///     shell with its own weather-map slot and look parameters; the renderer never sees a planet concept.
+    /// </summary>
+    public CloudVolume[] CloudVolumes { get; set; } = new CloudVolume[MaxCloudVolumes];
+
+    /// <summary>How many entries of <see cref="CloudVolumes" /> are live.</summary>
+    public int CloudVolumeCount { get; set; }
 
     /// <summary>Maximum number of reentry plasma shells drawn per frame.</summary>
     public const int MaxPlasmas = 4;

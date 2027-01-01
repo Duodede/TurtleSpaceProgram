@@ -8,6 +8,7 @@ using Brutal.ImGuiApi;
 using Brutal.Numerics;
 using Brutal.VulkanApi;
 using TSP.Core.Editor;
+using TSP.Core.Clouds;
 using TSP.Core.Maneuvers;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
@@ -147,9 +148,33 @@ static unsafe void Run()
             : "[quality] high：默认画质");
     }
 
+    // 抗锯齿：`--aa off|smaa`（默认 smaa）。逐帧写进 Scene.AntiAliasing，运行期可在 ESC → SETTINGS 里即时切换。
+    TSP.Render.AntiAliasingMode antiAliasing = TSP.Render.AntiAliasingMode.Smaa1x;
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int aaIndex = Array.IndexOf(argv, "--aa");
+        if (aaIndex >= 0 && aaIndex + 1 < argv.Length)
+        {
+            string requested = argv[aaIndex + 1];
+            if (requested.Equals("off", StringComparison.OrdinalIgnoreCase))
+                antiAliasing = TSP.Render.AntiAliasingMode.Off;
+            else if (requested.Equals("smaa", StringComparison.OrdinalIgnoreCase))
+                antiAliasing = TSP.Render.AntiAliasingMode.Smaa1x;
+            else
+                Log.Warn($"[aa] 未知抗锯齿模式“{requested}”，按 smaa 处理（可选 off / smaa）");
+        }
+
+        Log.Info(antiAliasing == TSP.Render.AntiAliasingMode.Off
+            ? "[aa] off：无后处理抗锯齿"
+            : "[aa] smaa：SMAA 1x（合成之后、UI 之前）");
+    }
+
     // 零件模型：`--no-models` 退回程序化圆柱（A/B 与离线对照用）。manifest 入库，glTF 由
     // scripts\fetch-models.cmd 从 GitHub Releases 拉到 data/models；模型贴图必须在构造渲染器之前并入纹理表。
     bool useModels = !Environment.GetCommandLineArgs().Contains("--no-models");
+    // --no-clouds：A/B 目检与排查用——不生成天气图、不注册云天体（云 pass 零开销，相当于没有云系统）。
+    bool useClouds = !Environment.GetCommandLineArgs().Contains("--no-clouds");
+    bool useWater = !Environment.GetCommandLineArgs().Contains("--no-water");
 
     // 窗口由 RenderHost 创建（连同 VulkanRenderer 与 ImGui 后端），
     // 因为这三样必须一起装配：渲染器要窗口的 Vulkan 表面，ImGui 后端要渲染器的
@@ -243,6 +268,7 @@ static unsafe void Run()
     var terrainSurfaces = new Dictionary<string, TerrainSurface>(StringComparer.Ordinal);
     var textureSources = new List<TSP.Render.TextureSource>();
     var bodyTextureIndices = new Dictionary<string, BodyTextureIndices>(StringComparer.Ordinal);
+    var cloudWeatherTextures = new Dictionary<string, int>(StringComparer.Ordinal);
 
     // 低画质把互相独立的加载摊到线程池上：三颗天体的高度图并行；细节贴图读取 + 多级生成
     // 与高度图/皮肤解码没有依赖，也提前起任务（合计省约 0.6 s）。高画质保持原来的顺序加载。
@@ -395,6 +421,25 @@ static unsafe void Run()
                 detailAlbedoBases[1], detailNormalBases[1],
                 detailAlbedoBases[2], detailNormalBases[2]);
         }
+
+        // 体积云天气图：按天体的 CloudProfile 程序生成 + 指纹缓存（data/clouds/<id>/weather*.png）。
+        // 无云天体（CloudProfile.None）不生成、不占纹理槽；每颗云行星只占 1 个 2D 槽位（不新增 MaxTextures）。
+        if (useClouds && body.Clouds.Enabled)
+        {
+            string cloudDirectory = Path.Combine("data", "clouds", body.Id);
+            int weatherWidth = lowQuality ? CloudTextureAssets.LowWidth : body.Clouds.WeatherWidth;
+            CloudWeatherTexture weather = CloudTextureAssets.LoadOrCreate(
+                cloudDirectory, body.Clouds, weatherWidth, out bool cloudGenerated);
+            int cloudIndex = textureSources.Count;
+            textureSources.Add(new TSP.Render.TextureSource(
+                $"{body.Id}-cloud-weather", weather.Width, weather.Height, weather.Rgba,
+                TSP.Render.TextureSampler.Equirectangular, srgb: false));
+            cloudWeatherTextures[body.Id] = cloudIndex;
+            Log.Info($"[clouds] {body.Id} 天气图 {weather.Width}×{weather.Height} " +
+                     $"{(cloudGenerated ? "新生成并已写盘" : "从磁盘加载")}，" +
+                     $"槽位 {cloudIndex}/{TSP.Render.VulkanRenderer.MaxTextures}，" +
+                     $"云层 {body.Clouds.BottomAltitude:N0}–{body.Clouds.TopAltitude:N0} m");
+        }
     }
 
     // ── 渲染宿主 ────────────────────────────────────────────
@@ -425,7 +470,8 @@ static unsafe void Run()
         new int2(windowWidth, windowHeight),
         keyLightDirection,
         textureSources.ToArray(),
-        lowQuality ? TSP.Render.RenderQuality.Low : TSP.Render.RenderQuality.High);
+        lowQuality ? TSP.Render.RenderQuality.Low : TSP.Render.RenderQuality.High,
+        antiAliasing);
     Log.Info($"[gpu] {host.Renderer.Summary}");
 
     Glfw.PInvoke.FocusWindow(host.Window);
@@ -451,6 +497,12 @@ static unsafe void Run()
         if (mapPitchIndex >= 0 && mapPitchIndex + 1 < argv.Length)
             pitch = Math.Clamp(double.Parse(argv[mapPitchIndex + 1], CultureInfo.InvariantCulture),
                 MapPitchMin, MapPitchMax);
+        // --map-distance <米>：地图视图缩放距离（无人值守目检地图视角的星球/海面/云用；对应鼠标滚轮缩放）。
+        int mapDistanceIndex = Array.IndexOf(argv, "--map-distance");
+        if (mapDistanceIndex >= 0 && mapDistanceIndex + 1 < argv.Length &&
+            double.TryParse(argv[mapDistanceIndex + 1], CultureInfo.InvariantCulture, out double parsedMapDistance) &&
+            parsedMapDistance > 0.0)
+            distance = parsedMapDistance;
     }
 
     // HUD 显示口径。跨帧保留：总师点一下切换，之后一直用这个口径。
@@ -1755,7 +1807,7 @@ static unsafe void Run()
                  $"alt={vessel.SurfaceAltitudeAt(simTime) / 1000.0:F1}km");
     }
 
-    extract.RegisterBodies(system, terrainSurfaces);
+    extract.RegisterBodies(system, terrainSurfaces, cloudWeatherTextures);
     foreach (FleetMember member in fleet)
         extract.RegisterVessel(member.Id, member.Assembly, partModels);
 
@@ -3844,21 +3896,29 @@ static unsafe void Run()
             // 大气散射按相机高度与天体表面密度连续积分，不再有"多少公里以下算大气"的开关：
             // 上升时空气柱随密度指数变薄，蓝天渐暗、星光渐显，进入太空只是密度趋零的极限。
             //
+            // 地图视图同样要喂这套参数（背景仍是 SkyMode.None 的纯色图表底）：否则大气 pass 的密度为 0，
+            // 海面/云的气透视与天空反射也全拿不到——地图视角里星球没有蓝色大气光晕、海洋发黑、云没有边界柔化。
+            // 大气归属相机正在看的天体：--inspect 看它指定的天体；地图视图默认绕焦点天体、F 跟踪时绕飞船
+            // （用飞船只所在天体）；其余飞行视图用飞船所属天体。
+            CelestialBody skyBody = inspectBody ?? (!flightView && !trackVessel ? focus : vessel.Body);
+            Double3 skyCenter = skyBody.AbsolutePositionAt(simTime);
+            //
             // 高度取**相机相对参考球面**的距离（|相机 − 天体中心| − 平均半径），不是 vessel.SurfaceAltitude：
             // 后者是船底接触点相对**当地地形**的净空，绕行时山（15 km）与海面之间来回跳。8 km 标高的指数下
             // 这是十几倍的密度变化，高空看天会随脚下地形明暗闪烁。参考球面与几何遮挡用的是同一个平均半径。
-            double skyRadius = vessel.HasTerrainForCurrentBody ? terrainSurface.MeanRadius : vessel.Body.Radius;
+            double skyRadius = terrainSurfaces.TryGetValue(skyBody.Id, out TerrainSurface? skySurface)
+                ? skySurface.MeanRadius
+                : skyBody.Radius;
             // 地表大气密度：Tulth 为 1，无大气天体（Tunar 等）为 0。天空散射与尾焰环境气压共用这一个值，
             // 不能让无大气天体上的尾焰仅凭低海拔就读到 exp(-h/8km) 的收缩/扩张曲线。
-            float atmosphereDensity = (float)vessel.Body.Atmosphere.SurfaceDensityScale;
-            if (flightView)
+            float atmosphereDensity = (float)skyBody.Atmosphere.SurfaceDensityScale;
             {
-                Double3 skyOffset = camera.Eye - planetCenterNow;
+                Double3 skyOffset = camera.Eye - skyCenter;
                 extract.SetSkyFromAltitude(skyOffset.Length - skyRadius, skyRadius, atmosphereDensity);
                 // 天空的"上"是当地地垂线，不是世界 +Y：世界是行星中心的，+Y 只在极点朝上。
                 extract.SetSkyUp(skyOffset);
-                // 行星本影：夜面/阴影里的飞船和物体不能继续被直射阳光（和天空环境项）照亮。
-                extract.SetEclipseOccluder(planetCenterNow, skyRadius, camera.Eye);
+                // 行星本影：夜面/阴影里的飞船、云、海面和物体不能继续被直射阳光照亮。
+                extract.SetEclipseOccluder(skyCenter, skyRadius, camera.Eye);
             }
 
             // 太阳方向每帧算一次，用飞船位置：飞船与它周围天体到恒星的距离差可以忽略。
@@ -4210,11 +4270,21 @@ static unsafe void Run()
             // 近距飞行视图：地形壳已经画出海床并写深度，海面按深度裁出海岸线；
             // 远距简化 / 地图视图画的是膨胀 1.002 的贴图底球（比海平面高约 5.8 km），深度比较挡不住海面，
             // 改用贴图 B 通道的海洋掩码裁剪陆地与海冰。波面动画用墙钟时间（与尾焰同一个 now）。
+            if (useWater)
             foreach (CelestialBody body in system.All)
             {
                 bool waterUseMask = !(flightView && ReferenceEquals(body, terrainBody) && !terrainFarNow);
                 extract.AddWaterSurface(
-                    body.Id, body.AbsolutePositionAt(simTime), camera.Eye, waterUseMask, (float)now);
+                    body.Id, body.AbsolutePositionAt(simTime), camera.Eye, body.RotationAngleAt(simTime), waterUseMask, (float)now);
+            }
+
+            // ── 体积云（按天体 CloudProfile；无云/无大气天体静默跳过）──
+            // 风漂移与径向演化相位都用墙钟 now 在 double 里算好并取模；体固连旋转 = 天体自转角 − 渲染帧旋转。
+            foreach (CelestialBody body in system.All)
+            {
+                extract.AddCloudVolume(
+                    body.Id, body.AbsolutePositionAt(simTime), camera.Eye,
+                    renderFrameRotation, body.RotationAngleAt(simTime), now, flightView);
             }
 
             if (flightView)
@@ -4425,7 +4495,8 @@ static unsafe void Run()
                 Log.Stage("pause menu");
                 bool enterVab = false;
                 if (DrawPauseMenu(ref menuOpen, ref settingsOpen, ref paused, ref predictedOrbitCount,
-                        ref showNodeMarkers, ref enterVab, host.Width, host.Height, uiScale))
+                        ref showNodeMarkers, ref antiAliasing, host.Renderer.SupportsSmaa, ref enterVab,
+                        host.Width, host.Height, uiScale))
                 {
                     host.Window.ShouldClose = true;
                 }
@@ -4540,6 +4611,7 @@ static unsafe void Run()
             // 这一帧的全部绘制（阴影、场景、粒子/尾焰、线 overlay、透明、SSR、bloom、合成、
             // ImGui overlay）由渲染器一次录完并 present。窗口尺寸变化也由 RenderHost 处理。
             Log.Stage("draw");
+            extract.Scene.AntiAliasing = antiAliasing;
             host.Draw(extract.Scene);
             Log.Stage("present");
 
@@ -6457,6 +6529,8 @@ static bool DrawPauseMenu(
     ref bool paused,
     ref int predictedOrbitCount,
     ref bool showNodeMarkers,
+    ref TSP.Render.AntiAliasingMode antiAliasing,
+    bool smaaAvailable,
     ref bool enterVab,
     int width,
     int height,
@@ -6470,7 +6544,7 @@ static bool DrawPauseMenu(
         new ImColor8(3, 6, 14, 170));
 
     float panelW = 380f * scale;
-    float panelH = 410f * scale;
+    float panelH = 520f * scale;
     float panelX = (width - panelW) * 0.5f;
     float panelY = (height - panelH) * 0.5f;
 
@@ -6559,6 +6633,27 @@ static bool DrawPauseMenu(
 
             ImGui.SetCursorPos(new float2(40f * scale, cursorY + (170f * scale)));
             ImGui.TextDisabled("ascending / descending nodes only"u8);
+
+            // 后处理抗锯齿：OFF = 合成直写交换链；SMAA = SMAA 1x（合成之后、UI 之前），即时切换。
+            // 启动时用 `--aa off` 停在 4× MSAA 场景（高画质）时，场景不是单采样，SMAA 不可用（按钮只读显示 MSAA）。
+            ImGui.SetCursorPos(new float2(40f * scale, cursorY + (232f * scale)));
+            ImGui.Text("Anti-aliasing"u8);
+
+            ImGui.SetCursorPos(new float2((panelW - toggleW) * 0.5f, cursorY + (258f * scale)));
+            string aaLabel = smaaAvailable
+                ? antiAliasing == TSP.Render.AntiAliasingMode.Off ? "OFF" : "SMAA"
+                : "MSAA";
+            if (PauseMenuButton(aaLabel, "##anti_aliasing_toggle", new float2(toggleW, toggleH), 18f * scale)
+                && smaaAvailable)
+                antiAliasing = antiAliasing == TSP.Render.AntiAliasingMode.Off
+                    ? TSP.Render.AntiAliasingMode.Smaa1x
+                    : TSP.Render.AntiAliasingMode.Off;
+
+            if (!smaaAvailable)
+            {
+                ImGui.SetCursorPos(new float2(40f * scale, cursorY + (298f * scale)));
+                ImGui.TextDisabled("restart with --aa smaa"u8);
+            }
 
             ImGui.SetCursorPos(new float2(buttonX, panelH - (64f * scale)));
             if (PauseMenuButton("BACK", "##settings_back", new float2(buttonW, buttonH), buttonFont))

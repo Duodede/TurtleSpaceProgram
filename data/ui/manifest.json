@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "release": "ui-v1",
+  "kind": "ui",
+  "packages": [
+    {
+      "name": "staging",
+      "title": "分级系统 UI：分级栏方形图标（发动机 / 堆叠分离器 / 径向分离器）+ 组装示意预览",
+      "archive": "tsp-ui-staging-v1.zip",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/ui-v1/tsp-ui-staging-v1.zip",
+      "sha256": "3112e5a644eafd2e687345ab1315de4f21ac5568eecbd82624afac89eb73bf91",
+      "bytes": 285333,
+      "files": [
+        {
+          "path": "staging/icon_decoupler_radial.png",
+          "sha256": "e49756768205739b31e54c796aa11e5ffcbccb8494e84f9e441d8fe8ec89a8b3",
+          "bytes": 17436
+        },
+        {
+          "path": "staging/icon_decoupler_stack.png",
+          "sha256": "cc968d1febedc833b5feffa72d5830ab3202c765ee72d8aa9ac4c64efcf28d7c",
+          "bytes": 18652
+        },
+        {
+          "path": "staging/icon_engine.png",
+          "sha256": "a867708c6ea6fd0f8ebb0fd87a9f6f56c05634c3ac78d1e847728ae4dc75e8f2",
+          "bytes": 22348
+        },
+        {
+          "path": "staging/staging_ui_preview.png",
+          "sha256": "c676558e2239c9657fc5989f588aaa1a67aa3497bb51d22ddad6fabd2660bd68",
+          "bytes": 236735
+        }
+      ]
+    }
+  ]
+}

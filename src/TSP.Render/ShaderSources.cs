@@ -1262,8 +1262,17 @@ internal static partial class ShaderSources
             // Masked materials keep depth writes but drop sub-cutoff coverage; blended materials are drawn by
             // the blend pipeline, which consumes the alpha written at the end.
             int alphaMode = materialFlags & 3;
+        #if ALPHA_TO_COVERAGE
+            // MSAA variant: instead of a binary discard, fade alpha through the cutoff over roughly one pixel
+            // and let the pipeline's alpha-to-coverage turn that fraction into per-sample coverage. The output
+            // alpha below carries the coverage, so the mask edge gets the same 4x MSAA treatment as geometry.
+            float maskCoverage = 1.0;
+            if (alphaMode == 1)
+                maskCoverage = clamp(((alpha - pc.alphaCutoff) / max(fwidth(alpha), 1.0e-5)) + 0.5, 0.0, 1.0);
+        #else
             if (alphaMode == 1 && alpha < pc.alphaCutoff)
                 discard;
+        #endif
 
             float metallic = pc.metallic;
             float roughness = pc.roughness;
@@ -1556,6 +1565,10 @@ internal static partial class ShaderSources
             float outAlpha = alpha;
             if (alphaMode == 0)
                 outAlpha = (pc.materialFlags & 16) != 0 ? 1.0 : 0.0;
+        #if ALPHA_TO_COVERAGE
+            if (alphaMode == 1)
+                outAlpha = maskCoverage;
+        #endif
 
             outColor = vec4(color, outAlpha);
         }
@@ -1592,7 +1605,27 @@ internal static partial class ShaderSources
     {
         var head = PbrFragmentHead.Replace(
             "#version 450",
-            multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0"
+            multisampledDepth
+                ? "#version 450\n#define MSAA_DEPTH 1\n#define ALPHA_TO_COVERAGE 0"
+                : "#version 450\n#define MSAA_DEPTH 0\n#define ALPHA_TO_COVERAGE 0"
+        );
+
+        return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, PushBlock,
+            PbrFragmentBody);
+    }
+
+    /// <summary>
+    ///     Masked-material variant used by the dedicated alpha-to-coverage pipelines on the MSAA scene path:
+    ///     instead of discarding sub-cutoff texels it writes a coverage fraction into the output alpha, which the
+    ///     hardware turns into per-sample coverage (so cut-out edges resolve with the same 4x MSAA as geometry).
+    /// </summary>
+    public static string PbrMaskedFragment(bool multisampledDepth)
+    {
+        var head = PbrFragmentHead.Replace(
+            "#version 450",
+            multisampledDepth
+                ? "#version 450\n#define MSAA_DEPTH 1\n#define ALPHA_TO_COVERAGE 1"
+                : "#version 450\n#define MSAA_DEPTH 0\n#define ALPHA_TO_COVERAGE 1"
         );
 
         return string.Join(Environment.NewLine + Environment.NewLine, head, FrameBlock, PushBlock,
@@ -2147,6 +2180,12 @@ internal static partial class ShaderSources
                 return vec3(0.0);
 
             float radius = max(planetRadius, 1.0);
+            // Floating-point guard for the system map: |origin|^2 is float32 and its ULP overtakes the shell's
+            // radius^2 once the camera is a few hundred radii away, which would turn the ray/shell solve into
+            // noise. At that distance the 90 km shell is far below one screen pixel anyway (0.1 px at 64 R), so
+            // the air contributes nothing visible — return the transparent empty ray.
+            if (altitude > radius * 64.0)
+                return vec3(0.0);
             float topRadius = radius + SkyAtmosphereHeight;
             vec3 up = SkyUpVector(skyUp);
             vec3 origin = up * (radius + max(altitude, 0.0));

@@ -137,6 +137,10 @@ public sealed partial class VulkanRenderer
             null
         );
 
+        // SMAA targets: the composite's display-space output, the edge table (RG8) and the blending weights
+        // (RGBA8). Rebuilt on every resize together with the swapchain.
+        CreateSmaaTargets();
+
         // Bloom chain: progressively smaller single-sample HDR targets, level 0 at half the window size.
         for (var level = 0; level < BloomLevels; level++)
         {
@@ -219,6 +223,33 @@ public sealed partial class VulkanRenderer
         _ssrView = _ssrImage.CreateImageView(
             VkImageViewType._2D,
             _ssrImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
+        // Cloud march target: half resolution RGBA16F, single sample. The cloud pass renders premultiplied
+        // coverage here and the cloud composite pass upsamples it over the working HDR target.
+        int cloudWidth = Math.Max(1, _extent.Width / 2);
+        int cloudHeight = Math.Max(1, _extent.Height / 2);
+        _cloudExtent = new VkExtent2D(cloudWidth, cloudHeight);
+        _cloudImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "cloud-march",
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(cloudWidth, cloudHeight, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _cloudView = _cloudImage.CreateImageView(
+            VkImageViewType._2D,
+            _cloudImage.GetFullRange(VkImageAspectFlags.ColorBit),
             null
         );
 
@@ -752,6 +783,140 @@ public sealed partial class VulkanRenderer
         return new GpuTexture(gpuImage, view, CreateSampler(sampler));
     }
 
+    /// <summary>
+    ///     Creates a mipmapped 3D (RGBA8) image, uploads every cubic level through one staging buffer and leaves
+    ///     it shader-readable with a repeat/linear sampler. Used by the cloud shape (64³) and detail (32³) noise.
+    /// </summary>
+    private unsafe GpuVolumeTexture UploadVolume(byte[][] levels, int size, string name)
+    {
+        var gpuImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = name,
+                ImageType = VkImageType._3D,
+                ImageFormat = VkFormat.R8G8B8A8UNorm,
+                ImageExtent = new VkExtent3D(size, size, size),
+                ImageMipLevels = levels.Length,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.SampledBit | VkImageUsageFlags.TransferDstBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+
+        var totalBytes = 0;
+        foreach (var level in levels)
+            totalBytes += level.Length;
+
+        var byteSize = ByteSize.Of(totalBytes);
+        _allocator.CreateBuffer(
+            new VkBufferCreateInfo { Size = byteSize, Usage = VkBufferUsageFlags.TransferSrcBit },
+            new VmaAllocationCreateInfo
+            {
+                Usage = VmaMemoryUsage.Auto,
+                Flags = VmaAllocationCreateFlags.HostAccessSequentialWriteBit | VmaAllocationCreateFlags.MappedBit,
+            },
+            out var stagingBuffer,
+            out var stagingAllocation,
+            out var stagingInfo
+        );
+
+        var staging = new Span<byte>((void*)stagingInfo.PMappedData, totalBytes);
+        var regions = new VkBufferImageCopy[levels.Length];
+        var offset = 0;
+        var levelSize = size;
+        for (var i = 0; i < levels.Length; i++)
+        {
+            levels[i].CopyTo(staging[offset..]);
+            regions[i] = new VkBufferImageCopy
+            {
+                BufferOffset = new ByteSize64((ulong)offset),
+                ImageSubresource = new VkImageSubresourceLayers
+                {
+                    AspectMask = VkImageAspectFlags.ColorBit,
+                    MipLevel = i,
+                    BaseArrayLayer = 0,
+                    LayerCount = 1,
+                },
+                ImageOffset = new VkOffset3D(0, 0, 0),
+                ImageExtent = new VkExtent3D(levelSize, levelSize, levelSize),
+            };
+
+            offset += levels[i].Length;
+            levelSize = Math.Max(1, levelSize / 2);
+        }
+
+        _allocator.FlushAllocation(stagingAllocation, ByteSize.Zero, byteSize);
+
+        var pool = _device.CreateCommandPool(
+            new VkCommandPoolCreateInfo { QueueFamilyIndex = _queueFamily, Flags = VkCommandPoolCreateFlags.TransientBit },
+            null
+        );
+        var commands = _device.AllocateCommandBuffer(
+            new VkCommandBufferAllocateInfo { CommandPool = pool, Level = VkCommandBufferLevel.Primary }
+        );
+
+        commands.Begin(VkCommandBufferUsageFlags.OneTimeSubmitBit);
+
+        var fullRange = gpuImage.GetFullRange(VkImageAspectFlags.ColorBit);
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TopOfPipeBit,
+            VkPipelineStageFlags.TransferBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.TransferWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.TransferDstOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = gpuImage.VkImage,
+                    SubresourceRange = fullRange,
+                },
+            ]
+        );
+
+        commands.CopyBufferToImage(stagingBuffer, gpuImage.VkImage, VkImageLayout.TransferDstOptimal, regions);
+
+        commands.PipelineBarrier(
+            VkPipelineStageFlags.TransferBit,
+            VkPipelineStageFlags.FragmentShaderBit,
+            VkDependencyFlags.None,
+            [],
+            [],
+            [
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.TransferWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.TransferDstOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = gpuImage.VkImage,
+                    SubresourceRange = fullRange,
+                },
+            ]
+        );
+
+        commands.End();
+
+        _queue.Submit([], [], [commands], [], VkFence.NullHandle);
+        _device.WaitIdle();
+
+        _device.DestroyCommandPool(pool, null);
+        _allocator.DestroyBuffer(stagingBuffer, stagingAllocation);
+
+        var view = gpuImage.CreateImageView(VkImageViewType._3D, fullRange, null);
+        return new GpuVolumeTexture(gpuImage, view, CreateSampler(TextureSampler.Default));
+    }
+
     private VkSampler CreateSampler(in TextureSampler sampler) =>
         _device.CreateSampler(
             new VkSamplerCreateInfo
@@ -1079,8 +1244,12 @@ public sealed partial class VulkanRenderer
         _ssrView.Dispose();
         _ssrImage.Dispose();
 
+        _cloudView.Dispose();
+        _cloudImage.Dispose();
+
         DisposePlumeSolver();
         DisposeWaterfallPlume();
+        DisposeCloudResources();
 
         if (_sampleCount != VkSampleCountFlags._1Bit)
         {
@@ -1093,6 +1262,8 @@ public sealed partial class VulkanRenderer
 
         _depthView.Dispose();
         _depthImage.Dispose();
+        DestroySmaaTargets();
+        DisposeSmaa();
         _descriptorPool.Dispose();
         _device.DestroyPipeline(_shadowPipeline, null);
         _device.DestroyPipeline(_shadowFarPipeline, null);
@@ -1103,6 +1274,12 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_skyPipeline, null);
         _device.DestroyPipeline(_pbrPipeline, null);
         _device.DestroyPipeline(_pbrNoCullPipeline, null);
+        if (_pbrMaskedStages is not null)
+        {
+            _device.DestroyPipeline(_pbrMaskedPipeline, null);
+            _device.DestroyPipeline(_pbrMaskedNoCullPipeline, null);
+            _pbrMaskedStages.Dispose();
+        }
         _device.DestroyPipeline(_pbrBlendPipeline, null);
         _device.DestroyPipeline(_pbrMirrorPipeline, null);
         _device.DestroyPipeline(_skyReflectionPipeline, null);
@@ -1127,6 +1304,10 @@ public sealed partial class VulkanRenderer
         _device.DestroyPipeline(_oceanMeshPipeline, null);
         _oceanMeshStages.Dispose();
         DestroyOceanGrid();
+        _device.DestroyPipeline(_cloudPipeline, null);
+        _cloudStages.Dispose();
+        _device.DestroyPipeline(_cloudCompositePipeline, null);
+        _cloudCompositeStages.Dispose();
         _device.DestroyPipeline(_compositePipeline, null);
         _device.DestroyPipeline(_bloomPrefilterPipeline, null);
         _device.DestroyPipeline(_bloomDownPipeline, null);
@@ -1271,7 +1452,7 @@ public sealed partial class VulkanRenderer
         public float4 DeepColor;     // rgb: water body scatter colour, w: foam strength
         public float4 Absorption;    // rgb: per-metre absorption, w: refraction strength
         public float4 TerrainParams; // x: sea level raw (0..1), y: metres per raw below sea level, z: height texture index, w: 1 when valid
-        public float4 Anchor;        // xyz: sea-level point radially below the eye (camera-relative render space), w: unused
+        public float4 Anchor;        // xyz: sea-level point radially below the eye (camera-relative render space), w: body rotation (rad, render -> body frame)
         public float4 GroundHi;      // xy: body-fixed wave anchor x/z (hi part, only feeds slow noise fields), zw: unused
         public float4 GroundLo;      // xy: residual of GroundHi (lo part), zw: unused
         public float4 WavePhase0;    // x/y/z/w: absolute base phases of waves 0..3 (rad, computed in double on the CPU)

@@ -600,7 +600,9 @@ public sealed partial class VulkanRenderer
         }
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrPipeline);
-        var boundDoubleSided = false;
+        // Bit 0: double-sided (no cull). Bit 1: masked + MSAA alpha-to-coverage pipeline. Starts at the plain
+        // pipeline bound above.
+        var boundVariant = 0;
 
         // Opaque and masked only: blended surfaces live in their own pass, after the scene colour has been
         // resolved, because they refract it.
@@ -610,12 +612,24 @@ public sealed partial class VulkanRenderer
             if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
                 continue;
 
-            if (sceneObject.Material.DoubleSided != boundDoubleSided)
+            var variant = 0;
+            if (sceneObject.Material.DoubleSided)
+                variant |= 1;
+            if (multisampled && sceneObject.Material.AlphaMode == AlphaMode.Mask && _pbrMaskedStages is not null)
+                variant |= 2;
+
+            if (variant != boundVariant)
             {
-                boundDoubleSided = sceneObject.Material.DoubleSided;
+                boundVariant = variant;
                 _commandBuffer.BindPipeline(
                     VkPipelineBindPoint.Graphics,
-                    boundDoubleSided ? _pbrNoCullPipeline : _pbrPipeline
+                    variant switch
+                    {
+                        0 => _pbrPipeline,
+                        1 => _pbrNoCullPipeline,
+                        2 => _pbrMaskedPipeline,
+                        _ => _pbrMaskedNoCullPipeline,
+                    }
                 );
             }
 
@@ -675,7 +689,8 @@ public sealed partial class VulkanRenderer
     ///     Applies atmospheric scattering (aerial perspective + planet limb halo) to the opaque scene + sky
     ///     right after the scene pass, writing the result into the working HDR target. Because this runs BEFORE
     ///     the additive particle / plume / plasma passes, emissive effects sit on top of the atmosphere rather
-    ///     than being attenuated or washed out by it. For SkyMode.Space/None the shader copies the scene through.
+    ///     than being attenuated or washed out by it. Frames with SkyDensityScale = 0 (airless bodies, the VAB)
+    ///     copy the scene through; the map view keeps SkyMode.None for its background yet still scatters here.
     /// </summary>
     private unsafe void RecordAtmospherePass(Scene scene)
     {
@@ -820,7 +835,7 @@ public sealed partial class VulkanRenderer
                 DeepColor = new float4(water.DeepColor, water.FoamStrength),
                 Absorption = new float4(water.Absorption, scene.TransparentRefraction),
                 TerrainParams = new float4(water.SeaLevel, water.MetresPerRaw, water.HeightTexture, water.HeightTexture >= 0 ? 1f : 0f),
-                Anchor = new float4(water.Anchor, 0f),
+                Anchor = new float4(water.Anchor, water.BodyRotation),
                 GroundHi = new float4(water.GroundHi, 0f),
                 GroundLo = new float4(water.GroundLo, 0f),
                 WavePhase0 = new float4(phases[0], phases[1], phases[2], phases[3]),
@@ -1414,10 +1429,12 @@ public sealed partial class VulkanRenderer
     }
 
     /// <summary>
-    ///     Converts the linear HDR scene image to the swapchain: exposure, ACES, the sRGB transfer and a code
-    ///     unit of dither. This is the only pass that writes the presentation image.
+    ///     Converts the linear HDR scene image to display space: exposure, ACES, the sRGB transfer and a code
+    ///     unit of dither. Without post AA it writes the presentation image directly (<paramref name="finalLayout" />
+    ///     = PresentSrcKHR); with SMAA it writes the off-screen LDR target (<paramref name="finalLayout" /> =
+    ///     ShaderReadOnlyOptimal) that the anti-aliasing passes filter afterwards.
     /// </summary>
-    private unsafe void RecordCompositePass(VkImage swapchainImage, int imageIndex)
+    private unsafe void RecordCompositePass(VkImage targetImage, VkImageView targetView, VkImageLayout finalLayout)
     {
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.ColorAttachmentOutputBit,
@@ -1434,7 +1451,7 @@ public sealed partial class VulkanRenderer
                     NewLayout = VkImageLayout.ColorAttachmentOptimal,
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = swapchainImage,
+                    Image = targetImage,
                     SubresourceRange = _colorRange,
                 },
             ]
@@ -1442,7 +1459,7 @@ public sealed partial class VulkanRenderer
 
         var colorAttachment = new VkRenderingAttachmentInfo
         {
-            ImageView = _imageViews[imageIndex],
+            ImageView = targetView,
             ImageLayout = VkImageLayout.ColorAttachmentOptimal,
             LoadOp = VkAttachmentLoadOp.Clear,
             StoreOp = VkAttachmentStoreOp.Store,
@@ -1471,7 +1488,7 @@ public sealed partial class VulkanRenderer
 
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.ColorAttachmentOutputBit,
-            VkPipelineStageFlags.BottomOfPipeBit,
+            finalLayout == VkImageLayout.PresentSrcKHR ? VkPipelineStageFlags.BottomOfPipeBit : VkPipelineStageFlags.FragmentShaderBit,
             VkDependencyFlags.None,
             [],
             [],
@@ -1479,12 +1496,12 @@ public sealed partial class VulkanRenderer
                 new VkImageMemoryBarrier
                 {
                     SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
-                    DstAccessMask = VkAccessFlags.None,
+                    DstAccessMask = finalLayout == VkImageLayout.PresentSrcKHR ? VkAccessFlags.None : VkAccessFlags.ShaderReadBit,
                     OldLayout = VkImageLayout.ColorAttachmentOptimal,
-                    NewLayout = VkImageLayout.PresentSrcKHR,
+                    NewLayout = finalLayout,
                     SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
-                    Image = swapchainImage,
+                    Image = targetImage,
                     SubresourceRange = _colorRange,
                 },
             ]

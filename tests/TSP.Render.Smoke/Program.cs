@@ -2087,6 +2087,10 @@ Check("atmosphere scattering runs before additive FX and composite only tone-map
     if (!atmosphere.Contains("sceneColor") || !atmosphere.Contains("sceneDepth")
         || !atmosphere.Contains("SkyAtmosphereScattering") || !atmosphere.Contains("AtmosphereSceneDepth"))
         return "atmosphere pass must integrate scattering from the opaque scene colour + depth";
+    // Far system-map views: the float32 ray/shell solve loses the 90 km shell past a few hundred planet radii;
+    // the shared scattering function must bail out with an empty (transparent) ray instead of noise.
+    if (!atmosphere.Contains("altitude > radius * 64.0"))
+        return "SkyAtmosphereScattering must guard the far-altitude float32 precision cliff";
     var atmosphereMs = (string)st.GetMethod("AtmosphereFragment", flags)!.Invoke(null, new object[] { true })!;
     if (!atmosphereMs.Contains("sampler2DMS"))
         return "multisampled atmosphere pass must read a multisampled depth sampler";
@@ -2189,8 +2193,11 @@ Check("ocean pass: analytic sea sphere after the atmosphere pass, depth/mask tri
     // opaque body sphere (centerRadiusLo.w). Reversed-Z depth has no fixed epsilon to spare: from orbit a planet
     // surface stores ~1e-7, which the old `rawDepth > 1e-6` guard mistook for sky and painted the sea over the ship.
     if (!ocean.Contains("occluderRadius") || !ocean.Contains("OceanSceneDistance(vNdc, rawDepth)")
-        || ocean.Contains("rawDepth > 1.0e-6") || ocean.Contains("waterClipOcc"))
-        return "analytic ocean shader must occlude foreground objects in every view (body sphere in far/map) from reversed-Z depth";
+        || !ocean.Contains("useMask ? max(2000.0, tHit * 0.02) : max(1.5, tHit * 0.003)")
+        || ocean.Contains("tOccDs") || ocean.Contains("discOcc")
+        || ocean.Contains("rawDepth > 1.0e-6") || ocean.Contains("waterClipOcc")
+        || ocean.Contains("closerThanOcc") || ocean.Contains("muchCloser") || ocean.Contains("farGap"))
+        return "analytic ocean shader must occlude foreground objects in every view with a relative margin from reversed-Z depth";
     var oceanMesh = (string)st.GetMethod("OceanMeshFragment", flags)!.Invoke(null, new object[] { false, false })!;
     if (!oceanMesh.Contains("OceanSceneDistance(fragmentNdc, rawDepth)") || oceanMesh.Contains("rawDepth > 1.0e-6"))
         return "mesh ocean shader must reconstruct the scene distance from reversed-Z depth without a fixed epsilon";
@@ -2248,6 +2255,406 @@ Check("part LOD policy switches on distance with hysteresis and clamps to loaded
         return "a part with only LOD0 must stay at level 0";
     if (PartLodPolicy.Select(-1, 300f, 2) != 1)
         return "a part with LOD0+LOD1 must clamp at level 1";
+
+    return null;
+});
+
+Check("cloud pass: analytic shell after the ocean pass, weather/3D noise/evolution, layout locked", () =>
+{
+    var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+
+    var cloud = (string)st.GetMethod("CloudFragment", flags)!.Invoke(null, new object[] { false, false })!;
+    foreach (var required in new[]
+             {
+                 "CloudPush",
+                 "sampler3D cloudShapeNoise",
+                 "sampler3D cloudDetailNoise",
+                 "cloudStore.volumes[volumeIndex]",
+                 "SkyAtmosphereScattering",
+                 "CloudEclipse",
+                 "CloudSceneDistance",
+                 "CloudSampleDensity",
+                 "bodyDir * vol.evolution.x",
+                 "bodyDir * vol.evolution.y",
+                 "CLOUD_MAX_STEPS 56",
+                 "CLOUD_LIGHT_STEPS 4",
+                 "CLOUD_GATE 0.02",
+                 "CLOUD_DETAIL 1",
+                 "CLOUD_ANTI_TILE 1",
+                 "SKY_VIEW_STEPS 8",
+                 // Whole-segment march: exponential step stretch covers [tEntry, tEnd] exactly (no distance cut).
+                 "float spanExp = exp(CLOUD_STEP_SPREAD) - 1.0;",
+                 // Analytic foreground occlusion compares the scene distance against the deck hit with a wide
+                 // RELATIVE margin (the depth-inverse float32 noise is kilometre-scale at planetary distances);
+                 // solving an occluder-sphere quadratic here flipped per pixel and shredded the deck into bars.
+                 "sceneDist < tHit - max(2000.0, tHit * 0.02)",
+                 "sceneDist < tEntry - max(2000.0, tEntry * 0.02)",
+                 // Detail erosion is a soft skirt + ridged-fibre carve (feathered downy rims) and the anti-tile
+                 // lookup is rotated + rescaled and always blended so the 32 km lattice cannot repeat in rows.
+                 "softSkirt",
+                 "strandHigh",
+                 // Distance brightness: the folded ridge 1-|2g-1| drifts upwards on coarse mips, so its
+                 // baseline must follow lodDetail or far clouds gain density and glow brighter than near ones.
+                 "strandBaseline",
+                 "clamp(",
+                 "0.68 + (0.0675 * lodDetail) - (0.0065 * lodDetail * lodDetail)",
+                 // Horizon brightening: volumetric march fades grazing incidence at the shell entry like the
+                 // analytic deck's limb fade, so horizon-adjacent clouds dissolve instead of glowing white.
+                 "float grazeEntry = abs(dot(normalize(qEntry), viewDirBody));",
+                 "float limbFade = smoothstep(0.02, 0.14, grazeEntry);",
+                 "alpha) * limbFade;",
+                 // Cloud shape lattice must not line up with the planet's axes: all noise-volume lookups are
+                 // rotated by fixed orthonormal matrices and the anti-tile copy uses a second rotation.
+                 "CLOUD_NOISE_ROT * uvwRaw",
+                 "CLOUD_NOISE_ROT_ALT * (uvwRaw * 0.61)",
+                 "CLOUD_NOISE_ROT_DETAIL * uvwDetailRaw",
+                 "CLOUD_NOISE_ROT * uvwLightRaw",
+                 "(bRay + sqrt(discCull)) <= 0.0",
+                 "uvwFibre",
+                 "CLOUD_LIGHT_SCALE",
+                 // Sunlit-cloud direction: the light march must bury the lower half in shadow (0.45 x thickness),
+                 // powder must not crush the thin sunlit crown (0.20), and sky light must fade towards the base.
+                 "float lightStep = (0.45 * thickness) / float(CLOUD_LIGHT_STEPS);",
+                 "float powder = mix(1.0, 1.0 - exp(-2.0 * density), 0.20);",
+                 "float ao = mix(0.42, 1.0, smoothstep(0.0, 0.70, h)) * (1.0 - (0.10 * density));",
+                 "mix(shape, shapeAlt, 0.42)",
+                 // In-scattered air is added to premultiplied cloud colour so distant clouds dissolve into haze.
+                 "airIn * alpha",
+                 // Orbital <-> atmospheric transition: both representations evaluated and cross-dissolved by fade.
+                 "vec4 CloudAnalytic(",
+                 "vec4 CloudVolumetric(",
+                 "if (fade > 0.001)",
+                 "if (fade < 0.999)",
+                 "weatherTexel, wOffset, fade",
+                 "weatherTexel, wOffset,",
+                 "1.0 - fade",
+                 // Limb minification: weather lod accounts for the 1 / graze surface stretch and the equirect
+                 // cos(latitude) texel shrink, and the half-resolution march pass folds its 2x pixel size in.
+                 "weatherTexel * max(graze, 0.05)",
+                 "max(cosLat, 0.25)",
+                 "CloudWeatherLod(",
+                 "CloudEffectiveCoverage(",
+                 "4.0 * tanHalfFov * frame.postParams.z",
+             })
+    {
+        if (!cloud.Contains(required))
+            return $"cloud shader is missing '{required}'";
+    }
+
+    foreach (var forbidden in new[]
+             {
+                 "rawDepth > 1.0e-6",
+                 "sceneDist < occluderRadius",
+                 "occluderLimit",
+                 "float tOcc = bRay - sqrt(discOcc);",
+                 "strandAxis",
+                 "vec3(-uvw.z, uvw.x, -uvw.y)",
+                 "farFade",
+                 "CLOUD_MAX_MARCH",
+                 "CLOUD_BASE_STEP",
+             })
+    {
+        if (cloud.Contains(forbidden))
+            return $"cloud shader still contains the clipping construct '{forbidden}'";
+    }
+
+    // The analytic far / map deck must use the per-pixel analytic noise (CloudDeckNoise) instead of sampling
+    // the 3D shape volume: at orbital footprints the volume's mip chain is only 4-8 voxels across the tile and
+    // produced a visible diamond dot lattice on the translucent cloud edges.
+    int analyticStart = cloud.IndexOf("vec4 CloudAnalytic(", StringComparison.Ordinal);
+    int volumetricStart = cloud.IndexOf("vec4 CloudVolumetric(", StringComparison.Ordinal);
+    if (analyticStart < 0 || volumetricStart <= analyticStart)
+        return "cloud shader must define CloudAnalytic before CloudVolumetric";
+    string analyticBody = cloud.Substring(analyticStart, volumetricStart - analyticStart);
+    if (!analyticBody.Contains("CloudDeckNoise(") || !analyticBody.Contains("CloudDeckFringe("))
+        return "analytic cloud deck must use the per-pixel analytic noise field and the fibrous fringe noise";
+    if (analyticBody.Contains("cloudShapeNoise"))
+        return "analytic cloud deck must not sample the 3D shape noise volume (mip-lattice dots at orbital footprints)";
+    if (!analyticBody.Contains("float alpha = min(feathered * limb * weight, 0.92)"))
+        return "analytic cloud deck must keep the soft wide-alpha cap (airier translucent deck) with the fibrous fringe";
+
+    var cloudMs = (string)st.GetMethod("CloudFragment", flags)!.Invoke(null, new object[] { true, false })!;
+    if (!cloudMs.Contains("sampler2DMS") || !cloudMs.Contains("#define MSAA_DEPTH 1"))
+        return "multisampled cloud shader must read a multisampled depth sampler";
+
+    var cloudLow = (string)st.GetMethod("CloudFragment", flags)!.Invoke(null, new object[] { false, true })!;
+    foreach (var lowRequired in new[]
+             {
+                 "CLOUD_LOW 1",
+                 "CLOUD_MAX_STEPS 24",
+                 "CLOUD_LIGHT_STEPS 2",
+                 "CLOUD_GATE 0.06",
+                 "CLOUD_DETAIL 0",
+                 "CLOUD_ANTI_TILE 0",
+                 "SKY_VIEW_STEPS 4",
+                 "float spanExp = exp(CLOUD_STEP_SPREAD) - 1.0;",
+             })
+    {
+        if (!cloudLow.Contains(lowRequired))
+            return $"low quality cloud shader is missing '{lowRequired}'";
+    }
+
+    var composite = (string)st.GetField("CloudCompositeFragment", flags)!.GetValue(null)!;
+    if (!composite.Contains("binding = 22") || !composite.Contains("cloudMap") || !composite.Contains("textureLod"))
+        return "cloud composite shader must upsample the half-resolution cloudMap (binding 22)";
+
+    var pushType = typeof(VulkanRenderer).GetNestedType("CloudConstants", System.Reflection.BindingFlags.NonPublic);
+    if (pushType is null)
+        return "VulkanRenderer.CloudConstants not found";
+    int pushSize = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(pushType)!);
+    if (pushSize != 16 || pushSize > 212)
+        return $"cloud push block is {pushSize} bytes, expected 16 (<= 212 layout range)";
+
+    var volumeType = typeof(VulkanRenderer).GetNestedType("CloudVolumeGpu", System.Reflection.BindingFlags.NonPublic);
+    if (volumeType is null)
+        return "VulkanRenderer.CloudVolumeGpu not found";
+    int volumeSize = System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(volumeType)!);
+    if (volumeSize != 192)
+        return $"CloudVolumeGpu is {volumeSize} bytes, expected 192 (12 vec4)";
+    if (volumeType.GetField("CenterRadius")?.FieldType != typeof(Brutal.Numerics.float4)
+        || volumeType.GetField("Evolution")?.FieldType != typeof(Brutal.Numerics.float4)
+        || volumeType.GetField("Reserved")?.FieldType != typeof(Brutal.Numerics.float4))
+        return "CloudVolumeGpu must be twelve float4 fields (std430 12 vec4)";
+
+    if (typeof(Scene).GetProperty("CloudVolumes") is null || typeof(Scene).GetProperty("CloudVolumeCount") is null)
+        return "Scene must expose CloudVolumes / CloudVolumeCount";
+    if (Scene.MaxCloudVolumes != 4)
+        return "Scene.MaxCloudVolumes must stay 4 (matches CloudVolumeGpu volumes[4] in the shader)";
+    foreach (string field in new[]
+             {
+                 "CenterDir", "PlanetUp", "Radius", "Altitude", "OccluderRadius", "BodyRotation",
+                 "BottomAltitude", "TopAltitude", "WeatherTexture", "Coverage", "Erosion", "AnvilBias",
+                 "WeatherOffset", "ShapeOffset", "DetailOffset", "ShapeEvolution", "DetailEvolution",
+                 "Albedo", "AmbientTint", "Density", "ShapeTiling", "DetailTiling", "ForwardScatter",
+                 "BackScatter", "MultiScatter", "MaxMarchDistance", "FarAltitude", "Mode", "Fade",
+             })
+    {
+        if (typeof(CloudVolume).GetField(field) is null)
+            return $"CloudVolume is missing field '{field}'";
+    }
+
+    if (typeof(VulkanRenderer).GetMethod("RecordCloudPass", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance) is null)
+        return "VulkanRenderer.RecordCloudPass is missing";
+    if (typeof(VulkanRenderer).GetMethod("FillCloudVolumes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance) is null)
+        return "VulkanRenderer.FillCloudVolumes is missing";
+
+    // Shell / altitude math: the factored constants must equal the double reference, and the height formula
+    // must recover the sample altitude without subtracting two 2.9e6-scale radii.
+    double R = 2_914_222.0, a0 = 1200.0, top = 6500.0, bottom = 1200.0, u = 0.3, t = 9000.0;
+    double d = R + a0;
+    double cFactored = (a0 - top) * ((2.0 * R) + a0 + top);
+    double cDirect = (d * d) - ((R + top) * (R + top));
+    if (Math.Abs(cFactored - cDirect) > 1.0e-3)
+        return $"factored shell constant disagrees with d²-(R+h)² ({cFactored} vs {cDirect})";
+    double cInnerFactored = (a0 - bottom) * ((2.0 * R) + a0 + bottom);
+    if (Math.Abs(cInnerFactored) > 1.0e-6)
+        return "a camera at the cloud base must sit exactly on the inner shell (c = 0)";
+    double num = (a0 * ((2.0 * R) + a0)) + (2.0 * d * u * t) + (t * t);
+    double den = Math.Sqrt(num + (R * R)) + R;
+    double altitude = num / den;
+    double expected = Math.Sqrt((d * d) + (2.0 * d * u * t) + (t * t)) - R;
+    if (Math.Abs(altitude - expected) > 1.0e-3)
+        return $"stable altitude formula drifted by {Math.Abs(altitude - expected):F4} m";
+
+    // 3D noise volumes: deterministic, mip sizes legal, shape/payload ranges sane.
+    var noiseType = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.CloudNoiseVolume", true)!;
+    if (noiseType is null)
+        return "CloudNoiseVolume not found";
+    int shapeSize = (int)noiseType.GetField("ShapeSize", flags)!.GetValue(null)!;
+    int detailSize = (int)noiseType.GetField("DetailSize", flags)!.GetValue(null)!;
+    if (shapeSize != 64 || detailSize != 32)
+        return $"cloud noise sizes changed (shape {shapeSize}, detail {detailSize})";
+
+    byte[][] detailA = (byte[][])noiseType.GetMethod("GenerateDetailMips", flags)!.Invoke(null, null)!;
+    byte[][] detailB = (byte[][])noiseType.GetMethod("GenerateDetailMips", flags)!.Invoke(null, null)!;
+    if (detailA.Length != 6 || detailA[0].Length != detailSize * detailSize * detailSize * 4)
+        return $"detail mip chain malformed (levels {detailA.Length}, level0 {detailA[0].Length} B)";
+    if (!detailA[0].AsSpan().SequenceEqual(detailB[0].AsSpan()))
+        return "CloudNoiseVolume.GenerateDetail is not deterministic";
+    if (detailA[5].Length != 4)
+        return "detail mip chain must end at 1³";
+
+    byte[][] shapeA = (byte[][])noiseType.GetMethod("GenerateShapeMips", flags)!.Invoke(null, null)!;
+    if (shapeA.Length != 7 || shapeA[0].Length != shapeSize * shapeSize * shapeSize * 4)
+        return $"shape mip chain malformed (levels {shapeA.Length}, level0 {shapeA[0].Length} B)";
+    double sum = 0.0;
+    double sumSq = 0.0;
+    int samples = shapeSize * shapeSize * shapeSize;
+    for (int i = 0; i < samples; i++)
+    {
+        double v = shapeA[0][i * 4] / 255.0;
+        sum += v;
+        sumSq += v * v;
+    }
+    double mean = sum / samples;
+    double variance = (sumSq / samples) - (mean * mean);
+    if (mean < 0.30 || mean > 0.70 || variance < 0.01)
+        return $"shape base channel R has odd statistics (mean {mean:F3}, variance {variance:F4})";
+
+    // Every mip level of the shape noise must stay rank-normalised (uniform 0..1): the cloud shader turns
+    // coverage into the threshold shape > 1 - coverage, so a box-filtered coarse mip that flattened towards
+    // its mean used to collapse distant / map-view clouds into sparse dots. Coarse levels must keep ~0.5 mean
+    // and a healthy variance (uniform has 1/12 ≈ 0.083).
+    for (int level = 0; level < shapeA.Length - 1; level++)
+    {
+        byte[] data = shapeA[level];
+        int levelVoxels = data.Length / 4;
+        if (levelVoxels < 64)
+            continue;
+        double levelSum = 0.0, levelSumSq = 0.0;
+        for (int i = 0; i < levelVoxels; i++)
+        {
+            double v = data[i * 4] / 255.0;
+            levelSum += v;
+            levelSumSq += v * v;
+        }
+
+        double levelMean = levelSum / levelVoxels;
+        double levelVariance = (levelSumSq / levelVoxels) - (levelMean * levelMean);
+        if (levelMean < 0.42 || levelMean > 0.58 || levelVariance < 0.04)
+            return $"shape mip {level} lost its uniform rank-normalised distribution (mean {levelMean:F3}, variance {levelVariance:F4})";
+    }
+
+    if (noiseType.GetMethods(flags).All(m => m.Name != "EqualiseRedMips"))
+        return "CloudNoiseVolume.EqualiseRedMips is missing";
+    if (noiseType.GetMethods(flags).All(m => m.Name != "PeriodicGradient"))
+        return "CloudNoiseVolume.PeriodicGradient is missing (shape field must use gradient noise, not value noise)";
+
+    return null;
+});
+
+Check("anti-aliasing: SMAA 1x tables, shaders, bindings and default mode are wired", () =>
+{
+    if (new Scene { Objects = [] }.AntiAliasing != AntiAliasingMode.Smaa1x)
+        return "Scene.AntiAliasing must default to Smaa1x";
+    if ((int)AntiAliasingMode.Off != 0 || (int)AntiAliasingMode.Smaa1x != 1)
+        return "AntiAliasingMode enum values changed (save/debug assumptions rely on Off=0, Smaa1x=1)";
+
+    var assembly = typeof(VulkanRenderer).Assembly;
+    var smaaType = assembly.GetType("TSP.Render.Smaa", true)!;
+    const System.Reflection.BindingFlags StaticFlags =
+        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+
+    if ((int)smaaType.GetField("AreaWidth", StaticFlags)!.GetValue(null)! != 160
+        || (int)smaaType.GetField("AreaHeight", StaticFlags)!.GetValue(null)! != 560
+        || (int)smaaType.GetField("SearchWidth", StaticFlags)!.GetValue(null)! != 64
+        || (int)smaaType.GetField("SearchHeight", StaticFlags)!.GetValue(null)! != 16)
+        return "SMAA lookup table sizes changed (expected area 160x560, search 64x16)";
+    if (Math.Abs((float)smaaType.GetField("Threshold", StaticFlags)!.GetValue(null)! - 0.1f) > 1e-6f
+        || (int)smaaType.GetField("MaxSearchSteps", StaticFlags)!.GetValue(null)! != 16
+        || (int)smaaType.GetField("MaxSearchStepsDiag", StaticFlags)!.GetValue(null)! != 8
+        || (int)smaaType.GetField("CornerRounding", StaticFlags)!.GetValue(null)! != 25)
+        return "SMAA preset constants drifted from the shader #defines (High: 0.1 / 16 / 8 / 25)";
+
+    // Reading the cached properties forces the embedded-resource load in Smaa's static constructor.
+    var area = (byte[])smaaType.GetProperty("AreaTexels", StaticFlags)!.GetValue(null)!;
+    var search = (byte[])smaaType.GetProperty("SearchTexels", StaticFlags)!.GetValue(null)!;
+    if (area.Length != 160 * 560 * 2 || search.Length != 64 * 16)
+        return $"embedded SMAA tables have wrong lengths ({area.Length} / {search.Length} bytes)";
+    if (area[0] == 0 && area[1] == 0 && search[0] == 0)
+        return "embedded SMAA tables look empty";
+
+    var st = assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var shaderFlags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+    var edge = (string)st.GetField("SmaaEdgeFragment", shaderFlags)!.GetValue(null)!;
+    var weight = (string)st.GetField("SmaaWeightFragment", shaderFlags)!.GetValue(null)!;
+    var blend = (string)st.GetField("SmaaBlendFragment", shaderFlags)!.GetValue(null)!;
+
+    if (!edge.Contains("#define SMAA_THRESHOLD 0.1") || !edge.Contains("textureLod")
+        || !edge.Contains("binding = 0) uniform sampler2D colorTex") || edge.Contains("pow("))
+        return "SMAA edge shader must read the LDR source at binding 0, threshold 0.1, no colour-space conversion";
+    foreach (var required in new[]
+             {
+                 "#define SMAA_MAX_SEARCH_STEPS 16",
+                 "#define SMAA_MAX_SEARCH_STEPS_DIAG 8",
+                 "#define SMAA_CORNER_ROUNDING 25",
+                 "#define SMAA_AREATEX_MAX_DISTANCE 16",
+                 "binding = 1) uniform sampler2D edgesTex",
+                 "binding = 3) uniform sampler2D areaTex",
+                 "binding = 4) uniform sampler2D searchTex",
+             })
+    {
+        if (!weight.Contains(required))
+            return $"SMAA weight shader is missing '{required}'";
+    }
+    if (!blend.Contains("binding = 0) uniform sampler2D colorTex")
+        || !blend.Contains("binding = 2) uniform sampler2D blendTex")
+        || !blend.Contains("outColor = vec4(color.rgb, 1.0)"))
+        return "SMAA blend shader must read colour at 0 + weights at 2 and keep alpha at 1";
+    if (weight.Contains("pow(") || blend.Contains("pow("))
+        return "SMAA passes must not convert colour spaces (input is already gamma-encoded LDR)";
+    if (!edge.Contains("rtMetrics") || !weight.Contains("rtMetrics") || !blend.Contains("rtMetrics"))
+        return "SMAA shaders must take the resolution metrics from the push constant";
+
+    // Descriptor bindings 0..4: source colour, edges, weights, area, search (UpdateSmaaDescriptors).
+    var consts = typeof(VulkanRenderer).GetNestedType("SmaaConstants", System.Reflection.BindingFlags.NonPublic);
+    if (consts is null || System.Runtime.InteropServices.Marshal.SizeOf(System.Activator.CreateInstance(consts)!) != 16)
+        return "VulkanRenderer.SmaaConstants must be a 16-byte (1/w, 1/h, w, h) push block";
+
+    const System.Reflection.BindingFlags InstanceFlags =
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+    foreach (var method in new[] { "CreateSmaa", "UpdateSmaaDescriptors", "RecordSmaaPasses", "CreateSmaaTargets", "DestroySmaaTargets", "DisposeSmaa" })
+    {
+        if (typeof(VulkanRenderer).GetMethod(method, InstanceFlags) is null)
+            return $"VulkanRenderer.{method} is missing";
+    }
+    if (typeof(VulkanRenderer).GetProperty("SupportsSmaa") is null)
+        return "VulkanRenderer.SupportsSmaa is missing";
+    var composite = typeof(VulkanRenderer).GetMethod("RecordCompositePass", InstanceFlags);
+    if (composite is null || composite.GetParameters().Length != 3)
+        return "RecordCompositePass must take (targetImage, targetView, finalLayout) so Off keeps writing the swapchain";
+    var ctor = typeof(VulkanRenderer).GetConstructors()[0];
+    if (ctor.GetParameters().All(p => p.ParameterType != typeof(AntiAliasingMode)))
+        return "VulkanRenderer constructor must take the startup AntiAliasingMode (SMAA needs a single-sample scene)";
+
+    return null;
+});
+
+Check("alpha-to-coverage: masked MSAA variant fades through the cutoff instead of discarding", () =>
+{
+    var st = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var pbrMethod = st.GetMethod(
+        "PbrFragment",
+        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static
+    )!;
+    var plain = (string)pbrMethod.Invoke(null, new object[] { false })!;
+    if (!plain.Contains("#define ALPHA_TO_COVERAGE 0") || !plain.Contains("if (alphaMode == 1 && alpha < pc.alphaCutoff)"))
+        return "the default PBR fragment must keep the binary masked discard";
+
+    var maskedMethod = st.GetMethod(
+        "PbrMaskedFragment",
+        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static
+    )!;
+    var a2c = (string)maskedMethod.Invoke(null, new object[] { true })!;
+    if (!a2c.Contains("#define MSAA_DEPTH 1") || !a2c.Contains("#define ALPHA_TO_COVERAGE 1"))
+        return "the alpha-to-coverage variant needs ALPHA_TO_COVERAGE 1 and the multisampled depth path";
+    // Both branches are in the source (preprocessor); the binary discard must live only in the #else branch.
+    int a2cBranch = a2c.IndexOf("#if ALPHA_TO_COVERAGE");
+    int a2cElse = a2cBranch < 0 ? -1 : a2c.IndexOf("#else", a2cBranch);
+    int maskedDiscard = a2c.IndexOf("if (alphaMode == 1 && alpha < pc.alphaCutoff)");
+    if (a2cBranch < 0 || a2cElse < a2cBranch || maskedDiscard < a2cElse)
+        return "the alpha-to-coverage branch must replace the masked discard (discard stays in the #else branch only)";
+    foreach (var required in new[] { "maskCoverage", "fwidth(alpha)", "outAlpha = maskCoverage" })
+    {
+        if (!a2c.Contains(required))
+            return $"the alpha-to-coverage variant is missing '{required}'";
+    }
+
+    // Opaque pixels hand their alpha to the SSR opt-in mask, so the A2C pipelines are separate variants
+    // (pbrMaskedPipeline / pbrMaskedNoCullPipeline) with AlphaToCoverageEnable, selected only for Mask objects.
+    var instanceFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+    foreach (var field in new[] { "_pbrMaskedPipeline", "_pbrMaskedNoCullPipeline", "_pbrMaskedStages" })
+    {
+        if (typeof(VulkanRenderer).GetField(field, instanceFlags) is null)
+            return $"VulkanRenderer.{field} is missing";
+    }
+
+    // And SMAA and MSAA are alternatives: the constructor only allows a 4x scene target when AA is Off.
+    var ctor = typeof(VulkanRenderer).GetConstructors()[0];
+    var aaParam = ctor.GetParameters().FirstOrDefault(p => p.ParameterType == typeof(AntiAliasingMode));
+    if (aaParam is null || !aaParam.HasDefaultValue || (AntiAliasingMode)aaParam.DefaultValue! != AntiAliasingMode.Smaa1x)
+        return "VulkanRenderer must default the startup AA mode to Smaa1x";
 
     return null;
 });

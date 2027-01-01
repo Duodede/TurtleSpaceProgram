@@ -106,6 +106,9 @@ public sealed partial class VulkanRenderer : IDisposable
     private readonly List<GpuMesh> _pendingMeshFree = [];
     private readonly VkPipeline _pbrPipeline;
     private readonly VkPipeline _pbrNoCullPipeline;
+    private readonly VkPipeline _pbrMaskedPipeline;
+    private readonly VkPipeline _pbrMaskedNoCullPipeline;
+    private readonly ShaderStages? _pbrMaskedStages;
     private readonly VkPipeline _pbrBlendPipeline;
     private readonly VkPipeline _pbrMirrorPipeline;
     private readonly VkPipeline _skyReflectionPipeline;
@@ -167,6 +170,7 @@ public sealed partial class VulkanRenderer : IDisposable
     private ImageViewEx _airstreamDepthView;
     private VkSampler _airstreamSampler;
     private readonly RenderQuality _quality;
+    private readonly AntiAliasingMode _startupAntiAliasing;
     private readonly VkPipeline _atmospherePipeline;
     private readonly ShaderStages _atmosphereStages;
     private readonly VkPipeline _oceanPipeline;
@@ -258,7 +262,8 @@ public sealed partial class VulkanRenderer : IDisposable
         GlfwWindow window,
         TextureSource[] textures,
         float3 keyLightDirection,
-        RenderQuality quality = RenderQuality.High
+        RenderQuality quality = RenderQuality.High,
+        AntiAliasingMode antiAliasing = AntiAliasingMode.Smaa1x
     )
     {
         // GLFW looks for a system Vulkan loader; Brutal ships its own (libVulkanEx), so touch it first.
@@ -409,13 +414,15 @@ public sealed partial class VulkanRenderer : IDisposable
         supportedSamples &= hdrFormatInfo.SampleCounts;
 
         _quality = quality;
+        _startupAntiAliasing = antiAliasing;
 
-        // 低画质强制单采样（省掉 4x 场景目标/深度解析的带宽与显存）；高画质保持 4x。
-        _sampleCount = quality == RenderQuality.Low
-            ? VkSampleCountFlags._1Bit
-            : (supportedSamples & VkSampleCountFlags._4Bit) != 0
-                ? VkSampleCountFlags._4Bit
-                : VkSampleCountFlags._1Bit;
+        // Post-process AA and MSAA are alternatives here: SMAA 1x expects a single-sample image (its edge
+        // patterns assume one-pixel steps; a 4x-resolved ramp breaks them into dotted outlines). MSAA therefore
+        // only stays on for the legacy path -- High with AA Off -- and Low is single-sample either way.
+        var allowMsaa = quality != RenderQuality.Low && antiAliasing == AntiAliasingMode.Off;
+        _sampleCount = allowMsaa && (supportedSamples & VkSampleCountFlags._4Bit) != 0
+            ? VkSampleCountFlags._4Bit
+            : VkSampleCountFlags._1Bit;
 
         _physicalDevice = physicalDevice;
         _queueFamily = queueFamily;
@@ -610,6 +617,7 @@ public sealed partial class VulkanRenderer : IDisposable
 
         CreateProbeResources();
         CreateAirstreamResources();
+        CreateCloudResources();
 
         // Unused slots alias the first texture so the array is fully populated; only dispose the originals.
         _textureCount = Math.Min(Math.Max(textures.Length, 1), MaxTextures);
@@ -712,7 +720,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Descriptors: frame uniforms, shadow cascades, material textures, IBL, the resolved HDR colour, the
         // per-frame particle buffer, the scene depth (soft particles), the mirror output, the reflection probe
         // and the screen-space reflection result, plus the Firefly-style airstream occlusion map.
-        var bindings = new VkDescriptorSetLayoutBinding[19];
+        var bindings = new VkDescriptorSetLayoutBinding[23];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
             Binding = 0,
@@ -832,6 +840,40 @@ public sealed partial class VulkanRenderer : IDisposable
             StageFlags = VkShaderStageFlags.FragmentBit,
         };
 
+        // Cloud volume parameters (std430 array of Scene.MaxCloudVolumes entries, rewritten every frame).
+        bindings[19] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 19,
+            DescriptorType = VkDescriptorType.StorageBuffer,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
+        // Cloud 3D noise volumes (shape 64³, detail 32³).
+        bindings[20] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 20,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+        bindings[21] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 21,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
+        // Half-resolution cloud march result, sampled by the cloud composite pass.
+        bindings[22] = new VkDescriptorSetLayoutBinding
+        {
+            Binding = 22,
+            DescriptorType = VkDescriptorType.CombinedImageSampler,
+            DescriptorCount = 1,
+            StageFlags = VkShaderStageFlags.FragmentBit,
+        };
+
         var setLayoutEx = _device.CreateDescriptorSetLayout(
             new DescriptorSetLayoutEx.CreateInfo { Bindings = bindings },
             null
@@ -842,8 +884,8 @@ public sealed partial class VulkanRenderer : IDisposable
         Span<VkDescriptorPoolSize> poolSizes =
         [
             new() { Type = VkDescriptorType.UniformBuffer, DescriptorCount = 3 },
-            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (15 + MaxTextures) },
-            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 6 },
+            new() { Type = VkDescriptorType.CombinedImageSampler, DescriptorCount = 3 * (18 + MaxTextures) },
+            new() { Type = VkDescriptorType.StorageBuffer, DescriptorCount = 9 },
         ];
         _descriptorPool = _device.CreateDescriptorPool(
             new DescriptorPoolEx.CreateInfo { MaxSets = 3, PoolSizes = poolSizes },
@@ -1019,6 +1061,34 @@ public sealed partial class VulkanRenderer : IDisposable
             Range = ByteSize.Of(MaxWaterDisturbances * WaterDisturbanceStride),
         };
 
+        var cloudVolumeInfo = new VkDescriptorBufferInfo
+        {
+            Buffer = _cloudVolumeBuffer,
+            Offset = new ByteSize64(0),
+            Range = ByteSize.Of<CloudVolumeGpu>() * Scene.MaxCloudVolumes,
+        };
+
+        var cloudShapeInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _cloudShapeTexture.Sampler,
+            ImageView = _cloudShapeTexture.View.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
+        var cloudDetailInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _cloudDetailTexture.Sampler,
+            ImageView = _cloudDetailTexture.View.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
+        var cloudMapInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = _cloudView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         Span<VkWriteDescriptorSet> writes =
         [
             new()
@@ -1054,6 +1124,10 @@ public sealed partial class VulkanRenderer : IDisposable
             default, // plume noise
             default, // airstream occlusion map
             default, // water disturbances
+            default, // cloud volumes
+            default, // cloud shape noise
+            default, // cloud detail noise
+            default, // cloud map (half-res march target)
         ];
 
         fixed (VkDescriptorImageInfo* textureInfoPtr = textureInfos)
@@ -1211,6 +1285,42 @@ public sealed partial class VulkanRenderer : IDisposable
                 BufferInfo = (VkDescriptorBufferInfo*)&waterDisturbanceInfo,
             };
 
+            writes[19] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 19,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.StorageBuffer,
+                BufferInfo = (VkDescriptorBufferInfo*)&cloudVolumeInfo,
+            };
+
+            writes[20] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 20,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&cloudShapeInfo,
+            };
+
+            writes[21] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 21,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&cloudDetailInfo,
+            };
+
+            writes[22] = new VkWriteDescriptorSet
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 22,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&cloudMapInfo,
+            };
+
             _device.UpdateDescriptorSets(writes, []);
         }
 
@@ -1218,7 +1328,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // a different camera without duplicating every binding by hand.
         _mirrorDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var descriptorCopies = new VkCopyDescriptorSet[19];
+        var descriptorCopies = new VkCopyDescriptorSet[23];
         for (var binding = 0; binding < descriptorCopies.Length; binding++)
         {
             descriptorCopies[binding] = new VkCopyDescriptorSet
@@ -1257,7 +1367,7 @@ public sealed partial class VulkanRenderer : IDisposable
         // Probe capture set: another copy of the frame set, backed by the probe's own uniform buffer.
         _probeDescriptorSet = _device.AllocateDescriptorSet(_descriptorPool, setLayoutEx);
 
-        var probeCopies = new VkCopyDescriptorSet[19];
+        var probeCopies = new VkCopyDescriptorSet[23];
         for (var binding = 0; binding < probeCopies.Length; binding++)
         {
             probeCopies[binding] = new VkCopyDescriptorSet
@@ -1330,6 +1440,22 @@ public sealed partial class VulkanRenderer : IDisposable
             ],
             null
         );
+
+        // Masked-material variant for MSAA: alpha-to-coverage needs the fragment shader to write a coverage
+        // fraction instead of discarding (see PbrFragment). Only built when the scene target is multisampled;
+        // single-sample quality keeps the plain discard path.
+        ShaderStages? pbrMaskedStages = null;
+        if (_sampleCount != VkSampleCountFlags._1Bit)
+        {
+            pbrMaskedStages = new ShaderStages(
+                _device,
+                [
+                    Presets.ShaderStage.Vertex(Compile(ShaderSources.PbrVertex, ShaderKind.VertexShader)),
+                    Presets.ShaderStage.Fragment(Compile(ShaderSources.PbrMaskedFragment(true), ShaderKind.FragmentShader)),
+                ],
+                null
+            );
+        }
 
         // The directional shadow pass is depth-only: no fragment shader, so the rasteriser keeps early depth
         // tests and its polygon offset. The point pass needs one to write a linear distance.
@@ -1509,6 +1635,8 @@ public sealed partial class VulkanRenderer : IDisposable
         VkPipelineDynamicStateCreateInfo dynamicState;
         var pbrPipeline = VkPipeline.NullHandle;
         var pbrNoCullPipeline = VkPipeline.NullHandle;
+        var pbrMaskedPipeline = VkPipeline.NullHandle;
+        var pbrMaskedNoCullPipeline = VkPipeline.NullHandle;
         var pbrBlendPipeline = VkPipeline.NullHandle;
         var pbrMirrorPipeline = VkPipeline.NullHandle;
         var skyReflectionPipeline = VkPipeline.NullHandle;
@@ -1563,6 +1691,30 @@ public sealed partial class VulkanRenderer : IDisposable
         var pbrNoCullInfo = pbrInfo;
         pbrNoCullInfo.RasterizationState = &noCullRaster;
         pbrNoCullPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrNoCullInfo, null);
+
+        // Alpha-to-coverage variants for masked materials drawn into the MSAA scene target. The fragment shader
+        // writes the coverage fraction (alpha through the cutoff over roughly a pixel) as the output alpha and
+        // the hardware turns it into per-sample coverage, so cut-out edges get the same 4x MSAA resolve as
+        // geometry. Opaque surfaces must never use these pipelines: their alpha channel is the SSR opt-in mask.
+        if (pbrMaskedStages is not null)
+        {
+            var alphaToCoverageMultisampleState = multisampleState;
+            alphaToCoverageMultisampleState.AlphaToCoverageEnable = true;
+
+            var pbrMaskedInfo = pbrInfo;
+            pbrMaskedInfo.StageCount = pbrMaskedStages.Count;
+            pbrMaskedInfo.Stages = pbrMaskedStages;
+            pbrMaskedInfo.MultisampleState = &alphaToCoverageMultisampleState;
+            pbrMaskedPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, pbrMaskedInfo, null);
+
+            var pbrMaskedNoCullInfo = pbrMaskedInfo;
+            pbrMaskedNoCullInfo.RasterizationState = &noCullRaster;
+            pbrMaskedNoCullPipeline = _device.CreateGraphicsPipeline(
+                VkPipelineCache.NullHandle,
+                pbrMaskedNoCullInfo,
+                null
+            );
+        }
 
         // Blend-mode variant: same shaders and depth test, but alpha blending and no depth writes. It renders
         // into the separate transparent target, whose alpha accumulates coverage for the composite.
@@ -1808,6 +1960,31 @@ public sealed partial class VulkanRenderer : IDisposable
                         ShaderSources.OceanMeshFragment(multisampledDepth, quality == RenderQuality.Low),
                         ShaderKind.FragmentShader
                     )
+                ),
+            ],
+            null
+        );
+
+        _cloudStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(
+                        ShaderSources.CloudFragment(multisampledDepth, quality == RenderQuality.Low),
+                        ShaderKind.FragmentShader
+                    )
+                ),
+            ],
+            null
+        );
+
+        _cloudCompositeStages = new ShaderStages(
+            _device,
+            [
+                Presets.ShaderStage.Vertex(Compile(ShaderSources.FullscreenVertex, ShaderKind.VertexShader)),
+                Presets.ShaderStage.Fragment(
+                    Compile(ShaderSources.CloudCompositeFragment, ShaderKind.FragmentShader)
                 ),
             ],
             null
@@ -2270,6 +2447,28 @@ public sealed partial class VulkanRenderer : IDisposable
         oceanMeshPipelineInfo.VertexInputState = oceanMeshVertexInput;
         oceanMeshPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, oceanMeshPipelineInfo, null);
 
+        // Cloud pass: half-resolution march into the single-sample RGBA16F cloud target (premultiplied blend so
+        // several decks stack in the loop), then the composite pass upsamples it over the working HDR target
+        // with the same MSAA-matching fullscreen state and premultiplied blend the sea pass uses.
+        var cloudRendering = new VkPipelineRenderingCreateInfo
+        {
+            ColorAttachmentCount = 1,
+            ColorAttachmentFormats = &colorFormat,
+            DepthAttachmentFormat = VkFormat.Undefined,
+        };
+        var cloudPipelineInfo = compositePipelineInfo;
+        cloudPipelineInfo.Next = &cloudRendering;
+        cloudPipelineInfo.StageCount = _cloudStages.Count;
+        cloudPipelineInfo.Stages = _cloudStages;
+        cloudPipelineInfo.MultisampleState = Presets.Multisample.None;
+        cloudPipelineInfo.ColorBlendState = &oceanBlend;
+        _cloudPipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, cloudPipelineInfo, null);
+
+        var cloudCompositeInfo = oceanPipelineInfo;
+        cloudCompositeInfo.StageCount = _cloudCompositeStages.Count;
+        cloudCompositeInfo.Stages = _cloudCompositeStages;
+        _cloudCompositePipeline = _device.CreateGraphicsPipeline(VkPipelineCache.NullHandle, cloudCompositeInfo, null);
+
         // Bloom chain: prefilter and downsample overwrite their target, upsample adds into the level below.
         var bloomRendering = new VkPipelineRenderingCreateInfo
         {
@@ -2340,6 +2539,9 @@ public sealed partial class VulkanRenderer : IDisposable
 
         _pbrPipeline = pbrPipeline;
         _pbrNoCullPipeline = pbrNoCullPipeline;
+        _pbrMaskedPipeline = pbrMaskedPipeline;
+        _pbrMaskedNoCullPipeline = pbrMaskedNoCullPipeline;
+        _pbrMaskedStages = pbrMaskedStages;
         _pbrBlendPipeline = pbrBlendPipeline;
         _pbrMirrorPipeline = pbrMirrorPipeline;
         _skyReflectionPipeline = skyReflectionPipeline;
@@ -2366,6 +2568,10 @@ public sealed partial class VulkanRenderer : IDisposable
         _bloomPrefilterPipeline = bloomPrefilterPipeline;
         _bloomDownPipeline = bloomDownPipeline;
         _bloomUpPipeline = bloomUpPipeline;
+
+        // SMAA 1x post-process targets/pipelines/lookup tables. Built after the samplers and descriptor machinery
+        // exist; the swapchain-sized targets themselves were created in CreateSwapchainResources.
+        CreateSmaa((glsl, kind) => Compile(glsl, kind));
 
         // Screen-space overlay lines: orbit charts, transfer arcs, stars and markers. Projected on the CPU, so the
         // pass only needs the vertex stream and the scene depth image.
@@ -2401,6 +2607,9 @@ public sealed partial class VulkanRenderer : IDisposable
             : _sampleCount == VkSampleCountFlags._4Bit
                 ? "4x MSAA"
                 : "no MSAA";
+        var antiAliasingText = SupportsSmaa
+            ? _startupAntiAliasing == AntiAliasingMode.Smaa1x ? "SMAA 1x post AA" : "SMAA 1x post AA available"
+            : "post AA off (MSAA scene)";
 
         Summary =
             $"{_deviceName} | "
@@ -2410,8 +2619,17 @@ public sealed partial class VulkanRenderer : IDisposable
             + (_supportsAnisotropy ? "8x anisotropic sampling" : "no anisotropic sampling")
             + ", "
             + sampleText
+            + ", "
+            + antiAliasingText
             + ", dynamic rendering";
     }
+
+    /// <summary>
+    ///     True when the scene targets are single-sampled, which is what the SMAA 1x passes require. False for
+    ///     the legacy MSAA path (High + AA Off); requesting <see cref="AntiAliasingMode.Smaa1x" /> there is
+    ///     ignored and the composite writes the presentation image directly.
+    /// </summary>
+    public bool SupportsSmaa => _sampleCount == VkSampleCountFlags._1Bit;
 
     /// <summary>Short label for the HDR target format, so the startup line says which one was picked.</summary>
     private static string FormatName(VkFormat format) => format switch
@@ -2485,6 +2703,9 @@ public sealed partial class VulkanRenderer : IDisposable
         _ssrView.Dispose();
         _ssrImage.Dispose();
 
+        _cloudView.Dispose();
+        _cloudImage.Dispose();
+
         if (_sampleCount != VkSampleCountFlags._1Bit)
         {
             _transparentColorView.Dispose();
@@ -2497,6 +2718,8 @@ public sealed partial class VulkanRenderer : IDisposable
         _depthView.Dispose();
         _depthImage.Dispose();
 
+        DestroySmaaTargets();
+
         foreach (var imageView in _imageViews)
             _device.DestroyImageView(imageView, null);
 
@@ -2505,6 +2728,7 @@ public sealed partial class VulkanRenderer : IDisposable
         CreateSwapchainResources(width, height);
         UpdateHdrSceneDescriptor();
         UpdateBloomSourceSets();
+        UpdateSmaaDescriptors();
     }
 
     /// <summary>Re-points every bloom stage at the views that were just recreated. Called after a resize.</summary>
@@ -2562,6 +2786,13 @@ public sealed partial class VulkanRenderer : IDisposable
             ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
+        var cloudMapInfo = new VkDescriptorImageInfo
+        {
+            Sampler = _hdrSampler,
+            ImageView = _cloudView.VkImageView,
+            ImageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
         Span<VkWriteDescriptorSet> mainWrites =
         [
             new()
@@ -2603,6 +2834,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorCount = 1,
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&transparentInfo,
+            },
+            new()
+            {
+                DstSet = _descriptorSet,
+                DstBinding = 22,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&cloudMapInfo,
             },
         ];
 
@@ -2651,6 +2890,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&transparentInfo,
             },
+            new()
+            {
+                DstSet = _mirrorDescriptorSet,
+                DstBinding = 22,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&cloudMapInfo,
+            },
         ];
 
         _device.UpdateDescriptorSets(mirrorWrites, []);
@@ -2697,6 +2944,14 @@ public sealed partial class VulkanRenderer : IDisposable
                 DescriptorCount = 1,
                 DescriptorType = VkDescriptorType.CombinedImageSampler,
                 ImageInfo = (VkDescriptorImageInfo*)&transparentInfo,
+            },
+            new()
+            {
+                DstSet = _probeDescriptorSet,
+                DstBinding = 22,
+                DescriptorCount = 1,
+                DescriptorType = VkDescriptorType.CombinedImageSampler,
+                ImageInfo = (VkDescriptorImageInfo*)&cloudMapInfo,
             },
         ];
 
@@ -2895,9 +3150,11 @@ public sealed partial class VulkanRenderer : IDisposable
                 MathF.Max(scene.ReflectionProbeRange, 1),
                 ProbeLevels - 1
             ),
-            // The sky pass draws the star field and sun disc; the composite integrates the atmosphere along each
-            // pixel's ray from these scene-wide values. Space and None force the density to zero, while an
-            // Atmosphere scene thins continuously with SkyAltitude through the exponential column.
+            // The sky pass draws the star field and sun disc; the atmosphere pass integrates the atmosphere along
+            // each pixel's ray from these scene-wide values. The density is independent of the background mode:
+            // the map view keeps its flat chart background (SkyMode.None) but still wants the planet's air (and
+            // the ocean / cloud passes read the same params for their aerial perspective). Frames that have no
+            // atmosphere (VAB, airless bodies, unfed scenes) leave SkyDensityScale at 0.
             SkyParams = new float4(
                 scene.Sky == SkyMode.None ? 0.0f : 1.0f,
                 scene.SkyUp.X,
@@ -2907,7 +3164,7 @@ public sealed partial class VulkanRenderer : IDisposable
             AtmosphereParams = new float4(
                 MathF.Max(scene.SkyPlanetRadius, 1.0f),
                 MathF.Max(scene.SkyAltitude, 0.0f),
-                scene.Sky == SkyMode.Atmosphere ? Math.Clamp(scene.SkyDensityScale, 0.0f, 1.0f) : 0.0f,
+                Math.Clamp(scene.SkyDensityScale, 0.0f, 1.0f),
                 SkyModel.DepthTrustDistance(scene.Camera.Near)
             ),
             EclipseSphere = scene.EclipseSphere,
@@ -3147,6 +3404,9 @@ public sealed partial class VulkanRenderer : IDisposable
             );
         }
 
+        // Cloud decks: fixed-size std430 array, rewritten every frame (unused entries zeroed).
+        FillCloudVolumes(scene);
+
         var imageIndex = -1;
 
         try
@@ -3175,13 +3435,25 @@ public sealed partial class VulkanRenderer : IDisposable
             RecordScenePass(scene, imageIndex);
             RecordAtmospherePass(scene);
             RecordOceanPass(scene);
+            RecordCloudPass(scene);
             RecordParticlePass(scene, particleCount);
             RecordLinePass();
             RecordTransparentPass(scene);
             if (scene.ScreenSpaceReflectionEnabled)
                 RecordSsReflectionPass();
             RecordBloomPass();
-            RecordCompositePass(swapchainImage, imageIndex);
+            // SMAA only runs on a single-sample scene (see SupportsSmaa); the legacy MSAA scene ignores it.
+            if (scene.AntiAliasing != AntiAliasingMode.Smaa1x || !SupportsSmaa)
+            {
+                // No post AA: the composite writes the presentation image directly, as before.
+                RecordCompositePass(swapchainImage, _imageViews[imageIndex], VkImageLayout.PresentSrcKHR);
+            }
+            else
+            {
+                // Composite into the off-screen LDR target, then SMAA writes the presentation image.
+                RecordCompositePass(_ldrImage.VkImage, _ldrView.VkImageView, VkImageLayout.ShaderReadOnlyOptimal);
+                RecordSmaaPasses(swapchainImage, imageIndex);
+            }
             if (ui is not null)
                 RecordUiPass(ui, imageIndex);
 

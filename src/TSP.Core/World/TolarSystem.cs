@@ -77,7 +77,8 @@ public static class TolarSystem
                 TolarMu,
                 epoch: 0.0),
             rotationPeriod: 1.0 * Days,
-            atmosphere: AtmosphereModel.EarthLike);
+            atmosphere: AtmosphereModel.EarthLike,
+            clouds: CloudProfile.TulthLike());
 
         double tunarSemiMajor = 3.844e8 * Scale;
         double tunarSoi = CelestialBody.ComputeSphereOfInfluence(tunarSemiMajor, TunarMu, TulthMu);

@@ -87,8 +87,16 @@ Desktop.ini
 !data/terrain/detail/*.png
 !data/terrain/detail/detail.meta
 
+# 程序生成的体积云天气图（按天体、按宽度缓存；seed/生成器变化时自动重建）不入库。
+/data/clouds/*/
+/data/clouds/*/*.png
+/data/clouds/*/*.meta
+
 # 模型资产由 Releases 拉取（data/models/<part>/ 整个目录属于下载产物，只有 manifest.json 入库）
 /data/models/*/
+
+# UI 资源同样走 Releases（data/ui/<module>/ 是下载产物，只有 manifest.json 入库；见 AGENTS.md §3.14）
+/data/ui/*/
 
 # ---- 第三方源码：只读参考，不入库（需要时重新 clone） ----
 /vendor/

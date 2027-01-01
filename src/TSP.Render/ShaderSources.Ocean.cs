@@ -44,7 +44,7 @@ internal static partial class ShaderSources
             vec4 deepColor;     // rgb: water body scatter colour, w: foam strength
             vec4 absorption;    // rgb: per-metre absorption, w: refraction strength
             vec4 terrainParams; // x: sea level raw (0..1), y: metres per raw below sea level, z: height texture index, w: 1 when valid
-            vec4 anchor;        // xyz: sea-level point below the eye (near mesh origin), w: unused
+            vec4 anchor;        // xyz: sea-level point below the eye (near mesh origin), w: body rotation (rad, render -> body frame)
             vec4 groundHi;
             vec4 groundLo;
         } wp;
@@ -231,6 +231,18 @@ internal static partial class ShaderSources
             vec3 hit = cam + (viewDir * tHit);
             vec3 radial = normalize(hit - center);
 
+            // Height map / ocean mask are body-fixed maps: rotate the radial into the body-fixed frame
+            // (RotY(-BodyRotation), same convention as the cloud shader). Geometry, lighting and waves stay in
+            // the render frame. The map view renders with frameRotation = 0 while the planet spins, so an
+            // unrotated radial samples the wrong longitude and the coastline trim opens holes onto the sea floor.
+            float bodyRotCos = cos(wp.anchor.w);
+            float bodyRotSin = sin(wp.anchor.w);
+            vec3 bodyRadial = vec3(
+                (bodyRotCos * radial.x) - (bodyRotSin * radial.z),
+                radial.y,
+                (bodyRotSin * radial.x) + (bodyRotCos * radial.z)
+            );
+
             float rawDepth = OceanSceneDepth();
 
             bool useMask = wp.windMask.z > 0.5;
@@ -248,8 +260,8 @@ internal static partial class ShaderSources
             if (useHeight && heightIndex >= 0)
             {
                 vec2 hUv = vec2(
-                    atan(radial.z, radial.x) * 0.15915494 + 0.5,
-                    0.5 - (asin(clamp(radial.y, -1.0, 1.0)) * 0.31830989)
+                    atan(bodyRadial.z, bodyRadial.x) * 0.15915494 + 0.5,
+                    0.5 - (asin(clamp(bodyRadial.y, -1.0, 1.0)) * 0.31830989)
                 );
                 // Manual bilinear from texelFetch: GPU hardware bilinear on an 8-bit texture only resolves
                 // sub-texel weights to ~8 bits, so on this 4.5 km height texel the raw value steps by ~1.5e-5
@@ -284,8 +296,8 @@ internal static partial class ShaderSources
                 if (maskIndex < 0)
                     discard;
                 vec2 maskUv = vec2(
-                    atan(radial.z, radial.x) * 0.15915494 + 0.5,
-                    0.5 - (asin(clamp(radial.y, -1.0, 1.0)) * 0.31830989)
+                    atan(bodyRadial.z, bodyRadial.x) * 0.15915494 + 0.5,
+                    0.5 - (asin(clamp(bodyRadial.y, -1.0, 1.0)) * 0.31830989)
                 );
                 float maskWidth = max(float(textureSize(materialTextures[maskIndex], 0).x), 1.0);
                 float texelWorld = 6.2831853 * radius / maskWidth;
@@ -313,34 +325,20 @@ internal static partial class ShaderSources
 
             // Occlusion by foreground opaque objects (vessel, another body, ...): the pass writes colour only (no
             // depth attachment), so anything the scene pass drew in front of the water must hide the sea by hand.
-            // The depth test runs in every view: near view compares against the sea hit itself (terrain/coastline
-            // stays governed by the static height map), far / map view compares against the viewer's inflated body
-            // sphere, which is the opaque background the depth buffer holds there. Testing only in near view used
-            // to let the full-screen sea paint straight over a ship orbiting above the ocean.
+            // Near view compares against the sea hit itself with a tight margin (metre-scale distances, both
+            // the depth reconstruction and the terrain depth are accurate there). Far / map view MUST use a wide
+            // RELATIVE margin against the sea hit and never compare against the inflated body sphere's analytic
+            // hit: OceanSceneDistance goes through the float32 invViewProj, whose translation is the camera
+            // position (~3e7 in map view) — the reconstruction carries kilometre-scale per-pixel bias there, and
+            // the drawn body sphere (R * 1.002, 5.8 km above sea level) legitimately hits before the sea sphere.
+            // The old `sceneDist < tOcc - 4.4 km` test flipped with that bias and dropped whole open-ocean
+            // patches in the far map view (only showing them again once the camera came close). With a 2 %
+            // margin the planet never hides its own sea, while a ship tens of metres from the camera still does.
             if (rawDepth > 0.0)
             {
                 float sceneDistance = OceanSceneDistance(vNdc, rawDepth);
-                float occluderDistance = tHit;
-                float occludeMargin = max(1.5, tHit * 0.003);
-                if (useMask && occluderRadius > radius)
-                {
-                    // Same double-single ray/sphere solve, now against the larger opaque body sphere: it shares
-                    // the ray's b and closest approach, only c changes (cOcc = |oc|^2 - occluderRadius^2).
-                    vec2 occluderRadius2 = dsMul(vec2(occluderRadius, 0.0), vec2(occluderRadius, 0.0));
-                    vec2 cOcc = dsAdd(ocLen2, vec2(-occluderRadius2.x, -occluderRadius2.y));
-                    vec2 discOcc = dsAdd(dsMul(b, b), vec2(-cOcc.x, -cOcc.y));
-                    if ((discOcc.x + discOcc.y) > 0.0)
-                    {
-                        vec2 sqrtOcc = dsSqrt(discOcc);
-                        vec2 tOccDs = dsAdd(vec2(-b.x, -b.y), vec2(-sqrtOcc.x, -sqrtOcc.y));
-                        occluderDistance = tOccDs.x + tOccDs.y;
-                        // Tolerance: the drawn body sphere is a triangle mesh whose chords lie inside the ideal
-                        // sphere (sagitta ~ radius * 3.4e-5, amplified toward the limb), plus metre-scale depth
-                        // reconstruction error. 0.15% of the radius is well above both and far below any orbit.
-                        occludeMargin = max(4.0, occluderRadius * 0.0015);
-                    }
-                }
-                if (sceneDistance < occluderDistance - occludeMargin)
+                float occludeMargin = useMask ? max(2000.0, tHit * 0.02) : max(1.5, tHit * 0.003);
+                if (sceneDistance < tHit - occludeMargin)
                     discard;
             }
 

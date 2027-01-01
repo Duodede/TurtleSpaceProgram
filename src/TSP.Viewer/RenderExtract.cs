@@ -183,6 +183,12 @@ internal sealed class RenderExtract
     /// <summary>Water surfaces queued this frame (written into Scene.WaterSurfaces by AddWaterSurface).</summary>
     private int _waterSurfaceCount;
 
+    /// <summary>Per-body cloud configuration (from RegisterBodies); bodies without a profile are absent.</summary>
+    private readonly Dictionary<string, CloudBody> _cloudBodies = new(StringComparer.Ordinal);
+    /// <summary>Cloud decks queued this frame (written into Scene.CloudVolumes by AddCloudVolume).</summary>
+    private int _cloudVolumeCount;
+    private readonly bool _lowQuality;
+
     private const int ProxyStations = 24;
     private const int ProxySegments = 32;
 
@@ -271,6 +277,7 @@ internal sealed class RenderExtract
 
         _renderer = renderer;
         _bodyTextures = bodyTextures;
+        _lowQuality = lowQuality;
 
         int emberCapacity = lowQuality ? ReentryParticlePool.LowCapacity : ReentryParticlePool.HighCapacity;
         _reentryParticles = new ReentryParticlePool(emberCapacity);
@@ -342,7 +349,10 @@ internal sealed class RenderExtract
     ///     Uploads one unit sphere per celestial body, tinted by its surface colour map. Called once: the body
     ///     meshes are static, only their transforms change per frame.
     /// </summary>
-    public void RegisterBodies(StarSystem system, IReadOnlyDictionary<string, TerrainSurface> surfaces)
+    public void RegisterBodies(
+        StarSystem system,
+        IReadOnlyDictionary<string, TerrainSurface> surfaces,
+        IReadOnlyDictionary<string, int>? cloudWeatherTextures = null)
     {
         ArgumentNullException.ThrowIfNull(system);
         ArgumentNullException.ThrowIfNull(surfaces);
@@ -410,6 +420,15 @@ internal sealed class RenderExtract
                     heightTexture,
                     (float)surface.SeaLevel,
                     metresPerRaw);
+            }
+
+            // Volumetric cloud deck for bodies whose CloudProfile is enabled and whose weather map made it into
+            // the texture table. Airless / unconfigured bodies (CloudProfile.None) never register and never submit.
+            if (body.Clouds.Enabled &&
+                cloudWeatherTextures is not null &&
+                cloudWeatherTextures.TryGetValue(body.Id, out int weatherSlot))
+            {
+                _cloudBodies[body.Id] = new CloudBody((float)surface.MeanRadius, weatherSlot, body.Clouds);
             }
         }
     }
@@ -739,10 +758,11 @@ internal sealed class RenderExtract
             Far = (float)far,
         };
 
-        // The map view is a chart drawn over the old flat clear colour (SkyMode.None clears to Background). The
-        // flight view draws the real sky in both of its states: the sky pass draws the star field and the sun
-        // disc, and the composite adds single-scattered atmosphere over every pixel along its view ray, thinned by
-        // the camera's actual altitude and the body's surface density. SetSkyFromAltitude feeds those values.
+        // The map view keeps the old flat chart clear colour (SkyMode.None) and draws its star field as lines,
+        // but still feeds the planet's atmosphere (SetSkyFromAltitude / SetSkyUp / SetEclipseOccluder) so the
+        // atmosphere pass gives the planet its haze and limb glow and the ocean / cloud passes get aerial
+        // perspective. The flight view draws the procedural sky pass instead (star field + sun disc) with the
+        // same parameters.
         _scene.Sky = flightView ? SkyMode.Atmosphere : SkyMode.None;
         _scene.SkyAltitude = 0.0f;
         _scene.SkyDensityScale = 0.0f;
@@ -772,6 +792,8 @@ internal sealed class RenderExtract
         _scene.WaterDisturbanceCount = 0;
         _scene.WaterTime = 0.0f;
         _waterSurfaceCount = 0;
+        _scene.CloudVolumeCount = 0;
+        _cloudVolumeCount = 0;
     }
 
     // ── VAB（载具装配车间） ─────────────────────────────────────────────────
@@ -871,6 +893,8 @@ internal sealed class RenderExtract
         _scene.WaterSurfaceCount = 0;
         _scene.WaterTime = 0.0f;
         _waterSurfaceCount = 0;
+        _scene.CloudVolumeCount = 0;
+        _cloudVolumeCount = 0;
     }
 
     /// <summary>排队 VAB 房间（96×72×135 m 无贴图盒子）并设置室内点光；坐标相对相机。</summary>
@@ -1187,7 +1211,8 @@ internal sealed class RenderExtract
     ///     the terrain shell draws the sea floor) or the terrain ocean mask (far / map view, where the inflated
     ///     body sphere hides the sea sphere from the depth test).
     /// </summary>
-    public void AddWaterSurface(string bodyId, Double3 worldCenter, Double3 eye, bool useMask, float timeSeconds)
+    public void AddWaterSurface(
+        string bodyId, Double3 worldCenter, Double3 eye, double bodyRotation, bool useMask, float timeSeconds)
     {
         if (!_waterBodies.TryGetValue(bodyId, out WaterBody water))
             return;
@@ -1221,9 +1246,17 @@ internal sealed class RenderExtract
         double gx = anchorRelative.X - centerRelative.X;
         double gy = anchorRelative.Y - centerRelative.Y;
         double gz = anchorRelative.Z - centerRelative.Z;
-        double gLength = Math.Sqrt((gx * gx) + (gy * gy) + (gz * gz));
+        // The render frame may be rotated relative to the spinning body (map view renders with frameRotation = 0):
+        // rotate the planet-centred offset into the body-fixed frame before taking longitude/latitude, otherwise
+        // the wave chart (and the shader's body-fixed map lookups) slide against the geography as the planet turns.
+        double bodyRot = bodyRotation - _frameRotation;
+        double bodyRotCos = Math.Cos(bodyRot);
+        double bodyRotSin = Math.Sin(bodyRot);
+        double bx = (bodyRotCos * gx) - (bodyRotSin * gz);
+        double bz = (bodyRotSin * gx) + (bodyRotCos * gz);
+        double gLength = Math.Sqrt((bx * bx) + (gy * gy) + (bz * bz));
         double latitude = Math.Asin(Math.Clamp(gy / Math.Max(gLength, 1.0), -1.0, 1.0));
-        double longitude = Math.Atan2(gz, gx);
+        double longitude = Math.Atan2(bz, bx);
         double qAnchorX = water.Radius * longitude;
         double qAnchorZ = water.Radius * latitude;
         float qaHiX = (float)qAnchorX, qaHiZ = (float)qAnchorZ;
@@ -1257,6 +1290,89 @@ internal sealed class RenderExtract
             MetresPerRaw = water.MetresPerRaw,
             UseMask = useMask ? 1.0f : 0.0f,
             FoamStrength = 0.55f,
+            BodyRotation = (float)bodyRot,
+        };
+    }
+
+    private static float Fract01(double value) => (float)(value - Math.Floor(value));
+
+    /// <summary>
+    ///     Queues the volumetric cloud deck of one celestial body (bodies without an enabled CloudProfile or a
+    ///     registered weather map are ignored silently). Wind drift and radial shape-evolution phases are computed
+    ///     in double and wrapped to integer tile periods, so the wrap is visually seamless; the body-fixed frame
+    ///     keeps the deck attached to the ground while the planet spins.
+    /// </summary>
+    public void AddCloudVolume(
+        string bodyId,
+        Double3 worldCenter,
+        Double3 eye,
+        double frameRotation,
+        double bodyRotation,
+        double now,
+        bool flightView)
+    {
+        if (!_cloudBodies.TryGetValue(bodyId, out CloudBody cloud))
+            return;
+        if (_cloudVolumeCount >= Scene.MaxCloudVolumes || _cloudVolumeCount >= _scene.CloudVolumes.Length)
+            return;
+
+        Double3 toCenter = worldCenter - eye;
+        double distance = toCenter.Length;
+        float3 centerDir = ToLocalDir(toCenter.Normalized);
+        float altitude = (float)Math.Max(distance - cloud.Radius, 0.0);
+        float bodyRotationLocal = (float)(bodyRotation - frameRotation);
+
+        double thickness = cloud.TopAltitude - cloud.BottomAltitude;
+        // Cross-dissolve band: analytic deck weight = fade, volumetric march weight = 1 - fade. The band sits at
+        // 0.55..1.35 x farAltitude (≈ 87..215 km on Tulth) — above the 86 km atmosphere top — so anywhere you can
+        // still be inside the atmosphere with clouds below (including the 76 km reentry start) the volumetric
+        // march owns the deck; the analytic weather-map deck only takes over from orbit / the map view, where its
+        // low-frequency blobs (cells 30-300 km) read as soft deck rather than blurry smears.
+        double farAltitude = Math.Max(160000.0, (_lowQuality ? 16.0 : 30.0) * thickness);
+        float fade = (float)Math.Clamp((altitude - (0.55 * farAltitude)) / (0.80 * farAltitude), 0.0, 1.0);
+        if (!flightView)
+            fade = 1.0f;
+        bool analytic = fade > 0.5f;
+
+        double shapeInv = 1.0 / Math.Max(cloud.ShapeTiling, 1.0);
+        double detailInv = 1.0 / Math.Max(cloud.DetailTiling, 1.0);
+        double windX = cloud.WindEast;
+        double windZ = cloud.WindNorth;
+
+        float3 centerDirValue = centerDir;
+        float occluderRadius = _bodyMeshes.TryGetValue(bodyId, out BodyMesh bodyMesh) ? bodyMesh.Scale : 0f;
+
+        _scene.CloudVolumes[_cloudVolumeCount++] = new CloudVolume
+        {
+            CenterDir = centerDirValue,
+            PlanetUp = new float3(-centerDirValue.X, -centerDirValue.Y, -centerDirValue.Z),
+            Radius = cloud.Radius,
+            Altitude = altitude,
+            OccluderRadius = occluderRadius,
+            BodyRotation = bodyRotationLocal,
+            BottomAltitude = cloud.BottomAltitude,
+            TopAltitude = cloud.TopAltitude,
+            WeatherTexture = cloud.WeatherTexture,
+            Coverage = cloud.Coverage,
+            Erosion = cloud.Erosion,
+            AnvilBias = cloud.AnvilBias,
+            WeatherOffset = new float2(Fract01(-(windX * now) / (Math.PI * 2.0 * cloud.Radius)), 0f),
+            ShapeOffset = new float3(Fract01(windX * now * shapeInv), 0f, Fract01(windZ * now * shapeInv)),
+            DetailOffset = new float3(Fract01(windX * now * detailInv), 0f, Fract01(windZ * now * detailInv)),
+            ShapeEvolution = cloud.EvolutionEnabled ? Fract01(cloud.EvolutionSpeed * now * shapeInv) : 0f,
+            DetailEvolution = cloud.EvolutionEnabled ? Fract01(cloud.DetailEvolutionSpeed * now * detailInv) : 0f,
+            Albedo = cloud.Albedo,
+            AmbientTint = cloud.AmbientTint,
+            Density = cloud.Density,
+            ShapeTiling = cloud.ShapeTiling,
+            DetailTiling = cloud.DetailTiling,
+            ForwardScatter = cloud.ForwardScatter,
+            BackScatter = cloud.BackScatter,
+            MultiScatter = cloud.MultiScatter,
+            MaxMarchDistance = 0f,
+            FarAltitude = (float)farAltitude,
+            Mode = analytic ? 1 : 0,
+            Fade = fade,
         };
     }
 
@@ -2147,6 +2263,7 @@ internal sealed class RenderExtract
         _scene.ObjectCount = _objectCount;
         _scene.LineCount = _lines.Count;
         _scene.WaterSurfaceCount = _waterSurfaceCount;
+        _scene.CloudVolumeCount = _cloudVolumeCount;
 
         RetireUnusedPatches();
         _frame++;
@@ -2363,6 +2480,55 @@ internal sealed class RenderExtract
         public readonly float SeaLevel = seaLevel;
 
         public readonly float MetresPerRaw = metresPerRaw;
+    }
+
+    /// <summary>Per-body cloud deck parameters copied out of the Core CloudProfile at registration time.</summary>
+    private readonly struct CloudBody
+    {
+        public CloudBody(float radius, int weatherTexture, CloudProfile profile)
+        {
+            Radius = radius;
+            WeatherTexture = weatherTexture;
+            BottomAltitude = (float)profile.BottomAltitude;
+            TopAltitude = (float)profile.TopAltitude;
+            Coverage = (float)profile.Coverage;
+            Erosion = (float)profile.Erosion;
+            AnvilBias = (float)profile.AnvilBias;
+            Density = (float)profile.Density;
+            ShapeTiling = (float)profile.ShapeTiling;
+            DetailTiling = (float)profile.DetailTiling;
+            ForwardScatter = (float)profile.ForwardScatter;
+            BackScatter = (float)profile.BackScatter;
+            MultiScatter = (float)profile.MultiScatter;
+            WindEast = profile.WindEast;
+            WindNorth = profile.WindNorth;
+            EvolutionSpeed = profile.EvolutionSpeed;
+            DetailEvolutionSpeed = profile.DetailEvolutionSpeed;
+            EvolutionEnabled = profile.EvolutionEnabled;
+            Albedo = new float3(profile.Albedo.X, profile.Albedo.Y, profile.Albedo.Z);
+            AmbientTint = new float3(profile.AmbientTint.X, profile.AmbientTint.Y, profile.AmbientTint.Z);
+        }
+
+        public readonly float Radius;
+        public readonly int WeatherTexture;
+        public readonly float BottomAltitude;
+        public readonly float TopAltitude;
+        public readonly float Coverage;
+        public readonly float Erosion;
+        public readonly float AnvilBias;
+        public readonly float Density;
+        public readonly float ShapeTiling;
+        public readonly float DetailTiling;
+        public readonly float ForwardScatter;
+        public readonly float BackScatter;
+        public readonly float MultiScatter;
+        public readonly double WindEast;
+        public readonly double WindNorth;
+        public readonly double EvolutionSpeed;
+        public readonly double DetailEvolutionSpeed;
+        public readonly bool EvolutionEnabled;
+        public readonly float3 Albedo;
+        public readonly float3 AmbientTint;
     }
 
     /// <summary>Patch identity: the body id has to be part of it, the cache key alone is ambiguous across bodies.</summary>

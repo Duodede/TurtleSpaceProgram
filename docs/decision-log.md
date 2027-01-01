@@ -4047,3 +4047,131 @@ Bepu v2 无恢复系数，碰撞偏完全非弹性（靠接触弹簧/位置修�
 - **根因 2（远距简化 / 地图视图 `UseMask=1`，全屏解析海面）**：前景遮挡块被 `if (!useMask)` 包住，远距/地图视图完全不测；该视图深度缓冲里不透明背景是膨胀 1.002 的底球（比海平面高 ~5.8 km，所以不能拿 `tHit` 直接比）。新增 `WaterSurface.OccluderRadius`（`RenderExtract.AddWaterSurface` 取 `_bodyMeshes` 的 `body.Radius·BodyInflation`，经 `OceanPush.CenterRadiusLo.w` 传入，push 仍 208 字节），解析片元用同一套 double-single 解出底球交点 `tOcc`，`sceneDist < tOcc − max(4, occluderRadius·0.0015)` 就 `discard`（容差覆盖底球三角网格弦高与深度重建误差）；无底球时退回与 `tHit` 比。备用近距分支里旧的 `rawDepth > 1.0e-6` 同样改为 `OceanSceneDistance`。
 - 冒烟 `ocean pass` 检查新增：解析着色器必须含 `occluderRadius` + `OceanSceneDistance(vNdc, rawDepth)` 且不含 `rawDepth > 1.0e-6` / `waterClipOcc`，网格着色器必须含 `OceanSceneDistance(fragmentNdc, rawDepth)`，`WaterSurface` 必须有 `OccluderRadius` 字段。
 - 验证：Release 全解决方案 0 错误；`TSP.Render.Smoke` ocean 检查通过（其后 `GltfImporterChecks` 在本机因 Temp 目录访问被拒崩溃，属环境中既有问题，与本次改动无关）；Viewer 截图 `artifacts/screenshots/orbit-ocean-fixed.png`（200 km 轨道、海面上空，网格海面路径飞船可见）、`artifacts/screenshots/orbit-farsimp-ocean-fixed3.png`（5000 km 远距简化、解析海面路径，飞船压在海洋圆盘上仍完整渲染）。
+
+## 54. 星球体积云系统：全屏解析球壳 + 体积步进（2027-01-01）
+
+- **需求**：给 Tulth 一套低开销的体积云，可复用到其他星球；云随时间自动变化（随风漂移 + 形状演化）。设计/实施计划见 `docs/clouds/0001-volumetric-cloud-plan.md`（P0–P3 完成、P4 时间累积/卷云/地面云影未做），口径摘要见 `AGENTS.md` §3.12。参考了 EVE-Redux 的 raymarched clouds wiki（CoverageMap/CloudTypes/RaymarchingSettings/时间放大/Erosion）、Low-End Volumetric Clouds 的 1/4 分辨率 + 12 步上限思路、Blackrack 更新日志、SebLague/Clouds、Nubis/HZD 与 Aerkanis。
+- **结构**：`CelestialBody.Clouds`（Core `CloudProfile`，默认 `None`，Tulth `TulthLike()`）；每颗云行星生成 1 张 2048×1024 等距圆柱天气图（R coverage / G type / B topBias / A cirrus，方向域噪声 + 地气候带 + 指纹缓存 `data/clouds/<id>/weather*.png`）占 1 个 2D 纹理槽；2 张启动生成的 3D 噪声（shape 64³ / detail 32³ + CPU mip）走 binding 20/21；云卷参数 SSBO 走 binding 19（`CloudVolumeGpu` 192 B，4 卷）；云缓冲 `cloudMap` 绑定 22。新增 `RecordCloudPass` 位于 Atmosphere→Ocean 之后、Particle 之前：先半分辨率（宽高 /2、单采样 RGBA16F、预乘混合）步进，再全屏合成上采样回 `_hdrColorImage`；`Resize` 重建云缓冲并在 `UpdateHdrSceneDescriptor` 三套 set 重写 binding 22。
+- **时间演化**：`RenderExtract.AddCloudVolume(bodyId, worldCenter, eye, frameRotation, bodyRotation, now, flightView)` 在 CPU 用 double 算好风偏移（天气图 u + shape/detail 3D 噪声偏移）与径向演化相位（`fract(speed·now/tile)`，整数 tile 周期 wrap 无跳）再传给 shader；`uvw += bodyDir·vol.evolution.x/y` 沿当地径向滚动（零额外采样）；两者都在体固连系（`RotationAngleAt − frameRotation`），无风时云随地面不动但形状仍变。`now = Glfw.Time`。默认 `WindEast=12 m/s`、`EvolutionSpeed=2 m/s`、`DetailEvolutionSpeed=5 m/s`。
+- **解析远距模式**：地图视图或飞行视图 `altitude > max(50 km, (low?8:12)·thickness)` 时不做体积步进，按中云高球面 + 天气图 + 前景遮挡（`OccluderRadius` = 底球膨胀半径）着色，`0.85–1.15×FarAltitude` 线性交叉淡入/淡出。
+- **实现中修掉的关键 bug（第一版云完全不画 / 平白 / low 起不来）**：
+  1. 球面二次方程 `t² − 2·bRay·t + c = 0` 的根是 `bRay ± sqrt(bRay² − c)`（`bRay = d·u`、`q0 = centerDir·(R+a0)` 是相机→地心）；高度分子是 `a0(2R+a0) − 2·bRay·t + t²`（负号）；采样点相对地心 `viewDir·t − q0` 再 `CloudToBody`。旧写法把 `bRay` 符号和高度项正负号都写反（还混用了相机相对方向做天气 uv / 噪声），修正后云才出现。
+  2. 半分辨率 march 里 `CloudSceneDepth` 不能用 `gl_FragCoord.xy` 直接 texelFetch 全分辨率深度（会读到左上 1/4，飞船/地形随机被云盖），改由 NDC × `textureSize(sceneDepth)` 定位；单采样分支必须写 `textureSize(sceneDepth, 0)`（Low 无 MSAA，漏了导致 `--quality low` shader 编译失败）。
+  3. `CloudPhase` 双叶 HG 前向峰在 `g=0.75` 时 ~28 倍，正午抬头看天整层云被洗成平白；改成限幅 `0.40 + 0.45·min(HG(gF),4) + 0.25·min(HG(gB),2)`。
+  4. `Density` 从 0.02 降到 0.0035 /m（原值一两步就光学厚成灰板）；夜面项 `dot(bodyDir, sunDir)` 改 `sunDirBody`（同一体固连系）。
+  5. EarthLike 天气图第一版赤道/中纬是整圈饱和（R=255）的阴云带：气候带改为概率偏置 + 低频经向干湿扇区 + 更大噪声幅度 + `SmoothStep(0.32,0.92)`，`GeneratorVersion → 4`；Tulth `Seed → 19` 使默认黎明/正午着陆点上空都是可见碎云而不是晴空或全天阴。
+- **验证**：Release 全解决方案 0 错误；冒烟新增 `cloud pass` 检查通过；`CloudTextureAssetsTests`（7 条）因本机 testhost 启动 `Win32Exception(5)`（既有环境问题）未能用 xunit 跑，已用独立 TSP.Core 探针逐条验证通过；冒烟中 `atmosphere ... density jumped at 12000 m` 是既有失败（未改 `SkyModel`/`AtmosphereModel`）。目检与帧率：`artifacts/screenshots/clouds-ground-up.png`（默认黎明仰视）、`clouds-noon-up.png`（正午仰视）、`clouds-noon-up-low.png`（`--quality low`）、`clouds-inspect.png` / `clouds-inspect-t600.png`（5500 km 解析视图相隔 10 min，云带移动+形态变化，逐像素平均差 9.7/255）、`clouds-inspect-tunar.png`（无云）、`clouds-orbit-200.png`、`weather-preview.jpg`；RTX 2060 SUPER @1280×720：地面仰视 14.7 fps（high）/ 15.6 fps（low，受地形 patch 主导），2000 km 轨道解析模式 56.6 fps（high）/ 61.9 fps（low）。
+
+## 55. 修复体积云两个硬裁剪：轨道盘面圆洞与地面天顶圆盖（2027-01-01）
+
+- 用户目检发现：轨道/远距截图里镜头中间有一个圆形区域完全没有云且云被圆边生硬裁掉；地表仰望时只有火箭/天顶附近一圈有云、远处（地平线方向）没云、边界也是一道锋利的圆。
+- **根因 1（解析远距模式前景遮挡量纲错误）**：`CloudFragment` 解析分支写了 `if (occluderRadius > 0 && sceneDist < occluderRadius - tol) return;`——把"相机到不透明场景的距离"和"遮挡球半径"（约 2.92e6 m）直接比大小。审视距离 5.5e6 m 时星下点 `sceneDist ≈ 2.59e6 < occluderRadius`，整个盘面中央被剔除，只有靠边（距离大于半径）留一圈云；200 km 轨道时全盘剔除。改为求射线与遮挡球面的交点距离 `tOcc`（`occAlt = occluderRadius − R`、`cOcc = (a0−occAlt)(2R+a0+occAlt)`、`tOcc = bRay − sqrt(bRay² − cOcc)`，命中取 `tOcc`，未命中退回云面命中 `tHit`），再 `sceneDist < occluderLimit − max(4, R·0.0015)` 才剔除。判遮挡永远比较"距离"而不是"半径"。
+- **根因 2（体积步进固定步长预算 + 最远距离截断）**：地面仰望时掠射视线在 1.2–6.5 km 薄壳里要走 80–195 km，而步进从 60 m 起步按 ×1.05 增长、单步上限 1500 m，56 步只能走约 15.7 km；同时 `tEnd = min(tExit, maxMarch=24000, sceneDist)`，对 `tExit > 24 km`（仰角低于约 15.7°）的射线 `tEnd` 被钳成 24 km 且 `farFade = 1 − smoothstep(20.4, 24, 24) = 0`，于是天顶周围约 16°–19° 仰角以外整片天空零云 → 硬圆边。改为 `tEnd = min(tExit, sceneDist)`（球壳几何本身有界，不再有距离截断/farFade），在 `[tEntry, tEnd]` 上用 `CLOUD_STEP_SPREAD = 3.0` 的指数展散步长（`spanExp = exp(SPREAD)−1`、`stepRatio = exp(SPREAD/N)`、`stepScale = (tEnd−tEntry)/spanExp`、`dt_i = stepScale·e·(stepRatio−1)`、`e *= stepRatio`，起始 jitter），N 步之和恰为整段：High N=56（天顶首步约 15 m、地平线首步约 300 m、末步约 20×），Low N=24；`footprint = max(dt, t·pixelAngle)` 选 shape/detail mip，大步自动采粗 mip 保持平滑。`CloudVolume.MaxMarchDistance` 保留在 `CloudVolumeGpu.march.x` 布局里但不再使用（不删字段，避免动 192 B 契约）。
+- **连带修掉**：远处/地平线云只乘 `airT` 没加气透视入射散射，导致消失区外一旦可见就成暗褐色剪影/块。两支都改为把 `SkyAtmosphereScattering(...)` 的返回值 `airIn` 计入预乘色：体积 `vec4(scattered*airT*volumeFade + airIn*alpha, alpha)`、解析 `vec4((color*airT + airIn)*alpha, alpha)`（与海面 `color*transmittance + inscatter` 同口径），远景云自然融进地平线霾色。
+- **验证**：Release 0 错误；冒烟 `cloud pass` 通过（新增必须含 `spanExp`/`occluderLimit`/`tOcc`/`airIn * alpha`，禁止 `sceneDist < occluderRadius`/`farFade`/`CLOUD_MAX_MARCH`/`CLOUD_BASE_STEP`，同次运行唯一失败仍是既有 USSA76 12000 m 检查）。截图（修复后覆盖 `artifacts/screenshots/`）：`clouds-ground.png`（默认地面视角：地平线上方有连续的云带并消融在霾里）、`clouds-ground-yaw0.png` / `clouds-ground-up.png`（仰望，天顶到地平线满云无圆边）、`clouds-inspect.png` / `clouds-inspect-t600.png`（5500 km 盘面无圆洞、10 min 后云系移动）、`clouds-orbit-200.png`（200 km 轨道盘面有云）、`clouds-noon-up.png` / `clouds-noon-up-low.png`（正午 High/Low）。帧率 RTX 2060 SUPER @1280×720：地面默认 15.0 fps（high）/ 15.1（low）、地面仰视 16.6（high）/ 17.5（low）、5500 km 审视 51.2 fps（high），与修复前同档。`AGENTS.md` §3.12 与 `docs/clouds/0001-volumetric-cloud-plan.md` §12 已同步口径与坑清单。
+
+## 56. 体积云三轮目检修复：过渡交叉溶解、地图边缘竖条纹、云发灰与棉团感（2027-01-01）
+
+- **轨道↔大气过渡突变**：旧 `CloudFragment` 用 `Mode` 在解析/体积两支间二选一 `return`，但 `Fade` 在 54–64 km 把体积 alpha 乘了 `(1−fade)` 而解析支尚未绘制（mode=0）→ 云先淡出、到 64 km 又突然以解析出现。重构：`CloudAnalytic(...)` 与 `CloudVolumetric(...)` 各自返回预乘 `vec4(rgb, a)`，`main` 在 `fade > 0.001` 时加 `CloudAnalytic(..., fade)`、`fade < 0.999` 时加 `CloudVolumetric(..., 1−fade)`，实现真正的交叉溶解；`RenderExtract` 过渡带改为 `fade = clamp((altitude − 0.55·farAlt)/(0.80·farAlt), 0, 1)`（Tulth 约 35–86 km）。`Scene.CloudVolume.Mode` 变为提示字段。
+- **地图视图靠近星球边缘出现竖条纹**：解析支天气图 lod 未计球面边缘前缩（1/graze），边缘像素跨多条经线导致欠 mip 条纹。`lodWeather = clamp(log2(max(tHit·pixelAngle,1)/(weatherTexel·max(graze,0.05))),0,8)`，`limb = smoothstep(0.03,0.30,graze)`。
+- **云偏灰、厚重像棉团**：`ambient` 改近白 `CloudAmbientTint = mix(ambient.rgb, vec3(1), 0.45)` × `(0.08 + 1.05·daylight)`（夜面仍 0.08 暗轮廓）；多散射加宽 `0.55·beer + 0.38·e^-0.5τ + 0.26·e^-0.22τ` × `MultiScatter` × 1.25；`powder = mix(1, 1−e^-2ρ, 0.65)`；`ao = mix(0.72,1,smoothstep(0,0.75,h))·(1−0.10·density)`；密度层 `raw` smoothstep 柔边、高度剖面 `smoothstep(0,0.18,h)·smoothstep(1,0.78,h)`、侵蚀 `mix(0.45,1.0,h)`；HG 底 0.46；解析支环境光/daylight 同口径（方便过渡）。
+- **步长展布试验**：`CLOUD_STEP_SPREAD` 3.0→2.0（整段覆盖保留，地平线末步 6→4 km，减轻横向条带）。曾试 `CLOUD_MAX_RAY=48 km` 远距淡出上限，实测把地平线以上约 8° 的云全清掉（"远处没云"回归），已撤销；残留 4× 放大可见地平线云轻微横向条带（大末步欠采样），记录在案。
+- **验证**：Release 0 错误；冒烟 `cloud pass` 通过（新增 `CloudAnalytic(`/`CloudVolumetric(`/`fade > 0.001`/`fade < 0.999`/`1.0 - fade`/`weatherTexel * max(graze, 0.05)` 断言，仍禁旧裁剪构造；同次运行唯一失败仍是既有 USSA76 检查）。帧率 RTX 2060 SUPER @1280×720：地面默认 12.3 fps high / 17.0 low、地面仰视 14.0 high、60 km 交叉带 21.5 high、5500 km 审视 48.8 high。截图：`artifacts/screenshots/clouds-orbit-45km/60km/75km.png`（过渡连续）、`clouds-ground.png`（地平线云带白而柔）、`clouds-ground-yaw0.png`、`clouds-noon-up.png`、`clouds-noon-up-low.png`、`clouds-mapzoom.png`（地图边缘无竖条纹）、`clouds-inspect.png`/`clouds-inspect-t600.png`、`clouds-orbit-200.png`。`AGENTS.md` §3.12 与 `docs/clouds/0001-volumetric-cloud-plan.md` §12 已同步。
+
+## 57. 体积云形状噪声重做 + 地图视角大气/海面/云渲染修复（2027-01-01）
+
+- **用户目检**：① 云太小一团、大小一致，应有大有小、有的连片有的零散；② 地图视角崩坏：没有大气、海面缺失、云渲染不完整还有竖条。
+- **云形状（云噪声）**：`CloudNoiseVolume` shape R 从 4 周期 Worley 主项（0.55·worley+0.45·perlin，Worley 点是锥形尖峰 + Voronoi C1 折痕 → 每个 8 km 格子都长同尺寸小棉球）改为**低频平滑值噪声 fBm**（周期 2 两阶 ×0.65 + 周期 3 一阶 ×0.35），WorleyBillow 改 `smoothstep(1−d/0.85)` 圆顶（G/B/A 仍用）；`GenerateShapeMips/GenerateDetailMips` 之后对**每一级 mip 的红通道做秩归一化** `EqualiseRedMips`（均匀 0..1），粗 mip 不会因盒滤波拉平而在远距阈值化时退化成稀疏点阵；冒烟锁各级 mip 均值 0.42–0.58、方差 ≥0.04。`CloudEffectiveCoverage = saturate(raw)²` 让中覆盖气候带留出蓝天、高覆盖才连片。解析支改软云盖（`coverage·mix(0.35,1.45,shape)` + smoothstep alpha，不用密度阈值），shape 采样 +1 mip 偏置。
+- **地图视角大气/海面**：`Program` 以前只在 `flightView` 分支喂 `SetSkyFromAltitude/SetSkyUp/SetEclipseOccluder`，地图视图 `SkyMode.None` 下 `AtmosphereParams.z=0`、`SkyUp=+Y`、无本影 → 大气散射 pass 退化为拷贝、海面反射/气透视与云气透视缺失。现在两种视图统一按相机目标天体（`inspectBody ?? (!flightView && !trackVessel ? focus : vessel.Body)`）喂参数；`VulkanRenderer` 直接传 `clamp(SkyDensityScale)` 不再按 `SkyMode.Atmosphere` 门控（VAB/无大气天体仍 0）；`SkyAtmosphereScattering` 加 `altitude > radius * 64` 早退防 float32 球壳求交精度崩溃（64R 外 90 km 壳 <0.1 px 不可见）。海面 shader 里上一轮遗留的调试回显 `outColor = vec4(closerThanOcc, muchCloser, farGap, 1.0)` 恢复为 `discard;`（它把被遮挡的地图盘缘海面画成蓝/品红/青亮带，正是"海面缺失 + 假光晕"）。ocean 冒烟禁这三个标识符。
+- **竖条纹根因补全**：云 pass 半分辨率渲染但 `pixelAngle` 按全分辨率算（footprint 小 2×），且没算等距圆柱 `cos(lat)` 经度压缩、无各向异性保守偏置。统一 `CloudWeatherLod = clamp(log2(max(t·pixelAngle,1)/(weatherTexel·max(graze,0.05)·max(cosLat,0.25)))+1, 0, 10)`，`pixelAngle = 4·tanHalfFov·postParams.z/(1+tan²)`；体积 gate/每步采样与解析支共用。冒烟锁 `CloudWeatherLod(`/`CloudEffectiveCoverage(`/`max(cosLat, 0.25)`/`4.0 * tanHalfFov * frame.postParams.z`。
+- **验证**：Release 0 错误；冒烟 atmosphere/ocean/cloud 三项 ok（既有 USSA76 12000 m 失败仍在，glTF 检查因环境 Temp 权限中止）。目检：`artifacts/screenshots/map-after-7.png`（地图审视：蓝色大气晕、海面、大片+零散云系、无竖条）、`map-after-topdown7.png`、`map-after-42c.png`、`map-after-120c.png`、`map-after-system.png`、`map-after-low.png`、`map-after-tunar.png`、`clouds-dawn-after7.png`、`clouds-noon-yaw-after7.png`、`flight-after-alt12/60/200.png`。`AGENTS.md` §3.12 与 `docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 3」已同步。
+
+## 58. 体积云第四轮目检：云更少更轻 + 俯视云顶去羊毛 + 地图云边缘去点阵（2027-01-01）
+
+- **用户反馈**：云可以少一点；地面往上看的平云没问题；从天上往下看云中间一团一团像棉花/羊毛；云太实像一堵墙（不透明度太高，应轻飘飘/虚无）；云边缘还有 bug；地图视角云仍然一格一格的点/一条条横线（在透明边缘）。
+- **变化**：`CloudEffectiveCoverage = c^2.5`（云更少）；`CloudProfile.Density 0.0035→0.0020`、`CloudHeightProfile` 顶部渐隐 `smoothstep(1,0.66,h)`、解析 alpha `min(smoothstep(0.18,0.88,deckCoverage)*limb*weight, 0.92)`（更轻更透）；`CloudSampleDensity` 侵蚀改为按 base 保护厚核 `(1−0.68·base)`（俯视云顶不再被 3.2 km 细节噪声打成羊毛粒）；解析支不再采样 3D 形状纹理，改用 shader 内解析值噪声 `CloudDeckNoise`（4 个球面低频 octave + footprint 淡出 + evolution 三角偏移）——3D 纹理在轨道足迹下 mip 只剩 4–8 voxel，近 Nyquist 采样就是地图云边缘点阵/横线的根因。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（新增 `CloudDeckNoise(`、`CloudAnalytic` 禁 `cloudShapeNoise`、0.92 上限断言；既有 USSA76 失败与 Temp 权限中止照旧）。截图 `artifacts/screenshots/u4-*.png`：`u4-map.png`、`u4-map-low.png`、`u4-map120.png`、`u4-topdown.png`、`u4-alt15.png`、`u4-alt25.png`、`u4-alt200.png`、`u4-dawn.png`、`u4-noon.png`、`u4-noon-yaw.png`。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 4」同步。
+
+## 59. 体积云第五轮目检：竖条/纵列真凶（遮挡判定刀锋比较）+ 形状噪声去格子波 + 鹅绒边缘（2027-01-01）
+
+- **用户反馈**：地图远处云和入大气后从上方俯视的云都是一条条竖条、成行成列像波浪一样重复（怀疑造云函数）；云中心已经很好但边缘仍"一团一团"不是鹅绒感。
+- **根因（竖条）**：不是噪声本身，而是 `CloudAnalytic` 的前景遮挡判定 `sceneDist < occluderLimit − tol`：`occluderLimit` 是 inflated body sphere（R×1.002，比云层中面高 1978 m）的解析求交距离 `tOcc = bRay − sqrt(bRay² − cOcc)`，而 `sceneDist` 由 float32 `invViewProj` 重建（条件数 far/near≈1e7，行星距离下 km 级抖动）。遮挡球在掠射侧先于云层中面被击中，两个大数相减又在盘缘灾难性抵消，布尔判定在云量半透明区域**逐个体素翻转** → alpha 被切成 1 体素宽竖条/横杠。720p 恰好落在阈值一侧所以旧截图看不出；用户 1080p 窗口全中招；地面仰视走纯体积支（`fade=0`）所以正常。与"地图云/大气俯视竖条、地面正常"的现象完全吻合。
+- **修复**：
+  1. 解析支去掉遮挡球求交，改带相对余量的距离比较 `sceneDist < tHit − max(2000, tHit·0.02)`（只藏真正远在云层前的飞船/近景）；体积支 entry/exit 同样加 `max(2000, t·0.02)` 相对余量。冒烟锁三条表达式并禁 `occluderLimit`/`tOcc`。
+  2. 形状噪声重做：`CloudNoiseVolume.GenerateShape` 加周期性域扭曲 + base period 3（3 octave）+ period 5（2 octave）；原 period 2/3 值噪声近似 cos 之和，是"波浪纵列"的第二半根因；`CLOUD_ANTI_TILE` 第二层采样改正交轮换×0.61 缩放并恒混 42%（×1.4 恢复分布方差）。
+  3. 体积支侵蚀改乘法软絮（`wisp·(1−detail)`，厚核 `(1−0.70·base)` 保护）+ `lodDetail` 按 `footprint×1.6` 偏粗，边缘变羽化羽绒、45 km 俯视无麻点。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（既有 USSA76 / Temp 权限中止照旧）。1920×1080 截图：`clouds-map-fixed3.png`、`clouds-map-far-fixed3.png`、`clouds-topdown-fixed3.png`、`clouds-ground-fixed3.png`、`clouds-dawn-fixed3.png`、`v6-map12m-low.png`。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 5」同步。
+
+## 60. 体积云第六轮目检：远距地图海面缺失（同类 float 噪声遮挡）+ 云边缘纤维/絮状（2027-01-01）
+
+- **用户反馈**：地图界面海洋离远了以后有部分不渲染，靠近又渲染出来；云边缘絮状/丝状感不强（地面仰视和俯视都弱，应更像丝）。
+- **海面缺失根因**：海面 shader 在远距/地图（`useMask`）的前景遮挡解算膨胀底球 `tOcc` 并用紧公差 `sceneDist < tOcc − 4.4 km`；`OceanSceneDistance` 的 float32 `invViewProj` 平移量是相机位置（30 Mm 地图 ~3×10⁷），重建误差 km 级且随距离变化，底球又合法先于海面球被击中 → 30 Mm 时整片开阔洋面被 discard（只画了内海），靠近后误差变小又出现。修复：远距/地图分支删掉 `tOcc/discOcc` 解算，改宽相对余量 `sceneDist < tHit − max(2000, tHit·0.02)`；近距飞行保留 `max(1.5, tHit·0.003)`。冒烟改锁该表达式并禁 `tOccDs`/`discOcc`。
+- **云边缘絮状**：体积支改为**阈值前扰动**：先用拉伸 0.66 的细节体素纤维（G/R 脊线 `1−|2g−1|` + B 绒毛 fBm）`shape += fibre·0.55·coverH`，让覆盖度阈值轮廓自身变成絮状撕边（只影响 raw∈(0,1) 过渡带，实心核不动），再乘 `softSkirt` 软裙；解析远距支加 `CloudDeckFringe`（R/80、R/170 各向异性拉伸值噪声 + footprint 淡出）扰动半透明带 alpha（±1.15）。旧的"乘法 ±20% 密度"积分后几乎看不出。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（既有 USSA76 / Temp 权限中止照旧）。1920×1080 截图：`clouds-map-fixed4.png`、`clouds-map-far-fixed4.png`（30 Mm 开阔洋面完整）、`v8-map30m-nocloud.png`（去云对照）、`clouds-topdown-fixed4.png`、`clouds-ground-fixed4.png`、`v10-alt20.png`。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 6」同步。
+
+## 61. 体积云第七轮目检：斜视云缘横向台阶（纤维拉伸）+ 云过亮发光（光照缩放）（2027-01-01）
+
+- **用户反馈**：从地面斜着往远处看时云层边缘有一条一条的横线；云整体太亮，像在发光。
+- **横线根因**：第六轮的体积支纤维噪声把查表坐标沿本地水平轴拉伸 0.66（特征拉长 ~3×），阈值轮廓被拉成水平条带；俯视不明显，斜视地平线附近的云缘就是一排排横向台阶。修复：`uvwFibre = uvwDetail·0.83 + offset` 各向同性第二层采样（删 `strandAxis`），阈值扰动 0.55→0.50，絮状来自脊线本身；冒烟禁 `strandAxis`、锁 `uvwFibre`。
+- **过亮根因**：云相位函数归一在 ~1 而太阳辐射 3.0 → 云顶 3–7 场景亮度全部削白 + bloom；环境项 `0.08+1.05·daylight` 仅天光就 ~0.85。修复：`CLOUD_LIGHT_SCALE = 0.34` 缩放直接光/多次散射（解析支+体积支），环境改 `0.06+0.36·daylight`（云顶 ~1.0–1.2、暗面 ~0.35）；冒烟锁 `CLOUD_LIGHT_SCALE`。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（既有 USSA76 / Temp 权限中止照旧）。1920×1080 截图：`clouds-ground-fixed5.png`、`clouds-diag-fixed5.png`、`clouds-dawn-fixed5.png`、`clouds-topdown-fixed5.png`。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 7」同步。
+
+## 62. 体积云第八轮目检：seaside / reentry 启动云不对（掠射步进抖动 + 交叉溶解带高度）（2027-01-01）
+
+- **用户反馈**：用 `play-seaside.cmd` 与 `play-reentry.cmd` 启动云不对，用 `play.cmd` 启动正常，怀疑脚本。
+- **结论**：脚本只是转发 `--seaside` / `--reentry --distance 24 --yaw 1.9 --pitch 0.2`，没问题；是两个模式把一直存在的渲染问题暴露出来。复现 1920×1080 frame 60：`--seaside` 顶部地平线云堤成片横向扫描线；`--reentry`（75 km）云糊成灰白无细节。
+- **修复 1（seaside 横纹）**：体积步进原来只给首步加绝对 jitter（< 首步几十~几百米），掠射尾部步长 ~4 km 且逐行相对位置一致 → 相干横纹。改为每步在自身 `dt` 内抖动 `ts = t + dt·jitter`（位置/高度/天气 lod/footprint 用 `ts`，积分仍用 `dt`），大末步去相关为细颗粒。
+- **修复 2（reentry 灰白糊）**：`RenderExtract.AddCloudVolume` 交叉溶解带旧 `farAlt = max(50 km, 12·thickness)` = 63.6 km → 带 35–86 km，76 km 起点 `fade≈0.81` 由模糊的解析 `CloudDeckNoise` 主导。改为 `farAlt = max(160 km, (low?16:30)·thickness)` → 带 ≈87–215 km（大气顶 86 km 之上），大气内（含 reentry/45 km）纯体积步进，轨道/地图才走解析。
+- **验证**：Release 构建 0 错误；冒烟 cloud/ocean/atmosphere 三项 ok（既有 USSA76 失败与 Temp 权限中止照旧）。1920×1080 截图：`clouds-seaside-fixed6.png`、`clouds-reentry-fixed6.png`、`clouds-ground-fixed6.png`（回归未变）；`v14-alt45.png`、`v14-alt200.png`（200 km `fade≈0.88` 仍解析轨道云盖）。`AGENTS.md` §3.12、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 8」同步。
+
+## 63. 抗锯齿系统：SMAA 1x 后处理 + 掩码材质 alpha-to-coverage（2027-01-01）
+
+- **背景**：用户反馈原 4× MSAA 观感不佳。排查确认实现无错（scene pass 4× HDR + 4× depth + Average resolve），但 MSAA 只覆盖不透明几何轮廓且只有 5 档覆盖率；alpha 裁边（无 A2C）、着色/高光/纹理高频、透明层、粒子/尾焰、线 overlay、海面 coverage、云上采样、SSR 都不受 MSAA 影响。用户拍板加 SMAA 并顺手补 alpha-to-coverage。
+- **落地**：`AntiAliasingMode { Off=0, Smaa1x=1 }`、`Scene.AntiAliasing` 默认 `Smaa1x`；新文件 `AntiAliasing.cs`、`Smaa.cs`、`ShaderSources.Smaa.cs`、`VulkanRenderer.AntiAliasing.cs` + `AntiAliasing/SmaaAreaTex.bin`（179,200 B）/`SmaaSearchTex.bin`（1,024 B，嵌入资源，来源 `iryoku/smaa@71c806a` MIT，`tools/SmaaTools/fetch_luts.py` 校验 SHA-256）。合成 `RecordCompositePass(targetImage, targetView, finalLayout)`：Off 直写交换链（旧路径不变）；On 写 `_ldrImage` → EdgeDetection（RG8）→ BlendWeight（RGBA8，Area/Search LUT）→ NeighborhoodBlending 写交换链 `PresentSrcKHR` → UI（UI 在 SMAA 之后，逐像素不受影响）。描述符 5 绑定：0 LDR、1 edges、2 weights、3 area、4 search；16 B push 常量 `(1/w,1/h,w,h)`。三张交换链尺寸目标在 `CreateSwapchainResources→CreateSmaaTargets` 建、`Resize`/`Dispose` 释放、`UpdateSmaaDescriptors` 重写。
+- **关键坑 1（绑定错位）**：首版 weight/blend 着色器按各自 0/1/2 声明 binding，而描述符表是 0..4 → weight 读到 LDR 当 edges、blend 读 edges 当 weights，轮廓全是黑点（`aa-crop-smaa-nose.png` 早期）。修正为统一 0..4 绑定后正常（冒烟锁绑定字符串）。
+- **关键坑 2（SMAA 不能叠 4× MSAA）**：4× MSAA 解析后的边是多级渐变，SMAA 1× 的 1 px 阶跃形态学假设被打破，轮廓呈点状噪点（`aa-test-smaa.png` 早期；对比单采样 + SMAA 干净）。故改为**二选一**：默认 `--aa smaa`（High/Low 都单采样场景 + SMAA 1×，High 默认反而比 4× MSAA 快约 1 ms）；`--aa off` 启动时 High 才保留 4× MSAA 旧路径（Low 仍单采样）。`SupportsSmaa = _sampleCount == 1`；MSAA 场景忽略 `Smaa1x`；设置页 `Anti-aliasing` 按钮逐帧切 OFF/SMAA，`--aa off` High 时只读显示 `MSAA`。Viewer `--aa off|smaa` → `RenderHost` → `VulkanRenderer` ctor 第 5 参 `antiAliasing`（默认 Smaa1x）。
+- **alpha-to-coverage**：`PbrMaskedFragment(multisampledDepth)`（`ALPHA_TO_COVERAGE 1`）：`alphaMode==1` 不 discard，`maskCoverage = clamp((alpha − alphaCutoff)/max(fwidth(alpha),1e-5) + 0.5, 0, 1)` 写进输出 alpha；专用 `_pbrMaskedPipeline`/`_pbrMaskedNoCullPipeline`（`AlphaToCoverageEnable = true`）只在 MSAA 路径创建，`RecordScenePass` 按 variant（bit0 双面、bit1 Mask+A2C）选管线。共享 PBR 管线不全局开 A2C（不透明 alpha 是 SSR opt-in 掩码，会被清零）。普通 `PbrFragment` 保留原签名与二进制 discard（既有冒烟反射兼容）。默认 SMAA 路径镂空边由 SMAA 抗；当前默认内容无 Mask 材质。
+- **验证**：Release 构建 0 错误；冒烟新增 `anti-aliasing: SMAA 1x tables, shaders, bindings and default mode are wired`、`alpha-to-coverage: masked MSAA variant …` 两条全过（既有 USSA76 失败与 GltfImporter Temp 权限中止照旧）。1080p 截图与 diff：默认 SMAA vs off `mean abs diff≈0.06–0.09`、`|Δ|>16` 0.1–0.5%，差异只在轮廓/细线/细节边缘，UI 面板全黑（不变）；`aa-crop-ground-smaa-nose.png` / `aa-crop-ground-smaa-engine.png` 轮廓平滑；地面/海边/轨道/地图/VAB/设置页/低画质截图齐全（`artifacts/screenshots/aa-*.png`）。性能（RTX 2060 SUPER 1080p）：low+smaa 36.6 fps vs low+off 37.4 fps（SMAA ≈ +0.6 ms）；high+smaa 32.7 fps vs high+msaa 31.6 fps。更高分辨率（`--size 2564x1415 --frames 300`，各两次）：SMAA 31.3 / 31.6 fps vs off(4× MSAA) 30.7 / 33.6 fps，差异在 CPU 瓶颈噪声内；本机桌面把 `--size 3840x2160` 钳到 2564×1415，真 4K 帧率未能实测（显存按 10 B/px 推算 4K ≈ 83 MB）。`--minimize-test --frames 240` 通过（resize 重建+描述符重写）；xunit 复跑仍被 testhost 权限拒绝（Win32Exception 5，环境既有问题）。`AGENTS.md` §3.1/§3.3/§3.13/§5/§9/§10、本计划文档同步。未提交（按约定等用户指示）。
+## 64. 云的光照方向修正：从天上往下看"下面亮上面暗"（2027-01-01）
+
+- **背景**：用户反馈从天上往下看云时"下面亮上面暗"，按理太阳在上面照、云顶也应该亮。复现：默认着陆点 `sunAngle=2.9°`（太阳近乎正顶），`--distance 30000 --pitch 1.45` 俯视云顶与地面平视云底对比，云像素平均亮度都是 ~207（p10–p90 仅 ~10 级）——云顶平灰、云底和云顶一样白，没有上亮下暗。
+- **根因（三条叠加，均在 `CloudVolumetric` 光照里）**：① 太阳光步 `0.15·thickness/4`（总长约 800 m）太短，云中下部样本的 `tauSun` 只有 ~1.5，`beer≈0.2` 仍很亮，云身挡不住照向云底的太阳；② `powder = mix(1, 1−e^-2ρ, 0.65)` 把低密度云顶渐隐带（ρ≈0.1–0.4）压到 0.4–0.6 倍直射光，云冠发灰；③ 环境光自遮蔽 `ao mix(0.72, 1.0, …)` 太平均，云底单靠天光就接近白。
+- **修复**：`lightStep = (0.45 * thickness) / CLOUD_LIGHT_STEPS`（厚核 `tauSun≈3.7`、`beer≈0.02`，云底进入自身阴影；云顶薄层立刻出云保持全亮）；`powder` 权重 0.65 → 0.20；`ao = mix(0.42, 1.0, smoothstep(0.0, 0.70, h)) * (1−0.10·density)`。`CLOUD_LIGHT_SCALE` 与环境系数不动；解析远距支（只按法线打光）不变。
+- **验证**：Release 构建 0 错误；冒烟 `cloud pass` 通过（新增锁 `0.45 * thickness`、powder `0.20)`、`mix(0.42, 1.0, smoothstep(0.0, 0.70, h))` 三条；既有 USSA76 / Temp 权限中止照旧）。截图：俯视云顶 `_fix-above.png`（明亮白云 + 蓝灰凹处阴影，旧 `_diag-above-ground.png` 平灰）、地面仰视 `_fix-ground.png`（云带 p10 153 / p50 183 / p90 217，旧 `clouds-ground-fixed6.png` p10 175 / p50 208 / p90 214 几乎平白）、`--seaside` `_fix-seaside.png`、`--reentry --distance 24 --yaw 1.9 --pitch 0.2` `_fix-reentry.png`（云顶亮、底部/背光蓝灰）。`AGENTS.md` §3.12（光照 + 坑㉑）、`docs/clouds/0001-volumetric-cloud-plan.md` §12「修复记录 9」同步。未提交。
+
+## 65. 云的距离增亮：detail 体素脊线 mip 均值漂移（2027-01-01）
+
+- **背景**：用户反馈远处云层总是比近处亮。复现：太阳正顶，30 km 俯视（`--distance 30000 --pitch 1.45`）远/近云平均亮度 208 vs 199–204。
+- **根因**：`CloudSampleDensity` 纤维项 `strandHigh = 1−|2·fibres.g−1|` 的折叠在 g=0.5，box 滤波粗 mip 使 G 通道脊线均值从 L0 0.610 漂到 L2 0.719（probe `GenerateDetailMips`：0.610/0.671/0.719/0.716/0.714）；固定基线 0.68 下 `fibre` 均值 −0.168 → −0.068，远处 `shape += fibre·0.50·coverH` 多出 ~+0.05·coverH → 远云更密、更遮光、更亮。R 通道每级 `EqualiseRedMips`（strandLow 均值 0.5）、B wispy 均值稳定，无偏。
+- **修复**：`strandBaseline = clamp(0.68 + 0.0675·lodDetail − 0.0065·lodDetail², 0.68, 0.79)`，fibre 用 `strandHigh − strandBaseline`；近处观感不变，远云去掉额外密度。冒烟新增锁 `strandBaseline` / 多项式。
+- **验证**：Release 构建 0 错误；冒烟 `cloud pass` 通过（既有 USSA76 / Temp 权限中止照旧）。30 km 俯视远/近云亮度梯度 208→199 压平为 204→201–203；地面近距逐行统计不变；75 km 再入只剩贴地平线的物理空气透视亮晕。截图 `clouds-distancefix-above.png` / `clouds-distancefix-ground.png` / `clouds-distancefix-reentry.png`。`AGENTS.md` §3.12（坑㉒）、`docs/clouds/0001-volumetric-cloud-plan.md`「修复记录 10」同步。未提交。
+
+## 66. UI 资源独立 Release 包（ui-v1：分级系统图标）（2027-01-01）
+
+- **背景**：用户要求把刚画的 KSP 风格分级系统扁平 UI 资源（`artifacts/staging-ui/`：发动机 / 堆叠分离器 / 径向分离器三枚 512² 方形图标 + 1920×1080 总览图）也像零件模型一样做一个**单独的** GitHub Release 包，并写进规则：以后 UI 资源都单独走一条 Release 线（`ui-vN`）。
+- **落地**（对齐 `models-vN` 资产管线，但独立成线）：
+  - `tools/ui/draw_staging_ui.py`：分级 UI 生成器（从 `artifacts/` 收进仓库的规范位置，新增 `--out DIR` 与 `generate(out_dir)` 入口；图形/配色与定稿一致：发动机左下带肋喷管为唯一喷管、右上又短又大的截锥座 + 厚法兰、无圆球）。
+  - `tools/ui/pack_ui_release.py --tag ui-vN [--module staging]`：生成到 `_scratch/ui_release/<tag>/<module>/` → 打 `tsp-ui-<module>-<vN>.zip`（zip 内路径 = 清单 `files[].path`，固定时间戳，字节可复现）→ 重写 `data/ui/manifest.json`（`kind: "ui"`、`packages[]`：`name/title/archive/url/sha256/bytes/files[]`）。
+  - `tools/TSP.Assets` 扩成两种清单形状：`models`（原模型，`partId`/`entry`）与 `packages`（UI，`name`）；下载改为整包读入内存校验 + 内存中 `ZipArchive` 解压（不落临时文件——本机受限环境写 `%TEMP%` 会被拒绝，之前模型拉取的 Temp 权限问题同源）；新增 `scripts/fetch-ui.cmd`（`verify` / `fetch --force`），`.gitignore` 加 `/data/ui/*/`。
+  - **上传**：GitHub Release **`ui-v1`**（target `main`，独立于 `models-v7`），资产 `tsp-ui-staging-v1.zip`（285,333 B，sha256 `3112e5a644eafd2e687345ab1315de4f21ac5568eecbd82624afac89eb73bf91`，4 个文件：`staging/icon_engine.png`、`icon_decoupler_stack.png`、`icon_decoupler_radial.png`、`staging_ui_preview.png`）。
+- **验证**：`dotnet build tools/TSP.Assets -c Release` 0 错误；`scripts\fetch-ui.cmd` 从线上 Release 拉取 → `解压并校验通过（4 个文件）`，`verify` → `1 个资源包 / 4 个文件`；`TSP.Assets verify --manifest data\models\manifest.json` 回归 `9 个模型 / 108 个文件` 通过；`data/ui/staging/*.png` 与 `artifacts/staging-ui/` 逐文件 SHA-256 一致。
+- **规则**：`AGENTS.md` 新增 §3.14「UI 资源与独立 Release 包（`ui-vN`）」并在 §3.4 发布时机规则、§2 仓库结构里登记 `tools/ui/`、`data/ui/`、`scripts/fetch-ui.cmd`；`README.md` 同步。发布时机与模型一致：只改资源默认只更新本地，用户明确说「上传」/「push」才打包上传新 `ui-vN` Release，且每次新包用新 tag。未提交（按约定等用户指示）。
+
+## 66. 地平线云层发亮的真凶：掠射长路径步进 + 缺少体积支 limb 淡出（2027-01-01）
+
+- **背景**：第十轮 mip 偏置修复后用户反馈"还是一样"：只有地平线附近的云层明显比近处亮，没有随距离的渐变。隔离实验（临时改 shader 后还原）：去 `airIn` → 地平线云变暗褐剪影；有界气透视/降 `airIn` 系数 → 仍发白；只输出 `scattered` → 地平线仍是一整圈白带。根因：近切线视线穿过云层壳底，壳内路径数百公里、指数步进首步即公里级；大 `dt` 的抖动采样点若落在太阳直射的云顶薄层，`sigma*dt >> 1` 一步把 transmittance 归零，整像素颜色=该云顶亮点的颜色，近距离从云底穿入的云则是暗云腹（近暗远亮、只有地平线一圈）。解析支已有 `limb = smoothstep(0.03, 0.30, graze)`，体积支缺对应项。
+- **修复**：`CloudVolumetric` 返回乘 `limbFade = smoothstep(0.02, 0.14, grazeEntry)`，其中 `grazeEntry = abs(dot(normalize(CloudToBody(viewDir*tEntry − q0, bodyRot)), viewDirBody))`；premult 与 alpha 同乘 = 覆盖率随掠射角平滑淡出。保留原 `airT/airIn` 物理气透视（避免褐色剪影/发黄）。冒烟锁 `grazeEntry` / `limbFade` / `alpha) * limbFade;`。
+- **验证**：Release 构建 0 错误，冒烟 `cloud pass` 通过。默认地面视角地平线附近 y=300–340 的云亮度 p90 从 209–214 → 180–191（无云天空 181），亮白平带消失、近云不变；`--seaside` 地平线云堤柔和渐隐；俯视近云不变；75 km 再入与原图一致（临边亮带主要是大气/行星本体，`--no-clouds` 对照云仅贡献 ~5–10 级）。截图 `clouds-horizonfix-ground.png` / `clouds-horizonfix-seaside.png` / `clouds-horizonfix-above.png`。`AGENTS.md` §3.12 坑㉓、云计划「修复记录 11」同步。未提交。
+
+## 67. 云分布网格感：值噪声晶格 + 轴对齐采样 → 周期梯度噪声 + 整数剪切 + 独立正交旋转（2027-01-01）
+
+- **背景**：用户反馈云层分布看起来像偏好生成在网格线上（俯视/高空呈方格行列），怀疑噪声函数问题。复现 `--orbit --alt 60`：云块偏圆角方块并略呈行列；地图视图走解析支（`CloudDeckNoise`），看不到 3D 形状噪声的网格。
+- **根因**：① `CloudNoiseVolume.GenerateShape` 的主场为 lattice-corner 值噪声 fBm（角点梯度为 0），阈值化后云块沿立方格点成方块；② 噪声体直接在体固连 x/y/z 采样（格点平面与行星坐标面平行）；③ 着色器抗平铺第二查找 `vec3(-uvw.z, uvw.x, -uvw.y)` 只是轴置换，两套查找共享轴向格点平面并互相加强；detail 查找也未旋转。
+- **修复**：生成端 `PeriodicValue` 主场换周期梯度噪声 `PeriodicGradient`（12 向 improved Perlin，坐标取模保持严格周期），`FbmPeriodic` 每级 octave 加不同幺模整数剪切矩阵（周期不变、打散格点方向）；`GenerateShape` 加第二层周期 3 梯度扭曲 + `WorleyBillow` 混合，定稿 base period 4（3 octave）+ period 7（2 octave）、权重 0.46/0.38/0.16、billow 0.16，mip rank 归一化不变。采样端给 shape/anti-tile/detail/太阳光步进乘固定非轴对齐正交旋转矩阵（`CLOUD_NOISE_ROT` / `CLOUD_NOISE_ROT_ALT` / `CLOUD_NOISE_ROT_DETAIL`），light step 必须与主采样同旋转。冒烟锁四处旋转乘法与 `PeriodicGradient` 存在、禁旧轴置换。
+- **验证**：Release 构建 0 错误，冒烟 `cloud pass` 通过。60 km 俯视、30 km 正顶与默认地面视角云形不规则、无方格行列；截图 `clouds-noisefix-alt60.png` / `clouds-noisefix-ground.png` / `clouds-noisefix-above.png` / `clouds-noisefix-map.png`。`AGENTS.md` §3.12 坑⑭/坑㉔、云计划「修复记录 12」同步。未提交。
+
+## 68. 云 pass 的摄像机视角剔除：视锥剔除整卷 + 未命中云壳的像素提前丢弃（2027-01-01）
+
+- **背景**：用户问是否一次渲染了全球范围的云、能否按玩家摄像机视角做遮挡剔除。实际云是半分辨率屏幕空间逐像素视线步进，只处理视锥内屏幕像素；全球天气图只是启动生成的数据纹理；行星背面/地形前方云已由射线-球壳求交与 `sceneDist` 深度比较逐像素遮挡。
+- **新增**：① `VulkanRenderer.Clouds.cs` 新增 `CloudVolumeInView`——云壳外接球（球心 `CenterDir·(R+altitude)`、半径 `(R+top)·1.01`）在相机位于球外时做视锥球-平面测试，整卷剔除；全部卷不可见时跳过整个 march+composite。② `ShaderSources.Clouds.cs` 在 `main` 里先算 `bRay`，`a0 >= top` 时 `discCull <= 0 || bRay + sqrt(discCull) <= 0` 直接 `return`（未命中云壳的空天像素不再读场景深度/天气图）；命中像素仍走原 `sceneDist` 深度遮挡。冒烟新增锁 `(bRay + sqrt(discCull)) <= 0.0`。
+- **验证**：Release 全量构建 0 错误，冒烟 `cloud pass` 通过（USSA76 FAIL 与 GltfImporter 临时目录中止为既有）。地面/60 km 俯视/30 km 顶视/地图四视角 diff 一致（alt60 少量差异来自墙钟云演化相位）。`AGENTS.md` §3.12、云计划「修复记录 13」同步。未提交。
