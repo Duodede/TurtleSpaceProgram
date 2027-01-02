@@ -4739,3 +4739,33 @@ VAB 自定义装填让液氢远少于液氧，液氢烧到 0 后段里还剩大�
   （216 + 右边距 16 = 2×(球半径 84 + 球边距 40)，中心正好落在导航球中轴线上）；底边 `y = speedY - 8*scale`（贴着速度数值上方），
   卡片仍向上堆叠、标题在整堆上方。地图视图共用同一函数，因此两视图一致。
 - 验证：`--orbit`/`--map` 1320×900 截图 `hud_staging_right.png` / `hud_staging_right_map.png`，位于导航球正上方、不遮速度/SAS 按钮。
+
+### 77 VAB 连接节点与点击式拿取/放置/删除（2027-01-02）
+
+**需求**：倾斜部件上放新部件会出错 → 定义带方向的顶/底连接节点（两个顶部节点不能接，除非翻过来）；倾斜节点连接限 45°，
+接上去的部件顺着被接件倾斜；拿取时显示全部可用节点（含拿取件）；拿取改为点击后跟随光标、再点击才放置；允许不连接主装配体
+（临时放在边上）；删除不再要求拖到删除区（改成新交互）；根部件要能删。
+
+**Core `VabCraft`**：
+- 每个部件两个节点 `VabNodeSide.Top/Bottom`（局部 ±Length/2，外法线 ±Y，随 `Orientation` 旋转）。
+  `TryComputeNodeSnap` 枚举携带根的两个节点，选与 `-目标节点法线` 夹角 ≤ `MaxNodeAttachAngleDegrees=45°` 且最小的一个，
+  `Quat.FromToRotation` 得 `_carryRotation` 对齐；根中心 = 目标节点世界位置 − 旋转后的节点局部偏移；子件随旋转倾斜。
+  竖直根顶部吸竖直件会自动用携带件**底部**节点；翻 180° 的件用**顶部**节点对上根顶部节点（tests: `VabNodeConnectionTests`）。
+- 占用判定结构化：`IsNodeOccupied(partIndex, side)` 查子件 `Attach==StackTop/StackBottom` 与自身 `OwnConnectedNode`；
+  `TrySnapCarryByRay` 先找射线附近 ≤0.9m 的空闲节点（`TrySnapToNodeNearRay`），再走命中区域（端帽/上下 28% 节点 + 另一节点兜底，
+  中段侧壁保留 Surface 侧贴）。
+- `GetCarryNodes()` 输出已放部件空闲节点 + 拿取根两节点（`VabConnectionNode`）；Viewer 投影成 `VabNodeMarkerView`
+  在 `VabUi.DrawNodeMarkers` 画圆环+法线短线（绿=空闲、橙=拿取件、黄亮=吸附）。
+- 自由放置：`ConfirmCarry` 不再要求 `CarrySnapped`；未吸附时 `Parent=-1, Attach=Root` 放在原地（森林）。`MainRootIndex()`
+  取节点最多的树为主装配体；`ExportLayout` 只导出主装配体（边长临时件不入 craft）。`ExportLayout` 改按主树重映射父下标。
+  `BeginCarry(partId)` 永远进入携带（空场景也不自动落位）；`ClickSidebarPart` 保留旧语义给测试/演示。
+  `CarryLocalExtents/CarryFitsAt` 按 `_carryRotation` + 倾斜 AABB 计算。
+- 删除：`DeleteCarried` 对根部件同样有效；UI 点删除区即删。
+
+**Viewer**：`VabSession.OnSidebarPartPressed → BeginCarry`、`TryPickUp` 不置按住标记；删除旧 `CarryPressHeld` 松手放置/松手删除块；
+Program 携带中左键点删除区立刻 `DeleteCarried`；画布左键携带时 `ConfirmCarry`（吸附接节点 / 未吸附自由放）。
+`VabUi` 删除区文案改 `DELETE BIN` / `CLICK TO DELETE`，提示改“点选拿起、再点放置、点删除区删除”；节点标记在 `VabUi.Draw` 画。
+`--vab-node-test` 自检（30° 倾斜根 + 子件顺着倾斜 + 头锥吸附 + 节点数）；`--vab-test`/`--vab-tools-test` 适配 `BeginCarry`。
+
+**验证**：Core VAB 测试 50/50（含新增 4 条节点测试）、全量 456/456；`--vab-test` PASS、`--vab-tools-test` PASS、
+`--vab-node-test` PASS、`--vab-side-demo` 正常；截图 `artifacts/screenshots/vab_nodes_tilt.png`（倾斜链 + 节点标记）。

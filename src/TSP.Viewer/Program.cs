@@ -843,8 +843,10 @@ static unsafe void Run()
     bool vabLaunchTest = launchArgs.Contains("--vab-launch-test");
     bool vabSideDemo = launchArgs.Contains("--vab-side-demo");
     bool vabToolsTest = launchArgs.Contains("--vab-tools-test");
+    // --vab-node-test：节点连接自检（倾斜 30° 节点吸附 + 子件顺着倾斜 + 节点标记截图）。
+    bool vabNodeTest = launchArgs.Contains("--vab-node-test");
     bool vabActive = launchArgs.Contains("--vab") || vabDemo || vabTest || vabMenuStart || vabLaunchTest || vabSideDemo
-        || vabToolsTest;
+        || vabToolsTest || vabNodeTest;
     var vab = new VabSession { MenuOpen = vabMenuStart };
     const string VabCraftPath = "saves/tulsat-1.craft";
 
@@ -2854,13 +2856,17 @@ static unsafe void Run()
                 {
                     if (Log.Frame == 10)
                     {
-                        // 首件：点击竖栏 → 悬浮在房间半空（不落地）。
+                        // 首件：点击竖栏 → 进入携带（跟随光标）；再点画面确认 → 悬浮在房间半空（不落地）。
                         vab.OnSidebarPartPressed(vabParts[0]);
-                        VabPartPlacement first = vab.Craft.Parts[0];
-                        bool floating = vab.Craft.Count == 1 && !vab.Craft.IsCarrying
-                            && first.BaseY > 1.0
-                            && Math.Abs(first.CenterY(vabParts[0]) - (VabRoom.Height * 0.5)) < 1e-6;
-                        Log.Info($"[vab-test] frame10 floating={floating} baseY={first.BaseY:F2} count={vab.Craft.Count}");
+                        bool carryingFirst = vab.Craft.IsCarrying && vab.Craft.Count == 0;
+                        vab.Craft.MoveCarryFree(0.0, VabRoom.Height * 0.5, 0.0);
+                        VabPartPlacement? firstPlaced = vab.Craft.ConfirmCarry();
+                        bool floating = carryingFirst && firstPlaced.HasValue
+                            && vab.Craft.Count == 1 && !vab.Craft.IsCarrying
+                            && firstPlaced.Value.BaseY > 1.0
+                            && Math.Abs(firstPlaced.Value.CenterY(vabParts[0]) - (VabRoom.Height * 0.5)) < 1e-6;
+                        Log.Info($"[vab-test] frame10 floating={floating} baseY={(firstPlaced?.BaseY ?? 0):F2} " +
+                                 $"count={vab.Craft.Count} carryingFirst={carryingFirst}");
                     }
                     else if (Log.Frame == 20)
                     {
@@ -2943,6 +2949,8 @@ static unsafe void Run()
                     PartDefinition tankDef = PartCatalog.Require("tsp-tank-3m");
                     PartDefinition engineDef = PartCatalog.Require("tsp-engine-3m");
                     vab.OnSidebarPartPressed(tankDef);
+                    vab.Craft.MoveCarryFree(0.0, VabRoom.Height * 0.5, 0.0);
+                    bool rootPlaced = vab.Craft.ConfirmCarry() is not null;
                     vab.OnSidebarPartPressed(engineDef);
                     bool snapped = vab.Craft.TrySnapCarryByRay(
                         new Double3(10.0, VabRoom.Height * 0.5, 0.0), new Double3(-1.0, 0.0, 0.0), out int hitIndex);
@@ -2989,10 +2997,10 @@ static unsafe void Run()
                         out _, out _, out VabGizmoView gizmoCheck) && gizmoCheck.Visible
                         && gizmoCheck.AxisValid[0] && gizmoCheck.AxisValid[1] && gizmoCheck.AxisValid[2];
 
-                    bool pass = snapped && hitIndex == 0 && placed && symmetric && resourceEdited
+                    bool pass = rootPlaced && snapped && hitIndex == 0 && placed && symmetric && resourceEdited
                         && vab.Craft.SymmetryCount == 4 && vab.Craft.SelectedPart == 1
                         && groupSynced && movedAll && gizmoBuilt;
-                    Log.Info($"[vab-tools-test] {(pass ? "PASS" : "FAIL")} snapped={snapped} placed={placed} " +
+                    Log.Info($"[vab-tools-test] {(pass ? "PASS" : "FAIL")} rootPlaced={rootPlaced} snapped={snapped} placed={placed} " +
                              $"parts={vab.Craft.Count} symmetric={symmetric} resourceEdited={resourceEdited} " +
                              $"menu={vab.PartMenuIndex} tool={vab.Tool} selected={vab.Craft.SelectedPart} " +
                              $"groupSynced={groupSynced} movedAll={movedAll} gizmoBuilt={gizmoBuilt}");
@@ -3023,7 +3031,6 @@ static unsafe void Run()
                 VabGizmoView? vabGizmo = null;
                 if (vab.MenuOpen)
                 {
-                    vab.CarryPressHeld = false;
                     if (clicked)
                     {
                         if (VabUi.HitMenuButton(0, mouse, host.Width, host.Height, uiScale))
@@ -3055,7 +3062,16 @@ static unsafe void Run()
                     bool overCanvas = !overSidebar && !overButtons && !overStaging && !overToolbar
                         && !overPartMenu && !overDeleteZone;
 
-                    if (clicked && overExit)
+                    if (clicked && overDeleteZone && vab.Craft.IsCarrying)
+                    {
+                        // 携带模式不再按住拖动：光标移到删除区点一下即可删除（根部件也走这条路）。
+                        bool fromScene = vab.Craft.CarriedFromScene;
+                        vab.Craft.DeleteCarried();
+                        vab.ClosePartMenu();
+                        vab.Status = fromScene ? "Part deleted" : "Part discarded";
+                        Log.Info($"[vab] delete carried fromScene={fromScene} remaining={vab.Craft.Count}");
+                    }
+                    else if (clicked && overExit)
                     {
                         requestExit = true;
                     }
@@ -3274,8 +3290,9 @@ static unsafe void Run()
                             }
                             else if (vab.Craft.IsCarrying)
                             {
+                                // 点击放置：吸附到节点就按节点接上，没吸附就自由放在光标位置。
                                 if (vab.Craft.ConfirmCarry() is not null)
-                                    vab.CarryPressHeld = false;
+                                    vab.Status = "Part placed";
                             }
                             else if (vab.Tool != VabToolMode.None && gizmoHover >= 0)
                             {
@@ -3397,25 +3414,6 @@ static unsafe void Run()
                             }
                         }
 
-                        // 从竖栏/部件上按下并拖到画面后松手：吸附上了才放置；拖到删除区则删除（子树一起）。
-                        if (vab.Craft.IsCarrying && vab.CarryPressHeld && !mouseDown)
-                        {
-                            if (overDeleteZone)
-                            {
-                                bool fromScene = vab.Craft.CarriedFromScene;
-                                vab.Craft.DeleteCarried();
-                                vab.ClosePartMenu();
-                                vab.Status = fromScene ? "Part deleted" : "Part discarded";
-                                Log.Info($"[vab] delete carried fromScene={fromScene} remaining={vab.Craft.Count}");
-                            }
-                            else if (overCanvas && vab.Craft.CarrySnapped)
-                            {
-                                vab.Craft.ConfirmCarry();
-                            }
-
-                            vab.CarryPressHeld = false;
-                        }
-
                         // 右键：携带中取消携带；否则对部件打开资源菜单。
                         if (rightClicked)
                         {
@@ -3445,6 +3443,48 @@ static unsafe void Run()
                     }
                 }
 
+                if (vabNodeTest && Log.Frame == 10)
+                {
+                    vab.Craft.Clear();
+                    vab.Craft.SetSymmetryCount(1);
+                    vab.Tool = VabToolMode.None;
+                    vab.ClosePartMenu();
+
+                    // 根贮箱倾斜 30°；再拿一个贮箱接到它的顶部节点 → 子件应顺着倾斜 30°。
+                    vab.Craft.BeginCarry("tsp-tank-3m");
+                    vab.Craft.MoveCarryFree(0.0, VabRoom.Height * 0.5, 0.0);
+                    bool rootPlaced = vab.Craft.ConfirmCarry() is not null;
+                    vab.Craft.SelectPart(0);
+                    bool tilted = vab.Craft.RotateSelected(VabAxis.Z, 30.0 * Math.PI / 180.0, includeConnected: false);
+                    vab.Craft.BeginCarry("tsp-tank-3m");
+                    bool childSnapped = vab.Craft.TrySnapCarryTo(0, preferAbove: true);
+                    VabPartPlacement? childPlaced = childSnapped ? vab.Craft.ConfirmCarry() : null;
+                    bool tiltedWithChild = false;
+                    if (childPlaced is not null)
+                    {
+                        Quat rootR = vab.Craft.Parts[0].EffectiveRotation;
+                        Quat childR = vab.Craft.Parts[1].EffectiveRotation;
+                        Double3 a = rootR.Rotate(Double3.UnitY);
+                        Double3 b = childR.Rotate(Double3.UnitY);
+                        tiltedWithChild = Math.Abs(a.X - b.X) < 1e-5 && Math.Abs(a.Y - b.Y) < 1e-5
+                            && Math.Abs(a.Z - b.Z) < 1e-5;
+                    }
+
+                    // 再拿一个头锥吸附到倾斜贮箱的顶部节点并保持携带，供截图看节点标记。
+                    vab.Craft.BeginCarry("tsp-nose-3m");
+                    bool noseSnapped = vab.Craft.TrySnapCarryTo(1, preferAbove: true);
+                    IReadOnlyList<VabConnectionNode> nodes = vab.Craft.GetCarryNodes();
+                    bool nodesShown = nodes.Count >= 4
+                        && nodes.Any(n => !n.IsCarried && !n.IsSnapped)
+                        && nodes.Any(n => n.IsCarried && n.IsSnapped);
+
+                    bool pass = rootPlaced && tilted && childSnapped && childPlaced is not null
+                        && tiltedWithChild && noseSnapped && nodesShown;
+                    Log.Info($"[vab-node-test] {(pass ? "PASS" : "FAIL")} rootPlaced={rootPlaced} tilted={tilted} " +
+                             $"childSnapped={childSnapped} tiltedWithChild={tiltedWithChild} noseSnapped={noseSnapped} " +
+                             $"nodes={nodes.Count} nodesShown={nodesShown}");
+                }
+
                 ViewerCamera vabCamera = VabCameraNow();
 
                 // 最终绘制用的三轴手柄（拖动后部件位置已更新，重新投影一次让箭头跟着走）。
@@ -3459,7 +3499,24 @@ static unsafe void Run()
                     vabGizmo = drawGizmo;
                 }
 
-                VabUi.Draw(host.Width, host.Height, uiScale, vab, vabParts, vabGizmo);
+                // 拿取部件时显示连接节点：已放部件的每个空闲节点 + 拿取件根节点的两个节点。
+                List<VabNodeMarkerView>? vabNodeMarkers = null;
+                if (!vab.MenuOpen && vab.Craft.IsCarrying)
+                {
+                    vabNodeMarkers = new List<VabNodeMarkerView>();
+                    foreach (VabConnectionNode node in vab.Craft.GetCarryNodes())
+                    {
+                        var position = new Double3(node.X, node.Y, node.Z);
+                        var tip = position + (new Double3(node.NormalX, node.NormalY, node.NormalZ) * 0.45);
+                        if (TryProjectVabPoint(vabCamera, position, host.Width, host.Height, out float2 nodePx)
+                            && TryProjectVabPoint(vabCamera, tip, host.Width, host.Height, out float2 tipPx))
+                        {
+                            vabNodeMarkers.Add(new VabNodeMarkerView(nodePx, tipPx, node.IsCarried, node.IsSnapped));
+                        }
+                    }
+                }
+
+                VabUi.Draw(host.Width, host.Height, uiScale, vab, vabParts, vabGizmo, vabNodeMarkers);
 
                 extract.BeginVabFrame(vabCamera, fovY, near: 0.05, far: 300.0);
                 extract.AddVabRoom(vabCamera.Eye);

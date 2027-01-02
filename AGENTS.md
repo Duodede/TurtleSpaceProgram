@@ -1040,15 +1040,27 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
   - **VAB 载具装配车间（2026-12-28）**：
     - Core `src/TSP.Core/Editor/`：`VabRoom`（宽 96 / 深 72 / 高 135 m，`WallMargin=1.5`，`ClampPart`/`Fits`/`Contains`）、
       `VabCraft`、`VabOrbitCamera`。
-      - 放置模型（树状，2026-12-28 重做）：首件是**根**，悬浮在房间半空（中心在 `Height/2`）；其余部件挂在已有部件上：
-        `TrySnapCarryTo(target, preferAbove)` 接顶部/底部节点（节点占用 `IsNodeOccupied` 或出房间时改试另一节点）；
-        `TrySnapCarryByRay(origin, dir, out hitIndex)` 用 `RaycastDetailed`（圆柱近似，返回命中点与 Side/TopCap/BottomCap）：
-        端帽或侧壁上下 20% → 堆叠节点；中段侧壁 → `PartAttachKind.Surface` 侧贴（径向偏开 parentR+childR+0.02，
-        中心 Y 跟命中点并钳进房间，所有携带件都要 `CarryFitsAt`）。
+      - 放置模型（连接节点，2027-01-02 重做）：每个部件（局部 +Y 为轴）自带**顶部/底部两个连接节点**（`VabNodeSide`，位置 ±Length/2，
+        外法线 ±Y；随部件 `Orientation` 旋转）。首件是**根**，悬浮在房间半空；其余部件接在已有部件的**空闲节点**上：
+        `TrySnapCarryTo(target, preferAbove)` / 射线吸附 `TrySnapCarryByRay` 选携带件根节点与目标节点：两节点外法线必须反向
+        （携带件节点法线对齐 `-目标节点法线`，夹角 ≤ `MaxNodeAttachAngleDegrees = 45°`），所以两个竖直件永远是"底接顶"，
+        顶部对顶部必须先把其中一件翻过来（`RotateSelected` 180°）；夹角超限拒绝。吸附后整棵携带子树绕根中心旋转
+        `Quat.FromToRotation(节点法线, -目标法线)`（`_carryRotation`，`CarryRotation`），**子件顺着被连接件倾斜**而不是硬竖直，
+        根中心 = 目标节点世界位置 − 新姿态旋转的节点局部偏移；`CarryFitsAt(..., rotation)` 用倾斜 AABB 检查房间。
+        节点占用是结构判定（`IsNodeOccupied(partIndex, side)`）：有子件 `Attach == StackTop/StackBottom` 占对应端，部件自身经
+        Stack 连接父件时按几何对齐（`OwnConnectedNode`）占它那一端；`Surface` 侧贴不占节点。侧壁中段仍是 `PartAttachKind.Surface`
+        （径向偏开 parentR+childR+0.02，中心 Y 跟命中点）。
+        `GetCarryNodes()` 在拿取时返回所有已放部件的**空闲节点** + 拿取件根节点的两个节点（`VabConnectionNode`，带世界位置/法线/
+        `IsCarried/IsSnapped`），Viewer 投影成 `VabNodeMarkerView` 画圆环+法线短线（绿色=已放空闲，橙色=拿取件，黄亮=吸附中）。
       - `TryPickUpPart(index)` 拿起的是**整棵子树**（BFS 收集后代；移出 `_parts`，`_carryNodes` 存相对根中心的本地偏移，
-        记住 `_carryOriginal` 快照）。`MoveCarryFree` 按子树包围盒整体钳进房间；`ConfirmCarry` 仅在 `CarrySnapped` 时
-        把子树追加回列表（根接 `_carryAttachParent`，后代父下标映射到新位置）；`CancelCarry` 用快照整棵还原。
-        `CarriedParts` 给渲染/UI 画全部携带件；`ExportLayout`/`FromLayout`/`SaveCraft`/`LoadCraft` 与 `CraftPart` 互转。
+        记住 `_carryOriginal` 快照）。`MoveCarryFree` 重置 `_carryRotation=Identity` 并按子树倾斜 AABB 整体钳进房间；
+        `ConfirmCarry` **吸附或未吸附都能放置**：未吸附就自由放在原地（`Parent=-1, Attach=Root`，临时放在边上，允许多棵树
+        森林）；`ExportLayout` 只导出 `MainRootIndex()` 主装配体（节点最多的树），自由孤立件只是车间临时件、不入 craft；
+        吸附时把子树按 `_carryRotation` 旋转后追加（根接 `_carryAttachParent/Attach`，后代父下标映射到新位置）；
+        `CancelCarry` 用快照整棵还原；`DeleteCarried` 对根部件同样可用（连同子树删除整个主装配体）。
+        `TryPickUpPart`/`BeginCarry`/`ClickSidebarPart`：`BeginCarry` 永远进入携带（UI 用），`ClickSidebarPart` 保留旧语义
+        （空场景直接放根）供测试/演示。`CarriedParts` 给渲染/UI 画全部携带件（含 `_carryRotation`）；
+        `ExportLayout`/`FromLayout`/`SaveCraft`/`LoadCraft` 与 `CraftPart` 互转。
       - `VabOrbitCamera`：默认注视 `Height/2`、`DefaultDistance=26`、`MaxFocusY=130`；`Orbit`/`Elevate`/`Zoom`；
         `MaxInsideDistance()` 把眼点限制在房间内。
       回归 `VabRoomTests`（26 项）+ `PartDataTests`（cfg/树/craft）。
@@ -1059,12 +1071,14 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       ⚠️ **竖栏图标框必须“挖空”两层底色**：`DrawSidebar` 的竖栏总底色与卡片底色都拆成图标框外的四块/条带绘制
       （draw list 不能擦除）。只挖卡片不挖竖栏底色，图标会被 235 alpha 的底色盖成近黑。
     - 交互（`VabSession` + Program 的 VAB 整帧分支）：
-      - 竖栏点击：空场景 → 首件悬浮放置；非空 → 携带（`CarryPressHeld=true`）。
-      - 画布点击（空手）：用鼠标射线 `Raycast` 已放部件 → 命中就 `TryPickUpPart` 拿起整棵子树（`OnMouseButton` 用
-        `VabPointerHitsPart` 避免同一次按下又开始拖相机）。
-      - 携带中每帧（鼠标在画布上）：`TrySnapCarryByRay` 吸附；没吸附成功时用鼠标射线与过焦点、垂直相机朝向的
-        平面求交（`TryVabPlaneHit`）做自由预览；点击画布只在 `CarrySnapped` 时 `ConfirmCarry`；拖出竖栏松手
-        吸附上才放置；右键 / ESC `CancelCarry`（拿起的部件还原原位）。
+      - **点击-跟随-再点击放置**：竖栏点击 → `BeginCarry` 进入携带（空场景也一样，首件不再自动落位）；画布空手点击已放部件 →
+        `TryPickUpPart` 拿起整棵子树。**没有按住拖动/松手放置**（旧 `CarryPressHeld` 已删）。
+      - 携带中每帧（鼠标在画布上）：`TrySnapCarryByRay` 先找射线附近（≤0.9 m）的空闲节点并吸上去，否则按
+        `RaycastDetailed` 命中区域（端帽/上下 28% → 节点，带失败改试另一节点；中段侧壁 → 表面侧贴）；没吸附成功时用鼠标射线与
+        过焦点、垂直相机朝向的平面求交（`TryVabPlaneHit`）做自由预览。
+      - 携带中左键点画布：`ConfirmCarry`（吸附 → 接节点；未吸附 → 自由放在光标位置，不连主装配体）；
+        点右下删除区 **单击即删**（不再要求按住拖过去；主根/根部件同样可删）；右键 / ESC `CancelCarry`（拿起的部件还原原位；
+        竖栏新件丢弃）。
       - 拖动空白处绕房间中心竖轴旋转（携带中/竖栏/退出按钮/部件上不转镜头）；滚轮 `Elevate` 上下、`Shift+滚轮`
         `Zoom`。`OnMouseButton/OnCursorPos/OnScroll/HandleKey` 都必须先分支 `vabActive`。
     - 渲染（`RenderExtract`）：`RegisterVabParts`（glTF 子网格或程序化圆柱，`--no-models` 可退）、

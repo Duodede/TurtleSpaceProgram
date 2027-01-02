@@ -71,32 +71,21 @@ internal sealed class VabSession
         ResourceDragPart = -1;
     }
 
-    /// <summary>触发"携带"的那次鼠标左键是否仍按着（用于区分"拖进画面松手放置"和"点选后再点画面"）。</summary>
-    public bool CarryPressHeld;
-
     /// <summary>上一次保存/启动的结果提示（显示在竖栏底部，几秒后由 UI 自行忽略或覆盖）。</summary>
     public string Status = string.Empty;
 
     public void OnSidebarPartPressed(PartDefinition part)
     {
-        // 空场景：ClickSidebarPart 直接悬浮放置并返回记录；非空场景：进入携带（或换携带部件）。
-        Craft.ClickSidebarPart(part.Id);
-        CarryPressHeld = Craft.IsCarrying;
+        // 点击竖栏部件：进入携带（空场景也一样），跟随光标，再点画面才放置。
+        Craft.BeginCarry(part.Id);
     }
 
-    /// <summary>点击场景里已放置的部件：拿起来重新调整位置（携带）；松手/再点击时按吸附位置放置。</summary>
-    public bool TryPickUp(int partIndex)
-    {
-        if (!Craft.TryPickUpPart(partIndex)) return false;
-
-        CarryPressHeld = true;
-        return true;
-    }
+    /// <summary>点击场景里已放置的部件：拿起来重新调整位置（携带），再点画面放置。</summary>
+    public bool TryPickUp(int partIndex) => Craft.TryPickUpPart(partIndex);
 
     public void CancelCarry()
     {
         Craft.CancelCarry();
-        CarryPressHeld = false;
     }
 }
 
@@ -112,6 +101,9 @@ internal sealed class VabGizmoView
     public int HoverAxis = -1;
     public int ActiveAxis = -1;
 }
+
+/// <summary>拿取部件时屏幕上的一个连接节点标记：节点位置、沿外法线的箭头端点、归属与吸附高亮。</summary>
+internal readonly record struct VabNodeMarkerView(float2 Position, float2 NormalTip, bool Carried, bool Snapped);
 
 /// <summary>
 /// VAB 界面的纯绘制 + 屏幕布局（左侧竖栏、右上退出、ESC 菜单）。
@@ -349,25 +341,42 @@ internal static class VabUi
     {
         VabRect zone = DeleteZone(width, height, scale);
         bool active = session.Craft.IsCarrying;
-        bool dropArmed = active && session.Craft.CarriedFromScene;
-        bool hovered = dropArmed && zone.Contains(mouse);
+        bool fromScene = active && session.Craft.CarriedFromScene;
+        bool hovered = active && zone.Contains(mouse);
         if (!active)
         {
             dl.AddRectFilled(zone.Min, zone.Max, new ImColor8(18, 22, 30, 150), 4f * scale);
             dl.AddRect(zone.Min, zone.Max, new ImColor8(66, 76, 92, 170), 2f * scale);
-            DrawCenteredText(dl, font, "DROP TO DELETE", 11f * scale, zone, new ImColor8(112, 124, 142, 190));
+            DrawCenteredText(dl, font, "DELETE BIN", 11f * scale, zone, new ImColor8(112, 124, 142, 190));
             return;
         }
 
-        ImColor8 fill = !dropArmed ? new ImColor8(24, 28, 36, 200)
-            : hovered ? new ImColor8(132, 38, 44, 245) : new ImColor8(74, 28, 34, 225);
-        ImColor8 border = !dropArmed ? new ImColor8(82, 92, 110, 210)
-            : hovered ? new ImColor8(255, 150, 150, 255) : new ImColor8(190, 90, 96, 240);
+        // 携带模式是"点击跟随、再点击放置"：删除也改成携带中点一下删除区即可（不用按住拖）。
+        ImColor8 fill = hovered ? new ImColor8(132, 38, 44, 245) : new ImColor8(74, 28, 34, 225);
+        ImColor8 border = hovered ? new ImColor8(255, 150, 150, 255) : new ImColor8(190, 90, 96, 240);
         dl.AddRectFilled(zone.Min, zone.Max, fill, 4f * scale);
         dl.AddRect(zone.Min, zone.Max, border, 2.5f * scale);
-        string label = dropArmed ? (hovered ? "RELEASE TO DELETE" : "DRAG HERE TO DELETE") : "NEW PART - RIGHT-CLICK CANCEL";
+        string label = fromScene ? "CLICK TO DELETE" : "CLICK: DISCARD NEW PART";
         DrawCenteredText(dl, font, label, 10.5f * scale, zone,
-            dropArmed ? new ImColor8(255, 224, 224, 255) : new ImColor8(150, 160, 176, 220));
+            fromScene ? new ImColor8(255, 224, 224, 255) : new ImColor8(180, 190, 206, 235));
+    }
+
+    /// <summary>画拿取时的连接节点：空闲节点圆环 + 沿节点外法线的方向短线；吸附中的节点高亮放大。</summary>
+    private static void DrawNodeMarkers(ImDrawListPtr dl, IReadOnlyList<VabNodeMarkerView> markers, float scale)
+    {
+        foreach (VabNodeMarkerView node in markers)
+        {
+            ImColor8 color = node.Snapped
+                ? new ImColor8(255, 238, 150, 255)
+                : node.Carried
+                    ? new ImColor8(255, 184, 96, 245)
+                    : new ImColor8(128, 226, 196, 240);
+            float radius = (node.Snapped ? 7.5f : 5.0f) * scale;
+            dl.AddLine(node.Position, node.NormalTip, color, (node.Snapped ? 2.2f : 1.6f) * scale);
+            dl.AddCircleFilled(node.NormalTip, 2.0f * scale, color, 10);
+            dl.AddCircleFilled(node.Position, radius * 0.35f, color, 12);
+            dl.AddCircle(node.Position, radius, color, 16, (node.Snapped ? 2.4f : 1.8f) * scale);
+        }
     }
 
     private static void DrawGizmo(ImDrawListPtr dl, ImFontPtr font, VabGizmoView gizmo, float scale)
@@ -656,7 +665,8 @@ internal static class VabUi
         float scale,
         VabSession session,
         IReadOnlyList<PartDefinition> parts,
-        VabGizmoView? gizmo = null)
+        VabGizmoView? gizmo = null,
+        IReadOnlyList<VabNodeMarkerView>? nodeMarkers = null)
     {
         if (session.MenuOpen)
         {
@@ -673,6 +683,8 @@ internal static class VabUi
         DrawTopButtons(foreground, mouse, width, scale, font);
         DrawToolbar(background, foreground, font, mouse, width, height, scale, session);
         DrawDeleteZone(foreground, font, mouse, width, height, scale, session);
+        if (nodeMarkers is { Count: > 0 })
+            DrawNodeMarkers(foreground, nodeMarkers, scale);
         if (gizmo is { Visible: true })
             DrawGizmo(foreground, font, gizmo, scale);
         DrawStaging(background, font, mouse, width, scale, session.Craft.GetStageGroups());
@@ -771,9 +783,9 @@ internal static class VabUi
         footerY += 14f * scale;
 
         string status = session.Craft.IsCarrying
-            ? (session.Craft.CarrySnapped ? "Click to attach" : "Aim: caps stack / side surface")
+            ? (session.Craft.CarrySnapped ? "Click to attach" : "Click to place (free)")
             : session.Craft.IsEmpty
-                ? "Click a part to place"
+                ? "Click a part to start"
                 : "Click a part to add / pick up";
 
         dl.AddText(font, 13f * scale, new float2(SidebarMargin * scale, footerY),
@@ -833,7 +845,7 @@ internal static class VabUi
         float x0 = sidebarW + (20f * scale);
         float x1 = width - (20f * scale);
         dl.AddRectFilled(new float2(x0, y - (7f * scale)), new float2(x1, y + (23f * scale)), new ImColor8(8, 12, 19, 185));
-        string hint = "Drag empty: orbit   Wheel: up/down   Shift+Wheel: zoom   Caps: stack   Side: surface   Right-click part: resources   Drag to bin: delete";
+        string hint = "Click part: pick up, click again: place (node or free)   Drag empty: orbit   Wheel: zoom   Click bin: delete   Right-click: cancel";
         float2 size = font.CalcTextSizeA(13f * scale, float.MaxValue, 0f, hint);
         float2 pos = new(
             x0 + ((x1 - x0 - size.X) * 0.5f),

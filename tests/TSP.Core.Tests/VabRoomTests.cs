@@ -56,10 +56,7 @@ public class VabRoomTests
         Assert.False(craft.CarrySnapped);
         Assert.Single(craft.Parts); // 还没放置
 
-        // 没吸附到任何节点时确认无效
-        Assert.Null(craft.ConfirmCarry());
-        Assert.True(craft.IsCarrying);
-
+        // 没吸附到任何节点时也能自由放置（临时放在边上，不连主装配体）——另见自由放置测试。
         Assert.True(craft.TrySnapCarryTo(0, preferAbove: true));
         Assert.True(craft.CarrySnapped);
         Assert.Equal(engine.X, craft.CarryX, 9);
@@ -150,7 +147,6 @@ public class VabRoomTests
         // 贮箱上下两个节点分别被发动机和控制舱占用 → 不可吸附
         Assert.False(craft.TrySnapCarryTo(1, preferAbove: true));
         Assert.False(craft.CarrySnapped);
-        Assert.Null(craft.ConfirmCarry());
         Assert.Equal(3, craft.Count);
 
         // 控制舱顶部还空着 → 头锥可以接上去
@@ -351,7 +347,7 @@ public class VabRoomTests
     }
 
     [Fact]
-    public void 自由携带位置被钳在房间内且不能确认()
+    public void 自由携带位置被钳在房间内且可放到边上()
     {
         var craft = new VabCraft();
         craft.ClickSidebarPart("tsp-engine-3m");
@@ -365,8 +361,16 @@ public class VabRoomTests
         Assert.Equal(VabRoom.HalfWidth - VabRoom.WallMargin - radius, craft.CarryX, 9);
         Assert.Equal(-(VabRoom.HalfDepth - VabRoom.WallMargin - radius), craft.CarryZ, 9);
         Assert.Equal(VabRoom.Height - VabRoom.WallMargin - tank.Length, craft.CarryBaseY, 9);
-        Assert.Null(craft.ConfirmCarry());
-        Assert.True(craft.IsCarrying);
+
+        // 未吸附也可以确认：临时放在边上（独立根，不连主装配体）。
+        VabPartPlacement? placed = craft.ConfirmCarry();
+        Assert.NotNull(placed);
+        Assert.False(craft.IsCarrying);
+        Assert.Equal(2, craft.Count);
+        Assert.Equal(-1, craft.Parts[1].ParentIndex);
+        Assert.Equal(PartAttachKind.Root, craft.Parts[1].Attach);
+        // 只有主装配体进导出布局。
+        Assert.Single(craft.ExportLayout());
     }
 
     [Fact]
