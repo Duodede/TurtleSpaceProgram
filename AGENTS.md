@@ -1078,7 +1078,7 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       **对称与角度面板在零件栏底部**（`BuildSidebarTools`：SYM -/SYM n/+、CENTER ROOT|PART、PICK、ANGLE），顶部工具条只剩
       MOVE [1] / ROTATE [2] / WITH PARTS；快捷键 1=MOVE、2=ROTATE（`HandleKey` 的 `vabActive` 分支，同键再按关闭）。
     - 交互（`VabSession` + Program 的 VAB 整帧分支）：
-      - **点击-跟随-再点击放置**：竖栏点击 → `BeginCarry` 进入携带（空场景也一样，首件不再自动落位）；画布空手点击已放部件 →
+      - **点击-跟随-再点击放置**：零件栏点击 → `OnSidebarPartPressed`（`ClickSidebarPart`）：**场景为空时第一个零件直接悬浮放在房间中心**（不进入携带），非空才 `BeginCarry`；画布空手点击已放部件 →
         `TryPickUpPart` 拿起整棵子树。**没有按住拖动/松手放置**（旧 `CarryPressHeld` 已删）。
       - 携带中每帧（鼠标在画布上）：`TrySnapCarryByRay` 先找射线附近（≤0.9 m）的空闲节点并吸上去，否则按
         `RaycastDetailed` 命中区域（端帽/上下 28% → 节点，带失败改试另一节点；中段侧壁 → 表面侧贴）；没吸附成功时用鼠标射线与

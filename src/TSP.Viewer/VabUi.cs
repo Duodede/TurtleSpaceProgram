@@ -90,11 +90,11 @@ internal sealed class VabSession
     /// <summary>上一次保存/启动的结果提示（显示在竖栏底部，几秒后由 UI 自行忽略或覆盖）。</summary>
     public string Status = string.Empty;
 
-    public void OnSidebarPartPressed(PartDefinition part)
-    {
-        // 点击竖栏部件：进入携带（空场景也一样），跟随光标，再点画面才放置。
-        Craft.BeginCarry(part.Id);
-    }
+    /// <summary>
+    /// 点击零件栏零件：场景为空时**第一个零件直接悬浮放在房间中心**（不跟随光标）；
+    /// 已有零件时进入携带、跟随光标，再点画面放置。返回是否直接放置了首件。
+    /// </summary>
+    public bool OnSidebarPartPressed(PartDefinition part) => Craft.ClickSidebarPart(part.Id) is not null;
 
     /// <summary>点击场景里已放置的部件：拿起来重新调整位置（携带），再点画面放置。</summary>
     public bool TryPickUp(int partIndex) => Craft.TryPickUpPart(partIndex);

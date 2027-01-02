@@ -2925,17 +2925,15 @@ static unsafe void Run()
                 {
                     if (Log.Frame == 10)
                     {
-                        // 首件：点击竖栏 → 进入携带（跟随光标）；再点画面确认 → 悬浮在房间半空（不落地）。
-                        vab.OnSidebarPartPressed(vabParts[0]);
-                        bool carryingFirst = vab.Craft.IsCarrying && vab.Craft.Count == 0;
-                        vab.Craft.MoveCarryFree(0.0, VabRoom.Height * 0.5, 0.0);
-                        VabPartPlacement? firstPlaced = vab.Craft.ConfirmCarry();
-                        bool floating = carryingFirst && firstPlaced.HasValue
-                            && vab.Craft.Count == 1 && !vab.Craft.IsCarrying
+                        // 首件：空场景点击零件栏 → 直接悬浮放在房间中心（不进入跟随光标的携带，不落地）。
+                        bool placedDirectly = vab.OnSidebarPartPressed(vabParts[0]);
+                        VabPartPlacement? firstPlaced = vab.Craft.Count == 1 ? vab.Craft.Parts[0] : null;
+                        bool floating = placedDirectly && !vab.Craft.IsCarrying
+                            && firstPlaced.HasValue
                             && firstPlaced.Value.BaseY > 1.0
                             && Math.Abs(firstPlaced.Value.CenterY(vabParts[0]) - (VabRoom.Height * 0.5)) < 1e-6;
-                        Log.Info($"[vab-test] frame10 floating={floating} baseY={(firstPlaced?.BaseY ?? 0):F2} " +
-                                 $"count={vab.Craft.Count} carryingFirst={carryingFirst}");
+                        Log.Info($"[vab-test] frame10 floating={floating} direct={placedDirectly} " +
+                                 $"carrying={vab.Craft.IsCarrying} baseY={(firstPlaced?.BaseY ?? 0):F2} count={vab.Craft.Count}");
                     }
                     else if (Log.Frame == 20)
                     {
@@ -3018,8 +3016,9 @@ static unsafe void Run()
                     PartDefinition tankDef = PartCatalog.Require("tsp-tank-3m");
                     PartDefinition engineDef = PartCatalog.Require("tsp-engine-3m");
                     vab.OnSidebarPartPressed(tankDef);
-                    vab.Craft.MoveCarryFree(0.0, VabRoom.Height * 0.5, 0.0);
-                    bool rootPlaced = vab.Craft.ConfirmCarry() is not null;
+                    // 空场景第一个零件直接放中心：不进入携带，数量直接 +1。
+                    bool rootPlaced = vab.Craft.Count == 1 && !vab.Craft.IsCarrying
+                        && Math.Abs(vab.Craft.Parts[0].CenterY(tankDef) - (VabRoom.Height * 0.5)) < 1e-6;
                     vab.OnSidebarPartPressed(engineDef);
                     bool snapped = vab.Craft.TrySnapCarryByRay(
                         new Double3(10.0, VabRoom.Height * 0.5, 0.0), new Double3(-1.0, 0.0, 0.0), out int hitIndex);
@@ -3274,7 +3273,12 @@ static unsafe void Run()
                                 vab.GizmoAxis = -1;
                                 vab.GizmoHasPivot = false;
                                 vab.Craft.ClearSelection();
-                                vab.OnSidebarPartPressed(vabParts[item]);
+                                bool placedFirst = vab.OnSidebarPartPressed(vabParts[item]);
+                                if (placedFirst)
+                                {
+                                    vab.Status = "First part placed at center";
+                                    Log.Info($"[vab] first part placed at center id={vabParts[item].Id} parts={vab.Craft.Count}");
+                                }
                             }
                         }
                     }

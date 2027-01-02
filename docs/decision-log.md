@@ -4842,3 +4842,11 @@ Program 携带中左键点删除区立刻 `DeleteCarried`；画布左键携带�
 `SplitAtSideSeparator_BoosterAboveAndBelowBothCutChildEdge`、`SplitAtVabBuiltSideSeparator_DetachesBooster`（VAB 真实建造：
 根贮箱 → 下半段侧贴侧分离器 → 外侧略偏上侧贴助推器 → ExportLayout/FromLayout → Split 只脱出助推器）。Core 全量 466/466；
 `--vab-test`/`--vab-node-test` PASS；默认 `bin/Release` 重建。
+
+### 82 VAB 空场景第一个零件点击直接放中心（2027-01-02）
+
+- 总师反馈：VAB 内无物品时，第一个零件点击后应该直接放置在中心而不是跟随光标。
+- `VabSession.OnSidebarPartPressed` 改走 `Craft.ClickSidebarPart(part.Id)`（空场景 `PlaceAt` 到 `VabRoom.Height/2` 中心、返回 placement，
+  非空 `StartCarrySingle` 进入携带）；返回值表示是否直接放置首件，Program 侧栏点击据此记状态/日志。
+  `--vab-test` frame10 改断言 `direct=True, carrying=False`、中心高度 `Height/2`；`--vab-tools-test` 的 `rootPlaced` 改为直接数量+中心判定。
+- 验证：Core 466/466；四项 VAB 自检全 PASS；默认 `bin/Release` 重建。
