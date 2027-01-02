@@ -38,7 +38,8 @@ public sealed partial class VulkanRenderer
                 | (material.PlanarReflection ? 4 : 0)
                 | (material.ReflectionProbe ? 8 : 0)
                 | (material.ScreenSpaceReflection ? 16 : 0)
-                | (material.SphericalMapping ? 32 : 0),
+                | (material.SphericalMapping ? 32 : 0)
+                | (material.Unlit ? 64 : 0),
             AlphaCutoff = material.AlphaCutoff,
             DetailTexture = material.DetailTexture,
             DetailScale = material.DetailScale,

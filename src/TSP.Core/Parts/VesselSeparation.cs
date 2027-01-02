@@ -138,18 +138,27 @@ public static class VesselSeparation
             neighbors.Add(decoupler.ParentIndex);
         neighbors.AddRange(children[decouplerPartIndex]);
 
-        // 1) 优先切"分离环上方"的边：堆叠分离环上面那一级脱出（父在上/子在上两种摆法都成立）。
+        // 径向/侧向分离器（侧贴在箭体侧面，或 cfg 声明 stackNodes=false 无堆叠节点）：它挂在芯级侧面，
+        // 外侧助推器是它的子部件。**永远只切它的子部件**——不能按 Y 高度找"上方邻居"：
+        // 芯级/助推器中心经常比侧分离器高，旧启发式会把父件（芯级）甚至助推器一起当成上方邻居，
+        // 导致切错边、助推器被卷进下半而看起来"无法分离"。
+        bool radial = decoupler.Attach == PartAttachKind.Surface || !decoupler.Definition.HasStackNodes;
+
+        // 1) 堆叠分离环：优先切"分离环上方"的边（父在上/子在上两种摆法都成立）。
         //    级间段罩虽然几何上也在分离环上方，但它归属分离环（跟着分离环留在原船），不参与切边。
         var cutNeighbors = new List<int>();
-        foreach (int neighbor in neighbors)
+        if (!radial)
         {
-            if (parts[neighbor].Definition.Shape == PartShape.Interstage) continue;
-            if (parts[neighbor].Position.Y > decoupler.Position.Y + 1e-6)
-                cutNeighbors.Add(neighbor);
+            foreach (int neighbor in neighbors)
+            {
+                if (parts[neighbor].Definition.Shape == PartShape.Interstage) continue;
+                if (parts[neighbor].Position.Y > decoupler.Position.Y + 1e-6)
+                    cutNeighbors.Add(neighbor);
+            }
         }
 
-        // 2) 没有上方邻居（侧分离器）：切掉挂在分离环上的子部件（外侧挂载的助推器子树）。
-        if (cutNeighbors.Count == 0)
+        // 2) 径向分离器，或没有上方邻居的堆叠环：切掉挂在分离环上的子部件（外侧挂载的助推器子树）。
+        if (radial || cutNeighbors.Count == 0)
         {
             foreach (int child in children[decouplerPartIndex])
                 if (parts[child].Definition.Shape != PartShape.Interstage)

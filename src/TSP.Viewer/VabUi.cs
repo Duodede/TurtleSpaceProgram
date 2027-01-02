@@ -62,8 +62,24 @@ internal sealed class VabSession
     public double GizmoAppliedParam;
     public bool GizmoHasPivot;
 
+    /// <summary>ROTATE 拖拽的累计原始角度（未吸附）与已施加的吸附角度（按 ANGLE 步长取整）。</summary>
+    public double GizmoRotationRaw;
+    public double GizmoAppliedAngle;
+
     /// <summary>拖动期间冻结的手柄尺寸：否则部件沿轴靠近/远离相机时箭头长度重算，抓点会漂离光标。</summary>
     public double GizmoSize;
+
+    /// <summary>零件栏按行滚动（3 个一行）：当前最上面一行是第几行（0 基）。</summary>
+    public int SidebarScrollRow;
+
+    /// <summary>零件栏右键信息框：打开中的零件下标（-1 关闭）与点击位置（面板锚点）。</summary>
+    public int SidebarInfoIndex = -1;
+    public float2 SidebarInfoPos;
+
+    public void CloseSidebarInfo()
+    {
+        SidebarInfoIndex = -1;
+    }
 
     public void ClosePartMenu()
     {
@@ -82,6 +98,9 @@ internal sealed class VabSession
 
     /// <summary>点击场景里已放置的部件：拿起来重新调整位置（携带），再点画面放置。</summary>
     public bool TryPickUp(int partIndex) => Craft.TryPickUpPart(partIndex);
+
+    /// <summary>Alt+左键：复制部件及其全部子部件进入携带（原件留在场景里）。</summary>
+    public bool TryPickUpCopy(int partIndex) => Craft.TryCarryCopy(partIndex);
 
     public void CancelCarry()
     {
@@ -114,9 +133,11 @@ internal static class VabUi
 {
     private const float SidebarWidthBase = 250f;
     private const float SidebarMargin = 12f;
-    private const float SidebarItemTop = 82f;
-    private const float SidebarItemHeight = 92f;
-    private const float SidebarItemGap = 10f;
+    private const float SidebarItemTop = 74f;
+    private const int SidebarColumns = 3;
+    private const float SidebarCellSize = 70f;
+    private const float SidebarCellGap = 8f;
+    private const float SidebarBottomHeight = 224f;
 
     private const float ExitButtonWidth = 148f;
     private const float ExitButtonHeight = 40f;
@@ -136,56 +157,90 @@ internal static class VabUi
     public static bool IsOverSidebar(float mouseX, float mouseY, int height, float scale) =>
         mouseX >= 0f && mouseX <= SidebarWidth(scale) && mouseY >= 0f && mouseY <= height;
 
-    public static (float2 Min, float2 Max) ItemRect(int index, float scale)
+    public static float SidebarGridTop(float scale) => SidebarItemTop * scale;
+
+    public static float SidebarGridBottom(int height, float scale) => height - (SidebarBottomHeight * scale);
+
+    /// <summary>零件栏网格区（不含顶部标题与底部对称工具面板）里能完整显示的行数。</summary>
+    public static int SidebarVisibleRows(int height, float scale)
     {
-        float x0 = SidebarMargin * scale;
-        float x1 = SidebarWidth(scale) - (SidebarMargin * scale);
-        float y0 = SidebarItemTop * scale + (index * ((SidebarItemHeight + SidebarItemGap) * scale));
-        float y1 = y0 + (SidebarItemHeight * scale);
-        return (new float2(x0, y0), new float2(x1, y1));
+        float available = SidebarGridBottom(height, scale) - SidebarGridTop(scale);
+        float stride = (SidebarCellSize + SidebarCellGap) * scale;
+        return Math.Max(1, (int)MathF.Floor((available + (SidebarCellGap * scale)) / stride));
     }
 
-    public static int HitSidebarItem(float2 mouse, int partCount, float scale)
+    public static int MaxSidebarScrollRow(int partCount, int height, float scale)
     {
-        for (int i = 0; i < partCount; i++)
-        {
-            (float2 min, float2 max) = ItemRect(i, scale);
-            if (mouse.X >= min.X && mouse.X <= max.X && mouse.Y >= min.Y && mouse.Y <= max.Y)
-                return i;
-        }
-
-        return -1;
+        int rows = (partCount + SidebarColumns - 1) / SidebarColumns;
+        return Math.Max(0, rows - SidebarVisibleRows(height, scale));
     }
 
-    /// <summary>
-    /// 竖栏卡片里给 3D 模型图标留出的透明框（屏幕像素）。渲染器用同一矩形把模型放在那个位置；
-    /// 卡片背景只画框外的四块，里面露出场景里的 3D 模型与暗色底板。
-    /// </summary>
-    public static (float2 Min, float2 Max) ItemIconRect(int index, float scale)
+    public static int ClampSidebarScroll(int row, int partCount, int height, float scale) =>
+        Math.Clamp(row, 0, MaxSidebarScrollRow(partCount, height, scale));
+
+    /// <summary>第 index 个零件卡片（正方形预览框，按 3 个一行排列、带滚动行偏移）的屏幕矩形。</summary>
+    public static (float2 Min, float2 Max) ItemRect(int index, int scrollRow, float scale)
     {
-        (float2 min, float2 max) = ItemRect(index, scale);
-        float2 center = new(min.X + (36f * scale), (min.Y + max.Y) * 0.5f);
-        return (
-            new float2(center.X - (25f * scale), center.Y - (27f * scale)),
-            new float2(center.X + (25f * scale), center.Y + (27f * scale)));
+        int col = index % SidebarColumns;
+        int row = (index / SidebarColumns) - scrollRow;
+        float size = SidebarCellSize * scale;
+        float gap = SidebarCellGap * scale;
+        float x0 = (SidebarMargin * scale) + (col * (size + gap));
+        float y0 = SidebarGridTop(scale) + (row * (size + gap));
+        return (new float2(x0, y0), new float2(x0 + size, y0 + size));
     }
 
-    /// <summary>把全部零件卡片的图标框填成渲染器要的图标槽位（模型用）。</summary>
-    public static void FillIconSlots(
+    public static int HitSidebarItem(float2 mouse, int partCount, int height, int scrollRow, float scale)
+    {
+        float top = SidebarGridTop(scale);
+        float bottom = SidebarGridBottom(height, scale);
+        if (mouse.Y < top || mouse.Y > bottom) return -1;
+
+        float stride = (SidebarCellSize + SidebarCellGap) * scale;
+        float relX = mouse.X - (SidebarMargin * scale);
+        float relY = (mouse.Y - top) + (scrollRow * stride);
+        if (relX < 0f || relY < 0f) return -1;
+
+        int col = (int)MathF.Floor(relX / stride);
+        int row = (int)MathF.Floor(relY / stride);
+        if (col < 0 || col >= SidebarColumns || row < 0) return -1;
+
+        float localX = relX - (col * stride);
+        float localY = relY - (row * stride);
+        if (localX > SidebarCellSize * scale || localY > SidebarCellSize * scale) return -1;
+
+        int index = (row * SidebarColumns) + col;
+        return index < partCount ? index : -1;
+    }
+
+    /// <summary>零件卡片里给 3D 模型预览的透明框（屏幕像素）：整个正方形卡片就是预览框。</summary>
+    public static (float2 Min, float2 Max) ItemIconRect(int index, int scrollRow, float scale) =>
+        ItemRect(index, scrollRow, scale);
+
+    /// <summary>把当前可见的零件卡片填成渲染器图标槽位（模型用），返回填了几个。</summary>
+    public static int FillIconSlots(
         IReadOnlyList<PartDefinition> parts,
+        int height,
+        int scrollRow,
         float scale,
         Span<RenderExtract.VabIconSlot> slots)
     {
-        for (int i = 0; i < parts.Count && i < slots.Length; i++)
+        float top = SidebarGridTop(scale);
+        float bottom = SidebarGridBottom(height, scale);
+        int count = 0;
+        for (int i = 0; i < parts.Count && count < slots.Length; i++)
         {
-            (float2 min, float2 max) = ItemIconRect(i, scale);
-            slots[i] = new RenderExtract.VabIconSlot(
+            (float2 min, float2 max) = ItemRect(i, scrollRow, scale);
+            if (min.Y < top - 0.01f || max.Y > bottom + 0.01f) continue;
+            slots[count++] = new RenderExtract.VabIconSlot(
                 parts[i].Id,
                 (min.X + max.X) * 0.5f,
                 (min.Y + max.Y) * 0.5f,
                 max.X - min.X,
                 max.Y - min.Y);
         }
+
+        return count;
     }
 
     public static (float2 Min, float2 Max) ExitRect(int width, float scale)
@@ -255,6 +310,29 @@ internal static class VabUi
         || HitSaveButton(mouse, width, scale)
         || HitLoadButton(mouse, width, scale);
 
+    private static void DrawToolButton(
+        ImDrawListPtr dl, ImFontPtr font, VabRect rect, string label, bool active, bool enabled,
+        float scale, float2 mouse)
+    {
+        bool hovered = enabled && rect.Contains(mouse);
+        ImColor8 fill = !enabled
+            ? new ImColor8(20, 25, 34, 190)
+            : active
+                ? new ImColor8(38, 102, 152, 245)
+                : hovered ? new ImColor8(36, 54, 78, 245) : new ImColor8(21, 30, 45, 232);
+        ImColor8 border = !enabled
+            ? new ImColor8(42, 52, 68, 180)
+            : active
+                ? new ImColor8(128, 212, 255, 255)
+                : hovered ? new ImColor8(124, 170, 224, 250) : new ImColor8(64, 86, 116, 230);
+        ImColor8 textColor = !enabled
+            ? new ImColor8(92, 104, 122, 200)
+            : active ? new ImColor8(238, 250, 255, 255) : new ImColor8(206, 220, 238, 255);
+        dl.AddRectFilled(rect.Min, rect.Max, fill, 3f * scale);
+        dl.AddRect(rect.Min, rect.Max, border, 3f * scale);
+        DrawCenteredText(dl, font, label, 11.5f * scale, rect.Min, rect.Max, textColor);
+    }
+
     private static void DrawToolbar(
         ImDrawListPtr background,
         ImDrawListPtr foreground,
@@ -268,55 +346,21 @@ internal static class VabUi
         VabToolbarLayout layout = BuildToolbar(width, height, scale);
         bool busy = session.Craft.IsCarrying || session.MenuOpen;
 
-        void Button(ImDrawListPtr dl, VabRect rect, string label, bool active, bool enabled = true)
-        {
-            bool hovered = enabled && rect.Contains(mouse);
-            ImColor8 fill = !enabled
-                ? new ImColor8(20, 25, 34, 190)
-                : active
-                    ? new ImColor8(38, 102, 152, 245)
-                    : hovered ? new ImColor8(36, 54, 78, 245) : new ImColor8(21, 30, 45, 232);
-            ImColor8 border = !enabled
-                ? new ImColor8(42, 52, 68, 180)
-                : active
-                    ? new ImColor8(128, 212, 255, 255)
-                    : hovered ? new ImColor8(124, 170, 224, 250) : new ImColor8(64, 86, 116, 230);
-            ImColor8 textColor = !enabled
-                ? new ImColor8(92, 104, 122, 200)
-                : active ? new ImColor8(238, 250, 255, 255) : new ImColor8(206, 220, 238, 255);
-            dl.AddRectFilled(rect.Min, rect.Max, fill, 3f * scale);
-            dl.AddRect(rect.Min, rect.Max, border, 3f * scale);
-            DrawCenteredText(dl, font, label, 11.5f * scale, rect.Min, rect.Max, textColor);
-        }
-
-        // 工具条底板
-        float x0 = layout.SymMinus.Min.X - (5f * scale);
+        // 工具条底板：只放平移/旋转工具与包含子树（对称/角度工具在零件栏底部）
+        float x0 = layout.Move.Min.X - (5f * scale);
         float x1 = layout.WithConnected.Max.X + (5f * scale);
         background.AddRectFilled(new float2(x0, 8f * scale), new float2(x1, 46f * scale),
             new ImColor8(11, 16, 25, 220), 4f * scale);
 
-        Button(foreground, layout.SymMinus, "-", false, !busy);
-        DrawCenteredText(foreground, font, $"SYM {session.Craft.SymmetryCount}", 12f * scale,
-            layout.SymLabel.Min, layout.SymLabel.Max, new ImColor8(228, 238, 252, 255));
-        Button(foreground, layout.SymPlus, "+", false, !busy);
-
-        string angleLabel = session.Craft.SurfaceAngleSnapDegrees <= 0.0
-            ? "ANGLE FREE"
-            : $"ANGLE {session.Craft.SurfaceAngleSnapDegrees:0}";
-        Button(foreground, layout.Angle, angleLabel, false, !busy);
-
-        bool customCenter = session.Craft.CustomSymmetryCenter;
-        Button(foreground, layout.Center, customCenter ? "CENTER PART" : "CENTER ROOT", customCenter, !busy);
-        Button(foreground, layout.Pick, session.PickCenterMode ? "PICK*" : "PICK", session.PickCenterMode, !busy);
-
-        Button(foreground, layout.Move, "MOVE", session.Tool == VabToolMode.Move, !busy);
-        Button(foreground, layout.Rotate, "ROTATE", session.Tool == VabToolMode.Rotate, !busy);
-        Button(foreground, layout.WithConnected, session.IncludeConnected ? "WITH PARTS" : "SINGLE", session.IncludeConnected, !busy);
+        DrawToolButton(foreground, font, layout.Move, "MOVE [1]", session.Tool == VabToolMode.Move, !busy, scale, mouse);
+        DrawToolButton(foreground, font, layout.Rotate, "ROTATE [2]", session.Tool == VabToolMode.Rotate, !busy, scale, mouse);
+        DrawToolButton(foreground, font, layout.WithConnected,
+            session.IncludeConnected ? "WITH PARTS" : "SINGLE", session.IncludeConnected, !busy, scale, mouse);
 
         if (session.PickCenterMode)
         {
             foreground.AddText(font, 12f * scale,
-                new float2(layout.SymMinus.Min.X, 50f * scale),
+                new float2(layout.Move.Min.X, 50f * scale),
                 new ImColor8(255, 214, 140, 245), "Click a placed part to set the symmetry axis (Esc cancels)");
         }
         else if (session.Tool != VabToolMode.None && !session.Craft.IsCarrying)
@@ -325,7 +369,7 @@ internal static class VabUi
                 ? "MOVE: click a part, then drag the X / Y / Z arrow"
                 : "ROTATE: click a part, then drag the X / Y / Z ring";
             foreground.AddText(font, 12f * scale,
-                new float2(layout.SymMinus.Min.X, 50f * scale),
+                new float2(layout.Move.Min.X, 50f * scale),
                 new ImColor8(170, 210, 240, 235), tip + (session.IncludeConnected ? " (with attached)" : " (single)"));
         }
     }
@@ -560,10 +604,10 @@ internal static class VabUi
         public float Height => Max.Y - Min.Y;
     }
 
-    /// <summary>VAB 顶部建造工具条（对称数量 / 侧贴角度 / 对称中心 / 平移旋转工具 / 包含子树）的屏幕布局。</summary>
+    /// <summary>VAB 顶部建造工具条（平移、旋转、包含子树）。对称与角度工具在零件栏底部。</summary>
     internal sealed class VabToolbarLayout
     {
-        public VabRect SymMinus, SymLabel, SymPlus, Angle, Center, Pick, Move, Rotate, WithConnected;
+        public VabRect Move, Rotate, WithConnected;
     }
 
     internal static VabToolbarLayout BuildToolbar(int width, int height, float scale)
@@ -582,14 +626,8 @@ internal static class VabUi
 
         return new VabToolbarLayout
         {
-            SymMinus = Next(22f),
-            SymLabel = Next(58f),
-            SymPlus = Next(22f),
-            Angle = Next(96f),
-            Center = Next(122f),
-            Pick = Next(48f),
-            Move = Next(62f),
-            Rotate = Next(74f),
+            Move = Next(78f),
+            Rotate = Next(90f),
             WithConnected = Next(108f),
         };
     }
@@ -597,9 +635,217 @@ internal static class VabUi
     internal static bool IsOverToolbar(float2 mouse, int width, int height, float scale)
     {
         VabToolbarLayout layout = BuildToolbar(width, height, scale);
-        return layout.SymMinus.Contains(mouse) || layout.SymLabel.Contains(mouse) || layout.SymPlus.Contains(mouse)
-               || layout.Angle.Contains(mouse) || layout.Center.Contains(mouse) || layout.Pick.Contains(mouse)
-               || layout.Move.Contains(mouse) || layout.Rotate.Contains(mouse) || layout.WithConnected.Contains(mouse);
+        return layout.Move.Contains(mouse) || layout.Rotate.Contains(mouse) || layout.WithConnected.Contains(mouse);
+    }
+
+    /// <summary>零件栏底部的对称与角度工具面板：对称数量、对称中心、拾取中心、角度限制。</summary>
+    internal sealed class VabSidebarToolsLayout
+    {
+        public float Top;
+        public VabRect SymMinus, SymLabel, SymPlus, Center, Pick, Angle, Panel;
+    }
+
+    internal static VabSidebarToolsLayout BuildSidebarTools(int height, float scale)
+    {
+        float top = SidebarGridBottom(height, scale);
+        float x0 = SidebarMargin * scale;
+        float w = SidebarWidth(scale) - (2f * SidebarMargin * scale);
+        float h = 28f * scale;
+        float button = 30f * scale;
+
+        float y1 = top + (26f * scale);
+        var minus = new VabRect(new float2(x0, y1), new float2(x0 + button, y1 + h));
+        var label = new VabRect(new float2(x0 + button + (4f * scale), y1),
+            new float2(x0 + w - button - (4f * scale), y1 + h));
+        var plus = new VabRect(new float2(x0 + w - button, y1), new float2(x0 + w, y1 + h));
+
+        float y2 = y1 + h + (6f * scale);
+        float centerW = (w - (6f * scale)) * 0.64f;
+        var center = new VabRect(new float2(x0, y2), new float2(x0 + centerW, y2 + h));
+        var pick = new VabRect(new float2(x0 + centerW + (6f * scale), y2), new float2(x0 + w, y2 + h));
+
+        float y3 = y2 + h + (6f * scale);
+        var angle = new VabRect(new float2(x0, y3), new float2(x0 + w, y3 + h));
+
+        return new VabSidebarToolsLayout
+        {
+            Top = top,
+            Panel = new VabRect(new float2(0f, top), new float2(SidebarWidth(scale), height)),
+            SymMinus = minus,
+            SymLabel = label,
+            SymPlus = plus,
+            Center = center,
+            Pick = pick,
+            Angle = angle,
+        };
+    }
+
+    // ── 零件栏右键信息框（大预览 + 名称 / 模块 / 简介）──
+
+    internal sealed class VabPartInfoLayout
+    {
+        public VabRect Panel;
+        public VabRect Preview;
+        public VabRect Close;
+        public string Title = string.Empty;
+        public string Subtitle = string.Empty;
+        public string ShapeLine = string.Empty;
+        public readonly List<string> DescriptionLines = new();
+        public readonly List<(string Title, List<string> Lines)> Modules = new();
+    }
+
+    internal static VabPartInfoLayout BuildPartInfo(PartDefinition part, float2 anchor, int width, int height, float scale)
+    {
+        ImFontPtr font = ImGui.GetFont();
+        float panelW = 332f * scale;
+        float pad = 12f * scale;
+        float textW = panelW - (2f * pad);
+        float previewSize = 116f * scale;
+
+        var layout = new VabPartInfoLayout
+        {
+            Title = part.DisplayName,
+            Subtitle = $"{part.Id}  /  {part.Shape}",
+            ShapeLine = $"Size {part.Length:F1} x {part.Diameter:F1} m   Mass {part.DryMass:F0} kg",
+        };
+
+        if (!string.IsNullOrWhiteSpace(part.Description))
+            layout.DescriptionLines.AddRange(WrapText(font, 12f * scale, textW, part.Description));
+
+        foreach (PartModule module in part.Modules)
+        {
+            PartModuleDescription described = PartInspector.DescribeModule(module);
+            var lines = new List<string>();
+            if (described.Fields.Count > 0)
+            {
+                string summary = $"{described.Fields[0].Label}: {described.Fields[0].Value}";
+                if (described.Fields.Count > 1)
+                    summary += $"   {described.Fields[1].Label}: {described.Fields[1].Value}";
+                lines.AddRange(WrapText(font, 11f * scale, textW, summary));
+            }
+
+            layout.Modules.Add((described.Title, lines));
+        }
+
+        float ContentHeight(float preview) =>
+            pad + preview + (8f * scale)
+            + (22f * scale) + (16f * scale) + (16f * scale)
+            + (layout.DescriptionLines.Count > 0 ? ((6f * scale) + (layout.DescriptionLines.Count * 16f * scale)) : 0f)
+            + ModuleBlockHeight(layout, scale)
+            + (10f * scale) + (26f * scale) + pad;
+
+        float panelH = ContentHeight(previewSize);
+        float maxPanelH = MathF.Max(120f * scale, height - (16f * scale));
+        if (panelH > maxPanelH)
+        {
+            float shrink = panelH - maxPanelH;
+            previewSize = MathF.Max(56f * scale, previewSize - shrink);
+            panelH = ContentHeight(previewSize);
+        }
+
+        float x = SidebarWidth(scale) + (16f * scale);
+        if (x + panelW > width - (8f * scale))
+            x = MathF.Max(8f * scale, width - panelW - (8f * scale));
+        float maxY = MathF.Max(8f * scale, height - panelH - (8f * scale));
+        float minY = MathF.Min(56f * scale, maxY);
+        float y = Math.Clamp(anchor.Y - (36f * scale), minY, maxY);
+
+        layout.Panel = new VabRect(new float2(x, y), new float2(x + panelW, y + panelH));
+        layout.Preview = new VabRect(
+            new float2(x + ((panelW - previewSize) * 0.5f), y + pad),
+            new float2(x + ((panelW + previewSize) * 0.5f), y + pad + previewSize));
+        layout.Close = new VabRect(
+            new float2(x + pad, y + panelH - pad - (26f * scale)),
+            new float2(x + pad + (84f * scale), y + panelH - pad));
+        return layout;
+    }
+
+    private static float ModuleBlockHeight(VabPartInfoLayout layout, float scale)
+    {
+        float h = 0f;
+        foreach ((_, List<string> lines) in layout.Modules)
+            h += (16f * scale) + (lines.Count * 14.5f * scale) + (4f * scale);
+        return h;
+    }
+
+    private static List<string> WrapText(ImFontPtr font, float size, float maxWidth, string text)
+    {
+        var lines = new List<string>();
+        if (string.IsNullOrWhiteSpace(text)) return lines;
+
+        foreach (string paragraph in text.Split('\n'))
+        {
+            string current = string.Empty;
+            foreach (string word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string candidate = current.Length == 0 ? word : current + " " + word;
+                if (current.Length == 0 || font.CalcTextSizeA(size, float.MaxValue, 0f, candidate).X <= maxWidth)
+                    current = candidate;
+                else
+                {
+                    lines.Add(current);
+                    current = word;
+                }
+            }
+
+            if (current.Length > 0) lines.Add(current);
+        }
+
+        return lines;
+    }
+
+    private static void DrawSidebarInfo(ImDrawListPtr dl, ImFontPtr font, VabPartInfoLayout layout, float scale)
+    {
+        VabRect panel = layout.Panel;
+        VabRect preview = layout.Preview;
+        ImColor8 bg = new(13, 18, 28, 248);
+
+        // 面板底色避开大预览框（露出场景里渲染的 3D 零件模型）
+        dl.AddRectFilled(panel.Min, new float2(panel.Max.X, preview.Min.Y), bg);
+        dl.AddRectFilled(new float2(panel.Min.X, preview.Max.Y), panel.Max, bg);
+        dl.AddRectFilled(new float2(panel.Min.X, preview.Min.Y), new float2(preview.Min.X, preview.Max.Y), bg);
+        dl.AddRectFilled(new float2(preview.Max.X, preview.Min.Y), new float2(panel.Max.X, preview.Max.Y), bg);
+        dl.AddRect(panel.Min, panel.Max, new ImColor8(96, 128, 172, 245), 2f * scale);
+        dl.AddRect(preview.Min, preview.Max, new ImColor8(46, 62, 88, 225), 1.2f * scale);
+
+        float x = panel.Min.X + (12f * scale);
+        float y = preview.Max.Y + (8f * scale);
+        dl.AddText(font, 15f * scale, new float2(x, y), new ImColor8(238, 246, 255, 255), layout.Title);
+        y += 22f * scale;
+        dl.AddText(font, 11f * scale, new float2(x, y), new ImColor8(142, 162, 190, 255), layout.Subtitle);
+        y += 16f * scale;
+        dl.AddText(font, 11f * scale, new float2(x, y), new ImColor8(162, 180, 206, 255), layout.ShapeLine);
+        y += 16f * scale;
+
+        foreach (string line in layout.DescriptionLines)
+        {
+            dl.AddText(font, 12f * scale, new float2(x, y), new ImColor8(196, 212, 234, 255), line);
+            y += 16f * scale;
+        }
+
+        if (layout.DescriptionLines.Count > 0) y += 6f * scale;
+
+        foreach ((string title, List<string> lines) in layout.Modules)
+        {
+            dl.AddText(font, 11.5f * scale, new float2(x, y), new ImColor8(120, 200, 255, 255), title);
+            y += 16f * scale;
+            foreach (string line in lines)
+            {
+                dl.AddText(font, 11f * scale, new float2(x, y), new ImColor8(188, 202, 222, 255), line);
+                y += 14.5f * scale;
+            }
+
+            y += 4f * scale;
+        }
+
+        float2 mouse = ImGui.GetIO().MousePos;
+        bool closeHovered = layout.Close.Contains(mouse);
+        dl.AddRectFilled(layout.Close.Min, layout.Close.Max,
+            closeHovered ? new ImColor8(86, 46, 52, 245) : new ImColor8(28, 36, 52, 240), 3f * scale);
+        dl.AddRect(layout.Close.Min, layout.Close.Max,
+            closeHovered ? new ImColor8(240, 140, 148, 255) : new ImColor8(76, 94, 122, 230), 2f * scale);
+        DrawCenteredText(dl, font, "CLOSE", 12f * scale, layout.Close.Min, layout.Close.Max,
+            new ImColor8(232, 240, 252, 255));
     }
 
     internal static VabRect DeleteZone(int width, int height, float scale)
@@ -692,6 +938,12 @@ internal static class VabUi
         if (session.PartMenuIndex >= 0 && session.Craft.Count > 0
             && session.PartMenuIndex < session.Craft.Count)
             DrawPartMenu(foreground, font, width, height, scale, session, parts);
+        if (session.SidebarInfoIndex >= 0 && session.SidebarInfoIndex < parts.Count)
+        {
+            VabPartInfoLayout info = BuildPartInfo(
+                parts[session.SidebarInfoIndex], session.SidebarInfoPos, width, height, scale);
+            DrawSidebarInfo(foreground, font, info, scale);
+        }
     }
 
     private static void DrawSidebar(
@@ -705,102 +957,157 @@ internal static class VabUi
         ImFontPtr font)
     {
         float sidebarW = SidebarWidth(scale);
+        float gridTop = SidebarGridTop(scale);
+        float gridBottom = SidebarGridBottom(height, scale);
+        int scrollRow = ClampSidebarScroll(session.SidebarScrollRow, parts.Count, height, scale);
+        session.SidebarScrollRow = scrollRow;
 
-        // 竖栏底色避开每个卡片的图标框（draw list 不能擦除，只能按行拆成若干块画）：
-        // 图标框里要露出 3D 场景里的零件模型，不能被半透明底色盖暗。
         ImColor8 sidebarBg = new(11, 15, 23, 235);
-        float bandTop = 0f;
+        float cellSize = SidebarCellSize * scale;
+        float gap = SidebarCellGap * scale;
+        float stride = cellSize + gap;
+
+        // 顶部标题区
+        dl.AddRectFilled(new float2(0f, 0f), new float2(sidebarW, gridTop), new ImColor8(17, 23, 34, 255));
+
+        // 网格区：背景按行拆开，把每个可见卡片的正方形预览框留空（场景里的 3D 模型从洞里透出来）。
+        float cursorY = gridTop;
         for (int i = 0; i < parts.Count; i++)
         {
-            (float2 iconMin, float2 iconMax) = ItemIconRect(i, scale);
-            if (iconMin.Y > bandTop)
-                dl.AddRectFilled(new float2(0f, bandTop), new float2(sidebarW, iconMin.Y), sidebarBg);
-            if (iconMin.X > 0f)
-                dl.AddRectFilled(new float2(0f, iconMin.Y), new float2(iconMin.X, iconMax.Y), sidebarBg);
-            if (iconMax.X < sidebarW)
-                dl.AddRectFilled(new float2(iconMax.X, iconMin.Y), new float2(sidebarW, iconMax.Y), sidebarBg);
-            bandTop = iconMax.Y;
+            (float2 min, float2 max) = ItemRect(i, scrollRow, scale);
+            // 与 FillIconSlots 用同一可见判据：只画完整落在网格视口里的行，避免半截卡片伸进底部面板。
+            if (min.Y < gridTop - 0.01f || max.Y > gridBottom + 0.01f) continue;
+            if (min.Y > cursorY)
+                dl.AddRectFilled(new float2(0f, cursorY), new float2(sidebarW, MathF.Min(min.Y, gridBottom)), sidebarBg);
+
+            if (i % SidebarColumns == 0)
+            {
+                float rowTop = MathF.Max(min.Y, gridTop);
+                float rowBottom = MathF.Min(max.Y, gridBottom);
+                dl.AddRectFilled(new float2(0f, rowTop), new float2(min.X, rowBottom), sidebarBg);
+                for (int col = 0; col < SidebarColumns; col++)
+                {
+                    float cellLeft = (SidebarMargin * scale) + (col * stride);
+                    float cellRight = cellLeft + cellSize;
+                    if (col > 0)
+                        dl.AddRectFilled(new float2(cellLeft - gap, rowTop), new float2(cellLeft, rowBottom), sidebarBg);
+                    if (col == SidebarColumns - 1)
+                        dl.AddRectFilled(new float2(cellRight, rowTop), new float2(sidebarW, rowBottom), sidebarBg);
+                }
+            }
+
+            cursorY = MathF.Max(cursorY, MathF.Min(max.Y, gridBottom));
         }
-        if (bandTop < height)
-            dl.AddRectFilled(new float2(0f, bandTop), new float2(sidebarW, height), sidebarBg);
+        if (cursorY < gridBottom)
+            dl.AddRectFilled(new float2(0f, cursorY), new float2(sidebarW, gridBottom), sidebarBg);
 
-        dl.AddRectFilled(new float2(sidebarW - (2f * scale), 0f), new float2(sidebarW, height), new ImColor8(60, 82, 112, 200));
-        dl.AddRectFilled(new float2(0f, 0f), new float2(sidebarW, 66f * scale), new ImColor8(17, 23, 34, 255));
+        // 底部对称工具面板底色
+        dl.AddRectFilled(new float2(0f, gridBottom), new float2(sidebarW - (2f * scale), height),
+            new ImColor8(15, 20, 30, 250));
+        // 右侧竖线与顶部分隔
+        dl.AddRectFilled(new float2(sidebarW - (2f * scale), 0f), new float2(sidebarW, height),
+            new ImColor8(60, 82, 112, 200));
+        dl.AddRectFilled(new float2(0f, 64f * scale), new float2(sidebarW - (2f * scale), 66f * scale),
+            new ImColor8(38, 52, 74, 230));
 
-        dl.AddText(font, 25f * scale, new float2(16f * scale, 12f * scale),
+        dl.AddText(font, 25f * scale, new float2(16f * scale, 10f * scale),
             new ImColor8(232, 241, 255, 255), "PARTS");
-        dl.AddText(font, 12f * scale, new float2(17f * scale, 44f * scale),
-            new ImColor8(135, 158, 190, 255), "VAB 96 x 72 x 135 m");
+        string scrollInfo = MaxSidebarScrollRow(parts.Count, height, scale) > 0
+            ? $"3 per row  -  scroll {scrollRow + 1}/{(parts.Count + SidebarColumns - 1) / SidebarColumns - SidebarVisibleRows(height, scale) + 1}"
+            : "3 per row  -  right-click info";
+        dl.AddText(font, 11f * scale, new float2(17f * scale, 45f * scale),
+            new ImColor8(135, 158, 190, 255), scrollInfo);
 
+        // 卡片：只画正方形预览框的边框（内部留空给 3D 模型）
         for (int i = 0; i < parts.Count; i++)
         {
-            PartDefinition part = parts[i];
-            (float2 min, float2 max) = ItemRect(i, scale);
-            bool hovered = mouse.X >= min.X && mouse.X <= max.X && mouse.Y >= min.Y && mouse.Y <= max.Y;
-            bool carrying = session.Craft.CarriedPartId == part.Id;
+            (float2 min, float2 max) = ItemRect(i, scrollRow, scale);
+            if (min.Y < gridTop - 0.01f || max.Y > gridBottom + 0.01f) continue;
 
-            ImColor8 bg = carrying
-                ? new ImColor8(32, 68, 104, 245)
-                : hovered
-                    ? new ImColor8(30, 43, 63, 240)
-                    : new ImColor8(19, 26, 40, 225);
+            PartDefinition part = parts[i];
+            bool hovered = mouse.X >= min.X && mouse.X <= max.X && mouse.Y >= min.Y && mouse.Y <= max.Y
+                && mouse.Y >= gridTop && mouse.Y <= gridBottom;
+            bool carrying = session.Craft.CarriedPartId == part.Id;
+            bool info = session.SidebarInfoIndex == i;
+
             ImColor8 border = carrying
                 ? new ImColor8(96, 205, 255, 255)
-                : hovered
-                    ? new ImColor8(120, 155, 205, 240)
-                    : new ImColor8(48, 63, 87, 210);
-
-            (float2 iconMin, float2 iconMax) = ItemIconRect(i, scale);
-
-            // 卡片底色只填图标框以外的四块：图标框本身留空，让场景里渲染的零件 3D 模型透出来。
-            dl.AddRectFilled(min, new float2(max.X, iconMin.Y), bg);
-            dl.AddRectFilled(new float2(min.X, iconMax.Y), max, bg);
-            dl.AddRectFilled(new float2(min.X, iconMin.Y), new float2(iconMin.X, iconMax.Y), bg);
-            dl.AddRectFilled(new float2(iconMax.X, iconMin.Y), new float2(max.X, iconMax.Y), bg);
-            dl.AddRect(min, max, border, 4f * scale);
-            dl.AddRect(iconMin, iconMax, new ImColor8(42, 56, 80, 200), 0f);
-
-            float textX = min.X + (72f * scale);
-            string shortName = part.DisplayName.StartsWith("Tulsat ", StringComparison.Ordinal)
-                ? part.DisplayName["Tulsat ".Length..]
-                : part.DisplayName;
-            dl.AddText(font, 15f * scale, new float2(textX, min.Y + (15f * scale)),
-                new ImColor8(232, 240, 252, 255), shortName);
-            dl.AddText(font, 12f * scale, new float2(textX, min.Y + (40f * scale)),
-                new ImColor8(154, 172, 198, 255), $"{part.Length:F1} m  {part.Diameter:F1} m");
-            dl.AddText(font, 12f * scale, new float2(textX, min.Y + (58f * scale)),
-                new ImColor8(126, 143, 168, 255), $"{part.DryMass:F0} kg");
+                : info
+                    ? new ImColor8(255, 196, 110, 255)
+                    : hovered
+                        ? new ImColor8(150, 190, 240, 250)
+                        : new ImColor8(50, 66, 92, 220);
+            float thickness = (carrying || info || hovered ? 2.2f : 1.2f) * scale;
+            dl.AddRect(min, max, border, 4f * scale, 0, thickness);
+            if (hovered && !carrying && !info)
+                dl.AddRectFilled(max - new float2(8f * scale, 14f * scale), max - new float2(3f * scale, 3f * scale),
+                    new ImColor8(140, 190, 240, 220), 1.5f * scale);
         }
 
-        // 底部状态与鼠标操作说明
-        float footerY = (SidebarItemTop * scale)
-                        + (parts.Count * ((SidebarItemHeight + SidebarItemGap) * scale))
-                        + (16f * scale);
-        dl.AddLine(
-            new float2(SidebarMargin * scale, footerY),
-            new float2(sidebarW - (SidebarMargin * scale), footerY),
-            new ImColor8(52, 68, 92, 220), 1f);
-        footerY += 14f * scale;
+        // 滚动条（只有多于一屏时显示）
+        int totalRows = (parts.Count + SidebarColumns - 1) / SidebarColumns;
+        int visibleRows = SidebarVisibleRows(height, scale);
+        int maxScroll = MaxSidebarScrollRow(parts.Count, height, scale);
+        if (totalRows > visibleRows)
+        {
+            float trackX0 = sidebarW - (10f * scale);
+            float trackX1 = sidebarW - (5f * scale);
+            float trackTop = gridTop + (2f * scale);
+            float trackBottom = gridBottom - (2f * scale);
+            dl.AddRectFilled(new float2(trackX0, trackTop), new float2(trackX1, trackBottom),
+                new ImColor8(28, 38, 56, 220), 2f * scale);
+            float thumbH = MathF.Max(22f * scale, (trackBottom - trackTop) * (visibleRows / (float)totalRows));
+            float t = maxScroll > 0 ? scrollRow / (float)maxScroll : 0f;
+            float thumbY = trackTop + ((trackBottom - trackTop - thumbH) * t);
+            dl.AddRectFilled(new float2(trackX0, thumbY), new float2(trackX1, thumbY + thumbH),
+                new ImColor8(112, 152, 204, 245), 2f * scale);
+        }
 
+        // ── 底部对称工具面板 ──
+        VabSidebarToolsLayout tools = BuildSidebarTools(height, scale);
+        bool busy = session.Craft.IsCarrying || session.MenuOpen;
+        dl.AddLine(new float2(SidebarMargin * scale, tools.Top),
+            new float2(sidebarW - (SidebarMargin * scale), tools.Top),
+            new ImColor8(68, 90, 124, 235), 1f * scale);
+        dl.AddText(font, 10.5f * scale, new float2(SidebarMargin * scale, tools.Top + (8f * scale)),
+            new ImColor8(128, 158, 196, 255), "SYMMETRY");
+
+        DrawToolButton(dl, font, tools.SymMinus, "-", false, !busy, scale, mouse);
+        DrawCenteredText(dl, font, $"SYM {session.Craft.SymmetryCount}", 12f * scale,
+            tools.SymLabel.Min, tools.SymLabel.Max, new ImColor8(228, 238, 252, 255));
+        DrawToolButton(dl, font, tools.SymPlus, "+", false, !busy, scale, mouse);
+
+        bool customCenter = session.Craft.CustomSymmetryCenter;
+        DrawToolButton(dl, font, tools.Center, customCenter ? "CENTER PART" : "CENTER ROOT",
+            customCenter, !busy, scale, mouse);
+        DrawToolButton(dl, font, tools.Pick, session.PickCenterMode ? "PICK*" : "PICK",
+            session.PickCenterMode, !busy, scale, mouse);
+
+        string angleLabel = session.Craft.SurfaceAngleSnapDegrees <= 0.0
+            ? "ANGLE FREE"
+            : $"ANGLE {session.Craft.SurfaceAngleSnapDegrees:0}";
+        DrawToolButton(dl, font, tools.Angle, angleLabel, false, !busy, scale, mouse);
+
+        float y = tools.Top + (130f * scale);
         string status = session.Craft.IsCarrying
             ? (session.Craft.CarrySnapped ? "Click to attach" : "Click to place (free)")
             : session.Craft.IsEmpty
                 ? "Click a part to start"
                 : "Click a part to add / pick up";
-
-        dl.AddText(font, 13f * scale, new float2(SidebarMargin * scale, footerY),
+        dl.AddText(font, 12f * scale, new float2(SidebarMargin * scale, y),
             session.Craft.IsCarrying ? new ImColor8(112, 216, 255, 255) : new ImColor8(180, 197, 220, 255), status);
-        footerY += 24f * scale;
-        dl.AddText(font, 12f * scale, new float2(SidebarMargin * scale, footerY),
-            new ImColor8(128, 146, 172, 255), $"Placed: {session.Craft.Count}");
-        footerY += 40f * scale;
-        dl.AddText(font, 11f * scale, new float2(SidebarMargin * scale, footerY),
-            new ImColor8(110, 126, 150, 255), session.Craft.IsCarrying ? "Right-click / ESC: cancel" : "ESC: VAB menu");
+        y += 21f * scale;
+        dl.AddText(font, 11.5f * scale, new float2(SidebarMargin * scale, y),
+            new ImColor8(140, 158, 184, 255), $"Placed: {session.Craft.Count}");
+        y += 23f * scale;
+        dl.AddText(font, 10.5f * scale, new float2(SidebarMargin * scale, y),
+            new ImColor8(112, 130, 156, 255),
+            session.Craft.IsCarrying ? "Right-click / ESC: cancel" : "Right-click part: info   ESC: menu");
 
         if (session.Status.Length > 0)
         {
-            footerY += 24f * scale;
-            dl.AddText(font, 11f * scale, new float2(SidebarMargin * scale, footerY),
+            y += 21f * scale;
+            dl.AddText(font, 10.5f * scale, new float2(SidebarMargin * scale, y),
                 new ImColor8(130, 205, 170, 255), session.Status);
         }
     }

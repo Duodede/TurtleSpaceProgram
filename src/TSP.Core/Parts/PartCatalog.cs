@@ -174,7 +174,10 @@ public static class PartCatalog
                 thermal = thermalModule.Thermal;
         }
 
-        var definition = new PartDefinition(id, displayName, shape, dryMass, diameter, length, topDiameter, thermal);
+        string description = node.GetString("description", string.Empty);
+        bool hasStackNodes = node.GetBool("stackNodes", true);
+        var definition = new PartDefinition(id, displayName, shape, dryMass, diameter, length, topDiameter, thermal,
+            description: description, hasStackNodes: hasStackNodes);
         foreach (PartModule module in modules)
             definition.With(module);
 

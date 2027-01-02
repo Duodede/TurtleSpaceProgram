@@ -112,13 +112,15 @@ public class VabNodeConnectionTests
         craft.BeginCarry("tsp-nose-3m");
 
         IReadOnlyList<VabConnectionNode> nodes = craft.GetCarryNodes();
-        // 贮箱底（自由）+ 发动机顶（自由）+ 拿取头锥两个节点 = 4；贮箱顶/发动机底已占用不显示。
-        Assert.Equal(4, nodes.Count);
+        // 贮箱底（自由）+ 发动机顶（自由）+ 拿取头锥只有底部节点（头锥没有顶部节点）= 3；
+        // 贮箱顶/发动机底已占用不显示。
+        Assert.Equal(3, nodes.Count);
         Assert.Single(nodes, n => !n.IsCarried && n.PartIndex == 0 && n.Side == VabNodeSide.Bottom);
         Assert.DoesNotContain(nodes, n => !n.IsCarried && n.PartIndex == 0 && n.Side == VabNodeSide.Top);
         Assert.Single(nodes, n => !n.IsCarried && n.PartIndex == 1 && n.Side == VabNodeSide.Top);
         Assert.DoesNotContain(nodes, n => !n.IsCarried && n.PartIndex == 1 && n.Side == VabNodeSide.Bottom);
-        Assert.Equal(2, nodes.Count(n => n.IsCarried));
+        Assert.Single(nodes, n => n.IsCarried && n.Side == VabNodeSide.Bottom);
+        Assert.DoesNotContain(nodes, n => n.IsCarried && n.Side == VabNodeSide.Top);
 
         VabConnectionNode tankBottom = nodes.Single(n => !n.IsCarried && n.PartIndex == 0 && n.Side == VabNodeSide.Bottom);
         Assert.Equal(-1.0, tankBottom.NormalY, 6);
@@ -166,5 +168,122 @@ public class VabNodeConnectionTests
         Assert.True(craft.TryPickUpPart(0));
         Assert.True(craft.DeleteCarried());
         Assert.True(craft.IsEmpty);
+    }
+
+    [Fact]
+    public void 头锥没有顶部节点_放置后只显示底部节点()
+    {
+        var craft = new VabCraft();
+        craft.ClickSidebarPart("tsp-nose-3m"); // 根头锥（自动落在半空）
+        craft.BeginCarry("tsp-tank-3m");
+
+        IReadOnlyList<VabConnectionNode> nodes = craft.GetCarryNodes();
+        Assert.Single(nodes, n => !n.IsCarried && n.PartIndex == 0 && n.Side == VabNodeSide.Bottom);
+        Assert.DoesNotContain(nodes, n => !n.IsCarried && n.PartIndex == 0 && n.Side == VabNodeSide.Top);
+        Assert.Equal(3, nodes.Count); // 头锥底 1 + 拿取贮箱 2
+
+        // 顶部节点不存在：优先顶部的吸附会回退到头部底部节点（两件仍可合法相连）。
+        Assert.True(craft.TrySnapCarryTo(0, preferAbove: true));
+        Assert.NotNull(craft.ConfirmCarry());
+        Assert.Equal(PartAttachKind.StackBottom, craft.Parts[1].Attach);
+    }
+
+    [Fact]
+    public void 旋转支点_头锥绕底面_发动机绕顶面_其它绕中心()
+    {
+        PartDefinition noseDef = Def("tsp-nose-3m");
+        var noseCraft = new VabCraft();
+        noseCraft.ClickSidebarPart("tsp-nose-3m");
+        noseCraft.SelectPart(0);
+        Double3 noseBottomBefore = noseCraft.Parts[0].CenterPoint(noseDef)
+            - noseCraft.Parts[0].EffectiveRotation.Rotate(new Double3(0.0, noseDef.Length * 0.5, 0.0));
+        Double3 noseCenterBefore = noseCraft.Parts[0].CenterPoint(noseDef);
+        Assert.True(noseCraft.RotateSelected(VabAxis.X, 0.5, includeConnected: false));
+        Double3 noseBottomAfter = noseCraft.Parts[0].CenterPoint(noseDef)
+            - noseCraft.Parts[0].EffectiveRotation.Rotate(new Double3(0.0, noseDef.Length * 0.5, 0.0));
+        AssertVectorsEqual(noseBottomBefore, noseBottomAfter, 6);
+        Assert.True((noseCraft.Parts[0].CenterPoint(noseDef) - noseCenterBefore).Length > 0.1,
+            "头锥绕底面旋转时几何中心应该移动");
+
+        PartDefinition engineDef = Def("tsp-engine-3m");
+        var engineCraft = new VabCraft();
+        engineCraft.ClickSidebarPart("tsp-engine-3m");
+        engineCraft.SelectPart(0);
+        Double3 engineTopBefore = engineCraft.Parts[0].CenterPoint(engineDef)
+            + engineCraft.Parts[0].EffectiveRotation.Rotate(new Double3(0.0, engineDef.Length * 0.5, 0.0));
+        Double3 engineCenterBefore = engineCraft.Parts[0].CenterPoint(engineDef);
+        Assert.True(engineCraft.RotateSelected(VabAxis.X, 0.5, includeConnected: false));
+        Double3 engineTopAfter = engineCraft.Parts[0].CenterPoint(engineDef)
+            + engineCraft.Parts[0].EffectiveRotation.Rotate(new Double3(0.0, engineDef.Length * 0.5, 0.0));
+        AssertVectorsEqual(engineTopBefore, engineTopAfter, 6);
+        Assert.True((engineCraft.Parts[0].CenterPoint(engineDef) - engineCenterBefore).Length > 0.05,
+            "发动机绕顶面旋转时几何中心应该移动");
+
+        PartDefinition tankDef = Def("tsp-tank-3m");
+        var tankCraft = new VabCraft();
+        tankCraft.ClickSidebarPart("tsp-tank-3m");
+        tankCraft.SelectPart(0);
+        Double3 tankCenterBefore = tankCraft.Parts[0].CenterPoint(tankDef);
+        Assert.True(tankCraft.RotateSelected(VabAxis.X, 0.5, includeConnected: false));
+        AssertVectorsEqual(tankCenterBefore, tankCraft.Parts[0].CenterPoint(tankDef), 6);
+
+        // 旋转工具的角度吸附步长：45 度上限步进、0 度自由。
+        Assert.Equal(0.0, VabCraft.SnapRotationAngle(7.0 * Math.PI / 180.0, 15.0), 6);
+        Assert.Equal(45.0 * Math.PI / 180.0, VabCraft.SnapRotationAngle(47.0 * Math.PI / 180.0, 15.0), 6);
+        Assert.Equal(-30.0 * Math.PI / 180.0, VabCraft.SnapRotationAngle(-29.0 * Math.PI / 180.0, 15.0), 6);
+        Assert.Equal(0.37, VabCraft.SnapRotationAngle(0.37, 0.0), 9);
+    }
+
+    [Fact]
+    public void Alt复制部件及全部子部件_原件留在原地()
+    {
+        var craft = new VabCraft();
+        craft.ClickSidebarPart("tsp-tank-3m");
+        craft.PlaceAttached("tsp-engine-3m", 0, onTop: true);
+
+        // 复制单个发动机接到根贮箱底部：原件不动，复制件新增在底部。
+        Assert.True(craft.TryCarryCopy(1));
+        Assert.True(craft.IsCarrying);
+        Assert.False(craft.CarriedFromScene);
+        Assert.Equal(2, craft.Count);
+        Assert.Equal("tsp-engine-3m", craft.CarriedPartId);
+        Assert.True(craft.TrySnapCarryTo(0, preferAbove: false));
+        Assert.NotNull(craft.ConfirmCarry());
+        Assert.Equal(3, craft.Count);
+        Assert.Equal(0, craft.Parts[1].ParentIndex);
+        Assert.Equal(PartAttachKind.StackTop, craft.Parts[1].Attach);
+        Assert.Equal(0, craft.Parts[2].ParentIndex);
+        Assert.Equal(PartAttachKind.StackBottom, craft.Parts[2].Attach);
+
+        // 复制整棵主装配体（根 + 发动机）：带全部子件，原树不动；自由放到边上。
+        var treeCraft = new VabCraft();
+        treeCraft.ClickSidebarPart("tsp-tank-3m");
+        treeCraft.PlaceAttached("tsp-engine-3m", 0, onTop: true);
+        Assert.True(treeCraft.TryCarryCopy(0));
+        Assert.True(treeCraft.IsCarrying);
+        Assert.Equal(2, treeCraft.Count);
+        Assert.Equal(2, treeCraft.CarriedParts.Count);
+        treeCraft.MoveCarryFree(12.0, 60.0, 3.0);
+        Assert.NotNull(treeCraft.ConfirmCarry());
+        Assert.Equal(4, treeCraft.Count);
+        Assert.Equal(-1, treeCraft.Parts[2].ParentIndex);
+        Assert.Equal(PartAttachKind.Root, treeCraft.Parts[2].Attach);
+        Assert.Equal(2, treeCraft.Parts[3].ParentIndex);
+        Assert.Equal(12.0, treeCraft.Parts[2].X, 3);
+        Assert.Equal(3.0, treeCraft.Parts[2].Z, 3);
+        Assert.Equal(0, treeCraft.Parts[1].ParentIndex);
+    }
+
+    [Fact]
+    public void 零件目录包含侧向分离器且带简介()
+    {
+        PartDefinition side = PartCatalog.Require("tsp-side-separator-3m");
+        Assert.False(string.IsNullOrWhiteSpace(side.Description));
+        Assert.Contains(side.Modules, module => module is DecouplerModule);
+        Assert.False(side.HasStackNodes);
+        Assert.False(VabCraft.HasNode(side, VabNodeSide.Top));
+        Assert.False(VabCraft.HasNode(side, VabNodeSide.Bottom));
+        Assert.Contains(PartCatalog.All(), part => part.Id == "tsp-side-separator-3m");
+        Assert.False(string.IsNullOrWhiteSpace(PartCatalog.Require("tsp-tank-3m").Description));
     }
 }

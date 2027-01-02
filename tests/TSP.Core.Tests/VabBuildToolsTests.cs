@@ -402,7 +402,7 @@ public class VabBuildToolsTests
     }
 
     [Fact]
-    public void 对称组绕X轴旋转时各副本绕自身中心倾斜且保持对称()
+    public void 对称组绕X轴旋转时各副本绕各自旋转支点倾斜且保持对称()
     {
         VabCraft craft = SymmetricSideCraft(4, "tsp-engine-3m");
         craft.ClickSidebarPart("tsp-nose-3m");
@@ -410,14 +410,15 @@ public class VabBuildToolsTests
         Assert.NotNull(craft.ConfirmCarry());
         Assert.Equal(9, craft.Count);
 
-        var engineBefore = new Double3[4];
+        PartDefinition engineDef = PartCatalog.Require("tsp-engine-3m");
+        var enginePivotBefore = new Double3[4];
         for (int i = 0; i < 4; i++)
         {
-            VabPartPlacement engine = craft.Parts[i + 1];
-            engineBefore[i] = new Double3(engine.X, engine.CenterY(PartCatalog.Require(engine.PartId)), engine.Z);
+            // 发动机绕顶面中心旋转（不是几何中心）。
+            enginePivotBefore[i] = VabCraft.RotationPivotPoint(craft.Parts[i + 1], engineDef);
         }
 
-        // 选中第一台助推发动机（含各自头顶头锥），绕 X 轴倾斜 30°：绕选中件自身中心旋转。
+        // 选中第一台助推发动机（含各自头顶头锥），绕 X 轴倾斜 30°：绕发动机顶面支点旋转。
         craft.SelectPart(1);
         Assert.True(craft.RotateSelected(VabAxis.X, Math.PI / 6.0, includeConnected: true));
 
@@ -427,20 +428,19 @@ public class VabBuildToolsTests
         for (int i = 0; i < 4; i++)
         {
             VabPartPlacement engine = craft.Parts[i + 1];
-            PartDefinition engineDef = PartCatalog.Require(engine.PartId);
-            var engineCenter = new Double3(engine.X, engine.CenterY(engineDef), engine.Z);
-            // 发动机在自身中心旋转：位置不变、姿态倾斜 30°。
-            Assert.Equal(engineBefore[i].X, engineCenter.X, 6);
-            Assert.Equal(engineBefore[i].Y, engineCenter.Y, 6);
-            Assert.Equal(engineBefore[i].Z, engineCenter.Z, 6);
+            Double3 enginePivotAfter = VabCraft.RotationPivotPoint(engine, engineDef);
+            // 支点（发动机顶面中心）转前转后位置不变、姿态倾斜 30°。
+            Assert.Equal(enginePivotBefore[i].X, enginePivotAfter.X, 6);
+            Assert.Equal(enginePivotBefore[i].Y, enginePivotAfter.Y, 6);
+            Assert.Equal(enginePivotBefore[i].Z, enginePivotAfter.Z, 6);
 
             VabPartPlacement nose = craft.Parts[5 + i];
             var noseCenter = new Double3(nose.X, nose.CenterY(noseDef), nose.Z);
-            noseOffset[i] = noseCenter - engineCenter;
+            noseOffset[i] = noseCenter - enginePivotAfter;
             noseOrientation[i] = nose.EffectiveRotation;
         }
 
-        // 主副本（+X 方向）绕 X 轴转 30°：头锥偏移从 (0,Δ) 倾斜到 +Z 方向，姿态四元数也是绕 X 轴 30°。
+        // 主副本（+X 方向）绕 X 轴转 30°：头锥相对支点的偏移从 (0,Δ) 倾斜到 +Z 方向，姿态四元数也是绕 X 轴 30°。
         Quat baseRotation = Quat.FromAxisAngle(Double3.UnitX, Math.PI / 6.0);
         AssertQuatEqual(baseRotation, noseOrientation[0]);
         AssertQuatEqual(baseRotation, craft.Parts[1].EffectiveRotation);
@@ -685,6 +685,95 @@ public class VabBuildToolsTests
             VabPartPlacement part = restored.Parts[i];
             Assert.Equal(3.52, Math.Sqrt((part.X * part.X) + (part.Z * part.Z)), 4);
         }
+    }
+
+    [Fact]
+    public void 悬空自由放置不生成对称副本()
+    {
+        // 对称数量 = 4，但悬空（没吸附到任何节点）自由放置只放一份。
+        var craft = new VabCraft();
+        craft.SetSymmetryCount(4);
+        craft.BeginCarry("tsp-engine-3m");
+        craft.MoveCarryFree(10.0, 50.0, 5.0);
+        VabPartPlacement? placed = craft.ConfirmCarry();
+        Assert.NotNull(placed);
+        Assert.Equal(1, craft.Count);
+        Assert.Equal(-1, craft.Parts[0].ParentIndex);
+        Assert.False(craft.IsSymmetricPart(0));
+
+        // 已有对称主装配体（4 台侧贴发动机）时，再拿一个新件自由放到边上：不加对称副本。
+        VabCraft symmetric = SymmetricSideCraft(4, "tsp-engine-3m");
+        Assert.Equal(5, symmetric.Count);
+        symmetric.BeginCarry("tsp-nose-3m");
+        symmetric.MoveCarryFree(9.0, 34.0, -6.0);
+        Assert.False(symmetric.CarrySnapped);
+        Assert.NotNull(symmetric.ConfirmCarry());
+        Assert.Equal(6, symmetric.Count);
+        Assert.Equal(-1, symmetric.Parts[^1].ParentIndex);
+        Assert.False(symmetric.IsSymmetricPart(symmetric.Count - 1));
+
+        // 对照：同样对称数量下侧贴到主装配体仍然生成 4 份对称副本。
+        VabCraft attached = TankCraft();
+        attached.SetSymmetryCount(4);
+        Assert.NotNull(PlaceSide(attached, "tsp-engine-3m", 0.0));
+        Assert.Equal(5, attached.Count);
+        Assert.True(attached.IsSymmetricPart(4));
+    }
+
+    [Fact]
+    public void 侧向分离器没有上下节点_只能侧贴()
+    {
+        var craft = new VabCraft();
+        craft.ClickSidebarPart("tsp-tank-3m");
+        craft.BeginCarry("tsp-side-separator-3m");
+
+        // 携带的侧向分离器自身没有节点可显示；也不能接到根贮箱的顶/底节点上。
+        IReadOnlyList<VabConnectionNode> nodes = craft.GetCarryNodes();
+        Assert.DoesNotContain(nodes, n => n.IsCarried);
+        Assert.False(craft.TrySnapCarryTo(0, preferAbove: true));
+        Assert.False(craft.CarrySnapped);
+        craft.CancelCarry();
+
+        // 侧贴到根贮箱可行。
+        craft.SetSurfaceAngleSnapDegrees(0.0);
+        Assert.NotNull(PlaceSide(craft, "tsp-side-separator-3m", 90.0));
+        Assert.Equal(2, craft.Count);
+
+        // 已放的侧向分离器不提供空闲节点，别的件也接不上去（只能侧贴它或接别处）。
+        craft.BeginCarry("tsp-engine-3m");
+        IReadOnlyList<VabConnectionNode> targetNodes = craft.GetCarryNodes();
+        Assert.DoesNotContain(targetNodes, n => !n.IsCarried && n.PartIndex == 1);
+        Assert.False(craft.TrySnapCarryTo(1, preferAbove: true));
+    }
+
+    [Fact]
+    public void 侧贴部件统一局部正X朝外_含侧向分离器与贮箱()
+    {
+        foreach (double angle in new[] { 0.0, 45.0, 90.0, 180.0, -120.0 })
+        {
+            VabCraft craft = TankCraft();
+            craft.SetSurfaceAngleSnapDegrees(0.0);
+            Assert.NotNull(PlaceSide(craft, "tsp-side-separator-3m", angle));
+            VabPartPlacement placed = craft.Parts[^1];
+            double radians = angle * Math.PI / 180.0;
+            Double3 outward = placed.EffectiveRotation.Rotate(Double3.UnitX);
+            Assert.Equal(Math.Cos(radians), outward.X, 5);
+            Assert.Equal(0.0, outward.Y, 5);
+            Assert.Equal(Math.Sin(radians), outward.Z, 5);
+
+            double radialLength = Math.Sqrt((placed.X * placed.X) + (placed.Z * placed.Z));
+            Assert.Equal(Math.Cos(radians), placed.X / radialLength, 5);
+            Assert.Equal(Math.Sin(radians), placed.Z / radialLength, 5);
+        }
+
+        // 贮箱等圆柱件侧贴也遵守同一约定：朝向被贴件的是局部 -X 面、局部 +X 朝外。
+        VabCraft tankCraft = TankCraft();
+        tankCraft.SetSurfaceAngleSnapDegrees(0.0);
+        Assert.NotNull(PlaceSide(tankCraft, "tsp-tank-3m", 60.0));
+        Double3 tankOut = tankCraft.Parts[^1].EffectiveRotation.Rotate(Double3.UnitX);
+        double r60 = 60.0 * Math.PI / 180.0;
+        Assert.Equal(Math.Cos(r60), tankOut.X, 5);
+        Assert.Equal(Math.Sin(r60), tankOut.Z, 5);
     }
 }
 

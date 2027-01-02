@@ -1308,6 +1308,24 @@ internal static partial class ShaderSources
             metallic = clamp(metallic, 0.0, 1.0);
             roughness = clamp(roughness, 0.045, 1.0);
 
+            // Unlit previews (VAB sidebar / part info): fixed studio light defined in camera space, ignoring
+            // scene lights and ambient, so the shading never changes as the camera orbits the room.
+            if ((materialFlags & 64) != 0)
+            {
+                vec3 nView = normalize(vec3(
+                    dot(n, frame.cameraRight.xyz),
+                    dot(n, frame.cameraUp.xyz),
+                    -dot(n, frame.cameraForward.xyz)));
+                vec3 keyDir = normalize(vec3(-0.42, 0.58, 0.70));
+                vec3 fillDir = normalize(vec3(0.62, -0.18, 0.76));
+                float key = max(dot(nView, keyDir), 0.0);
+                float fill = max(dot(nView, fillDir), 0.0);
+                float shade = 0.58 + (0.68 * key) + (0.20 * fill);
+                float previewAlpha = alphaMode == 0 ? 0.0 : alpha;
+                outColor = vec4(baseColor * shade, previewAlpha);
+                return;
+            }
+
             float nDotV = max(dot(n, v), 0.0);
             vec3 f0 = mix(vec3(0.04), baseColor, metallic);
             vec3 color = vec3(0.0);

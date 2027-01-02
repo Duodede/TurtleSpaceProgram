@@ -42,7 +42,9 @@ public sealed class PartDefinition
         double length,
         double topDiameter = 0.0,
         PartThermal? thermal = null,
-        double innerDiameter = 0.0)
+        double innerDiameter = 0.0,
+        string description = "",
+        bool hasStackNodes = true)
     {
         if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("零件必须有 Id。", nameof(id));
         if (dryMass < 0.0) throw new ArgumentOutOfRangeException(nameof(dryMass));
@@ -60,6 +62,8 @@ public sealed class PartDefinition
         TopDiameter = topDiameter > 0.0 ? topDiameter : diameter;
         InnerDiameter = innerDiameter;
         Thermal = thermal ?? PartThermal.Default;
+        Description = description ?? string.Empty;
+        HasStackNodes = hasStackNodes;
     }
 
     public string Id { get; }
@@ -85,6 +89,12 @@ public sealed class PartDefinition
 
     /// <summary>再入热模型使用的气动热/热防护参数（默认普通金属件）。</summary>
     public PartThermal Thermal { get; }
+
+    /// <summary>零件简介（cfg 的 <c>description</c>，纯英文 ASCII；VAB 零件信息框显示）。</summary>
+    public string Description { get; }
+
+    /// <summary>是否有顶/底堆叠连接节点（cfg 的 <c>stackNodes = false</c> 表示无节点，如侧向分离器，只能侧贴）。</summary>
+    public bool HasStackNodes { get; }
 
     public IReadOnlyList<PartModule> Modules => _modules;
 

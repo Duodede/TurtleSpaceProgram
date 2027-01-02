@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using TSP.Core.Editor;
 using TSP.Core.Numerics;
 using TSP.Core.Orbital;
 using TSP.Core.Parts;
@@ -124,6 +125,96 @@ public class SeparationTests
 
         // 脱出半的局部原点归零到它自己的最低点，但横向仍保留径向偏移。
         Assert.Equal(3.02, split.Detached.CenterOfMassPosition.X, 6);
+    }
+
+    [Fact]
+    public void SplitAtSideSeparator_LowOnCore_DetachesBoosterNotCore()
+    {
+        // 复现“侧向分离器有时无法分离”：侧分离器贴在芯级贮箱下半段（低于芯级中心），
+        // 助推器挂点又略高于侧分离器中心。旧逻辑会按 Y 把芯级（父件）和助推器都当成“上方邻居”，
+        // 结果只剩分离器本体被切成剩余半、助推器跟着芯级留在原地（看起来没分离）。
+        var layout = new List<CraftPart>
+        {
+            Part("tsp-control-3m", -1, PartAttachKind.Root, 0.0, 0.0, 0.0),
+            Part("tsp-tank-3m", 0, PartAttachKind.StackBottom, 0.0, -3.6, 0.0),
+            Part("tsp-engine-3m", 1, PartAttachKind.StackBottom, 0.0, -7.8, 0.0),
+            Part("tsp-side-separator-3m", 1, PartAttachKind.Surface, 3.02, -5.0, 0.0),
+            Part("tsp-tank-3m", 3, PartAttachKind.Surface, 4.84, -4.8, 0.0),
+            Part("tsp-engine-3m", 4, PartAttachKind.StackBottom, 4.84, -8.4, 0.0),
+        };
+        VesselAssembly assembly = VesselAssembly.FromLayout("radial-low", layout);
+        SeparationResult? split = VesselSeparation.Split(assembly, 3000.0, decouplerPartIndex: 3);
+
+        Assert.NotNull(split);
+        // 脱出的必须只有外侧助推器（贮箱+发动机）；芯级（控制舱+贮箱+发动机）与侧分离器本体留在原船。
+        Assert.Equal(new[] { 4, 5 }, split!.DetachedOldIndices);
+        Assert.Equal(new[] { 0, 1, 2, 3 }, split.RemainingOldIndices);
+        Assert.True(split.Detached.IsCommandable == false);
+        Assert.True(split.Remaining.IsCommandable);
+        Assert.False(split.PreferDetachedForControl);
+        // 分离方向沿径向朝外（+X）。
+        Assert.True(split.SeparationAxisLocal.X > 0.9, $"axis={split.SeparationAxisLocal}");
+    }
+
+    [Fact]
+    public void SplitAtSideSeparator_BoosterAboveAndBelowBothCutChildEdge()
+    {
+        foreach (double boosterY in new[] { -4.7, -5.3 })
+        {
+            var layout = new List<CraftPart>
+            {
+                Part("tsp-control-3m", -1, PartAttachKind.Root, 0.0, 0.0, 0.0),
+                Part("tsp-tank-3m", 0, PartAttachKind.StackBottom, 0.0, -3.6, 0.0),
+                Part("tsp-side-separator-3m", 1, PartAttachKind.Surface, 3.02, -5.0, 0.0),
+                Part("tsp-tank-3m", 2, PartAttachKind.Surface, 4.84, boosterY, 0.0),
+            };
+            VesselAssembly assembly = VesselAssembly.FromLayout("radial-y", layout);
+            SeparationResult? split = VesselSeparation.Split(assembly, 1500.0, decouplerPartIndex: 2);
+            Assert.NotNull(split);
+            Assert.Equal(new[] { 3 }, split!.DetachedOldIndices);
+            Assert.Equal(new[] { 0, 1, 2 }, split.RemainingOldIndices);
+        }
+    }
+
+    [Fact]
+    public void SplitAtVabBuiltSideSeparator_DetachesBooster()
+    {
+        // 走 VAB 真实建造路径：根贮箱 → 在芯级下半段侧贴侧向分离器 → 在分离器外侧略偏上处侧贴助推器。
+        var craft = new VabCraft();
+        craft.ClickSidebarPart("tsp-tank-3m");
+        craft.SetSurfaceAngleSnapDegrees(0.0);
+
+        craft.BeginCarry("tsp-side-separator-3m");
+        Assert.True(craft.TrySnapCarryByRay(new Double3(10.0, 66.0, 0.0), new Double3(-1.0, 0.0, 0.0), out int sepHit));
+        Assert.Equal(0, sepHit);
+        Assert.NotNull(craft.ConfirmCarry());
+        VabPartPlacement separator = craft.Parts[1];
+
+        craft.BeginCarry("tsp-tank-3m");
+        Assert.True(craft.TrySnapCarryByRay(
+            new Double3(separator.X + 10.0, 66.2, 0.0), new Double3(-1.0, 0.0, 0.0), out int boosterHit));
+        Assert.Equal(1, boosterHit);
+        Assert.NotNull(craft.ConfirmCarry());
+        Assert.Equal(3, craft.Count);
+        Assert.Equal(1, craft.Parts[2].ParentIndex);
+        Assert.Equal(PartAttachKind.Surface, craft.Parts[2].Attach);
+
+        List<CraftPart> layout = craft.ExportLayout();
+        VesselAssembly assembly = VesselAssembly.FromLayout("vab-radial", layout);
+        int decouplerIndex = -1;
+        for (int i = 0; i < assembly.Parts.Count; i++)
+            if (assembly.Parts[i].Definition.Id == "tsp-side-separator-3m")
+                decouplerIndex = i;
+        Assert.True(decouplerIndex >= 0);
+
+        SeparationResult? split = VesselSeparation.Split(assembly, assembly.PropellantCapacity, decouplerIndex);
+        Assert.NotNull(split);
+        // 助推器贮箱脱出（1 件）；芯级贮箱 + 侧分离器留在原船（2 件）。
+        Assert.Single(split!.Detached.Parts);
+        Assert.Equal("tsp-tank-3m", split.Detached.Parts[0].Definition.Id);
+        Assert.Equal(2, split.Remaining.Parts.Count);
+        Assert.Contains(split.Remaining.Parts, p => p.Definition.Id == "tsp-side-separator-3m");
+        Assert.Contains(split.Remaining.Parts, p => p.Definition.Id == "tsp-tank-3m");
     }
 
     [Fact]

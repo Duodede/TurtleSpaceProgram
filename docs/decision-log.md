@@ -4769,3 +4769,76 @@ Program 携带中左键点删除区立刻 `DeleteCarried`；画布左键携带�
 
 **验证**：Core VAB 测试 50/50（含新增 4 条节点测试）、全量 456/456；`--vab-test` PASS、`--vab-tools-test` PASS、
 `--vab-node-test` PASS、`--vab-side-demo` 正常；截图 `artifacts/screenshots/vab_nodes_tilt.png`（倾斜链 + 节点标记）。
+
+### 78 VAB：头锥无顶节点、旋转支点调整到底/顶面、旋转吸附、ANGLE 右键反向、Alt 复制（2027-01-02）
+
+- **节点**：`VabCraft.HasNode`——头锥（`PartShape.Ogive`）没有顶部节点（只留底部连接节点），GetCarryNodes/吸附/占用都过滤。
+- **旋转支点**：`VabCraft.RotationPivotLocal/RotationPivotPoint`——头锥绕底面中心、发动机（Cone）绕顶面中心、其余绕自身中心。
+  `RotateSelected` 按每个根副本的支点旋转（中心随姿态绕支点移动）；Viewer `TryBuildVabGizmo` 的 ROTATE 轴环画在同一支点
+  （MOVE 箭头仍画几何中心）。对称组各副本绕各自支点共轭旋转（更新测试断言）。
+- **旋转角度限制**：ROTATE 拖动累计原始角 `GizmoRotationRaw`（每帧 `NormalizeVabAngle` 增量求和），用
+  `VabCraft.SnapRotationAngle(raw, SurfaceAngleSnapDegrees)` 吸附到 ANGLE 步长（0=自由），再以 `GizmoAppliedAngle` 差分施加，
+  避免逐帧吸附漂移；工具条 `ANGLE` 文案/提示改 "Angle snap"（侧贴与旋转共用）。
+- **ANGLE 右键反向**：Program 本地函数 `CycleAngleSnap(direction)`，左键 +1、右键 -1（0,5,15,30,45 循环）。
+- **Alt+左键复制**：Core `TryCarryCopy(index)` 复制该部件及全部后代进入携带（对称组成员沿用组份数），原部件留在原地；
+  `CarriedFromScene=false`（取消/删除丢弃复制件）；Program 在画布点击分支先判 `ImGui.GetIO().KeyAlt` + Raycast → `TryPickUpCopy`。
+  `--vab-node-test` 放宽到 3 个节点（头锥无顶节点），其余自检不变。
+- **验证**：Core 全量 459/459；VAB 53/53；`--vab-test`/`--vab-tools-test`/`--vab-node-test` PASS；截图 `vab_nodes_tilt2.png`。
+  当次默认 `bin/Release` 被运行中的 Viewer 锁定，先构建并验证于 `artifacts/chkR`。
+
+### 79 VAB 零件栏重做、零件信息框、Unlit 图标、悬空放置不生成对称、对称工具迁移（2027-01-02）
+
+- **悬空放置不生成对称**：`VabCraft.ConfirmCarry` 只有 `attached`（吸附到节点/侧壁）才应用对称份数；
+  未吸附自由放置（临时放在边上）固定 copies=1，不建 SymmetryGroup。回归 `悬空自由放置不生成对称副本`（含侧贴对照仍生成 4 份）。
+- **零件栏重做（3 个一行 + 滚动）**：项目 `VabUi` 改为 3 列网格，卡片是 70×70（base）正方形 3D 预览框（无文字）；
+  `SidebarCellSize/Gap`、`ItemRect(index, scrollRow, scale)`、`HitSidebarItem(..., height, scrollRow, scale)`、
+  `FillIconSlots(..., height, scrollRow, ...)` 返回可见数量；可见行数由 `SidebarVisibleRows`（扣除顶部 74 与底部 200 对称面板）算，
+  `ClampSidebarScroll/MaxSidebarScrollRow` 按行滚动；`OnScroll` 在零件栏上滚轮改 `VabSession.SidebarScrollRow`（不再只 return 不动）；
+  右侧画滚动条。`--vab-scroll-test` 把目录重复 2 遍（27 项）自检滚动/命中/槽位数量并截图。
+- **右键信息框**：零件栏右键 → `VabSession.SidebarInfoIndex/InfoPos`，`VabUi.BuildPartInfo/DrawSidebarInfo` 画信息面板
+  （更大 3D 预览框、名称、Id/Shape、尺寸/质量、简介、每个模块标题 + 前两个字段摘要，CLOSE/点外面/ESC 关闭）。
+  面板底色按预览框四块挖空，`Program` 把预览框作为额外 `VabIconSlot` 交给 `AddVabSidebarIcons`（同一套截图/渲染路径）。
+  `PartDefinition` 新增 `Description`（cfg `description`，9 个零件配置全部补了 ASCII 简介）。
+- **图标打光与视角无关**：`Material.Unlit`（`MaterialFlags` bit 6=64）；`ShaderSources` 片元在该标志下跳过灯光/环境光，
+  用相机空间法线 + 固定棚灯（key 左上 + fill 右下）乘 baseColor 直接输出。竖栏/信息框图标与底板都改用 Unlit 材质，
+  删除旧的相机随身点光（房间灯不再影响图标）。验证：`--vab-test` 在 frame 30 转镜头 80°，对比 frame 27/33 图标像素：
+  差异只在携带状态边框，图标本身像素一致。
+- **对称工具迁移**：顶部工具条只留 ANGLE / MOVE / ROTATE / WITH PARTS；SYM -/计数/+、CENTER ROOT|PART、PICK
+  移到零件栏底部 `BuildSidebarTools`（`VabSidebarToolsLayout`），点击分支改在 `overSidebar` 里先判对称按钮。
+- **侧向分离器**：`data/parts/side_separator.cfg`（sortOrder 90，`tsp-side-separator-3m`）与模型一直在目录/清单里，
+  之前是第 9 张卡片在旧竖栏固定高度里看不到；3 行网格 + 滚动后可直接选取（自检含 part/model 存在与信息框）。
+- **验证**：Core 全量 461/461；VAB 55/55；`--vab-test`/`--vab-tools-test`/`--vab-node-test`/`--vab-scroll-test` 全 PASS；
+  默认 `bin/Release` 重建；截图 `artifacts/screenshots/vab_scroll_info.png`、`vab_sidebar.png`。
+
+### 80 VAB：MOVE/ROTATE 快捷键 1/2、ANGLE 移入零件栏底部、侧向分离器无节点、侧贴统一 +X 朝外（2027-01-02）
+
+- **快捷键**：`HandleKey` 的 `vabActive` 分支：`1` 切/关 MOVE、`2` 切/关 ROTATE（携带中/菜单打开忽略；同键再按关闭）；
+  工具按钮文案加 `[1]`/`[2]`。
+- **ANGLE 迁移**：顶部工具条只剩 MOVE / ROTATE / WITH PARTS；`VabSidebarToolsLayout` 增 `Angle`（第三行全宽），
+  侧栏底部面板高度 200→224；`ANGLE` 左键正向、右键反向判定改在 `overSidebar`（右键分支先判 `BuildSidebarTools(...).Angle`）。
+- **侧向分离器无节点**：`PartDefinition.HasStackNodes`（cfg `stackNodes = false`，`ParsePart` 读取）；
+  `VabCraft.HasNode` = `HasStackNodes && (Bottom || shape != Ogive)`；`side_separator.cfg` 置 `stackNodes = false`。
+  携带/节点标记/堆叠吸附/占用都跳过它（只能侧贴，端帽射线也不退回堆叠）。
+- **侧贴朝向**：`TrySurfaceSnap` 求携带根当前局部 +X 的世界水平角，目标径向角与之差用 `YawQuat` 得
+  `surfaceRotation`（`ApplySurfaceSnap(..., rotation)` 存入 `_carryRotation`；`CarryLocalExtents/CarryFitsAt` 用该旋转）；
+  侧向分离器杆件在局部 +X → 始终朝外；贮箱等所有侧贴件统一局部 -X 面贴被贴件、+X 朝外。
+- **修复**：滚动截图发现半截行卡片伸进底部面板（`DrawSidebar` 判据比 `FillIconSlots` 宽），两处统一为“整行完整落在
+  `[gridTop, gridBottom]` 才画”。
+- **验证**：Core 全量 463/463；新增 `侧向分离器没有上下节点_只能侧贴`、`侧贴部件统一局部正X朝外_含侧向分离器与贮箱`
+  及目录测试 `HasStackNodes=false`；四项 VAB 自检全 PASS；默认 `bin/Release` 重建；截图 `artifacts/screenshots/vab_sidebar2.png`。
+
+### 81 修复：侧向分离器有时无法分离（2027-01-02）
+
+**根因**：`VesselSeparation.Split` 切边统一用"邻居中心 Y 高于分离器中心 → 视为上方邻居"的启发式。
+侧向分离器侧贴在大贮箱下半段时，父件（芯级贮箱）中心通常高于侧分离器中心；助推器挂点又常在侧分离器中心附近略偏上。
+于是 `cutNeighbors` 同时包含芯级（父）和助推器（子），脱出洪泛从芯级出发加上助推器子树 → 脱出半 = 芯级+其余部件，
+剩余半只剩侧分离器本体；助推器跟着芯级留在原地 = 看起来"无法分离"。只切父件时也会拆错两半。
+
+**修复**：`radial = decoupler.Attach == PartAttachKind.Surface || !decoupler.Definition.HasStackNodes`；
+径向/侧向分离器跳过"上方邻居"逻辑，**永远只切它的子部件（外侧挂载的助推器子树）**，不把父件卷入；无子件则返回 null。
+堆叠分离环保持原逻辑。
+
+**测试**：`SeparationTests` 新增 `SplitAtSideSeparator_LowOnCore_DetachesBoosterNotCore`（复现芯级与助推器中心都高于侧分离器）、
+`SplitAtSideSeparator_BoosterAboveAndBelowBothCutChildEdge`、`SplitAtVabBuiltSideSeparator_DetachesBooster`（VAB 真实建造：
+根贮箱 → 下半段侧贴侧分离器 → 外侧略偏上侧贴助推器 → ExportLayout/FromLayout → Split 只脱出助推器）。Core 全量 466/466；
+`--vab-test`/`--vab-node-test` PASS；默认 `bin/Release` 重建。

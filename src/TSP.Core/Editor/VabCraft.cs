@@ -123,6 +123,33 @@ public sealed class VabCraft
     /// <summary>鼠标射线离空闲节点多近（m）算悬在节点上。</summary>
     private const double NodeSnapRayRadius = 0.9;
 
+    /// <summary>
+    /// 该部件在该端是否有连接节点：侧向分离器（<c>stackNodes=false</c>）顶/底都没有节点；
+    /// 头锥（Ogive）没有顶部节点，其余部件顶/底都有。
+    /// </summary>
+    public static bool HasNode(PartDefinition definition, VabNodeSide side) =>
+        definition.HasStackNodes && (side == VabNodeSide.Bottom || definition.Shape != PartShape.Ogive);
+
+    /// <summary>旋转工具的支点（部件局部坐标）：头锥绕底面中心、发动机（锥形喷管）绕顶面中心，其余绕自身中心。</summary>
+    public static Double3 RotationPivotLocal(PartDefinition definition) => definition.Shape switch
+    {
+        PartShape.Ogive => new Double3(0.0, -definition.Length * 0.5, 0.0),
+        PartShape.Cone => new Double3(0.0, definition.Length * 0.5, 0.0),
+        _ => new Double3(0.0, 0.0, 0.0),
+    };
+
+    /// <summary>部件旋转支点的世界坐标（几何中心 + 姿态旋转后的局部支点）。</summary>
+    public static Double3 RotationPivotPoint(VabPartPlacement placement, PartDefinition definition) =>
+        placement.CenterPoint(definition) + placement.EffectiveRotation.Rotate(RotationPivotLocal(definition));
+
+    /// <summary>把旋转角度吸附到 step 度步长（0 = 不吸附，返回原值）。</summary>
+    public static double SnapRotationAngle(double angleRadians, double stepDegrees)
+    {
+        if (stepDegrees <= 0.0) return angleRadians;
+        double step = stepDegrees * Math.PI / 180.0;
+        return Math.Round(angleRadians / step) * step;
+    }
+
     private sealed class Node
     {
         public string PartId = string.Empty;
@@ -505,7 +532,7 @@ public sealed class VabCraft
             for (int s = 0; s < 2; s++)
             {
                 var side = (VabNodeSide)s;
-                if (IsNodeOccupied(i, side)) continue;
+                if (!HasNode(definition, side) || IsNodeOccupied(i, side)) continue;
                 (Double3 pos, Double3 normal) = WorldNode(node, definition, side);
                 bool snapped = _carrySnapped && _carryAttachParent == i
                     && ((side == VabNodeSide.Top) == _carrySnapTargetTop);
@@ -519,6 +546,7 @@ public sealed class VabCraft
         for (int s = 0; s < 2; s++)
         {
             var side = (VabNodeSide)s;
+            if (!HasNode(rootDef, side)) continue;
             (Double3 pos, Double3 normal) = WorldCarryRootNode(root, rootDef, side);
             bool snapped = _carrySnapped && ((side == VabNodeSide.Top) == _carrySnapChildTop);
             result.Add(new VabConnectionNode(-1, side, pos.X, pos.Y, pos.Z,
@@ -663,6 +691,62 @@ public sealed class VabCraft
     }
 
         /// <summary>
+    /// Alt+左键复制：把第 <paramref name="index"/> 个部件连同全部后代复制一份进入携带，
+    /// 原部件留在场景里不动；复制件放到哪就新增在哪（取消/删除只丢弃复制件）。
+    /// 若源部件属于对称组，复制组份数记入 <c>_carrySymmetryCount</c>（与原组份数一致）。
+    /// </summary>
+    public bool TryCarryCopy(int index)
+    {
+        if (IsCarrying) CancelCarry();
+        if (index < 0 || index >= _parts.Count) return false;
+
+        List<int> subtree = CollectSubtree(index);
+        var oldToLocal = new Dictionary<int, int>(subtree.Count);
+        for (int k = 0; k < subtree.Count; k++)
+            oldToLocal[subtree[k]] = k;
+
+        Node sourceRoot = _parts[index];
+        int groupCount = 1;
+        if (sourceRoot.SymmetryGroup != 0 && sourceRoot.SymmetryCount > 1)
+            groupCount = GetSymmetryGroup(index).Count;
+
+        _carryNodes = new List<Node>(subtree.Count);
+        foreach (int oldIndex in subtree)
+        {
+            Node node = _parts[oldIndex];
+            int localParent = node.Parent >= 0 && oldToLocal.TryGetValue(node.Parent, out int mapped) ? mapped : -1;
+            _carryNodes.Add(new Node
+            {
+                PartId = node.PartId,
+                Parent = localParent,
+                Attach = localParent < 0 ? PartAttachKind.Root : node.Attach,
+                Cx = node.Cx - sourceRoot.Cx,
+                Cy = node.Cy - sourceRoot.Cy,
+                Cz = node.Cz - sourceRoot.Cz,
+                Stage = node.Stage,
+                ResourceLoads = node.ResourceLoads is null ? null : (double[])node.ResourceLoads.Clone(),
+                Orientation = node.Orientation,
+            });
+        }
+
+        _carryOriginal = null;
+        _carrySymmetryCount = groupCount;
+        _carryCenterX = sourceRoot.Cx;
+        _carryCenterY = sourceRoot.Cy;
+        _carryCenterZ = sourceRoot.Cz;
+        _carryAttachParent = -1;
+        _carryAttachKind = PartAttachKind.Root;
+        _carrySnapped = false;
+        _carryRotation = Quat.Identity;
+        _carrySnapTargetTop = false;
+        _carrySnapChildTop = false;
+        _carryView = null;
+        _selectedPart = -1;
+        InvalidateViews();
+        return true;
+    }
+
+    /// <summary>
     /// 把携带的子树吸附到第 <paramref name="targetIndex"/> 个已放部件的堆叠节点上。
     /// <paramref name="preferAbove"/> 先试顶部节点（在它上面），否则先试底部节点；节点被占用或出房间时改试另一个。
     /// </summary>
@@ -760,7 +844,8 @@ public sealed class VabCraft
             }
         }
 
-        if (!alignToParent)
+        // 悬空自由放置（没吸附到任何部件/节点）永远只放一份：对称只对连接到主装配体时生效。
+        if (attached && !alignToParent)
         {
             if (_carrySymmetryCount > 1) copies = _carrySymmetryCount;
             else if (_symmetryCount > 1) copies = _symmetryCount;
@@ -1072,9 +1157,14 @@ public sealed class VabCraft
             Quat memberRotation = (yaw * baseRotation * yaw.Conjugate).Normalized;
 
             List<int> indices = includeConnected ? CollectSubtree(root) : new List<int> { root };
-            double pivotX = rootNode.Cx;
-            double pivotY = rootNode.Cy;
-            double pivotZ = rootNode.Cz;
+            // 旋转支点：头锥=底面中心、发动机=顶面中心，其余=部件中心（随姿态旋转）。
+            PartDefinition rootDefinition = RequireDefinition(rootNode.PartId);
+            Quat rootOrientation = rootNode.Orientation.LengthSquared > 1e-12 ? rootNode.Orientation.Normalized : Quat.Identity;
+            Double3 pivotWorld = new Double3(rootNode.Cx, rootNode.Cy, rootNode.Cz)
+                + rootOrientation.Rotate(RotationPivotLocal(rootDefinition));
+            double pivotX = pivotWorld.X;
+            double pivotY = pivotWorld.Y;
+            double pivotZ = pivotWorld.Z;
 
             foreach (int index in indices)
             {
@@ -1695,9 +1785,15 @@ public sealed class VabCraft
         PartDefinition targetDefinition = RequireDefinition(target.PartId);
 
         if (hit.Region == VabHitRegion.TopCap)
+        {
+            if (!HasNode(targetDefinition, VabNodeSide.Top)) return false;
             return TryStackWithFallback(hit.Index, preferAbove: true);
+        }
         if (hit.Region == VabHitRegion.BottomCap)
+        {
+            if (!HasNode(targetDefinition, VabNodeSide.Bottom)) return false;
             return TryStackWithFallback(hit.Index, preferAbove: false);
+        }
 
         Quat targetInverse = target.Orientation.Conjugate;
         Double3 localHit = targetInverse.Rotate(
@@ -1705,11 +1801,19 @@ public sealed class VabCraft
         double u = (localHit.Y / Math.Max(targetDefinition.Length, 1e-9)) + 0.5;
         if (u >= 0.72)
         {
-            if (TrySnapToNode(hit.Index, VabNodeSide.Top, allowFallback: true)) return true;
+            if (HasNode(targetDefinition, VabNodeSide.Top)
+                && TrySnapToNode(hit.Index, VabNodeSide.Top, allowFallback: true))
+            {
+                return true;
+            }
         }
         else if (u <= 0.28)
         {
-            if (TrySnapToNode(hit.Index, VabNodeSide.Bottom, allowFallback: true)) return true;
+            if (HasNode(targetDefinition, VabNodeSide.Bottom)
+                && TrySnapToNode(hit.Index, VabNodeSide.Bottom, allowFallback: true))
+            {
+                return true;
+            }
         }
 
         return TrySurfaceSnap(hit);
@@ -1736,7 +1840,7 @@ public sealed class VabCraft
             for (int st = 0; st < 2; st++)
             {
                 var side = (VabNodeSide)st;
-                if (IsNodeOccupied(i, side)) continue;
+                if (!HasNode(definition, side) || IsNodeOccupied(i, side)) continue;
                 (Double3 pos, _) = WorldNode(node, definition, side);
                 Double3 rel = pos - origin;
                 double t = Double3.Dot(rel, direction) / dirLen2;
@@ -1808,12 +1912,12 @@ public sealed class VabCraft
         _carryView = null;
     }
 
-    private void ApplySurfaceSnap(int targetIndex, double cx, double cy, double cz)
+    private void ApplySurfaceSnap(int targetIndex, double cx, double cy, double cz, Quat rotation)
     {
         _carryCenterX = cx;
         _carryCenterY = cy;
         _carryCenterZ = cz;
-        _carryRotation = Quat.Identity;
+        _carryRotation = rotation.LengthSquared > 1e-12 ? rotation.Normalized : Quat.Identity;
         _carryAttachParent = targetIndex;
         _carryAttachKind = PartAttachKind.Surface;
         _carrySnapTargetTop = false;
@@ -1845,10 +1949,10 @@ public sealed class VabCraft
         childSide = VabNodeSide.Bottom;
         if (_carryNodes is not { Count: > 0 } nodes) return false;
         if (targetIndex < 0 || targetIndex >= _parts.Count) return false;
-        if (IsNodeOccupied(targetIndex, targetSide)) return false;
-
         Node target = _parts[targetIndex];
         PartDefinition targetDefinition = RequireDefinition(target.PartId);
+        if (!HasNode(targetDefinition, targetSide)) return false;
+        if (IsNodeOccupied(targetIndex, targetSide)) return false;
         (Double3 nodePosition, Double3 targetNormal) = WorldNode(target, targetDefinition, targetSide);
 
         Node carriedRoot = nodes[0];
@@ -1866,6 +1970,7 @@ public sealed class VabCraft
         for (int st = 0; st < 2; st++)
         {
             var side = (VabNodeSide)st;
+            if (!HasNode(rootDefinition, side)) continue;
             Double3 nodeNormal = rootOrientation.Rotate(NodeLocalNormal(side));
             double dot = Math.Clamp(Double3.Dot(nodeNormal, desiredNormal), -1.0, 1.0);
             double angle = Math.Acos(dot);
@@ -1905,6 +2010,7 @@ public sealed class VabCraft
         rotation = Quat.Identity;
         Node target = _parts[targetIndex];
         PartDefinition targetDefinition = RequireDefinition(target.PartId);
+        if (!HasNode(targetDefinition, targetSide)) return false;
         if (IsNodeOccupied(targetIndex, targetSide)) return false;
 
         (Double3 nodePosition, Double3 targetNormal) = WorldNode(target, targetDefinition, targetSide);
@@ -1918,6 +2024,7 @@ public sealed class VabCraft
         for (int st = 0; st < 2; st++)
         {
             var side = (VabNodeSide)st;
+            if (!HasNode(definition, side)) continue;
             Double3 nodeNormal = NodeLocalNormal(side);
             double dot = Math.Clamp(Double3.Dot(nodeNormal, desiredNormal), -1.0, 1.0);
             double angle = Math.Acos(dot);
@@ -1987,17 +2094,28 @@ public sealed class VabCraft
         double rootCenterX = target.Cx + (dx * offset);
         double rootCenterZ = target.Cz + (dz * offset);
 
-        (_, _, double minY, double maxY, _, _) = CarryLocalExtents(Quat.Identity);
+        // 侧贴朝向：所有部件统一让**局部 -X 面贴着被贴件、局部 +X 朝外**（绕世界 Y 转到径向朝外），
+        // 这样带杆件的一侧（如侧向分离器的支撑杆在 +X）始终朝外，贮箱等在每个方位贴上去都是同一面朝外。
+        Node carriedRoot = nodes[0];
+        Quat rootOrientation = carriedRoot.Orientation.LengthSquared > 1e-12
+            ? carriedRoot.Orientation.Normalized
+            : Quat.Identity;
+        Double3 localOut = rootOrientation.Rotate(Double3.UnitX);
+        double currentAngle = Math.Atan2(localOut.Z, localOut.X);
+        double radialAngle = Math.Atan2(dz, dx);
+        Quat surfaceRotation = YawQuat(radialAngle - currentAngle);
+
+        (_, _, double minY, double maxY, _, _) = CarryLocalExtents(surfaceRotation);
         double margin = VabRoom.WallMargin;
         double cyMin = margin - minY;
         double cyMax = VabRoom.Height - margin - maxY;
         if (cyMin > cyMax) return false;
 
         double rootCenterY = Math.Clamp(hit.Y, cyMin, cyMax);
-        if (!CarryFitsAt(rootCenterX, rootCenterY, rootCenterZ, Quat.Identity))
+        if (!CarryFitsAt(rootCenterX, rootCenterY, rootCenterZ, surfaceRotation))
             return false;
 
-        ApplySurfaceSnap(hit.Index, rootCenterX, rootCenterY, rootCenterZ);
+        ApplySurfaceSnap(hit.Index, rootCenterX, rootCenterY, rootCenterZ, surfaceRotation);
         return true;
     }
 
@@ -2029,6 +2147,7 @@ public sealed class VabCraft
     private bool IsNodeOccupied(int partIndex, VabNodeSide side)
     {
         if (partIndex < 0 || partIndex >= _parts.Count) return true;
+        if (!HasNode(RequireDefinition(_parts[partIndex].PartId), side)) return true;
 
         PartAttachKind childAttach = side == VabNodeSide.Top ? PartAttachKind.StackTop : PartAttachKind.StackBottom;
         for (int i = 0; i < _parts.Count; i++)

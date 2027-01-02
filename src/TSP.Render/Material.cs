@@ -96,6 +96,12 @@ public struct Material
     public bool ScreenSpaceReflection;
 
     /// <summary>
+    ///     Self-lit preview shading: ignores scene lights and ambient, and instead uses a fixed camera-space
+    ///     studio light so the result never changes with camera view. Used for VAB sidebar/info icons.
+    /// </summary>
+    public bool Unlit;
+
+    /// <summary>
     ///     Draws both faces (the opaque pipeline otherwise culls back faces). Procedural game meshes are wound
     ///     inconsistently on purpose — cylinder caps, landing legs, thin panels — so culling them punches holes.
     /// </summary>

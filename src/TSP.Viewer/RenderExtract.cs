@@ -126,9 +126,11 @@ internal sealed class RenderExtract
     // ── VAB（装配车间）专用资源 ─────────────────────────────────────────────
     // 车间是一间 96×72×135 m 的无贴图盒子，只用顶点色区分地面/墙/顶；灯光用室内点光而非太阳，
     // 这样不触发太阳级联阴影，也不会因为天花板把整个房间投进阴影而全黑。
-    // 3 盏室内点光 + 2 盏跟着相机走的竖栏图标补光（AddVabSidebarIcons 写入 [3]/[4]）。
+    // 室内点光（[0..4]）+ 两个保留的零强度槽（[5]/[6]）：图标预览已改 Unlit 材质，不再用补光灯。
     private readonly Light[] _vabLights = new Light[7];
     private readonly Material _vabRoomMaterial;
+    private readonly Material _vabIconBackdropMaterial;
+    private readonly Material _vabIconFallbackMaterial;
     private readonly int _vabRoomMesh;
 
     /// <summary>竖栏图标背后的暗色底板（单位方片，放相机前方垫在图标模型后面，避免透出房间）。</summary>
@@ -337,6 +339,16 @@ internal sealed class RenderExtract
         Material vabRoomMaterial = Material.Dielectric(new float3(0.58f, 0.60f, 0.63f), 0.92f);
         vabRoomMaterial.DoubleSided = true;
         _vabRoomMaterial = vabRoomMaterial;
+
+        // 竖栏/信息框预览用自发光（Unlit）材质：固定的相机空间棚灯，不受房间灯与镜头视角影响。
+        Material backdrop = Material.Dielectric(new float3(0.028f, 0.034f, 0.048f), 1.0f);
+        backdrop.Unlit = true;
+        backdrop.DoubleSided = true;
+        _vabIconBackdropMaterial = backdrop;
+        Material iconFallback = Material.Dielectric(new float3(0.70f, 0.74f, 0.80f), 1.0f);
+        iconFallback.Unlit = true;
+        iconFallback.DoubleSided = true;
+        _vabIconFallbackMaterial = iconFallback;
         _vabRoomMesh = _renderer.AddMesh(BuildVabRoomMesh());
         _vabIconBackdropMesh = _renderer.AddMesh(BuildVabIconBackdropMesh());
 
@@ -930,11 +942,9 @@ internal sealed class RenderExtract
                     RenderMesh mesh = model.Meshes[item.MeshIndex];
                     int handle = _renderer.AddMesh(mesh);
 
-                    // VAB 内没有 IBL/反射探针，高金属度材质在室内点光下背光面会发黑；
-                    // 压低金属度、抬高粗糙度让零件在车间里各方向都看得清（飞行渲染仍用原材质）。
+                    // 竖栏图标用 Unlit 预览材质（固定棚灯、不随镜头/房间灯变化）：同一套模型网格与贴图。
                     Material iconMaterial = item.Material;
-                    iconMaterial.Metallic *= 0.15f;
-                    iconMaterial.Roughness = MathF.Max(iconMaterial.Roughness, 0.45f);
+                    iconMaterial.Unlit = true;
                     submeshes[j] = new PartSubmesh(handle, iconMaterial, item.Model);
                     iconSubmeshes[j] = new PartSubmesh(handle, iconMaterial, item.Model);
                 }
@@ -1115,9 +1125,6 @@ internal sealed class RenderExtract
         float aspect = width / (float)height;
         float perPixelPerMeter = (2f * tanHalf) / height;
 
-        float iconMidX = 0f;
-        float iconMidY = 0f;
-
         for (int i = 0; i < slots.Length; i++)
         {
             VabIconSlot slot = slots[i];
@@ -1136,13 +1143,11 @@ internal sealed class RenderExtract
                 ToLocal(backCenterWorld, camera.Eye), 1f,
                 ToLocalDir(camera.Up), ToLocalDir(camera.Forward));
             if (_objectCount < _objects.Length)
-                AddObject(_vabIconBackdropMesh, _vabRoomMaterial, backModel);
+                AddObject(_vabIconBackdropMesh, _vabIconBackdropMaterial, backModel);
 
             // ── 模型：按槽位大小自适应缩放，中心落在槽位中心 ──
             float xCam = ndcX * aspect * tanHalf * depth;
             float yCam = -ndcY * tanHalf * depth;
-            iconMidX += xCam;
-            iconMidY += yCam;
 
             float modelDiameter = (float)Math.Max(part.Diameter, part.TopDiameter);
             float boxHWorld = slot.Height * perPixelPerMeter * depth;
@@ -1177,26 +1182,8 @@ internal sealed class RenderExtract
             }
             else if (_vabPartMeshes.TryGetValue(part.Id, out int handle) && _objectCount < _objects.Length)
             {
-                AddObject(handle, _partMaterial, model);
+                AddObject(handle, _vabIconFallbackMaterial, model);
             }
-        }
-
-        // 相机随身补光：放在图标区域附近（相机空间），小范围点光，对房间几乎无影响。
-        if (iconMidX != 0f || iconMidY != 0f)
-        {
-            float midX = iconMidX / slots.Length;
-            float midY = iconMidY / slots.Length;
-
-            // 图标光照必须压过房间灯并随相机固定在相机空间里，否则镜头一转、房间灯相对图标模型方向变化，
-            // 预览零件的光影就会随视角变化（总师报的 bug）。强度拉高、范围收在图标盒子附近。
-            const float iconLightRange = 1.9f;
-            Double3 keyWorld = CameraSpaceToWorld(camera, midX + 0.55, midY + 0.5, depth - 0.42);
-            _vabLights[5] = Light.Point(
-                ToLocal(keyWorld, camera.Eye), new float3(1.0f, 0.97f, 0.92f), 38f, iconLightRange);
-
-            Double3 fillWorld = CameraSpaceToWorld(camera, midX - 0.55, midY - 0.35, depth - 0.32);
-            _vabLights[6] = Light.Point(
-                ToLocal(fillWorld, camera.Eye), new float3(0.80f, 0.88f, 1.0f), 16f, iconLightRange);
         }
     }
 

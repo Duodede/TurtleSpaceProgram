@@ -1048,8 +1048,11 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
         `Quat.FromToRotation(节点法线, -目标法线)`（`_carryRotation`，`CarryRotation`），**子件顺着被连接件倾斜**而不是硬竖直，
         根中心 = 目标节点世界位置 − 新姿态旋转的节点局部偏移；`CarryFitsAt(..., rotation)` 用倾斜 AABB 检查房间。
         节点占用是结构判定（`IsNodeOccupied(partIndex, side)`）：有子件 `Attach == StackTop/StackBottom` 占对应端，部件自身经
-        Stack 连接父件时按几何对齐（`OwnConnectedNode`）占它那一端；`Surface` 侧贴不占节点。侧壁中段仍是 `PartAttachKind.Surface`
-        （径向偏开 parentR+childR+0.02，中心 Y 跟命中点）。
+        Stack 连接父件时按几何对齐（`OwnConnectedNode`）占它那一端；`Surface` 侧贴不占节点。**头锥（Ogive）没有顶部节点**、
+        **侧向分离器 `stackNodes=false`（`PartDefinition.HasStackNodes`）顶底都没有节点**（`HasNode`，枚举节点/吸附都要先判）；
+        侧壁中段仍是 `PartAttachKind.Surface`（径向偏开 parentR+childR+0.02，中心 Y 跟命中点）。**侧贴统一朝向：局部 -X 贴被贴件、
+        局部 +X 朝外**（`TrySurfaceSnap` 用 `YawQuat(径向角 − 当前+X角)` 得 `_carryRotation`，`ApplySurfaceSnap(..., rotation)` 存旋转；
+        侧向分离器杆件在 +X 因此始终朝外，贮箱等各方位也是同一面朝外）。
         `GetCarryNodes()` 在拿取时返回所有已放部件的**空闲节点** + 拿取件根节点的两个节点（`VabConnectionNode`，带世界位置/法线/
         `IsCarried/IsSnapped`），Viewer 投影成 `VabNodeMarkerView` 画圆环+法线短线（绿色=已放空闲，橙色=拿取件，黄亮=吸附中）。
       - `TryPickUpPart(index)` 拿起的是**整棵子树**（BFS 收集后代；移出 `_parts`，`_carryNodes` 存相对根中心的本地偏移，
@@ -1064,12 +1067,16 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       - `VabOrbitCamera`：默认注视 `Height/2`、`DefaultDistance=26`、`MaxFocusY=130`；`Orbit`/`Elevate`/`Zoom`；
         `MaxInsideDistance()` 把眼点限制在房间内。
       回归 `VabRoomTests`（26 项）+ `PartDataTests`（cfg/树/craft）。
-    - Viewer `VabUi.cs`：**只用 draw list + 手工命中测试**画左侧竖栏（`PartCatalog.All()` 当前 4 件；显示名去掉
-      "Tulsat " 前缀）+ 右上 `LOAD / SAVE / LAUNCH / EXIT VAB`（`LoadRect/SaveRect/LaunchRect/ExitRect`，
+    - Viewer `VabUi.cs`：**只用 draw list + 手工命中测试**画左侧零件栏（`PartCatalog.All()` 全部零件，**3 个一行**的正方形
+      3D 预览框、按行滚动 `VabSession.SidebarScrollRow` + 右侧滚动条；卡片内不写文字，右键弹信息框
+      `VabSession.SidebarInfoIndex/InfoPos` + `BuildPartInfo/DrawSidebarInfo`：大预览、名称、几何/质量、简介 `PartDefinition.Description`
+      （cfg `description`）、模块标题与摘要 `PartInspector.DescribeModule`）+ 右上 `LOAD / SAVE / LAUNCH / EXIT VAB`（`LoadRect/SaveRect/LaunchRect/ExitRect`，
       `IsOverTopButtons`）+ 底部操作提示 + ESC 的 `VAB MENU`（RESUME / EXIT TO GAME）。`VabSession.Status` 显示
       保存/读取结果。布局函数同时供绘制和命中测试使用；不要改成 ImGui 窗口。UI 文案必须纯 ASCII。
-      ⚠️ **竖栏图标框必须“挖空”两层底色**：`DrawSidebar` 的竖栏总底色与卡片底色都拆成图标框外的四块/条带绘制
-      （draw list 不能擦除）。只挖卡片不挖竖栏底色，图标会被 235 alpha 的底色盖成近黑。
+      ⚠️ **图标框必须“挖空”底色**：draw list 不能擦除 —— `DrawSidebar` 的竖栏底色按可见行拆成条带绕开每个卡片方格，
+      信息框底色也拆成预览框外的四块。只挖卡片不挖竖栏底色，图标会被 235 alpha 的底色盖成近黑。
+      **对称与角度面板在零件栏底部**（`BuildSidebarTools`：SYM -/SYM n/+、CENTER ROOT|PART、PICK、ANGLE），顶部工具条只剩
+      MOVE [1] / ROTATE [2] / WITH PARTS；快捷键 1=MOVE、2=ROTATE（`HandleKey` 的 `vabActive` 分支，同键再按关闭）。
     - 交互（`VabSession` + Program 的 VAB 整帧分支）：
       - **点击-跟随-再点击放置**：竖栏点击 → `BeginCarry` 进入携带（空场景也一样，首件不再自动落位）；画布空手点击已放部件 →
         `TryPickUpPart` 拿起整棵子树。**没有按住拖动/松手放置**（旧 `CarryPressHeld` 已删）。
@@ -1080,14 +1087,15 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
         点右下删除区 **单击即删**（不再要求按住拖过去；主根/根部件同样可删）；右键 / ESC `CancelCarry`（拿起的部件还原原位；
         竖栏新件丢弃）。
       - 拖动空白处绕房间中心竖轴旋转（携带中/竖栏/退出按钮/部件上不转镜头）；滚轮 `Elevate` 上下、`Shift+滚轮`
-        `Zoom`。`OnMouseButton/OnCursorPos/OnScroll/HandleKey` 都必须先分支 `vabActive`。
+        `Zoom`；**滚轮在零件栏上则滚动零件列表**（`ClampSidebarScroll`，行步进）。右键零件栏打开信息框（左键/ESC/点外面关闭，
+        `VabPointerOverUi` 与 `overCanvas` 都要排除信息框面板）。`OnMouseButton/OnCursorPos/OnScroll/HandleKey` 都必须先分支 `vabActive`。
     - 渲染（`RenderExtract`）：`RegisterVabParts`（glTF 子网格或程序化圆柱，`--no-models` 可退）、
       `BeginVabFrame`、`AddVabRoom`、`AddVabPart`、`AddVabSidebarIcons`。房间是 6 个朝内四边形（无贴图、顶点色
       区分面）。**竖栏图标直接用零件 3D 模型**：`AddVabSidebarIcons` 把模型放在相机前方固定深度（0.9 m）的
-      相机空间位置，屏幕投影落在 `VabUi.ItemIconRect` 的透明框里（自适应缩放、微俯 + 绕竖轴侧转）；背后垫一块
-      深色底板（`_vabIconBackdropMesh`，深 1.06 m）防透出房间；另用 `_vabLights[3]/[4]` 两盏相机随身小范围点光。
-      图标用 `_vabIconVisuals` 里的材质副本（`Metallic ×0.15`、粗糙度 ≥0.45）：原零件金属度 0.85 在 50 px 图标
-      里几乎全黑，降金属度后漫反射才看得出外形；网格/贴图仍是同一套模型。
+      相机空间位置，屏幕投影落在 `VabUi.ItemRect` 的透明方框里（自适应缩放、微俯 + 绕竖轴侧转）；背后垫一块
+      深色底板（`_vabIconBackdropMesh`，深 1.06 m）防透出房间。**图标/信息框预览材质用 `Material.Unlit=true`**
+      （`MaterialFlags` bit 6）：片元跳过全部灯光/环境光，改用相机空间法线 + 固定棚灯（`ShaderSources.cs`），所以镜头
+      怎么转、房间灯怎么照，图标打光都不变（曾用相机随身点光补光，仍会被房间灯随视角影响，已删）。网格/贴图仍是同一套模型。
       ⚠️ **`_vabLights` 里未用的槽必须是 `Light.Point(default, default, 0, 1)`，不能是 `default`**：`default(Light)`
         的 `Type` 是 `Directional`，会被渲染器当成太阳方向光去算级联阴影，零方向 `float3.Normalize` 直接除零
         （菜单打开跳过图标时必现 `DivideByZeroException`）。
@@ -1110,8 +1118,9 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
   - **分级 / 分级编辑（2026-12-31）**：
     - 模块：`DecouplerModule`（`name = decoupler`，`ejectionForce`）已挂到 `separator.cfg`/`hot_separator.cfg`/`side_separator.cfg`；
       触发时 `VesselStaging` 记 `IsDecouplerFired(partIndex)`，实际拆分见下一条"分离"。
-    - **分离（`VesselSeparation.Split`）**：以分离环为界，中心高于分离环的相邻部件所在子树脱出（堆叠分离环上方那一级；
-      侧分离器没有上方邻居则切挂在分离环上的子部件 = 外侧助推器）；分离环本体留在原船一半。两半用
+    - **分离（`VesselSeparation.Split`）**：以分离环为界，中心高于分离环的相邻部件所在子树脱出（堆叠分离环上方那一级）；
+      **径向/侧向分离器（`Attach == Surface` 或 `!HasStackNodes`）永远只切它的子部件（外侧助推器）**，不能按 Y 高度找上方邻居
+      （芯级/助推器中心常比侧分离器高，会把父件甚至助推器当上方邻居切错边）；分离环本体留在原船一半。两半用
       `VesselAssembly.FromLayout` 按子集重建（局部原点各自归零到最低点，X/Z 保留），推进剂按各自贮箱容量比例分配，
       方向 = 脱出半湿质心 − 剩余半湿质心，冲量 = `ejectionForce × VesselSeparation.PushDuration(0.25 s)`，
       相对速度 = 冲量 × (1/m1 + 1/m2)。`SeparationResult.PreferDetachedForControl`：仅当剩余半无控制模块而脱出半有
@@ -1144,8 +1153,9 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       `VesselResources` 按部件自定义装填，`Vessel.PropellantMass = Resources.TotalAmount`）、`SelectedPart`/`SelectPart`/`TranslateSelected`/
       `RotateSelectedYaw`（带房间边界钳制；includeConnected=false 时旋转绕父轴，根绕对称轴）、`CarriedFromScene`/`DeleteCarried`
       （不还原直接删子树）。`ConfirmCarry` 按 copies 旋转复制整棵携带子树（越界/节点被占 → 整组拒绝保持携带）。
-      **对称组（`Node.SymmetryGroup/Index/Count`）**：同组节点是同部件的 N 份副本。`ConfirmCarry` 份数：贴对称组成员 → 用父组份数并对齐到
-      每个父副本（子组与父组序号对应，堆叠/侧贴都同步生成）；否则用 `_carrySymmetryCount`（从对称组拿起）或当前 `SymmetryCount`；
+      **对称组（`Node.SymmetryGroup/Index/Count`）**：同组节点是同部件的 N 份副本。`ConfirmCarry` 份数：**悬空自由放置
+      （attached=false）永远 copies=1**；贴对称组成员 → 用父组份数并对齐到每个父副本（子组与父组序号对应，堆叠/侧贴都同步生成）；
+      连到非对称件时用 `_carrySymmetryCount`（从对称组拿起）或当前 `SymmetryCount`；
       旋转后与主件重合（轴线堆叠）退化单件不建组。`TryPickUpPart` 拿组内任一份 → 整组（各自子树）移出场景并快照，
       `_carrySymmetryCount=N`，`GetCarriedSymmetryGhosts` 预览其余副本；取消整组还原 / 删除整组删除。
       `TranslateSelected`/`RotateSelected`/`SetPartResource`/`MovePartStage` 按 `GetSymmetryGroup(selected)` 整组同步；`IsSelectedGroupMember` 供整组高亮。
@@ -1162,7 +1172,7 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       与轴环同向；`includeConnected` 子树绕该中心刚性转并同步姿态；对称组用共轭 `R_y(δ)·旋转·R_y(−δ)` 乘到各自姿态、位置各自绕自身中心，
       旋转后姿态保持 `Qsym(δ)·主副本姿态`。`TranslateSelected` 把位移换算到选中副本局部系（`δ_k=θ_k−θ0` 绕对称轴），每份副本按方位角
       旋转位移（`R_y(δ_k)·delta`），边界统一 `tMax` 收缩。**不要**把同一世界位移/同一世界轴旋转直接套给所有副本（对称环会歪/中心甩离轴）。
-      Viewer `VabUi`：顶部工具条（SYM± / ANGLE 循环 0,5,15,30,45 / CENTER ROOT/PART + PICK / MOVE / ROTATE / WITH PARTS）、
+      Viewer `VabUi`：顶部工具条（MOVE [1] / ROTATE [2] / WITH PARTS；对称与角度工具 SYM± / CENTER / PICK / ANGLE 循环 0,5,15,30,45 在零件栏底部）、
       右下删除区（`DeleteZone`）、部件右键资源菜单（`BuildPartMenu` 布局 + 条内拖动改装填）。**平移/旋转是三轴手柄**（不是抓在手上拖）：
       `Program.TryBuildVabGizmo` 把选中部件（**移动与旋转都取部件自身几何中心** `Cx,Cy,Cz`）投影成 `VabGizmoView`——MOVE 是 X/Y/Z 三根箭头
       （`AxisEnds/AxisValid`），ROTATE 是三个 44 段轴环（`Rings`）；`HitVabGizmo` 屏幕距离命中（线 11px / 环 8.5px × scale）。
@@ -1172,6 +1182,12 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
       手柄在建好 `VabCameraNow` 之后重建，拖动后箭头跟着部件走。**旋转环中心 = 选中部件自身几何中心**（与移动箭头同一中心），
       Core `RotateSelected` 绕该中心改姿态；不要再改回父部件中心当支点（总师反馈"中心对不准"）。
       拖拽起始前必须 `TryVabAxisParam`（denom < 0.03*a 视为视线平行失败）或 `TryVabAxisAngle` 成功才进 `GizmoAxis`。
+      **旋转支点不都是几何中心**：`VabCraft.RotationPivotLocal`——头锥绕底面中心、发动机（Shape=Cone）绕顶面中心、其余绕自身中心；
+      `RotateSelected` 与 `TryBuildVabGizmo` 的 ROTATE 轴环中心共用 `RotationPivotPoint`（MOVE 箭头仍在几何中心）。
+      ROTATE 拖动按累计原始角 `GizmoRotationRaw` 经 `VabCraft.SnapRotationAngle(step=SurfaceAngleSnapDegrees)` 吸附，再以
+      `GizmoAppliedAngle` 差分施加（0=自由）；`ANGLE` 按钮左键正向循环、右键反向（`CycleAngleSnap`）。
+      **Alt+左键**：`Craft.TryCarryCopy` 复制部件及全部子部件进入携带（原件留在原地，`CarriedFromScene=false`，取消/删除只丢复制件）。
+      `ANGLE` 右键反向只在零件栏底部按钮上（右键分支先判 `BuildSidebarTools(host.Height, uiScale).Angle`）。
       ⚠️ **MOVE 拖拽的轴心必须在按下那一帧固定**（`VabSession.GizmoPivotX/Y/Z` + `GizmoStartParam/GizmoAppliedParam/GizmoHasPivot`）；
       每帧用部件当前位置重算轴心会让 `param` 与位移互相追逐、部件在两点间逐帧乒乓（"两个透明同类物"的真相，decision-log §72）。
       拖动期间还要用按下帧冻结的手柄尺寸 `VabSession.GizmoSize`（`TryBuildVabGizmo(..., fixedSize)`）：否则部件沿轴靠近/远离相机时

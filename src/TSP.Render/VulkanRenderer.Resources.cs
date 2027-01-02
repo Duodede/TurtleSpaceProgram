@@ -1551,7 +1551,8 @@ public sealed partial class VulkanRenderer
 
         /// <summary>
         ///     Bit 0-1: <see cref="AlphaMode" />; bit 2: planar reflection; bit 3: reflection probe;
-        ///     bit 4: screen-space reflection; bit 5: terrain detail enabled; bits 8-11: detail texture base slot.
+        ///     bit 4: screen-space reflection; bit 5: terrain detail enabled; bit 6: unlit preview shading;
+        ///     bits 8-11: detail texture base slot.
         /// </summary>
         public int MaterialFlags;
 
