@@ -250,3 +250,207 @@ dotnet src/TSP.Viewer/bin/Release/net10.0/TSP.Viewer.dll --orbit --burn 30 --yaw
 | 尾焰端视看不到亮光 | Waterfall 四层都是空心锥壳，亮芯成细环被喷管挡住 | 由 Viewer 自发光内钟罩 + 喷口加色粒子补亮；**这组亮度是调好的第一版，别随意调低**（详见 `AGENTS.md` 尾焰条目） |
 | 面板/零件意外双面 | 没关 `use_backface_culling` | 材质统一单面，绕序朝外 |
 | GUI 启动被拒（退出码 5） | 沙箱拦截 `.exe` apphost | 用 `dotnet src/TSP.Viewer/bin/Release/net10.0/TSP.Viewer.dll ...` |
+
+---
+
+## 8. VAB 室内场景模型（`vab_interior.py` / `vab_interior_tex.py`，2027-01-02）
+
+不是可装配零件，而是 VAB（载具装配车间）的室内环境模型：与 `TSP.Core.Editor.VabRoom` 的盒子
+**96 m 宽（X）× 72 m 深（Y）× 135 m 高（Z）** 逐面贴合，地面在 z = 0、原点在地面中心。坐标约定：
+Blender +X = 游戏 +X；Blender +Y = 游戏 −Z（**巨型提升门在 Blender y = +36 墙**，控制室/夹层在 y = −36 墙）；
+Blender +Z = 游戏 +Y。导出 glTF 后顶点已是 Y-up（节点无额外变换），Viewer 以单位矩阵放在房间原点。
+
+### 8.1 内容
+
+- **地面**：整张 4096×3072 唯一贴图（混凝土、6 m 伸缩缝、裂缝、油渍、轮胎印、墙边积灰 + 全部划线）：
+  道路环线（圆角矩形中心线，黄边线 / 白虚线 / 导向箭头 / 两处斑马线与停止线 / 轮胎压痕）、中心装配工位
+  （黄色四角括号 + 十字线 + 白色虚线圈）、门口黄黑斜纹警示区、设备停放区黄框、消防红框、两侧绿色人行道、
+  看台下方黄色边界线、两条排水沟格栅。3D 地面文字：`BAY 1`、`KEEP CLEAR`、`SLOW`、`STOP`。
+- **墙面/结构**：12 m 瓦片压型钢板墙（`VabWall`）；侧墙 H 型钢柱（带翼缘板/柱脚）+ 11 道墙梁 + 上部斜撑；
+  端墙 12 根格构式墙柱（双弦杆 + 之字腹杆）；屋顶 6 榀华伦桁架、24 根檩条、20 盏高棚灯（自发光板）、
+  两条 Ø1.9 m 主风管 + 支管 + 墙百叶、红色消防主管 + 7 道喷淋支管、梯级电缆桥架 + 电缆。
+- **两侧钢看台**：每侧 6 层（16/32/48/64/80/96 m），进深 6 m、沿 y −32…+6；格栅铺板 + 边梁/次梁 + 双排立柱
+  （柱脚板、层层横梁、交替层斜撑）+ 黄色护栏（上/中栏杆 + 踢脚板）+ 平台底照明灯；**梯塔放在平台中段
+  10 m 缺口里**（双梯井折返：每 4 m 一个平台，4 段直梯 × 6 层往返，含斜梁、踏步、两侧扶手）；固定竖梯 2 座。
+- **东墙货运电梯（x = +48 侧，2027-01-02 增补）**：站在东墙 6 层看台的 +y 端外侧（占位 x 44.55…47.48、
+  y 6.72…10.02，井道贴墙柱；门朝 −y 正对看台尽头），地面 + 6 层平台共 **7 站**（0 / 16 / 32 / 48 / 64 / 80 / 96 m）。
+  混凝土基座环（门口敞开）+ 4 根角柱 + 9 道墙拉结；−x / +y / 正面三面深色玻璃幕墙（`VabGlassDark`，每 4 m 横梃、
+  层站带、通高竖梃，按层分段留门洞）+ 背面 galv 实板；99.60–100.25 檐口带 + 楼板；100.25–103.30 机房（四面板墙 +
+  四角柱 + 正面检修门 + 两处百叶）+ 屋顶（103.30–103.52 深色板 + 女儿墙 + 通风筒 + 空调机组 + 导管 + 红色障碍灯
+  `VabEmissiveRed`）。每站一套门组装：门槛钢板、深色门框、门楣楼层号 `1`…`7`、绿色/暖色厅灯、呼梯盒；
+  地面站门扇开进暗袋（只露鼻口 + 橡胶边）、其余站闭合中分双扇（中缝/踢脚暗带/腰线/推杆）；门楣上方 galv 招牌板
+  `FREIGHT LIFT` / `3000 kg`；地面入口前黄黑相间警示垫 + 钢板；停在 1 层、门开着的轿厢（地板/橡胶垫/黄门槛条/
+  三面壁/天花 + 深色灯箱 + `VabEmissiveWarm` 天花灯板/后壁板缝 + 扶手/右壁操纵面板带两颗亮按钮）。
+  6 层平台在井道 +y 端各接一段 galv 桥板 + 边梁 + 底梁 + 超黄色护栏，把看台端头的护栏改成从 rx0 到 44.72
+  留出上人口（西侧看台不变）。东墙地面油桶/灭火器箱为此让位挪位。相关常量在 `vab_interior.py` 顶部
+  `ELV_X0/ELV_X1/ELV_Y0/ELV_Y1/ELV_FLOOR_Z/ELV_ROOF_Z/ELV_DOOR_*/ELV_STOPS/ELV_RAIL_X_END/ELV_BRIDGE_*`；
+  几何全部在 `build_elevator()` 里，`build_model()` 在 `build_stairs()` 之后调用。
+- **顶部龙门吊**：x = ±44 轨道梁（顶部钢轨、牛腿、立柱、端部挡块）；桥架双箱形主梁（上下翼缘、加劲肋、
+  两端深色端块、小车轨）；两端梁各 4 个走轮 + 红色警示灯；小车含卷扬筒（带挡边）、电机/减速箱/制动器/控制柜、
+  4 根钢丝绳；吊钩组（双黄色侧板 + 滑轮 + 吊杆 + 弯钩 + 防脱舌片）；悬挂操作室（四周玻璃带 + 门缝 + 扶手 +
+  顶灯）；桥架外侧检修走道 + 护栏；梁侧立体字 `SWL 250 t` / `CRANE 1`。
+- **巨型提升门（y = +36 墙）**：门洞 x ±28、高 98.8 m；门框立柱/上梁、黄色提升导轨、门槛、深色背板；
+  两扇门叶各 6 块叠层门板（竖向加劲肋 + 中横肋 + 顶部吊耳）、底部深色防撞带 + 黄条、提升机梁 + 4 组导轮与
+  钢丝绳；门板立体字 `HIGH BAY 1` / `VEHICLE ASSEMBLY BUILDING`。端墙格构柱在门两侧（x = ±34、±42）。
+- **西墙旗帜（x = −48）**：22.4 m × 11.8 m 的虚构占位旗（白底黑图案、扁平图标、整体紧凑：一颗星球 +
+  紧贴星球右侧竖直向上的火箭；**火箭尾迹从喷口向下出发、顺时针螺旋绕星球一周**（325°，半径由 150 px 收到 116 px、
+  半宽由 16 px 渐细到 1.4 px，最后 35° 由竖直火箭本体收口，尾迹/火箭/星球是一个连通图形）；另有三颗四角星），
+  下方 `TSP` 字标用 Achieve Bold，48×26 网格的褶皱布面（正弦叠浪，下摆振幅大），
+  `FLAG_X = −46.62` 挂在墙柱前方 0.3 m，顶部横杆 + 3 组悬臂支架 + 端头 + 4 盏墙面投光灯。
+- **控制室墙（y = −36）**：8 m 标高夹层走道（铺板/边梁/次梁/立柱/斜撑/黄护栏，护栏在两处梯口断开）+ 两段
+  8 m 直梯（楼梯在走道前方，跨 10 m）+ 11 m 高的观察窗带（深色玻璃 + 21 根竖梃 + 窗台）+ 两组机柜（13 台，
+  百叶/把手/指示灯）+ 两扇 `EXIT` 门（自发光绿色标牌 + 白色字）+ 墙面立体字 `VEHICLE ASSEMBLY BUILDING` /
+  `HIGH BAY 1` / `CONTROL ROOM` + 两道竖向管 + 红色立管。
+- **地面道具**：8 个锥桶、3 个红色工具柜、6 只钢桶、6 瓶气瓶架、3 组托盘/木箱、工作台（台钳 + 工具箱）、
+  剪叉升降机（黄色平台/护栏/交叉臂）、木电缆盘、移动台阶、4 个灭火器箱、两条过线槽。
+
+### 8.2 贴图 / 材质 / 纹理槽
+
+`vab_interior_tex.py` 用 numpy 生成 10 张 PNG，全部落在 `data/models/vab-interior/`（与 glTF 同目录，
+`data/models/*/` 已 gitignore）：
+
+| 文件 | 尺寸 | 说明 |
+| --- | --- | --- |
+| `floor_albedo/normal/orm.png` | 4096×3072 / 2048×1536 ×2 | 整张地面（唯一 UV 0..1，row0 = y=+36 墙侧，col0 = x=−48） |
+| `wall_albedo/normal/orm.png` | 1024² | 12 m × 12 m 瓦片（40 条压型肋 / 3 m 板缝 / 螺栓 / 锈水痕） |
+| `metal_albedo/normal/orm.png` | 1024² | 2 m × 2 m 中性漆面钢板（划痕/污渍/斑点），被 9 个 `VabMetal*` 材质共用 |
+| `flag_albedo.png` | 1520×800 | 虚构 TSP 占位旗：白底、黑色扁平图标「竖直火箭贴着星球 + 尾迹螺旋绕星一周」（3× 超采样）、`TSP` 字标（Achieve Bold） |
+
+- **字体授权**：`TSP` 用 `fonts/Achieve-Bold.ttf`（Achieve，Lauren Herda / Isosceles，**SIL OFL 1.1**，随附
+  `fonts/Achieve-OFL.txt`），是 NASA 1975 "worm" 字标的开源仿作。NASA worm 本身是手绘标志不是字体；Nasalization
+  （Typodermic）只有免费桌面许可、不允许嵌入/游戏内使用，所以选 OFL 的 Achieve。`vab_interior_tex.py` 的
+  `FLAG_FONT_PATH` 是唯一字体入口，换字体只改这一处（文字经 Blender FONT 曲线转网格后在 numpy 里栅格化，
+  不需要 PIL）。
+
+- 共 **10 个纹理槽**（83 → 93 / 96）。`VabMetal*` = 同一套 metal 三图 + glTF `baseColorFactor` 染色 +
+  `metallicFactor/roughnessFactor` 因子（`MATERIALS` 表是唯一来源，`patch_gltf_materials` 在导出后写进
+  glTF JSON；**因子必须 ≤ 1**，否则 `Brutal.Gltf` 校验抛 `ArgumentOutOfRangeException`）。
+- 无贴图材质：`VabGlassDark`、`VabConcrete`、`VabWood`、`VabRubber` 与 5 个 `VabEmissive*`（黑底 + emissiveFactor）。
+- UV 规则按材质在 `create_objects` 里**按顶点位置**生成（不依赖面顺序）：`VabFloor` 全房间 0..1；
+  `VabFlag` 旗面矩形；`VabWall` 世界空间盒式投影 12 m 瓦片；`VabMetal*` 盒式投影 2 m 瓦片。
+- 法线贴图按 OpenGL（+Y 朝上）生成：`ny = +∂h/∂row`（与 `build_parts.normal_from_height` 的符号相反，
+  那边是历史实现，不要照抄这个符号）。
+- 绕序：地面/四壁/顶棚都是**单面朝房间内**；实体用 `box/bar/cyl/tube` 闭合朝外；唯一双面材质是 `VabFlag`。
+- 所有模型对象导出前 `shade_smooth_by_angle(35°)`（`_smooth_by_angle`）；n 边形端盖先三角化再导出，
+  否则 Blender 报 "Could not calculate tangents" 且导不出 TANGENT。
+- 每个材质一个对象（21 个；电梯基座首次用到 `VabConcrete`）。基元都追加到 `_BUFS[材质]` 的顶点/面列表里（`box/bar/cyl/tube/quad/add_text`），
+  不要一个零件一个对象。
+
+### 8.3 重建 / 预览 / 游戏接入
+
+```python
+# 在运行中的 Blender（Blender MCP 的 execute_blender_code）里：
+import sys; sys.path.insert(0, r"D:/GameDevelopment/ProjectTurtle/tools/blender")
+import vab_interior as vi
+vi.build_model(rebuild_textures=False)   # 贴图缺失或 rebuild_textures=True 时重生成 10 张 PNG（约 30 s）
+vi.export_gltf()                         # → data/models/vab-interior/vab-interior.gltf/.bin + 10 PNG，并补丁材质因子
+```
+
+- 模型建在独立集合 `VAB_Interior` 里，**不动**当前场景里的其它对象；重复运行会先清掉旧集合。约 2.2 s 建完，
+  21 个对象 / 约 22.5 万顶点 / 约 12.8 万三角（2027-01-02 加东墙货运电梯之后）。
+- 本机预览脚本在 `_scratch/vab_preview/vab_preview.py`（EEVEE 渲染、自带顶灯/点光、按机位出图到
+  `_scratch/vab_preview/renders/`；本地 `.blend` 副本 `_scratch/vab_interior.blend`）。不提交。
+- Viewers 接入：`Program.cs` 在零件模型之后用 `GltfImporter.LoadShared(path, textureSources, 空槽表)` 加载，
+  `extract.RegisterVabInterior(content)` 上传 21 个材质网格；`AddVabRoom` 有模型画模型、缺文件或
+  `--no-models` 退回原来的 6 面白盒。VAB 灯扩成 `_vabLights[8]`：6 盏室内点光 + 2 盏图标补光（[6]/[7]）。
+- 调试机位：`--vab-view <yaw>,<pitch>,<distance>,<focusY>`（如 `--vab-view 0.55,-0.15,30,130` 看吊车、
+  `--vab-view 0.55,0.62,30,10` 看地面、`--vab-view 1.57,0.05,30,52` 看旗帜与看台、`--vab-view 3.1416,0.12,33,34` 看控制室墙、`--vab-view -1.25,0.12,38,28` 看东墙货运电梯）。
+- **未走 manifest / GitHub Releases**：`vab-interior` 目前是本地生成资产（在 `data/models/vab-interior/`，被
+  gitignore）。要分发再按模型资产规则打包发版（新 tag `models-v8` 或独立 tag）并写进 manifest。
+
+---
+
+## 9. 航天中心场地模型（`space_center.py` / `space_center_tex.py`，2027-01-02 三次改版）
+
+给 `scripts\play.cmd` 默认出生地（Tulth 体固连 uv 0.72210884, 0.500，海拔 36.47 m 的平坦沙漠台地）建的整座航天中心。
+**世界固定模型**，模型全部本地生成、不入库。默认出生点现在直接放在 0 号发射台的发射台上。
+
+### 9.1 总平面（与 `TSP.Core.World.SpaceCenterSite` 一一对应，改这里必须两边一起改）
+
+- 场地原点 = 默认出生点 = **0 号发射台中心**（发射台上的火箭站位）；Blender +X 东 / +Y 北 / +Z 天顶，地面 z = 0。
+  Viewer 再把整个布局绕天顶转 `SiteFrameYawRadians = 0.65 rad`（= 默认飞行相机 yaw）。
+- **火箭区（北侧，4 排东西向）**：四套综合设施的**前庭中心** `(X, Y, yaw°)` = `(-1380, 0, -90)`、`(-1380, 900, -90)`、
+  `(-1380, 1800, -90)`、`(-1380, 2700, -90)`（排距 `COMPLEX_ROW_SPACING = 900 m`，发射台外沿 ±201 m，排间净距约 500 m）。偏航 −90° 把模块本地 +Y 转到场地 +X，于是每套从西到东依次是
+  前庭 → VAB → 转运道 + 转运平台 → **发射台（在 VAB 东边）**；四座发射台中心正好在 `(0, 0/900/1800/2700)`，全部朝东。
+  模块本地偏移（相对前庭中心，`MODULE_OFFSETS`）：forecourt (0,0)、vab (0,136.5)、crawlerway (0,182.5)、
+  crawler (0,446.5)、pad (0,1380)；转运道 `CRAWLERWAY_LEN = 817.5`（到发射台长坡坡脚，pad 本地 y = −380）。
+- **中间带（Y ≈ −950 … −830）**：共用通讯站 `comm` (-800,-890)、任务控制中心 `command` (250,-900，玻璃大堂/字牌朝北
+  正对发射台列)、宇航员训练中心 `training` (1450,-900)、正交路网 `roads`。
+- **飞机区（南侧）**：2 条 **3200 × 60 m** 平行跑道 `runway`，中心 `(0, -1462)` 与 `(0, -2450)`；每条跑道北侧带 24 m
+  平行滑行道、4 条联络道、两座 660×248 m 停机坪；4 座水平总装厂房 `hab` 在 X = ±700、Y = 跑道中心 + 382
+  （-1080 / -2068），南侧滑门正对停机坪，每条跑道 2 座厂房。
+- **正交路网（横平竖直，全部 2 点直线带）**：东西主干道 Y = −990（X −1720…1720，宽 16.4）；西侧纵干道 X = −1560
+  （Y −990…2760，宽 16.4）+ 四条前庭直支路（各排 Y，X −1560 → −1468，宽 14.4）；三条共用设施直车道
+  （comm X=−800 → 建筑南缘、command X=190 → 停车棚南缘、training X=1450 → 建筑南缘，宽 12.4）；第一排厂房北门
+  直支路 8 条（Y −990 → 厂房北墙，X = ±700±42，宽 9）；第二排厂房北侧勤务道 Y = −1990（X −1720…1720，宽 10.5）
+  + 4 条北门直支路；矩形外围环路 X = ±1720、南边 Y = −2700（宽 12.4）。
+
+| 模块（glTF） | 本地坐标轴 | 摆位 | 主要内容 |
+| --- | --- | --- | --- |
+| `forecourt` | 前庭中心 | 4 套前庭中心 | 236×181 m 前庭（唯一贴图：停机靶环/进近车道/`TSP SPACE CENTER`/`KEEP CLEAR`）、道牙、防撞柱、灯杆、小旗；偏航后入口朝西 |
+| `vab` | VAB 中心 | 每套本地 (0,136.5) | 116×92×146 m 外观：南北 42×118 m 高提门（偏航后朝东西；门叶满宽贴到 ±21 m 门框、上下只留 2 cm 缝，门洞两侧/顶面有朝内的真门套 + 立面钢包边，基座与门框齐平无漏缝）、`TSP` + `VEHICLE ASSEMBLY BUILDING` 立体字、30 m TSP 立面旗、东侧 `ASSEMBLY SUPPORT` 附楼、屋顶机组/避雷针 |
+| `crawlerway` | 南端中心 | 每套本地 (0,182.5) | 817.5 m 双车道碎石转运道（±10 m 车道 + 中央隔离带 + 道牙 + 6 对灯杆）；偏航后沿 +X 伸向发射台 |
+| `crawler` | 车体中心 | 每套本地 (0,446.5) | 履带底盘 + 4 驾驶室 + 油罐 + 垂直转运平台（2 排气孔、4 压紧臂、护栏）停在转运道上 |
+| `pad` | 发射台台心 | 每套本地 (0,1380) → 场地 (0, 0/900/1800/2700) | **本地 +Y = 前方（场地东）**。220×220 m 实心台面、10 m 高土台（坡脚 ±150）；台面中心开 **10×10 m 方形火焰洞**（HOLE=5 m），洞下是 8 m 深导流坑（坑底 z=2 m、熏黑混凝土壁 + 底带 + 朝 +Y 的 8.0×4.2 m 真实开口，
++ 一条 8 m 宽地下风道（坡底 z 2.0→1.3 m、侧壁、顶板 z=6.2 m）一直通到排烟口房后墙并把后墙切开同样大小的口，导流坑/导流锥/流道与外面排烟口连通；通向 +Y 侧排烟口）；坑底立**钢制导流锥**（底 r=3.7 m、尖顶在台面下 2 m，灰色钢 + 底缘熏黑裙 + 焰尖熏黑 + 8 条加强肋）；洞口罩**下水道式钢栅格**：5.38 m 外框 + 15 根沿 X 的承重栅条（间距 0.6 m）+ 3 根沿 Y 的横条，框顶比台面高 0.08 m（火箭就站在栅格上），四角有黄色角标；**+Y 侧外伸 30 m 的混凝土排烟口房**：净口 **48 m 宽 × 8.0 m 高**（外框 68 m 宽 × 11.2 m 高），内部有下坡地面、侧壁/顶板、深色后壁、三道肋框，正面有黄黑警示条 + `FLAME TRENCH` 字牌，前伸翼墙和熏黑混凝土出口坪；**−Y 侧 270 m 长缓坡**（y −380→−110，10 m 高差≈2.1°，挡墙/护栏/墩柱/中线）接转运道；**−X 侧 92 m 格构脐带塔**——**无塔吊、无勤务臂**，只有格构柱、橙色斜撑、5 层平台、电梯井/管缆、顶部机房 + 玻璃带 + 屋顶机组 + 避雷针；**+X 侧两座 92 m 燃料塔**（y=±38，格构 + 顶部 r=5 m 白球罐 + 蓝腰带，球顶与脐带塔同高）+ 两条入台管线（终点为洞口两侧地面阀箱）；**落地喷水设施**：台面 r=15 m 平铺红管环 + 12 个低矮喷嘴（高 0.55 m）+ 4 个落地式喷水炮（±30,±30，混凝土小基座 + 黄阀箱 + 1.9 m 高弯管喷口，无立杆），另有水塔（+X/+Y 角）、2 个立罐 + 泵房；−X/+Y 角火炬塔（仅模型/材质，无火焰）；坡道旁 46 m 旗杆 + 21 m 旗（本地 (−80,−300)，地面）；土台外 4 根 150 m 避雷针 ((±198,−90)、(±198,150))；台面四角 4 根 24 m 泛光灯 |
+| `hab` | 厂房中心 | (±700, -1080) 与 (±700, -2068) | 同前：220×76×36 m 拱顶、南面 4 扇 36×22 m 滑门、北面立体字、东附楼 + 塔台 |
+| `runway` | 跑道中心 | (0,-1462)、(0,-2450) | 同前：3200×60 m 跑道（唯一 4096×512 贴图）+ 滑行道 + 4 联络道 + 两座停机坪 + 灯光/滑行道牌/4 根泛光灯 |
+| `roads` | 场地原点 | (0,0) | 正交路网（见上）；z 0.075–0.092 分层避免路口重叠闪烁，合计只有 42 个三角 |
+| `comm` | 场地中心 | (-800,-890) | **整块 148×124 m 混凝土硬化场地**（局部 x −72…76 / y −58…66，z=0.06，与南侧车道相接）；机房 + 2 面抛物面天线 + 雷达塔 + 2 根桅杆 + 集装箱/机柜/旗 |
+| `command` | 场地中心 | (250,-900) | **整块 134×65 m 混凝土硬化场地**（局部 x −72…62 / y −1…64，z=0.05，接西侧车道与北广场）；84×38×17.2 m 三层蓝玻璃幕墙主楼，北向全玻璃大堂正对发射台列，屋顶 `TSP MISSION CONTROL`（字高 3.45 m），东端管制塔，北广场 3 旗，西侧停车棚 |
+| `training` | 训练中心主楼中心 | (1450,-900) | **整块 194×61 m 混凝土硬化场地**（局部 x −82…112、y −37…24，z=0.055，南接车道、上叠南广场）；88×40×16.4 m 玻璃幕墙主楼 + `ASTRONAUT TRAINING CENTER` / `ASTRONAUT TRAINING` 字牌 + 南广场 2 旗；西侧 r=15.5 m 离心机圆筒大厅；东侧 62×40 m 中性浮力池拱顶大厅；两段玻璃连廊 |
+
+### 9.2 贴图 / 材质 / 纹理槽
+
+`space_center_tex.py`（numpy + Blender FONT 栅格文字）只新生成 5 张 PNG 到 `data/models/space-center/`：
+
+| 文件 | 尺寸 | 内容 |
+| --- | --- | --- |
+| `sc_concrete.png` | 1024² 平铺 8 m | 中性浅灰现浇混凝土（2×2 块 4 m 板：切缝、倒角、板间色差、污渍） |
+| `sc_road.png` | 512×1024 平铺 16.4 m×24 m | 双向两车道沥青路：碎石路肩、白边线、双黄中心线、轮迹、修补块 |
+| `sc_runway.png` | 4096×512 唯一 3200×60 m | 沥青、边线、虚线中线、入口条带 6×2、接地带 3/2/2/1、瞄准点 55×10 m、`09`/`27`（cap 20 m）、胶痕、路肩尘土 |
+| `sc_pad.png` | 2048² 唯一 220×220 m | 10 m 分缝混凝土；10×10 m 方洞周围柔和烟熏；**5.9…7.5 m 方形黄黑警示带**；76 m 黄色安全框 + 四角括号；r=91 m 红色虚线环；`KEEP CLEAR`（y=±103）/ `LAUNCH PAD`（y=±84） |
+| `sc_forecourt.png` | 2048×1536 唯一 236×181 m | 7.375 m 分缝混凝土、黄黑警示边、绿色人行道、靶环 + 十字线 + 四角括号、进近车道/箭头、`TSP SPACE CENTER`/`KEEP CLEAR`/`FLIGHT HARDWARE ONLY` |
+
+- `SET_FILES` 把 `metal` / `wall` / `flag` 指向 `../vab-interior/*.png`，Viewer 共用 `assetSlots`，只多占 5 槽（98/128）。
+  `training` 只用现有材质，不新增槽。外墙/金属材质的金属度因子按之前策略压低，玻璃材质用较亮的 `ScGlassBlue/Dark`。
+
+### 9.3 重建 / 导出 / 出生点 / 阴影
+
+```python
+# 在运行中的 Blender（Blender MCP execute_blender_code）里：
+import sys; sys.path.insert(0, r"D:/GameDevelopment/ProjectTurtle/tools/blender")
+import space_center as sc
+sc.build_all()            # 11 个模块建进集合 Space_Center（约 1 s）；rebuild_textures=True 重生 5 张贴图（约 20 s）
+sc.export_all()           # 每个模块单独导出 data/models/space-center/<mod>.gltf + .bin（约 2 s 全套）
+```
+
+- 网格缓冲按 `(模块, 材质)` 分桶，共 **124 个材质对象**、约 **5.84 万顶点 / 4.32 万三角**；`SpaceCenterSite.Modules` 共 **30 个摆位**。
+  `RenderExtract.RegisterSpaceCenter` 上传全部网格并预计算体固连偏移与偏航三轴；`AddSpaceCenter` 只在飞行视图、地形天体 =
+  Tulth、相机离场地 45 km 内时追加 124 个 `SceneObject`（`Vessel` 层）。
+- **建筑网格碰撞体**：`export_all()` 末尾调用 `export_colliders()` 写同目录 `colliders.bin`（`TSPC` 二进制：每模块本地三角网格，
+  Blender 轴 +X 东 / +Y 北 / +Z 天顶；跳过 `roads` 路面带与 `ScFlag` 旗面；10 个模块共 42,730 本地三角、1.18 MB）。Core
+  `SpaceCenterColliderSet` 读入；`BepuContactWorld` 在求解器原点距场地水平 <4800 m 时按模块各建一次共享 Bepu `Mesh`
+  形状（BVH 缓存，首建约 0.35 s），再按 `SpaceCenterSite.Modules` 用 30 个 `Static` 位姿摆到场地（位置 =
+  `siteOrigin − _origin + east·x + north·y`，姿态 = 场地三轴基四元数 `FromAxisAngle(up, −SiteFrameYaw) * FromToRotation(UnitZ, up)`
+  × 模块偏航）；三角形绕序反转为 `(a, c, b)`，使碰撞面落在渲染可见侧。`Program` 把碰撞集挂到所有 `BepuContactWorld`，
+  并在飞行视图、场地水平 5.2 km 内、场地高度 −20…900 m 时提前创建求解器接管（否则从空中飞向 VAB/发射塔会穿过去）。
+  没有 `colliders.bin` 时优雅退回“只有地形碰撞”。
+- **默认出生 = 0 号发射台**：`Program.cs` 的地面开局分支在 `useBepu && terrainBody.Id == "tulth" && spaceCenterModules != null`
+  时跳过 `FindSunlitLandingSpot`，直接取 `SpaceCenterSite.AnchorDirection`（0 号发射台中心）。`PlaceOnSurface` 之后调用
+  `Vessel.RaiseOnSurface(landingDirection, SpaceCenterSite.DefaultSpawnLiftMeters = 10 + 0.08 m)` 把火箭抬到台面 + 钢栅格顶；
+  Bepu 求解器重建后调用 `BepuContactWorld.LockRestPose()`。`LockRestPose` 设独立于普通静置锁的 `_spawnLocked`：
+  每 tick 结束后把刚体位姿钉在出生位姿，**不会被 `AlignOrientation` / `AlignAngularVelocity` 清掉**（普通 `_restLocked` 会被清，
+  第一版因此 150 帧后掉进台面）；只有推力/姿控力矩超过阈值（`SetThrust` / `SetControlTorque`）才同时清掉两个锁，火箭从台面直接起飞。
+  `--no-bepu`、`--seaside`、`--orbit` 等分支不受影响。`Vessel.RaiseOnSurface` 只改位置/插值，不改贴地标记与姿态。
+- **航天中心阴影**：`AddSpaceCenter` 在相机水平距场地原点 <6 km 时计算阴影中心（相机在场地平面投影夹在 1100 m 内、+20 m），
+  `ApplySpaceShadowIfActive()` 在 `AddSpaceCenter` 末尾与 `AddVessel` 末尾各应用一次，`ShadowRadiusFar = 3600 m`。
+- **只读验证**：默认 `play.cmd` 直接落在 0 号发射台圆形发射台上（150 帧后仍稳定），日志有 `[ground] 航天中心发射台出生…`；自由相机用
+  `--cam-frame body:tulth --cam-eye x,y,z --cam-target x,y,z` 的体固连直角坐标（`--time 10800` 侧光、`--quality high`）。
+  验证截图在 `artifacts/screenshots/sc3_*.png`：default / default_150 / whole / top / rocket / portal / portal_close /
+  pad_top / pad_side / pad_ground / air / mid / training / command / comm / hab。
+- 坑：① `annulus()` 顶点基址用 `len(b["verts"])`；② 高提门背板放门叶后方；③ `bpy.data.images.load` 用 `check_existing=False`；
+  ④ `add_text` 的 `cap_h` 是真实字高；⑤ 放坡/山墙/桁架用 `g.add_face([...])`，`quad()` 只收 4 点；⑥ 贴地平面高于 z=0 5–12 cm；
+  ⑦ `quad()` 从外侧看逆时针（−Y 面 x 递增→z 递增，+Y 面 x 递减→z 递增，+X 面 y 递增→z 递增；否则背面剔除整面发黑）；
+  ⑧ 排烟口房：侧壁/顶板直接由两墩 + 过梁的盒子内侧提供，**不要再叠重复的内壁/顶板四边形**（同面 z-fight），只补地板 + 后壁
+  （后壁朝 +Y，x 递减→z 递增）；⑨ 出生静置锁必须用单独 `_spawnLocked`，别只依赖 `_restLocked`（每步 `AlignOrientation` 会清它）。

@@ -54,8 +54,8 @@ public sealed partial class VulkanRenderer
             VkVertexInputRate.Vertex
         );
 
-        var viewport = new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 };
-        var scissor = new VkRect2D(_extent);
+        var viewport = new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 };
+        var scissor = new VkRect2D(_renderExtent);
         var viewportState = new VkPipelineViewportStateCreateInfo
         {
             ViewportCount = 1,
@@ -194,15 +194,15 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
             }
         );
 
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _linePipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _linePipelineLayout, 0, _descriptorSet, []);

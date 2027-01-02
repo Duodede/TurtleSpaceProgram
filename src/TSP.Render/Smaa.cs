@@ -22,9 +22,10 @@ internal static class Smaa
     public const int SearchHeight = 16;
     public const int SearchByteLength = SearchWidth * SearchHeight;
 
-    // Preset "High" of the reference implementation. The GLSL in ShaderSources.Smaa.cs repeats these
+    // Preset "High" of the reference implementation, tuned for this renderer: threshold 0.05 (reference 0.1)
+    // combined with colour edge detection in the edge pass. The GLSL in ShaderSources.Smaa.cs repeats these
     // numbers as #defines; the smoke test locks the two together.
-    public const float Threshold = 0.1f;
+    public const float Threshold = 0.05f;
     public const int MaxSearchSteps = 16;
     public const int MaxSearchStepsDiag = 8;
     public const int CornerRounding = 25;

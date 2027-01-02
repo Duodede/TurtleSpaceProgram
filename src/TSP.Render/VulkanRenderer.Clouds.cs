@@ -24,9 +24,14 @@ public sealed partial class VulkanRenderer
     private GpuVolumeTexture _cloudShapeTexture;
     private GpuVolumeTexture _cloudDetailTexture;
 
-    // Half-resolution RGBA16F march target, recreated with the swapchain (the composite pass upsamples it).
+    // Half-resolution premultiplied cloud target, recreated with the swapchain (the composite pass upsamples it).
     private ImageEx _cloudImage;
     private ImageViewEx _cloudView;
+    // Half-resolution cloud hit distance in the R channel of an HDR-format target (distance / 16, 65000 = no
+    // cloud; blended with MIN across decks), written alongside the march target; lets the full-resolution
+    // composite cut the cloud against the opaque silhouette (binding 25).
+    private ImageEx _cloudDepthImage;
+    private ImageViewEx _cloudDepthView;
     private VkExtent2D _cloudExtent;
 
     /// <summary>Per-draw cloud push block; matches the <c>CloudPush</c> block in the cloud shader (16 bytes).</summary>
@@ -196,6 +201,17 @@ public sealed partial class VulkanRenderer
                     Image = _cloudImage.VkImage,
                     SubresourceRange = _cloudImage.GetFullRange(VkImageAspectFlags.ColorBit),
                 },
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.None,
+                    DstAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    OldLayout = VkImageLayout.Undefined,
+                    NewLayout = VkImageLayout.ColorAttachmentOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _cloudDepthImage.VkImage,
+                    SubresourceRange = _cloudDepthImage.GetFullRange(VkImageAspectFlags.ColorBit),
+                },
             ]
         );
 
@@ -207,14 +223,26 @@ public sealed partial class VulkanRenderer
             StoreOp = VkAttachmentStoreOp.Store,
             ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 0) },
         };
+        var cloudDepthAttachment = new VkRenderingAttachmentInfo
+        {
+            ImageView = _cloudDepthView.VkImageView,
+            ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+            LoadOp = VkAttachmentLoadOp.Clear,
+            StoreOp = VkAttachmentStoreOp.Store,
+            // 65000 = no cloud (half-float safe); real distances are stored scaled by 1/16 and blended with MIN.
+            ClearValue = new VkClearColorValue { Float32 = new float4(65000f, 0, 0, 0) },
+        };
+        VkRenderingAttachmentInfo* cloudAttachments = stackalloc VkRenderingAttachmentInfo[2];
+        cloudAttachments[0] = cloudAttachment;
+        cloudAttachments[1] = cloudDepthAttachment;
 
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
                 RenderArea = new VkRect2D(_cloudExtent),
                 LayerCount = 1,
-                ColorAttachmentCount = 1,
-                ColorAttachments = &cloudAttachment,
+                ColorAttachmentCount = 2,
+                ColorAttachments = cloudAttachments,
             }
         );
         _commandBuffer.SetViewport(0, [new VkViewport { Width = _cloudExtent.Width, Height = _cloudExtent.Height, MaxDepth = 1 }]);
@@ -256,6 +284,17 @@ public sealed partial class VulkanRenderer
                     Image = _cloudImage.VkImage,
                     SubresourceRange = _cloudImage.GetFullRange(VkImageAspectFlags.ColorBit),
                 },
+                new VkImageMemoryBarrier
+                {
+                    SrcAccessMask = VkAccessFlags.ColorAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.ColorAttachmentOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    DstQueueFamilyIndex = VK.QUEUE_FAMILY_IGNORED,
+                    Image = _cloudDepthImage.VkImage,
+                    SubresourceRange = _cloudDepthImage.GetFullRange(VkImageAspectFlags.ColorBit),
+                },
             ]
         );
 
@@ -291,14 +330,14 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
             }
         );
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _cloudCompositePipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
         _commandBuffer.Draw(3, 1, 0, 0);

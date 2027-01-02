@@ -5,6 +5,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- 测试宿主默认会在启动时 OpenProcess 父进程（监控父进程退出）；在受限的环境里这一步会被拒绝访问，
+         导致 testhost 直接退出。关掉父进程查询后 dotnet test 可以正常运行（不影响任何测试语义）。
+         这个变量是 Microsoft.TestPlatform.TestHost.targets 读取的私有开关。 -->
+    <_MSTestEnableParentProcessQuery>false</_MSTestEnableParentProcessQuery>
   </PropertyGroup>
 
   <ItemGroup>

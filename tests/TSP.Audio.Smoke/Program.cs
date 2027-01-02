@@ -39,6 +39,8 @@ internal static class Program
         Run("adaptive music: intensity tiers crossfade both ways", TestAdaptiveMusic);
         Run("music: switch waits for the current track to finish", TestMusicAfterTrack);
         Run("surf bed: real ocean asset audible at default volumes", TestSurfBedRealAsset);
+        Run("music: space -> vab crossfades to the vab track", TestMusicSpaceToVabSwitch);
+        Run("suspend (pause): stops everything, blocks music/loops, UI clicks still play, resumes", TestSuspendResume);
         Run("ambience bed weight -> gain -> release", TestAmbienceBed);
         Run("master soft limiter bounds overload", TestLimiter);
         Run("engine loop control end-to-end (procedural)", TestEngineLoopControl);
@@ -52,6 +54,7 @@ internal static class Program
         Run("aero wind: procedural cue driven by speed/density control", TestAeroWind);
         Run("ignition boom: loud one-shot, decays, voice freed", TestIgnitionBoom);
         Run("reactor pulse: rhythmic hollow air loop", TestReactorPulse);
+        Run("ui/vab one-shots: quiet, audible, finite procedural clicks", TestMechanicalOneShots);
 
         Console.WriteLine();
         Console.WriteLine($"audio smoke: {_passed} passed, {_failed} failed");
@@ -586,6 +589,142 @@ internal static class Program
         Assert(openRms > rms * 1.15f, $"surf bed does not grow with weight ({openRms:F4} vs {rms:F4})");
     }
 
+    private static void TestSuspendResume()
+    {
+        SoundBank bank = BuildFixedBank("suspend");
+        using AudioEngine engine = Offline(bank, master: 1f, music: 1f, sfx: 1f);
+        int music = bank.FindPlaylist("musicA");
+        int loopCue = bank.FindCue("loop_tone");
+        int beep = bank.FindCue("beep");
+
+        int control = engine.AcquireControl("susp:loop");
+        engine.StartLoop(control, loopCue);
+        engine.SetControl(control, 1f, 1f, 1f, 1f);
+        engine.MusicSetPlaylist(music, 0.05f);
+        engine.PlayOneShot(beep, 1f, 0f);
+        float[] pre = Render(engine, 0.3f);
+        Assert(Rms(pre, 0.2f, 0.3f) > 0.05f, "suspend setup is silent");
+        Assert(engine.Stats.ActiveVoices >= 2, $"expected loop + music active ({engine.Stats.ActiveVoices})");
+
+        // Pause: every playing voice fades out within the 60 ms stop and the mixer is left silent.
+        engine.SetSuspended(true);
+        float[] fade = Render(engine, 0.3f);
+        float tail = Rms(fade, 0.15f, 0.3f);
+        Assert(tail < 1e-4f, $"still sounding after suspend ({tail:F5})");
+        Assert(engine.Stats.ActiveVoices == 0, $"voices still active after suspend ({engine.Stats.ActiveVoices})");
+        Assert(engine.MusicCurrentPlaylist == -1 && engine.MusicQueuedPlaylist == -1, "music state not cleared on suspend");
+
+        // While suspended: new music / loop commands are ignored, UI one-shots (pause menu clicks) still play.
+        engine.MusicSetPlaylist(music, 0.05f);
+        engine.StartLoop(control, loopCue);
+        Render(engine, 0.15f);
+        Assert(engine.Stats.ActiveVoices == 0, $"loop/music started while suspended ({engine.Stats.ActiveVoices})");
+        Assert(engine.MusicCurrentPlaylist == -1, "music started while suspended");
+
+        engine.PlayOneShot(beep, 1f, 0f);
+        float[] ui = Render(engine, 0.3f);
+        Assert(Rms(ui, 0.05f, 0.2f) > 0.1f, "UI one-shot blocked while suspended");
+        Render(engine, 0.1f);
+
+        // Resume: music + loop start again normally.
+        engine.SetSuspended(false);
+        engine.MusicSetPlaylist(music, 0.02f);
+        engine.StartLoop(control, loopCue);
+        engine.SetControl(control, 1f, 1f, 1f, 1f);
+        float[] after = Render(engine, 0.5f);
+        Assert(engine.MusicCurrentPlaylist == music, "music did not resume after suspend");
+        Assert(Rms(after, 0.3f, 0.5f) > 0.05f, "audio silent after resume");
+        Assert(engine.Stats.ActiveVoices >= 2, $"loop/music not running after resume ({engine.Stats.ActiveVoices})");
+    }
+
+    private static void TestMusicSpaceToVabSwitch()
+    {
+        string? dir = null;
+        foreach (string start in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+        {
+            DirectoryInfo? d = new(start);
+            while (d is not null && dir is null)
+            {
+                string candidate = Path.Combine(d.FullName, "data", "audio");
+                if (File.Exists(Path.Combine(candidate, "bgm", "space_orbital.wav")) &&
+                    File.Exists(Path.Combine(candidate, "bgm", "vab_build.wav")))
+                    dir = candidate;
+                d = d.Parent;
+            }
+        }
+
+        if (dir is null)
+            return;
+
+        SoundBank bank = SoundBank.Load(dir, _ => { });
+        int space = bank.FindPlaylist("space");
+        int vab = bank.FindPlaylist("vab");
+        Assert(space >= 0 && vab >= 0, "space/vab playlists missing");
+
+        float[] Reference(int playlistIndex, float seconds)
+        {
+            using AudioEngine e = Offline(bank, master: 1f, music: 1f);
+            e.MusicSetPlaylist(playlistIndex, 0.01f);
+            return Render(e, seconds);
+        }
+
+        float[] refVab = Reference(vab, 5f);
+        float[] refSpace = Reference(space, 8f);
+
+        using AudioEngine engine = Offline(bank, master: 1f, music: 1f);
+        engine.MusicSetPlaylist(space, 0.05f);
+        Render(engine, 3.0f);
+        Assert(engine.MusicCurrentPlaylist == space && engine.MusicQueuedPlaylist == -1,
+            $"published music state wrong (current={engine.MusicCurrentPlaylist} queued={engine.MusicQueuedPlaylist})");
+        engine.MusicSetPlaylist(vab, 2.5f);
+        float[] after = Render(engine, 3.5f); // t=3.0..6.5 → vab is at playback t=3.5..? tail = 3.0..3.5
+        Assert(engine.MusicCurrentPlaylist == vab && engine.MusicQueuedPlaylist == -1,
+            $"published music state after switch wrong (current={engine.MusicCurrentPlaylist} queued={engine.MusicQueuedPlaylist})");
+        int a = (int)(3.0f * AudioFormat.SampleRate) * 2; // after 3.0 s into 'after' = vab playback 3.0 s
+        int n = (int)(0.5f * AudioFormat.SampleRate) * 2;
+        float errVab = DiffRms(after, a, refVab, a, n);
+        float errSpace = DiffRms(after, a, refSpace, ((int)(6.0f * AudioFormat.SampleRate)) * 2, n);
+        float level = Rms(after, 3.0f, 3.5f);
+        Assert(level > 0.05f, $"audio silent after switching to vab ({level:F4})");
+        Assert(errVab < 0.002f, $"after switch the output is not the vab track (err {errVab:F5})");
+        Assert(errVab < errSpace * 0.25f, $"old space track still dominates (vab {errVab:F5} vs space {errSpace:F5})");
+
+        // Same switch while a reentry -> space "after current track" hand-over is still pending.
+        int reentry = bank.FindPlaylist("reentry");
+        float[] refReentry = Reference(reentry, 1.2f);
+        using (AudioEngine engine2 = Offline(bank, master: 1f, music: 1f))
+        {
+            engine2.SetMusicIntensity(0.1f);
+            engine2.MusicSetPlaylist(reentry, 0.05f);
+            Render(engine2, 1.0f);
+            engine2.MusicSetPlaylistAfterTrack(space, 2.5f); // queued: reentry keeps playing to its end
+            Render(engine2, 0.5f);
+            Assert(engine2.MusicCurrentPlaylist == reentry && engine2.MusicQueuedPlaylist == space,
+                $"after-track queue not published (current={engine2.MusicCurrentPlaylist} queued={engine2.MusicQueuedPlaylist})");
+            engine2.MusicSetPlaylist(vab, 1.0f); // user enters VAB before the reentry track ends
+            float[] after2 = Render(engine2, 3.0f);
+            Assert(engine2.MusicCurrentPlaylist == vab && engine2.MusicQueuedPlaylist == -1,
+                $"queued switch to vab not published (current={engine2.MusicCurrentPlaylist} queued={engine2.MusicQueuedPlaylist})");
+            int a2 = (int)(1.9f * AudioFormat.SampleRate) * 2; // vab playback ≈1.9 s, crossfade done
+            float errVab2 = DiffRms(after2, a2, refVab, a2, n);
+            float errReentry2 = DiffRms(after2, a2, refReentry, 0, n);
+            Assert(errVab2 < 0.005f, $"queued-after-track path: output is not the vab track (err {errVab2:F5})");
+            Assert(errVab2 < errReentry2, $"queued-after-track path: old reentry track still dominates ({errVab2:F5} vs {errReentry2:F5})");
+        }
+
+        static float DiffRms(float[] x, int xOff, float[] y, int yOff, int count)
+        {
+            double sum = 0;
+            for (int i = 0; i < count; i++)
+            {
+                double d = x[xOff + i] - y[yOff + i];
+                sum += d * d;
+            }
+
+            return (float)Math.Sqrt(sum / count);
+        }
+    }
+
     private static float ZeroCrossHz(float[] stereo, float startSeconds, float endSeconds)
     {
         int a = (int)(startSeconds * AudioFormat.SampleRate);
@@ -869,8 +1008,8 @@ internal static class Program
         SoundBank bank = SoundBank.Load(Path.Combine(_root, "_scratch", "audio-smoke", "does-not-exist"), _ => { });
         Assert(bank.Cues.Count > 10, "built-in cue table missing");
         using AudioEngine engine = Offline(bank, sfx: 1f, ambience: 1f, music: 1f, voice: 1f);
-        engine.PlayOneShot(bank.FindCue("ui.click"), 1f); // no file, no recipe: silently ignored
-        engine.PlayOneShot(bank.FindCue("touchdown"), 1f);
+        engine.PlayOneShot(bank.FindCue("decouple"), 1f); // no file, no recipe: silently ignored
+        engine.PlayOneShot(bank.FindCue("impact"), 1f);
         engine.PlayDialogue(bank.FindCue("missing.line"), 3, false);
         engine.MusicSetPlaylist(bank.FindPlaylist("flight"), 1f);
         engine.MusicStop(0.1f);
@@ -1027,6 +1166,73 @@ internal static class Program
         float[] far = Render(engineFar, 0.4f);
         float farRms = Rms(far, 0.01f, 0.15f);
         Assert(farRms > 0.08f, $"ignition boom inaudible at 85 m ({farRms:F4})");
+    }
+
+    private static void TestMechanicalOneShots()
+    {
+        string dir = NewDir("mech_oneshots");
+        SoundBank bank = SoundBank.Load(dir, _ => { });
+        (string Cue, SynthRecipe Recipe, float MaxPeak)[] cases =
+        [
+            ("ui.click", SynthRecipe.UiClick, 0.22f),
+            ("ui.stage", SynthRecipe.StageBolt, 0.34f),
+            ("vab.pick", SynthRecipe.PartPick, 0.22f),
+            ("vab.snap", SynthRecipe.PartSnap, 0.28f),
+            ("vab.cancel", SynthRecipe.PartCancel, 0.22f),
+        ];
+
+        foreach ((string cueId, SynthRecipe recipe, float maxPeak) in cases)
+        {
+            int cue = bank.FindCue(cueId);
+            Assert(cue >= 0 && bank.Cues[cue].Synth == recipe && bank.Cues[cue].CanPlay,
+                $"{cueId} has no {recipe} recipe");
+            // Shipped default user volumes (master 0.8, sfx 0.8): the cue must be audible but quiet.
+            using AudioEngine engine = Offline(bank, master: 0.8f, sfx: 0.8f);
+            engine.PlayOneShot(cue, 1f, 0f);
+            float[] buf = Render(engine, 0.6f);
+            float peak = PeakAbs(buf);
+            float tail = Rms(buf, 0.5f, 0.6f);
+            Assert(peak > 0.03f, $"{cueId} inaudible at default volumes (peak {peak:F4})");
+            Assert(peak <= maxPeak, $"{cueId} too loud for a quiet UI sound (peak {peak:F3} > {maxPeak:F3})");
+            Assert(tail < 1e-4f, $"{cueId} tail still sounding at 0.5..0.6 s ({tail:F5})");
+            Assert(engine.Stats.ActiveVoices == 0, $"{cueId} voice not freed");
+
+            // No DC offset / click at the very start (anti-click ramp works).
+            Assert(MathF.Abs(buf[0]) < 0.01f && MathF.Abs(buf[1]) < 0.01f, $"{cueId} starts with a step");
+        }
+
+        // Staging is a small explosive-bolt pop: immediate blast, decaying fast, with real low-end body
+        // (a pressure thump, not just a high click) — but still quiet at default volumes.
+        using (AudioEngine engine = Offline(bank, master: 0.8f, sfx: 0.8f))
+        {
+            engine.PlayOneShot(bank.FindCue("ui.stage"), 1f, 0f);
+            float[] buf = Render(engine, 0.5f);
+            float early = Rms(buf, 0.0f, 0.06f);
+            float late = Rms(buf, 0.25f, 0.36f);
+            Assert(early > 0.03f, $"stage bolt too weak ({early:F4})");
+            Assert(early > late * 4f, $"stage bolt does not decay ({early:F4} vs {late:F4})");
+            float bodyShare = LowBandShare(buf, 0.0f, 0.15f, 180f);
+            Assert(bodyShare > 0.35f, $"stage bolt lacks explosive low-end body ({bodyShare:F3})");
+            Assert(Rms(buf, 0.42f, 0.5f) < 1e-4f, "stage bolt tail still sounding after 0.36 s");
+        }
+
+        static float LowBandShare(float[] stereo, float startSeconds, float endSeconds, float cutoffHz)
+        {
+            int a = (int)(startSeconds * AudioFormat.SampleRate);
+            int b = (int)(endSeconds * AudioFormat.SampleRate);
+            double total = 0, low = 0;
+            float y = 0f;
+            float alpha = 1f - MathF.Exp(-2f * MathF.PI * cutoffHz / AudioFormat.SampleRate);
+            for (int i = a; i < b; i++)
+            {
+                float v = (stereo[i * 2] + stereo[(i * 2) + 1]) * 0.5f;
+                y += alpha * (v - y);
+                total += v * (double)v;
+                low += y * (double)y;
+            }
+
+            return total <= 0 ? 0f : (float)Math.Sqrt(low / total);
+        }
     }
 
     private static void TestReactorPulse()

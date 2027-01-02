@@ -66,6 +66,12 @@ internal sealed class MixerCore
     private float _musicIntensityCur = 0.5f;
     private int _musicQueuedPlaylist = -1;
     private float _musicQueuedFade = 1.5f;
+    private int _pubMusicPlaylist = -1;
+    private int _pubMusicQueuedPlaylist = -1;
+
+    // Global suspend (flight pause / pause menu): everything playing is faded out and released, and new music /
+    // loops / beds / dialogue are ignored while suspended. One-shots (e.g. UI clicks) still play.
+    private int _suspended;
 
     // Dialogue state.
     private readonly int[] _dlgQueueCue = new int[AudioFormat.MaxQueuedDialogue];
@@ -106,6 +112,11 @@ internal sealed class MixerCore
     public int PubDialogueCue => Volatile.Read(ref _pubDialogueCue);
     public long PubDialogueStartFrame => Volatile.Read(ref _pubDialogueStartFrame);
 
+    /// <summary>Playlist currently playing / waiting for the current track to finish (published once per block; -1 = none).</summary>
+    public int PubMusicPlaylist => Volatile.Read(ref _pubMusicPlaylist);
+
+    public int PubMusicQueuedPlaylist => Volatile.Read(ref _pubMusicQueuedPlaylist);
+
     public void ApplyVolumes(float master, float music, float sfx, float ambience, float voice, bool muted)
     {
         Volatile.Write(ref _volMaster, master);
@@ -124,6 +135,19 @@ internal sealed class MixerCore
     }
 
     public void SetUiDuck(bool on) => Volatile.Write(ref _uiDuckTarget, on ? 1 : 0);
+
+    public bool Suspended => Volatile.Read(ref _suspended) != 0;
+
+    /// <summary>
+    ///     Main thread: on=true fades out and releases every active voice and blocks new music / loops / beds /
+    ///     dialogue until on=false. One-shots (UI clicks) still play while suspended.
+    /// </summary>
+    public void SetSuspended(bool on)
+    {
+        Volatile.Write(ref _suspended, on ? 1 : 0);
+        if (on)
+            Enqueue(CmdType.StopAll, 0, 0, 0.06f);
+    }
 
     /// <summary>Target intensity (0 = calmest tier, 1 = most intense tier) for adaptive playlists; smoothed in the mixer.</summary>
     public float MusicIntensity
@@ -176,8 +200,58 @@ internal sealed class MixerCore
                 case CmdType.DialoguePlay:
                     DialoguePlay(cmd.A, cmd.B, cmd.F1 != 0f);
                     break;
+                case CmdType.StopAll:
+                    StopAll(cmd.F1);
+                    break;
             }
         }
+    }
+
+    /// <summary>
+    ///     Fades out and releases every active voice (with its last baked gain/control values so nothing jumps)
+    ///     and clears the music / dialogue / bed bookkeeping, leaving the mixer silent and ready for a fresh start.
+    /// </summary>
+    private void StopAll(float fadeSeconds)
+    {
+        int fadeFrames = Math.Max(1, (int)(MathF.Max(0.005f, fadeSeconds) * AudioFormat.SampleRate));
+        for (int i = 0; i < AudioFormat.MaxVoices; i++)
+        {
+            Voice v = _voices[i];
+            if (!v.Active)
+                continue;
+            if (v.IsBed && v.BedIndex >= 0 && (uint)v.CueIndex < (uint)_bank.Cues.Count)
+            {
+                // Bake the current bed weight into the base gain before detaching from the rack.
+                v.BaseGain = _bank.Cues[v.CueIndex].Gain * Math.Clamp(_bedCur[v.BedIndex], 0f, 1f);
+            }
+
+            UnbindControl(v); // bakes the control slot's last gain/pitch/throttle/pressure into the voice
+            v.IsBed = false;
+            v.BedIndex = -1;
+            v.IsMusic = false;
+            v.IsDialogue = false;
+            v.StartFadeOut(fadeFrames);
+        }
+
+        for (int i = 0; i < _bedVoice.Length; i++)
+        {
+            _bedVoice[i] = -1;
+            _bedCur[i] = 0f;
+        }
+
+        _musicPlaylist = -1;
+        _musicTrack = -1;
+        _musicVoice = -1;
+        _musicAdaptive = false;
+        _musicQueuedPlaylist = -1;
+
+        _dlgCurrentCue = -1;
+        _dlgVoice = -1;
+        _dlgQueueCount = 0;
+        _dlgPriority = 0;
+        Volatile.Write(ref _pubDialogueActive, 0);
+        Volatile.Write(ref _pubDialogueCue, -1);
+        Volatile.Write(ref _pubDialogueStartFrame, -1);
     }
 
     // ── Block render ───────────────────────────────────────────────────────────────────────
@@ -190,6 +264,8 @@ internal sealed class MixerCore
         DrainCommands();
         UpdateBeds(frames);
         UpdateMusic(frames);
+        Volatile.Write(ref _pubMusicPlaylist, _musicPlaylist);
+        Volatile.Write(ref _pubMusicQueuedPlaylist, _musicQueuedPlaylist);
         UpdateDialogue();
 
         for (int b = 0; b < 4; b++)
@@ -379,6 +455,7 @@ internal sealed class MixerCore
         v.Loop = false;
         v.Pitch = 1f + ((rng.NextUnit() * 2f - 1f) * cue.PitchJitter);
         v.UseStereo = !cue.Spatial && (cue.Bus == AudioBus.Music || cue.Bus == AudioBus.Voice);
+        v.GainSnap = true;
         if (cue.RandomStart > 0f && v.Kind == VoiceKind.Clip)
             v.PlayPos = rng.NextUnit() * cue.RandomStart * AudioFormat.SampleRate;
         v.FadeInSteps(64);
@@ -390,6 +467,8 @@ internal sealed class MixerCore
             return;
         if ((uint)cueIndex >= (uint)_bank.Cues.Count)
             return;
+        if (Volatile.Read(ref _suspended) != 0)
+            return; // paused: loops are not started until resumed
 
         for (int i = 0; i < AudioFormat.MaxVoices; i++)
         {
@@ -475,6 +554,8 @@ internal sealed class MixerCore
 
     private void MusicSetPlaylist(int playlistIndex, float fade)
     {
+        if (Volatile.Read(ref _suspended) != 0)
+            return; // paused: music stays off; the caller re-issues the playlist on resume
         _musicQueuedPlaylist = -1;
         if (playlistIndex < 0 || playlistIndex >= _bank.Playlists.Count)
         {
@@ -514,6 +595,8 @@ internal sealed class MixerCore
     /// </summary>
     private void MusicSetPlaylistAfterTrack(int playlistIndex, float fade)
     {
+        if (Volatile.Read(ref _suspended) != 0)
+            return;
         if (playlistIndex < 0 || playlistIndex >= _bank.Playlists.Count)
         {
             MusicStop(fade);
@@ -714,6 +797,8 @@ internal sealed class MixerCore
 
     private void UpdateMusic(int frames)
     {
+        if (Volatile.Read(ref _suspended) != 0)
+            return; // paused: music is stopped and not restarted until resumed
         if (_musicPlaylist < 0)
             return;
 
@@ -776,6 +861,8 @@ internal sealed class MixerCore
     private void DialoguePlay(int cueIndex, int priority, bool interrupt)
     {
         if ((uint)cueIndex >= (uint)_bank.Cues.Count)
+            return;
+        if (Volatile.Read(ref _suspended) != 0)
             return;
         if (_dlgCurrentCue == cueIndex)
             return;
@@ -912,9 +999,10 @@ internal sealed class MixerCore
         float dt = frames / (float)AudioFormat.SampleRate;
         float k = 1f - MathF.Exp(-dt / 0.15f);
 
+        bool suspended = Volatile.Read(ref _suspended) != 0;
         for (int i = 0; i < _bedCount; i++)
         {
-            float target = Math.Clamp(Volatile.Read(ref _bedWeight[i]), 0f, 1f);
+            float target = suspended ? 0f : Math.Clamp(Volatile.Read(ref _bedWeight[i]), 0f, 1f);
             _bedCur[i] += (target - _bedCur[i]) * k;
 
             int vi = _bedVoice[i];
@@ -1022,6 +1110,14 @@ internal sealed class MixerCore
 
         float[] bus = _busBuffers[(int)cue.Bus];
         bool finished = false;
+
+        if (v.GainSnap)
+        {
+            // One-shot: start at the target gain (the per-sample sin fade-in ramp still de-clicks the start).
+            v.GainL = targetL;
+            v.GainR = targetR;
+            v.GainSnap = false;
+        }
 
         if (v.Kind == VoiceKind.Clip && v.Clip is { } clip)
         {

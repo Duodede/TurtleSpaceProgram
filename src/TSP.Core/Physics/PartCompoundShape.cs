@@ -31,6 +31,106 @@ internal static class PartCompoundShape
         VesselAssembly assembly,
         double propellantMass,
         Double3 centerOfMass)
+        => BuildCore(pool, shapes, assembly, propellantMass, centerOfMass, interstageSegments: InterstageSegments, hullSegments: 12, interstageSolid: false);
+
+    /// <summary>
+    /// 按距离 LOD 构建动态刚体碰撞形状（docs/physics/0002 §2.5）：
+    ///   LOD0 = 逐零件复合凸体（与 <see cref="Build" /> 相同）；
+    ///   LOD1 = 简化复合体（凸包采样 12→6 边、级间段空心环改实体圆柱）；
+    ///   LOD2 = 每根柱（同轴堆叠的一组零件）一个外接圆柱，整船最多几根。
+    /// 形状都相对湿质心定位，切换时不改变刚体姿态/质心。
+    /// </summary>
+    public static TypedIndex BuildLod(
+        BufferPool pool,
+        Shapes shapes,
+        VesselAssembly assembly,
+        double propellantMass,
+        Double3 centerOfMass,
+        int lod)
+    {
+        if (lod <= 0)
+            return Build(pool, shapes, assembly, propellantMass, centerOfMass);
+        if (lod == 1)
+            return BuildCore(pool, shapes, assembly, propellantMass, centerOfMass, interstageSegments: 6, hullSegments: 6, interstageSolid: true);
+        return BuildColumnCylinders(pool, shapes, assembly, centerOfMass);
+    }
+
+    private static TypedIndex BuildColumnCylinders(
+        BufferPool pool,
+        Shapes shapes,
+        VesselAssembly assembly,
+        Double3 centerOfMass)
+    {
+        const double columnTolerance = 0.05;
+        var columns = new List<(double X, double Z, double MinY, double MaxY, double MaxRadius, double Weight)>();
+
+        foreach (PartInstance instance in assembly.Parts)
+        {
+            PartDefinition part = instance.Definition;
+            double bottom = instance.BaseOffset;
+            double top = instance.BaseOffset + part.Length;
+            double radius = Math.Max(part.Diameter, part.TopDiameter) * 0.5;
+            double weight = Math.Max(part.DryMass, 1.0);
+
+            int found = -1;
+            for (int i = 0; i < columns.Count; i++)
+            {
+                double dx = instance.OffsetX - columns[i].X;
+                double dz = instance.OffsetZ - columns[i].Z;
+                if (dx * dx + dz * dz <= columnTolerance * columnTolerance)
+                {
+                    found = i;
+                    break;
+                }
+            }
+
+            if (found < 0)
+            {
+                columns.Add((instance.OffsetX, instance.OffsetZ, bottom, top, radius, weight));
+            }
+            else
+            {
+                (double X, double Z, double MinY, double MaxY, double MaxRadius, double Weight) c = columns[found];
+                c.MinY = Math.Min(c.MinY, bottom);
+                c.MaxY = Math.Max(c.MaxY, top);
+                c.MaxRadius = Math.Max(c.MaxRadius, radius);
+                c.Weight += weight;
+                columns[found] = c;
+            }
+        }
+
+        var builder = new CompoundBuilder(pool, shapes, Math.Max(columns.Count, 1));
+        try
+        {
+            foreach ((double x, double z, double minY, double maxY, double maxRadius, double weight) in columns)
+            {
+                double height = Math.Max(maxY - minY, 0.05);
+                double centerY = (minY + maxY) * 0.5;
+                var cylinder = new Cylinder((float)Math.Max(maxRadius, 0.05), (float)height);
+                var pose = new RigidPose(
+                    new Vector3((float)(x - centerOfMass.X), (float)(centerY - centerOfMass.Y), (float)(z - centerOfMass.Z)),
+                    System.Numerics.Quaternion.Identity);
+                builder.Add(cylinder, pose, (float)weight);
+            }
+
+            builder.BuildDynamicCompound(out Buffer<CompoundChild> children, out _, out _);
+            return shapes.Add(new Compound(children));
+        }
+        finally
+        {
+            builder.Dispose();
+        }
+    }
+
+    private static TypedIndex BuildCore(
+        BufferPool pool,
+        Shapes shapes,
+        VesselAssembly assembly,
+        double propellantMass,
+        Double3 centerOfMass,
+        int interstageSegments,
+        int hullSegments,
+        bool interstageSolid)
     {
         double totalCapacity = Math.Max(assembly.PropellantCapacity, 0.0);
         double prop = totalCapacity > 0.0 ? Math.Clamp(propellantMass, 0.0, totalCapacity) : 0.0;
@@ -38,7 +138,7 @@ internal static class PartCompoundShape
         int initialCapacity = assembly.Parts.Count;
         foreach (PartInstance instance in assembly.Parts)
             if (instance.Definition.Shape == PartShape.Interstage)
-                initialCapacity += InterstageSegments;
+                initialCapacity += interstageSolid ? 1 : interstageSegments;
 
         var builder = new CompoundBuilder(pool, shapes, initialCapacity);
         try
@@ -77,20 +177,21 @@ internal static class PartCompoundShape
                     // 空心薄壁圆柱：一圈切向薄盒子近似圆环，保持内部中空（发动机/别的船能从开口穿过去）。
                     float outerRadius = MathF.Max(bottomRadius, topRadius);
                     float innerRadius = (float)(part.InnerDiameter * 0.5);
-                    if (innerRadius <= 0.0f || innerRadius >= outerRadius)
+                    if (interstageSolid || innerRadius <= 0.0f || innerRadius >= outerRadius)
                     {
                         var solid = new Cylinder(outerRadius, length);
                         builder.Add(solid, pose, weight);
                     }
                     else
                     {
+                        int segments = Math.Max(3, interstageSegments);
                         float wallThickness = outerRadius - innerRadius;
                         float midRadius = (outerRadius + innerRadius) * 0.5f;
-                        float tangentialWidth = 2f * midRadius * MathF.Sin(MathF.PI / InterstageSegments) * 1.08f;
-                        float segmentWeight = MathF.Max(weight / InterstageSegments, 1f);
-                        for (int s = 0; s < InterstageSegments; s++)
+                        float tangentialWidth = 2f * midRadius * MathF.Sin(MathF.PI / segments) * 1.08f;
+                        float segmentWeight = MathF.Max(weight / segments, 1f);
+                        for (int s = 0; s < segments; s++)
                         {
-                            float angle = MathF.Tau * (s + 0.5f) / InterstageSegments;
+                            float angle = MathF.Tau * (s + 0.5f) / segments;
                             float cx = MathF.Cos(angle) * midRadius;
                             float cz = MathF.Sin(angle) * midRadius;
                             var box = new Box(wallThickness, length, tangentialWidth);
@@ -114,7 +215,7 @@ internal static class PartCompoundShape
                 else
                 {
                     // 截锥 / 卵形头锥：用两圈采样点的凸包，保留真实锥度。
-                    const int segments = 12;
+                    int segments = Math.Max(3, hullSegments);
                     var points = new List<Vector3>(segments * 2);
                     float half = length * 0.5f;
                     for (int i = 0; i < segments; i++)

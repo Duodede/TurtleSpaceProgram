@@ -63,13 +63,19 @@ internal sealed class RenderHost : IFrameUi, IDisposable
     ///     Startup AA mode. SMAA 1x (default) keeps the scene single-sample and filters after the composite;
     ///     Off keeps the legacy MSAA scene target on High quality.
     /// </param>
+    /// <param name="supersampleScale">
+    ///     Internal HDR render scale (1..2, 1 = off). The composite pass resolves the supersampled scene down
+    ///     with four tone-mapped taps before SMAA / UI, which is the only AA path that resolves sub-pixel and
+    ///     distant geometry.
+    /// </param>
     public RenderHost(
         string title,
         int2 size,
         float3 keyLightDirection,
         TextureSource[]? textures = null,
         RenderQuality quality = RenderQuality.High,
-        TSP.Render.AntiAliasingMode antiAliasing = TSP.Render.AntiAliasingMode.Smaa1x
+        TSP.Render.AntiAliasingMode antiAliasing = TSP.Render.AntiAliasingMode.Smaa1x,
+        float supersampleScale = 1.0f
     )
     {
         // The window hints have to be set before the window exists; GLFW_NO_API because Vulkan owns the surface.
@@ -81,7 +87,14 @@ internal sealed class RenderHost : IFrameUi, IDisposable
         // The renderer creates its own instance, device, swapchain and presentation pass, and from here on it owns
         // the frame. An empty texture table seeds one white texel so material index -1 still behaves; textured
         // bodies and terrain fill their slots from the table the viewer prepared.
-        _renderer = new VulkanRenderer(_window, textures ?? [], keyLightDirection, quality, antiAliasing);
+        _renderer = new VulkanRenderer(
+            _window,
+            textures ?? [],
+            keyLightDirection,
+            quality,
+            antiAliasing,
+            supersampleScale
+        );
 
         // The ImGui context must exist before either backend is built.
         ImGui.CreateContext();

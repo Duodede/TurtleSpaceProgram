@@ -24,6 +24,9 @@ internal sealed class GameAudio : IDisposable
     private readonly int _cueReactor;
     private readonly int _cueUiClick;
     private readonly int _cueUiStage;
+    private readonly int _cueVabPick;
+    private readonly int _cueVabSnap;
+    private readonly int _cueVabCancel;
     private readonly int _cueDecouple;
     private readonly int _cueImpact;
     private readonly int _cueTouchdown;
@@ -43,7 +46,9 @@ internal sealed class GameAudio : IDisposable
     private readonly Dictionary<string, MemberEngineControls> _memberEngines = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ReactorState> _reactors = new(StringComparer.Ordinal);
     private string _musicContext = "";
+    private int _musicMismatchFrames;
     private bool _menuDuck;
+    private bool _audioPaused;
     private readonly string _outputLabel;
 
     private sealed class ReactorState
@@ -56,6 +61,7 @@ internal sealed class GameAudio : IDisposable
     {
         public int[] Controls = [];
         public bool[] Running = [];
+        public bool[] IgniteSkip = [];
         public int EngineCount;
         public int WindControl;
         public bool WindRunning;
@@ -92,6 +98,9 @@ internal sealed class GameAudio : IDisposable
         _cueReactor = bank.FindCue("reactor_loop");
         _cueUiClick = bank.FindCue("ui.click");
         _cueUiStage = bank.FindCue("ui.stage");
+        _cueVabPick = bank.FindCue("vab.pick");
+        _cueVabSnap = bank.FindCue("vab.snap");
+        _cueVabCancel = bank.FindCue("vab.cancel");
         _cueDecouple = bank.FindCue("decouple");
         _cueImpact = bank.FindCue("impact");
         _cueTouchdown = bank.FindCue("touchdown");
@@ -124,10 +133,62 @@ internal sealed class GameAudio : IDisposable
 
     // ── Per-frame update (normal flight/map frame) ─────────────────────────────────────────
 
+    /// <summary>
+    ///     Pause state of the flight view (the `/` pause or the ESC pause menu; VAB is NOT paused for audio).
+    ///     On pause every playing voice stops immediately — music, engine loops, aero wind, ambience beds and
+    ///     one-shots — and nothing restarts while paused. On resume music re-arms for the current context and
+    ///     engine / wind loops restart on the next frame (engine ignition boom is not replayed).
+    /// </summary>
+    public void SetPaused(bool paused)
+    {
+        if (_audioPaused == paused)
+            return;
+        _audioPaused = paused;
+        _musicContext = "";
+        _musicMismatchFrames = 0;
+        if (paused)
+        {
+            _engine.SetSuspended(true);
+            _reentryMusicActive = false;
+            _reentryMusicIntensity = 0f;
+            foreach (MemberEngineControls set in _memberEngines.Values)
+            {
+                for (int i = 0; i < set.EngineCount; i++)
+                {
+                    if (!set.Running[i])
+                        continue;
+                    set.Running[i] = false;
+                    set.IgniteSkip[i] = true; // resumed loop restarts silently (no ignition boom replay)
+                }
+
+                set.WindRunning = false;
+            }
+
+            if (_verbose)
+                _log("[audio] paused: all voices stopped");
+        }
+        else
+        {
+            _engine.SetSuspended(false);
+            if (_verbose)
+                _log("[audio] resumed: audio re-arms");
+        }
+    }
+
     public void UpdateFrame(double cameraAltitude, float atmosphereDensity, double entryStrength, ViewerCamera camera,
         bool menuOpen, TerrainSurface? surface = null, CelestialBody? body = null, double simTime = 0.0)
     {
         _engine.SetListenerRight((float)camera.Right.X, (float)camera.Right.Y, (float)camera.Right.Z);
+
+        if (_audioPaused)
+        {
+            // Paused: SetPaused already stopped everything; keep beds/music off while frozen.
+            _engine.SetAmbienceWeight(_bedWind, 0f);
+            _engine.SetAmbienceWeight(_bedSurf, 0f);
+            _engine.SetAmbienceWeight(_bedReentry, 0f);
+            _engine.SetAmbienceWeight(_bedVab, 0f);
+            return;
+        }
 
         if (menuOpen != _menuDuck)
         {
@@ -162,6 +223,16 @@ internal sealed class GameAudio : IDisposable
     /// <summary>Per-frame update for the VAB branch (frozen sim; no continuous ambience for now).</summary>
     public void UpdateVabFrame()
     {
+        // Entering the VAB from the pause menu: the VAB is an active scene again, so audio resumes (only the
+        // VAB music context; the paused flight's engine/wind loops stay stopped while the flight is frozen).
+        if (_audioPaused)
+        {
+            _audioPaused = false;
+            _engine.SetSuspended(false);
+            _musicContext = "";
+            _musicMismatchFrames = 0;
+        }
+
         if (_menuDuck)
         {
             _menuDuck = false;
@@ -177,21 +248,52 @@ internal sealed class GameAudio : IDisposable
         SetMusicContext("vab");
     }
 
+    /// <summary>
+    ///     Music context of the current frame ("vab" / "space" / "reentry" / "flight"). Called every frame:
+    ///     a context CHANGE issues the playlist switch; in steady state it checks the mixer's published music
+    ///     state and re-issues the switch if the mixer is not on (or queued for) the wanted playlist after a
+    ///     short grace window — so a dropped command or a desynced state can never leave an old BGM (e.g. the
+    ///     space track after entering the VAB) playing indefinitely.
+    /// </summary>
     private void SetMusicContext(string context)
     {
-        if (_musicContext == context)
-            return;
+        bool changed = _musicContext != context;
         string previous = _musicContext;
-        _musicContext = context;
-
-        // Climbing out into space while a reentry track is still playing: let that track finish, then switch.
-        if (context == "space" && previous == "reentry")
+        if (changed)
         {
-            if (_playlistSpace >= 0)
+            _musicContext = context;
+            _musicMismatchFrames = 0;
+        }
+
+        int playlist = context == "vab" ? _playlistVab
+            : context == "space" ? _playlistSpace
+            : context == "reentry" ? _playlistReentry
+            : _playlistFlight;
+
+        if (changed)
+        {
+            // Climbing out into space while a reentry track is still playing: let that track finish, then switch.
+            if (context == "space" && previous == "reentry")
             {
-                _engine.MusicSetPlaylistAfterTrack(_playlistSpace, 2.5f);
+                if (playlist >= 0)
+                {
+                    _engine.MusicSetPlaylistAfterTrack(playlist, 2.5f);
+                    if (_verbose)
+                        _log($"[audio] music context -> space after reentry track ends (playlist {_engine.Bank.Playlists[playlist].Id})");
+                }
+                else
+                {
+                    _engine.MusicStop(1.5f);
+                }
+
+                return;
+            }
+
+            if (playlist >= 0)
+            {
+                _engine.MusicSetPlaylist(playlist, 2.5f);
                 if (_verbose)
-                    _log($"[audio] music context -> space after reentry track ends (playlist {_engine.Bank.Playlists[_playlistSpace].Id})");
+                    _log($"[audio] music context -> {context} (playlist {_engine.Bank.Playlists[playlist].Id})");
             }
             else
             {
@@ -201,19 +303,31 @@ internal sealed class GameAudio : IDisposable
             return;
         }
 
-        int playlist = context == "vab" ? _playlistVab
-            : context == "space" ? _playlistSpace
-            : context == "reentry" ? _playlistReentry
-            : _playlistFlight;
+        // Steady state: the mixer must be playing (or have queued) the playlist this context wants.
+        bool satisfied = playlist >= 0
+            ? _engine.MusicCurrentPlaylist == playlist || _engine.MusicQueuedPlaylist == playlist
+            : _engine.MusicCurrentPlaylist < 0 && _engine.MusicQueuedPlaylist < 0;
+        if (satisfied)
+        {
+            _musicMismatchFrames = 0;
+            return;
+        }
+
+        // The mixer state lags a command by one audio block (~11 ms); give it ~20 frames before resyncing.
+        if (++_musicMismatchFrames < 20)
+            return;
+        _musicMismatchFrames = 0;
         if (playlist >= 0)
         {
             _engine.MusicSetPlaylist(playlist, 2.5f);
             if (_verbose)
-                _log($"[audio] music context -> {context} (playlist {_engine.Bank.Playlists[playlist].Id})");
+                _log($"[audio] music context resync -> {context} (playlist {_engine.Bank.Playlists[playlist].Id})");
         }
         else
         {
             _engine.MusicStop(1.5f);
+            if (_verbose)
+                _log($"[audio] music context {context}: stop (resync)");
         }
     }
 
@@ -226,6 +340,9 @@ internal sealed class GameAudio : IDisposable
     public void UpdateMemberEngines(string memberId, Vessel vessel, VesselAssembly assembly, Double3 baseWorld,
         Quat orientation, Double3 cameraEye, double altitude, float atmosphereDensityScale)
     {
+        if (_audioPaused)
+            return; // paused: no engine/wind loops may start or update
+
         if (!_memberEngines.TryGetValue(memberId, out MemberEngineControls? set))
         {
             set = new MemberEngineControls();
@@ -244,6 +361,7 @@ internal sealed class GameAudio : IDisposable
         {
             set.Controls = new int[count];
             set.Running = new bool[count];
+            set.IgniteSkip = new bool[count];
             set.EngineCount = count;
         }
 
@@ -258,6 +376,7 @@ internal sealed class GameAudio : IDisposable
             bool active = burning && vessel.IsEngineActive(engine.PartIndex);
             if (!active)
             {
+                set.IgniteSkip[i] = false;
                 if (set.Running[i])
                 {
                     set.Running[i] = false;
@@ -289,7 +408,15 @@ internal sealed class GameAudio : IDisposable
             {
                 set.Running[i] = true;
                 _engine.StartLoop(control, _cueEngineLoop);
-                _engine.PlayOneShot(_cueEngineIgnite, 1f, 0f, (float)rel.X, (float)rel.Y, (float)rel.Z);
+                if (set.IgniteSkip[i])
+                {
+                    set.IgniteSkip[i] = false; // restarted after a pause: no ignition boom
+                }
+                else
+                {
+                    _engine.PlayOneShot(_cueEngineIgnite, 1f, 0f, (float)rel.X, (float)rel.Y, (float)rel.Z);
+                }
+
                 if (_verbose)
                     _log($"[audio] engine start {memberId}:engine{i} throttle={throttle:F2} pressure={pressure:F2}");
             }
@@ -399,24 +526,20 @@ internal sealed class GameAudio : IDisposable
         AirData air = vessel.AirData;
         float pressure = 0f;
         float intensity = 0f;
-        if (air.Valid)
+        if (atmosphereDensityScale > 0.01f)
         {
-            pressure = Math.Clamp(SkyModel.DensityRatio(air.Altitude) * atmosphereDensityScale, 0f, 1f);
+            // Do NOT gate on AirData.Valid: it turns false at the atmosphere model's hard 90 km ceiling
+            // (density 0 -> Vacuum), which used to cut the wind off instantly at 90 km. RelativeAirVelocity is
+            // still meaningful in Vacuum, so the wind fades smoothly and reaches exactly zero AT 90 km.
+            double altitude = air.Altitude;
+            pressure = Math.Clamp((float)SkyModel.DensityRatio(altitude) * atmosphereDensityScale, 0f, 1f);
             double speed = air.RelativeAirVelocity.Length;
             // Speed is the main driver; density only trims the loudness slightly (user: at 70–76 km a fast,
-            // plasma-hot vehicle should still get a big wind roar). The atmosphere model ends hard at 90 km,
-            // so the wind instead fades smoothly from 75 km to 110 km (no abrupt cut at 90 km).
-            float densityWeight;
-            if (atmosphereDensityScale <= 0.01f)
-            {
-                densityWeight = 0f; // airless body: no wind at all
-            }
-            else
-            {
-                float altitudeFade = Math.Clamp((float)((110000.0 - air.Altitude) / 35000.0), 0f, 1f);
-                densityWeight = (0.70f + (0.30f * MathF.Pow(pressure, 0.25f))) * altitudeFade;
-            }
-
+            // plasma-hot vehicle should still get a big wind roar). Full strength up to 75 km, then a smooth
+            // (smoothstep) fade to exactly zero at 90 km — no abrupt cut at the atmosphere boundary.
+            float altitudeFade = Math.Clamp((float)((90000.0 - altitude) / 15000.0), 0f, 1f);
+            altitudeFade = altitudeFade * altitudeFade * (3f - (2f * altitudeFade));
+            float densityWeight = (0.70f + (0.30f * MathF.Pow(pressure, 0.25f))) * altitudeFade;
             intensity = Math.Clamp((float)(speed / 200.0), 0f, 1f) * densityWeight;
         }
 
@@ -499,6 +622,15 @@ internal sealed class GameAudio : IDisposable
     public void PlayUiClick() => _engine.PlayOneShot(_cueUiClick, 1f);
 
     public void PlayStage() => _engine.PlayOneShot(_cueUiStage, 1f);
+
+    /// <summary>VAB: a part was picked up (from the sidebar or the craft) and is now carried.</summary>
+    public void PlayVabPick() => _engine.PlayOneShot(_cueVabPick, 1f);
+
+    /// <summary>VAB: a carried part seated onto a stack node (or placed directly into an empty craft).</summary>
+    public void PlayVabSnap() => _engine.PlayOneShot(_cueVabSnap, 1f);
+
+    /// <summary>VAB: carry cancelled / part discarded into the delete zone.</summary>
+    public void PlayVabCancel() => _engine.PlayOneShot(_cueVabCancel, 1f);
 
     public void PlayDecouple() => _engine.PlayOneShot(_cueDecouple, 1f);
 

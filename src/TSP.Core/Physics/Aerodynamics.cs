@@ -163,6 +163,16 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
     /// <summary>发动机工作时底部阻力最多被喷流遮蔽掉的比例（0..1）；尾焰填充底流区，开通比冲时可到 0.8。</summary>
     public double FiringBaseDragReduction { get; init; } = 0.8;
 
+    /// <summary>
+    /// 整体气动力/力矩缩放（手感调校，默认 0.06）。模型内部的系数、马赫修正、攻角分解都保持物理口径，
+    /// 只有最后施加到船体上的合力与合力矩乘这个系数。用户反馈"空气像糖浆一样粘"（自由下坠维持很低的速度）：
+    /// 0.06 约等于把等效空气密度降到 1/16.7，终端速度 ×4。默认满载火箭（3580 kg）海平面下落终端速度：
+    /// 垂直 ~470 m/s、攻角 20° ~300、45° ~153、60° ~123、横躺 90° ~111 m/s
+    /// （缩之前只有 ~220 / ~145 / ~70 / ~56 / ~38 m/s）；空箱（2080 kg）横躺 ~85 m/s。
+    /// 5 km Ma1.2 满推力阻力 55 kN → ~3.3 kN，低空跨声速更轻松。不要单独改回 1.0（除非同时重调其余系数）。
+    /// </summary>
+    public double DragScale { get; init; } = 0.06;
+
     /// <summary>海平面参考动力黏度（kg/(m·s)，288 K 空气）。</summary>
     private const double ReferenceViscosity = 1.7894e-5;
 
@@ -321,8 +331,9 @@ public sealed class ShapeAerodynamics : IAerodynamicModel
             torqueY -= 0.5 * rho * cf * rollRate * Math.Abs(rollRate) * rollRadiusIntegral;
         }
 
-        forces.AddForce(context.Orientation.Rotate(new Double3(forceX, forceY, forceZ)));
-        forces.AddTorque(context.Orientation.Rotate(new Double3(torqueX, torqueY, torqueZ)));
+        double dragScale = DragScale;
+        forces.AddForce(context.Orientation.Rotate(new Double3(forceX * dragScale, forceY * dragScale, forceZ * dragScale)));
+        forces.AddTorque(context.Orientation.Rotate(new Double3(torqueX * dragScale, torqueY * dragScale, torqueZ * dragScale)));
     }
 
     /// <summary>零件表面在 0（底面）到 1（顶面）处的半径（m）。</summary>

@@ -138,7 +138,7 @@ internal static partial class ShaderSources
     private const string OceanMeshVertexBody = """
         layout(location = 0) in float aT;     // ring 0..1 (log radial)
         layout(location = 1) in float aAngle; // angle (rad)
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[96];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[128];
         layout(location = 0) out vec3 vWorld;
         layout(location = 1) out vec3 vRadial;
         layout(location = 2) out vec2 vCoord;
@@ -243,7 +243,7 @@ internal static partial class ShaderSources
         layout(location = 4) in float vWaveFade;
         layout(location = 0) out vec4 outColor;
 
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[96];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[128];
         layout(set = 0, binding = 8) uniform sampler2D sceneColor;
         struct OceanDisturbance
         {

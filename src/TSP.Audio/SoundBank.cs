@@ -240,16 +240,39 @@ public sealed class SoundBank
             Loop = true, Spatial = true, Priority = 8, MaxInstances = 8, MinDistance = 6f, MaxDistance = 200f,
             Rolloff = 0.7f, FadeIn = 0.2f, FadeOut = 0.3f, Gain = 1.1f,
         });
-        AddCue(new AudioCue { Id = "ui.click", Bus = AudioBus.Sfx, MaxInstances = 2, MinInterval = 0.03f, Priority = 4, Gain = 0.8f });
-        AddCue(new AudioCue { Id = "ui.stage", Bus = AudioBus.Sfx, MaxInstances = 1, MinInterval = 0.1f, Priority = 6 });
+        // UI / VAB / staging one-shots: quiet, realistic small-mechanism clicks synthesized procedurally
+        // (SynthState.RenderClick). Source = Auto so a dropped-in sfx/ui.click*.wav still overrides them.
+        AddCue(new AudioCue
+        {
+            Id = "ui.click", Bus = AudioBus.Sfx, Source = CueSourceMode.Auto, Synth = SynthRecipe.UiClick,
+            MaxInstances = 2, MinInterval = 0.03f, Priority = 4, Gain = 0.55f, PitchJitter = 0.04f,
+        });
+        // Staging: small explosive-bolt pop (pyrotechnic separation charge), still kept on the quiet side.
+        AddCue(new AudioCue
+        {
+            Id = "ui.stage", Bus = AudioBus.Sfx, Source = CueSourceMode.Auto, Synth = SynthRecipe.StageBolt,
+            MaxInstances = 1, MinInterval = 0.1f, Priority = 6, Gain = 0.75f, PitchJitter = 0.03f,
+        });
         AddCue(new AudioCue { Id = "decouple", Bus = AudioBus.Sfx, Spatial = true, Priority = 7, MaxInstances = 4, MinInterval = 0.1f, MinDistance = 10f, MaxDistance = 1500f });
         AddCue(new AudioCue { Id = "decouple_blast", Bus = AudioBus.Sfx, Spatial = true, Priority = 7, MaxInstances = 4, MinInterval = 0.15f, MinDistance = 10f, MaxDistance = 1500f });
         AddCue(new AudioCue { Id = "impact", Bus = AudioBus.Sfx, Spatial = true, Priority = 7, MaxInstances = 4, MinInterval = 0.15f, MinDistance = 10f, MaxDistance = 1500f });
         AddCue(new AudioCue { Id = "touchdown", Bus = AudioBus.Sfx, Spatial = true, Priority = 7, MaxInstances = 2, MinInterval = 0.3f, MinDistance = 8f, MaxDistance = 800f });
         AddCue(new AudioCue { Id = "splash", Bus = AudioBus.Sfx, Spatial = true, Priority = 6, MaxInstances = 2, MinInterval = 0.3f, MinDistance = 8f, MaxDistance = 600f });
-        AddCue(new AudioCue { Id = "vab.pick", Bus = AudioBus.Sfx, Priority = 4, MaxInstances = 2, MinInterval = 0.05f, Gain = 0.8f });
-        AddCue(new AudioCue { Id = "vab.snap", Bus = AudioBus.Sfx, Priority = 4, MaxInstances = 2, MinInterval = 0.05f, Gain = 0.8f });
-        AddCue(new AudioCue { Id = "vab.cancel", Bus = AudioBus.Sfx, Priority = 4, MaxInstances = 2, MinInterval = 0.05f, Gain = 0.8f });
+        AddCue(new AudioCue
+        {
+            Id = "vab.pick", Bus = AudioBus.Sfx, Source = CueSourceMode.Auto, Synth = SynthRecipe.PartPick,
+            Priority = 4, MaxInstances = 2, MinInterval = 0.05f, Gain = 0.55f, PitchJitter = 0.04f,
+        });
+        AddCue(new AudioCue
+        {
+            Id = "vab.snap", Bus = AudioBus.Sfx, Source = CueSourceMode.Auto, Synth = SynthRecipe.PartSnap,
+            Priority = 4, MaxInstances = 2, MinInterval = 0.05f, Gain = 0.70f, PitchJitter = 0.03f,
+        });
+        AddCue(new AudioCue
+        {
+            Id = "vab.cancel", Bus = AudioBus.Sfx, Source = CueSourceMode.Auto, Synth = SynthRecipe.PartCancel,
+            Priority = 4, MaxInstances = 2, MinInterval = 0.05f, Gain = 0.50f, PitchJitter = 0.04f,
+        });
         AddCue(new AudioCue { Id = "vab.save", Bus = AudioBus.Sfx, Priority = 5, MaxInstances = 1, MinInterval = 0.1f, Gain = 0.9f });
         AddCue(new AudioCue { Id = "vab.load", Bus = AudioBus.Sfx, Priority = 5, MaxInstances = 1, MinInterval = 0.1f, Gain = 0.9f });
         AddCue(new AudioCue { Id = "vab.launch", Bus = AudioBus.Sfx, Priority = 8, MaxInstances = 1, MinInterval = 0.5f, Gain = 1f });

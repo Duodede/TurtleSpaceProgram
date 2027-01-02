@@ -16,8 +16,12 @@ internal static partial class ShaderSources
     private const string CloudFragmentHead = """
         layout(location = 0) in vec2 vNdc;
         layout(location = 0) out vec4 outColor;
+        // Distance along the view ray to the first dense cloud sample, encoded as distance / 16 (65000 = no
+        // cloud; RGBA16F target blended with MIN). The composite pass uses it to cut the cloud against the
+        // full-resolution opaque silhouette per half-res texel.
+        layout(location = 1) out float outCloudDist;
 
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[96];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[128];
 
         #if MSAA_DEPTH
         layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
@@ -58,8 +62,20 @@ internal static partial class ShaderSources
 
     private const string CloudFragmentBody = """
         const float CLOUD_TWO_PI = 6.2831853;
-        // Exponential stretch of the step distribution along the marched shell segment (see CloudVolumetric).
-        const float CLOUD_STEP_SPREAD = 2.0;
+        // Adaptive march (see CloudVolumetric): starts at a very fine step (same near-camera sampling as the old
+        // exponential march, so footprint/detail mip stay fine and cloud rims keep their soft fibrous look) and
+        // grows geometrically - slowly in dense cloud, fast in clear air - across the 80-200 km shell chord.
+        #if CLOUD_LOW
+        const float CLOUD_STEP_START = 35.0;
+        const float CLOUD_GROW_CLEAR = 1.55;
+        const float CLOUD_GROW_CLOUD = 1.12;
+        const float CLOUD_STEP_CLEAR_MAX = 12000.0;
+        #else
+        const float CLOUD_STEP_START = 20.0;
+        const float CLOUD_GROW_CLEAR = 1.35;
+        const float CLOUD_GROW_CLOUD = 1.08;
+        const float CLOUD_STEP_CLEAR_MAX = 6000.0;
+        #endif
         // Fixed non-axis-aligned rotations for the 3D noise-volume lookups (GLSL mat3 takes columns). The
         // noise volumes live on a cubic lattice; sampled directly in body-fixed x/y/z the thresholded cloud
         // shapes line up with the planet's coordinate planes and read as square cells / rows on a grid from
@@ -94,18 +110,10 @@ internal static partial class ShaderSources
             return clamp(value, 0.0, 1.0);
         }
 
-        // Reversed-Z scene depth at <ndc>: the nearest covered sample is the largest value; 0 is the far plane.
-        // The cloud pass renders at half resolution, so the pixel is derived from the NDC through the scene
-        // depth's own resolution instead of gl_FragCoord (which would fetch the wrong quarter of the frame).
-        float CloudSceneDepth(vec2 ndc)
+        // Reversed-Z scene depth at full-res <pixel>; on multisampled scenes the nearest (largest) sample wins so
+        // a foreground object covering any sample hides what is behind it.
+        float CloudSampleDepth(ivec2 pixel)
         {
-            vec2 uv = clamp((ndc * 0.5) + 0.5, vec2(0.0), vec2(1.0));
-        #if MSAA_DEPTH
-            ivec2 fullSize = textureSize(sceneDepth);
-        #else
-            ivec2 fullSize = textureSize(sceneDepth, 0);
-        #endif
-            ivec2 pixel = clamp(ivec2(uv * vec2(fullSize)), ivec2(0), fullSize - 1);
         #if MSAA_DEPTH
             return max(
                 max(texelFetch(sceneDepth, pixel, 0).r, texelFetch(sceneDepth, pixel, 1).r),
@@ -116,8 +124,17 @@ internal static partial class ShaderSources
         #endif
         }
 
-        // Distance from the eye along the pixel ray to the opaque scene at <ndc>; 1e30 when the ray is sky.
-        // Same reconstruction as the ocean pass: never judge sky with a fixed reversed-Z epsilon.
+        ivec2 CloudFullSize()
+        {
+        #if MSAA_DEPTH
+            return textureSize(sceneDepth);
+        #else
+            return textureSize(sceneDepth, 0);
+        #endif
+        }
+
+        // Distance from the eye along the pixel ray to the opaque scene; 1e30 when the ray is sky. Same
+        // reconstruction as the ocean pass: never judge sky with a fixed reversed-Z epsilon.
         float CloudSceneDistance(vec2 ndc, float rawDepth)
         {
             if (rawDepth <= 0.0)
@@ -125,6 +142,34 @@ internal static partial class ShaderSources
             vec4 world = frame.invViewProj * vec4(ndc, rawDepth, 1.0);
             vec3 worldPosition = world.xyz / world.w;
             return length(worldPosition - frame.cameraPosition.xyz);
+        }
+
+        // Scene distance for a half-resolution cloud pixel: the FARTHEST of the 2x2 full-res depth samples it
+        // covers. Sampling one (or the nearest) corner culled the whole half-res texel as soon as any corner
+        // touched a foreground silhouette; the bilinear composite then smeared that half-res hole over the
+        // full-resolution object edge. Keeping the farthest sample keeps cloud up to the silhouette; the exact
+        // full-res object edge is cut in CloudCompositeFragment from the stored cloud hit distance.
+        float CloudFootprintSceneDistance(vec2 ndc)
+        {
+            vec2 uv = clamp((ndc * 0.5) + 0.5, vec2(0.0), vec2(1.0));
+            ivec2 fullSize = CloudFullSize();
+            ivec2 block = clamp(
+                ivec2(floor((uv * vec2(fullSize)) - 0.5)),
+                ivec2(0),
+                max(fullSize - 2, ivec2(0))
+            );
+            float farthest = 0.0;
+            for (int dy = 0; dy < 2; dy++)
+            {
+                for (int dx = 0; dx < 2; dx++)
+                {
+                    ivec2 pixel = clamp(block + ivec2(dx, dy), ivec2(0), fullSize - 1);
+                    float rawDepth = CloudSampleDepth(pixel);
+                    vec2 sampleNdc = (((vec2(pixel) + 0.5) / vec2(fullSize)) * 2.0) - 1.0;
+                    farthest = max(farthest, CloudSceneDistance(sampleNdc, rawDepth));
+                }
+            }
+            return farthest;
         }
 
         // Planet umbra, identical to the PBR pass's PlanetEclipse / OceanEclipse (reversed-Z pass has no PBR prefix).
@@ -366,6 +411,42 @@ internal static partial class ShaderSources
             return mix(ambient.rgb, vec3(1.0), 0.45);
         }
 
+        // ── Aerial perspective in front of a cloud sample at distance <tCloud> ──
+        // A grazing ray (ground observer looking at the horizon) crosses the whole dense lower atmosphere before
+        // it reaches the deck: SkyAtmosphereScattering then returns the full horizon-sky radiance with
+        // transmittance ~ 0. Adding that at full strength turned the cloud into the flat horizon colour — the
+        // horizon glow appeared in front of the cloud deck and hid it down to a hard band above the terrain
+        // horizon (user report: "地平线把云层挡住"). Cloud decks sit above the dense air, so cap the haze
+        // fraction and floor the transmittance: distant clouds still fade into the horizon sky and keep a warm
+        // tint, but remain visible in front of it instead of dissolving into a flat horizon-coloured band.
+        const float CLOUD_HAZE_MAX = 0.65;
+        const float CLOUD_AIR_TRANSMITTANCE_MIN = 0.35;
+
+        vec3 CloudAerial(
+            vec3 viewDir,
+            vec3 sunDir,
+            vec3 sunRadiance,
+            vec3 planetUp,
+            float R,
+            float a0,
+            float densityScale,
+            float tCloud,
+            out vec3 transmittance
+        )
+        {
+            vec3 airT;
+            vec3 airIn = SkyAtmosphereScattering(
+                viewDir, sunDir, sunRadiance, planetUp, R, a0, densityScale, tCloud, airT
+            );
+            float airLum = dot(airT, vec3(0.2126, 0.7152, 0.0722));
+            float rawHaze = clamp(1.0 - airLum, 0.0, 1.0);
+            float haze = min(rawHaze, CLOUD_HAZE_MAX);
+            // Keep the transmittance tint but cap its opacity with the haze fraction (1 - haze); with no cap
+            // this is exactly airT, so every non-grazing view keeps the stock aerial perspective.
+            transmittance = airT * ((1.0 - haze) / max(airLum, 1.0e-4));
+            return airIn * (rawHaze > 1.0e-4 ? haze / rawHaze : 0.0);
+        }
+
         // ── Analytic far / map representation: one sample of the deck's 3D density at mid-height ──
         // Returns premultiplied colour + alpha, already scaled by <weight> (= fade).
         vec4 CloudAnalytic(
@@ -391,9 +472,11 @@ internal static partial class ShaderSources
             float pixelAngle,
             float weatherTexel,
             vec2 wOffset,
-            float weight
+            float weight,
+            out float cloudDist
         )
         {
+            cloudDist = 0.0;
             float midAlt = 0.5 * (bottom + top);
             float cMid = (a0 - midAlt) * ((2.0 * R) + a0 + midAlt);
             float discMid = (bRay * bRay) - cMid;
@@ -405,15 +488,12 @@ internal static partial class ShaderSources
 
             // Foreground occlusion in every view (the full-screen pass has no depth attachment): hide the deck
             // where the opaque scene is dramatically closer than the deck hit — a ship or camera-adjacent
-            // geometry in front of the layer. Never compare sceneDist against the analytic hit within a tight
-            // tolerance: sceneDist is rebuilt from the depth through the float32 invViewProj, whose condition
-            // number is far/near (~1e7): at planetary distances (map view, high orbit) the reconstruction
-            // carries kilometre-scale noise per pixel, and the rendered body sphere (R * 1.002) sits ABOVE the
-            // deck mid-plane so near the limb it legitimately hits first. A tight comparison flipped per pixel
-            // and shredded the analytic deck into vertical bars / horizontal dashes wherever alpha was partial.
-            // A relative margin (2 %) is far above that noise and still hides anything really in front (a ship
-            // at 30+ km altitude orbits ~60 m from the camera, while the deck sits tens of kilometres away).
-            if (sceneDist < tHit - max(2000.0, tHit * 0.02))
+            // geometry in front of the layer. Near views (camera below 200 km) use a tight metre-scale margin
+            // like the ocean pass; orbital / map views keep the wide relative margin because sceneDist is
+            // rebuilt through the float32 invViewProj, whose reconstruction carries kilometre-scale noise at
+            // planetary distances. A tight comparison flips per pixel and shreds the analytic deck into bars.
+            float occludeMargin = a0 < 2.0e5 ? max(2.0, tHit * 0.003) : max(2000.0, tHit * 0.02);
+            if (sceneDist < tHit - occludeMargin)
                 return vec4(0.0);
 
             vec3 pHitRender = viewDir * tHit; // camera-relative render position of the deck hit
@@ -448,6 +528,7 @@ internal static partial class ShaderSources
             float alpha = min(feathered * limb * weight, 0.92);
             if (alpha <= 0.0005)
                 return vec4(0.0);
+            cloudDist = tHit;
 
             float sunDot = dot(hitNormal, sunDirBody);
             float night = smoothstep(-0.06, 0.06, sunDot);
@@ -460,10 +541,24 @@ internal static partial class ShaderSources
             vec3 color = vol.albedo.rgb * (sunLit + ambient);
 
             vec3 airT;
-            vec3 airIn = SkyAtmosphereScattering(
-                viewDir, sunDir, sunRadiance, planetUp, R, a0, densityScale, tHit, airT
-            );
+            vec3 airIn = CloudAerial(viewDir, sunDir, sunRadiance, planetUp, R, a0, densityScale, tHit, airT);
             return vec4(((color * airT) + airIn) * alpha, alpha);
+        }
+
+        // Clips one in-shell ray segment [s0, s1] against the opaque scene distance (same two-tier relative
+        // margins as the analytic path: tight near the surface, wide from orbit where the depth reconstruction
+        // is noisy). Returns false when the whole segment is hidden behind terrain / the ship.
+        bool ClipCloudSegment(inout float s0, inout float s1, float sceneDist, float a0)
+        {
+            if (s1 <= s0 + 1.0)
+                return false;
+            float startMargin = a0 < 2.0e5 ? max(2.0, s0 * 0.003) : max(2000.0, s0 * 0.02);
+            if (sceneDist < s0 - startMargin)
+                return false;
+            float endMargin = a0 < 2.0e5 ? max(2.0, s1 * 0.003) : max(2000.0, s1 * 0.02);
+            if (sceneDist < s1 - endMargin)
+                s1 = max(sceneDist, s0);
+            return s1 > s0 + 1.0;
         }
 
         // ── Volumetric representation: shell intersection + ray march ──
@@ -489,56 +584,116 @@ internal static partial class ShaderSources
             float pixelAngle,
             float weatherTexel,
             vec2 wOffset,
-            float weight
+            float weight,
+            out float cloudDist
         )
         {
+            cloudDist = 0.0;
             vec3 viewDirBody = CloudToBody(viewDir, bodyRot);
             float cOuter = (a0 - top) * ((2.0 * R) + a0 + top);
             float discOuter = (bRay * bRay) - cOuter;
             if (discOuter <= 0.0)
                 return vec4(0.0);
             float sqrtOuter = sqrt(discOuter);
-            float tExit = bRay + sqrtOuter;
-            float tEntry = max(bRay - sqrtOuter, 0.0);
-            if (tExit <= 0.0)
+            float t0o = bRay - sqrtOuter;
+            float t1o = bRay + sqrtOuter;
+            if (t1o <= 0.0)
                 return vec4(0.0);
 
             float cInner = (a0 - bottom) * ((2.0 * R) + a0 + bottom);
             float discInner = (bRay * bRay) - cInner;
+            bool hitsInner = false;
+            float t0i = 0.0;
+            float t1i = 0.0;
             if (discInner > 0.0)
             {
                 float sqrtInner = sqrt(discInner);
-                float t0i = bRay - sqrtInner;
-                float t1i = bRay + sqrtInner;
-                if (t1i > 0.0)
+                t0i = bRay - sqrtInner;
+                t1i = bRay + sqrtInner;
+                hitsInner = true;
+            }
+
+            // Intersect the ray with the spherical shell. A ray can cross the deck in TWO disjoint stretches:
+            // the slice around the camera and — when the eye is inside the deck (or above the top looking past
+            // the limb) — a second far-side stretch where the ray re-enters the bottom of the shell near the
+            // horizon. The old single-interval code cut an inside-deck ray at its near bottom exit (t0i), so
+            // the moment the camera rose through the 1.2 km cloud base the horizon deck vanished: those clouds
+            // live in the far [t1i, t1o] stretch. Both stretches are marched now (concatenated as one path).
+            float segA0 = 0.0;
+            float segA1 = 0.0;
+            float segB0 = 0.0;
+            float segB1 = 0.0;
+            bool hasA = false;
+            bool hasB = false;
+            if (a0 < bottom)
+            {
+                // Eye below the cloud base (inside the inner sphere): enters the deck at t1i.
+                if (!hitsInner || t1i <= 0.0)
+                    return vec4(0.0);
+                segA0 = t1i;
+                segA1 = t1o;
+                hasA = true;
+            }
+            else if (a0 <= top)
+            {
+                // Eye inside the deck: near slice (camera -> bottom exit) plus the far re-entry slice.
+                if (hitsInner && t1i > 0.0)
                 {
-                    if (a0 < bottom)
-                        tEntry = max(tEntry, t1i);
-                    else
-                        tExit = min(tExit, max(t0i, 0.0));
+                    segA0 = 0.0;
+                    segA1 = t0i;
+                    segB0 = t1i;
+                    segB1 = t1o;
+                    hasA = true;
+                    hasB = true;
+                }
+                else
+                {
+                    segA0 = 0.0;
+                    segA1 = t1o;
+                    hasA = true;
+                }
+            }
+            else
+            {
+                // Eye above the cloud top: enters through the top at t0o; may dip below the base in between.
+                segA0 = max(t0o, 0.0);
+                if (hitsInner && t0i > segA0 && t1i > t0i)
+                {
+                    segA1 = t0i;
+                    segB0 = t1i;
+                    segB1 = t1o;
+                    hasA = true;
+                    hasB = true;
+                }
+                else
+                {
+                    segA1 = t1o;
+                    hasA = true;
                 }
             }
 
-            // Foreground occlusion with the same generous relative margin as the analytic path: sceneDist
-            // carries kilometre-scale float32 unprojection noise at planetary distances, so only geometry
-            // dramatically in front of the shell entry (ship, nearby terrain) may cut the whole column.
-            if (sceneDist < tEntry - max(2000.0, tEntry * 0.02))
-                return vec4(0.0);
-            // March the shell segment [tEntry, tEnd] with exponential steps so N steps sum exactly to the segment.
-            // The x (mode) field no longer switches between the two representations: both are evaluated and
-            // weighted by fade so the orbital -> atmospheric transition is a continuous dissolve.
-            // Only clamp the exit to the opaque scene when it is clearly closer than the shell exit (terrain
-            // / ship inside the layer); a noisy sceneDist sitting a few km around the planet surface must not
-            // slice a chunk out of the column.
-            float tEnd = tExit;
-            if (sceneDist < tExit - max(2000.0, tExit * 0.02))
-                tEnd = max(sceneDist, tEntry);
-            if (tEnd <= tEntry + 1.0)
+            if (hasA)
+                hasA = ClipCloudSegment(segA0, segA1, sceneDist, a0);
+            if (hasB)
+                hasB = ClipCloudSegment(segB0, segB1, sceneDist, a0);
+            if (!hasA && !hasB)
                 return vec4(0.0);
 
+            float path = (hasA ? (segA1 - segA0) : 0.0) + (hasB ? (segB1 - segB0) : 0.0);
+            if (path <= 1.0)
+                return vec4(0.0);
+            float tEntry = hasA ? segA0 : segB0;
+
             // Entry coverage gate: a clear column costs one weather fetch and leaves the background untouched.
+            // Only valid for a single stretch that starts at the cloud boundary with the eye OUTSIDE the shell.
+            // With the eye inside the deck the segment starts at 0 and "start + 1 m" is the camera itself:
+            // every pixel read the weather directly overhead, so the whole layer toggled together when the local
+            // coverage crossed CLOUD_GATE and distant / horizon clouds were skipped whenever the sky overhead
+            // was clear. Dual-stretch columns skip the gate too (the far side can be cloudy while the near
+            // entry is clear) and let the per-step coverage test decide per sample.
+            if (!hasB && (a0 < bottom || a0 > top) && tEntry > 1.0)
             {
-                vec3 qGate = (viewDir * min(tEntry + 1.0, tEnd)) - q0;
+                vec3 qGate = (viewDir * (tEntry + 1.0)) - q0;
                 vec3 dirGate = normalize(CloudToBody(qGate, bodyRot));
                 vec2 uvGate = CloudEquirect(dirGate) + wOffset;
                 float cosLatGate = sqrt(max(1.0 - (dirGate.y * dirGate.y), 0.0));
@@ -558,146 +713,192 @@ internal static partial class ShaderSources
             // bury a sample under the cloud above it (beer -> ~0.03 inside a thick core) while the top layer
             // still exits the column immediately and stays fully sunlit.
             float lightStep = (0.45 * thickness) / float(CLOUD_LIGHT_STEPS);
-
+            // Per-pixel dither inside each step: without it the fixed step lattice shows as concentric shells /
+            // slices on clouds seen from the ground. Interleaved-gradient noise is used (near-blue low-discrepancy
+            // and far smoother than white noise, which turns fine cloud edges into salt-and-pepper grain).
             float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
 
-            // Step distribution over the whole shell segment [tEntry, tEnd]: exponential stretch so the first step
-            // is fine and the last one is ~e^3 = 20x larger while the N steps sum exactly to the segment length.
-            // Near clouds keep fine detail; grazing / horizon columns are covered all the way to the cloud top
-            // (their footprint picks a coarser noise mip, so the big far steps stay smooth instead of blocky).
-            float path = tEnd - tEntry;
-            float spanExp = exp(CLOUD_STEP_SPREAD) - 1.0;
-            float stepRatio = exp(CLOUD_STEP_SPREAD / float(CLOUD_MAX_STEPS));
-            float stepScale = path / spanExp;
-            float e = 1.0;
-            float t = tEntry;
+            // Two stretches are marched in ray order (near slice -> far slice) with ONE shared adaptive step
+            // counter and transmittance/scattered accumulator. The step starts very fine (CLOUD_STEP_START, 20 m
+            // High / 35 m Low) and grows geometrically: slowly inside dense cloud (CLOUD_GROW_CLOUD, 1.08) so
+            // near-camera clouds are integrated over tens-of-metres steps exactly like the old exponential march
+            // (footprint and detail mip follow dt, preserving soft fibrous edges and keeping the per-pixel IG
+            // dither offset tiny), fast in clear air / outside the shell (CLOUD_GROW_CLEAR, 1.35, up to 6 km)
+            // so an 80-200 km grazing chord is still crossed within the budget, and slowly in thin cloud. Each
+            // stretch restarts at a footprint-scale fine step (so the near slice is never starved by a long far
+            // slice, unlike the old length-proportional split) and the step depends only on smooth local values
+            // (no per-pixel rejection branch), so cloud edges do not crawl with camera motion.
             vec3 scattered = vec3(0.0);
             float transmittance = 1.0;
-
-            for (int i = 0; i < CLOUD_MAX_STEPS && t < tEnd && transmittance > 0.02; i++)
+            int stepsLeft = CLOUD_MAX_STEPS;
+            for (int seg = 0; seg < 2; seg++)
             {
-                float dt = min(stepScale * e * (stepRatio - 1.0), tEnd - t);
-                e *= stepRatio;
-                // Stochastic position INSIDE the step, proportional to its own dt (interleaved-gradient jitter
-                // differs per pixel). The old code only jittered the first step's absolute offset (< first dt,
-                // tens of metres) while the tail steps at grazing / horizon rays are kilometres long: those
-                // landed on the same relative depth for every screen row, so a distant cloud bank seen nearly
-                // edge-on broke into coherent horizontal scanlines. Jittering every step by jitter·dt decorrelates
-                // the far steps into fine grain that the half-res upsample averages out.
-                float ts = t + (dt * jitter);
-                vec3 pRender = viewDir * ts; // camera-relative position (eclipse / fog distances)
-                vec3 qBody = CloudToBody(pRender - q0, bodyRot); // planet centre -> sample, body-fixed frame
-
-                // Stable altitude: |P - C|² = d² - 2 bRay t + t²; altitude = (|P - C|² - R²) / (|P - C| + R).
-                // Never write length(P - C) - R: at planet radius that cancels to 0.25 m steps in float32.
-                float num = (a0 * ((2.0 * R) + a0)) - (2.0 * bRay * ts) + (ts * ts);
-                float den = sqrt(max(num + (R * R), 0.0)) + R;
-                float altitude = num / max(den, 1.0);
-                float h = (altitude - bottom) / thickness;
-
-                if (h > 0.0 && h < 1.0)
+                if (seg == 0 && !hasA)
+                    continue;
+                if (seg == 1 && !hasB)
+                    continue;
+                if (stepsLeft <= 0 || transmittance <= 0.02)
+                    break;
+                float s0 = seg == 0 ? segA0 : segB0;
+                float s1 = seg == 0 ? segA1 : segB1;
+                float segLen = s1 - s0;
+                if (segLen <= 1.0)
+                    continue;
+                float tLocal = 0.0;
+                float dt = max(CLOUD_STEP_START, (s0 + 1.0) * pixelAngle * 2.0);
+                bool allowLookahead = true;
+                for (int i = 0; i < CLOUD_MAX_STEPS && tLocal < segLen && stepsLeft > 0 && transmittance > 0.02; i++)
                 {
-                    vec3 bodyDir = normalize(qBody);
-                    vec2 wuv = CloudEquirect(bodyDir) + wOffset;
-                    float cosLat = sqrt(max(1.0 - (bodyDir.y * bodyDir.y), 0.0));
-                    float grazeSample = abs(dot(bodyDir, viewDirBody));
-                    float lodWeather = CloudWeatherLod(max(ts, 1.0), grazeSample, cosLat, pixelAngle, weatherTexel);
-                    vec4 weather = textureLod(materialTextures[weatherIndex], wuv, lodWeather);
-                    float coverage = CloudEffectiveCoverage(saturate(weather.r * vol.weather.y));
-
-                    if (coverage >= CLOUD_GATE)
+                    stepsLeft--;
+                    dt = min(dt, segLen - tLocal);
+                    // Deterministic weather look-ahead only (no density, no per-pixel dither): a coarse clear-air
+                    // step that would reach a cloud-bearing weather column is shrunk towards a cloud-scale step
+                    // BEFORE it is integrated. Otherwise the coarse step's dithered sample lands inside cloud and
+                    // one random density value decides the pixel (ordered stipple / crawling cloud rims). Weather
+                    // coverage is a smooth ~30-100 km field, so neighbouring pixels make the same decision.
+                    float cloudStep = max(60.0, (s0 + tLocal) * pixelAngle * 2.0);
+                    for (int look = 0; allowLookahead && look < 4 && dt > cloudStep; look++)
                     {
-                        float footprint = max(dt, ts * pixelAngle);
-                        // Footprint-matched mip (every level is rank-normalised, so contrast survives). The detail
-                        // volume is biased coarser (1.6x footprint) so its ~400 m billows do not turn the cloud
-                        // rims into gravel / dotted speckle at cruise altitude.
-                        float lodShape = clamp(log2(max(footprint / shapeTexel, 1.0e-4)), 0.0, 5.0);
-                        float lodDetail = clamp(log2(max((footprint * 1.6) / detailTexel, 1.0e-4)), 0.0, 4.0);
-                        float density = CloudSampleDensity(vol, qBody, bodyDir, h, weather, coverage, lodShape, lodDetail);
+                        float tp = s0 + tLocal + dt;
+                        vec3 qp = CloudToBody((viewDir * tp) - q0, bodyRot);
+                        float numP = (a0 * ((2.0 * R) + a0)) - (2.0 * bRay * tp) + (tp * tp);
+                        float altP = numP / max(sqrt(max(numP + (R * R), 0.0)) + R, 1.0);
+                        float hP = (altP - bottom) / thickness;
+                        if (hP <= 0.0 || hP >= 1.0)
+                            break;
+                        vec3 dirP = normalize(qp);
+                        vec2 uvP = CloudEquirect(dirP) + wOffset;
+                        float cosLatP = sqrt(max(1.0 - (dirP.y * dirP.y), 0.0));
+                        float lodWP = CloudWeatherLod(max(tp, 1.0), abs(dot(dirP, viewDirBody)), cosLatP, pixelAngle, weatherTexel);
+                        vec4 weatherP = textureLod(materialTextures[weatherIndex], uvP, lodWP);
+                        float covP = CloudEffectiveCoverage(saturate(weatherP.r * vol.weather.y));
+                        if (covP < CLOUD_GATE)
+                            break;
+                        dt = cloudStep;
+                    }
+                    float ts = s0 + tLocal + (dt * jitter);
+                    vec3 pRender = viewDir * ts; // camera-relative position (eclipse / fog distances)
+                    vec3 qBody = CloudToBody(pRender - q0, bodyRot); // planet centre -> sample, body-fixed frame
 
-                        if (density > 0.01)
+                    // Stable altitude: |P - C|² = d² - 2 bRay t + t²; altitude = (|P - C|² - R²) / (|P - C| + R).
+                    // Never write length(P - C) - R: at planet radius that cancels to 0.25 m steps in float32.
+                    float num = (a0 * ((2.0 * R) + a0)) - (2.0 * bRay * ts) + (ts * ts);
+                    float den = sqrt(max(num + (R * R), 0.0)) + R;
+                    float altitude = num / max(den, 1.0);
+                    float h = (altitude - bottom) / thickness;
+
+                    bool inShell = h > 0.0 && h < 1.0;
+                    float coverage = 0.0;
+                    float density = 0.0;
+                    if (inShell)
+                    {
+                        vec3 bodyDir = normalize(qBody);
+                        vec2 wuv = CloudEquirect(bodyDir) + wOffset;
+                        float cosLat = sqrt(max(1.0 - (bodyDir.y * bodyDir.y), 0.0));
+                        float grazeSample = abs(dot(bodyDir, viewDirBody));
+                        float lodWeather = CloudWeatherLod(max(ts, 1.0), grazeSample, cosLat, pixelAngle, weatherTexel);
+                        vec4 weather = textureLod(materialTextures[weatherIndex], wuv, lodWeather);
+                        coverage = CloudEffectiveCoverage(saturate(weather.r * vol.weather.y));
+
+                        if (coverage >= CLOUD_GATE)
                         {
-                            float sigma = density * vol.albedo.w;
+                            float footprint = max(dt, ts * pixelAngle);
+                            // Footprint-matched mip (every level is rank-normalised, so contrast survives). The detail
+                            // volume is biased coarser (1.6x footprint) so its ~400 m billows do not turn the cloud
+                            // rims into gravel / dotted speckle at cruise altitude.
+                            float lodShape = clamp(log2(max(footprint / shapeTexel, 1.0e-4)), 0.0, 5.0);
+                            float lodDetail = clamp(log2(max((footprint * 1.6) / detailTexel, 1.0e-4)), 0.0, 4.0);
+                            density = CloudSampleDensity(vol, qBody, bodyDir, h, weather, coverage, lodShape, lodDetail);
 
-                            // Short sun light march: shape noise only, reusing the local coverage (within ~600 m
-                            // the weather column barely moves), with the local planar height slope.
-                            float tauSun = 0.0;
-                            float localUp = dot(bodyDir, sunDirBody);
-                            for (int k = 1; k <= CLOUD_LIGHT_STEPS; k++)
+                            if (density > 0.01)
                             {
-                                float ks = float(k) * lightStep;
-                                vec3 qLight = qBody + (sunDirBody * ks);
-                                float hLight = h + ((localUp * ks) / thickness);
-                                if (hLight > 0.0 && hLight < 1.0)
+                                if (cloudDist == 0.0)
+                                    cloudDist = ts;
+                                float sigma = density * vol.albedo.w;
+
+                                // Short sun light march: shape noise only, reusing the local coverage (within ~600 m
+                                // the weather column barely moves), with the local planar height slope.
+                                float tauSun = 0.0;
+                                float localUp = dot(bodyDir, sunDirBody);
+                                for (int k = 1; k <= CLOUD_LIGHT_STEPS; k++)
                                 {
-                                    vec3 dirLight = normalize(qLight);
-                                    vec3 uvwLightRaw = (qLight / vol.tiling.x) + vol.offsets.xyz + (dirLight * vol.evolution.x);
-                                    vec3 uvwLight = CLOUD_NOISE_ROT * uvwLightRaw;
-                                    float shapeLight = textureLod(cloudShapeNoise, uvwLight, lodShape).r;
-                                    float coverLight = pow(max(coverage, 1.0e-3), mix(1.0, 0.55, vol.weather.w * weather.b * hLight));
-                                    float rawLight = saturate((shapeLight - (1.0 - coverLight)) / max(coverLight, 1.0e-3));
-                                    float baseLight = rawLight * rawLight * (3.0 - 2.0 * rawLight)
-                                        * CloudHeightProfile(hLight, weather.g);
-                                    tauSun += baseLight * vol.albedo.w * lightStep;
+                                    float ks = float(k) * lightStep;
+                                    vec3 qLight = qBody + (sunDirBody * ks);
+                                    float hLight = h + ((localUp * ks) / thickness);
+                                    if (hLight > 0.0 && hLight < 1.0)
+                                    {
+                                        vec3 dirLight = normalize(qLight);
+                                        vec3 uvwLightRaw = (qLight / vol.tiling.x) + vol.offsets.xyz + (dirLight * vol.evolution.x);
+                                        vec3 uvwLight = CLOUD_NOISE_ROT * uvwLightRaw;
+                                        float shapeLight = textureLod(cloudShapeNoise, uvwLight, lodShape).r;
+                                        float coverLight = pow(max(coverage, 1.0e-3), mix(1.0, 0.55, vol.weather.w * weather.b * hLight));
+                                        float rawLight = saturate((shapeLight - (1.0 - coverLight)) / max(coverLight, 1.0e-3));
+                                        float baseLight = rawLight * rawLight * (3.0 - 2.0 * rawLight)
+                                            * CloudHeightProfile(hLight, weather.g);
+                                        tauSun += baseLight * vol.albedo.w * lightStep;
+                                    }
                                 }
+
+                                float beer = exp(-tauSun);
+                                // Multiple-scattering approximation: more weight in the wide lobes keeps sunlit cloud tops
+                                // bright and lifts shadowed parts out of flat grey.
+                                float multi = (0.55 * beer) + (0.38 * exp(-tauSun * 0.5)) + (0.26 * exp(-tauSun * 0.22));
+                                // Powder only trims the single-scattering term of dense cores; at 0.65 it crushed the
+                                // thin top fade (density low -> 1 - exp(-2 density) ~ 0) so the sunlit crown turned
+                                // grey while the dense interior stayed bright beneath it. A light 0.2 trim keeps a
+                                // little grain without darkening the cloud tops.
+                                float powder = mix(1.0, 1.0 - exp(-2.0 * density), 0.20);
+                                float cosTheta = dot(viewDir, sunDir);
+                                float phase = CloudPhase(cosTheta, vol.tiling.z, vol.tiling.w);
+                                float eclipse = CloudEclipse(pRender, sunDir);
+                                float night = smoothstep(-0.06, 0.06, dot(bodyDir, sunDirBody));
+                                float daylight = night * eclipse;
+
+                                vec3 sunLight = sunRadiance * daylight * phase
+                                    * ((beer * powder) + (vol.ambient.w * multi * 1.25)) * CLOUD_LIGHT_SCALE;
+                                // Self-shadowing of the sky light: the underside of the deck only sees light scattered
+                                // up from below, so it is clearly darker than the sunlit top (0.72 -> 1.0 was too flat).
+                                float ao = mix(0.42, 1.0, smoothstep(0.0, 0.70, h)) * (1.0 - (0.10 * density));
+                                vec3 ambient = ((CloudAmbientTint(vol.ambient) * (0.06 + (0.36 * daylight))) + frame.ambient.rgb) * ao;
+                                vec3 sampleLight = (sunLight + ambient) * vol.albedo.rgb;
+
+                                scattered += transmittance * sampleLight * sigma * dt;
+                                transmittance *= exp(-sigma * dt);
                             }
-
-                            float beer = exp(-tauSun);
-                            // Multiple-scattering approximation: more weight in the wide lobes keeps sunlit cloud tops
-                            // bright and lifts shadowed parts out of flat grey.
-                            float multi = (0.55 * beer) + (0.38 * exp(-tauSun * 0.5)) + (0.26 * exp(-tauSun * 0.22));
-                            // Powder only trims the single-scattering term of dense cores; at 0.65 it crushed the
-                            // thin top fade (density low -> 1 - exp(-2 density) ~ 0) so the sunlit crown turned
-                            // grey while the dense interior stayed bright beneath it. A light 0.2 trim keeps a
-                            // little grain without darkening the cloud tops.
-                            float powder = mix(1.0, 1.0 - exp(-2.0 * density), 0.20);
-                            float cosTheta = dot(viewDir, sunDir);
-                            float phase = CloudPhase(cosTheta, vol.tiling.z, vol.tiling.w);
-                            float eclipse = CloudEclipse(pRender, sunDir);
-                            float night = smoothstep(-0.06, 0.06, dot(bodyDir, sunDirBody));
-                            float daylight = night * eclipse;
-
-                            vec3 sunLight = sunRadiance * daylight * phase
-                                * ((beer * powder) + (vol.ambient.w * multi * 1.25)) * CLOUD_LIGHT_SCALE;
-                            // Self-shadowing of the sky light: the underside of the deck only sees light scattered
-                            // up from below, so it is clearly darker than the sunlit top (0.72 -> 1.0 was too flat).
-                            float ao = mix(0.42, 1.0, smoothstep(0.0, 0.70, h)) * (1.0 - (0.10 * density));
-                            vec3 ambient = ((CloudAmbientTint(vol.ambient) * (0.06 + (0.36 * daylight))) + frame.ambient.rgb) * ao;
-                            vec3 sampleLight = (sunLight + ambient) * vol.albedo.rgb;
-
-                            scattered += transmittance * sampleLight * sigma * dt;
-                            transmittance *= exp(-sigma * dt);
                         }
                     }
-                }
 
-                t += dt;
+                    tLocal += dt;
+                    // Next step size depends ONLY on the smooth weather coverage (never on the per-sample
+                    // density/transmittance at the dithered position): letting high-frequency shape density
+                    // drive the step size fed the per-pixel dither back into the step schedule, so neighbouring
+                    // pixels diverged and cloud faces filled with a crawling ordered moire. Weather coverage is
+                    // a ~30-100 km field, so the IG dither offset barely changes it and the schedule stays
+                    // smooth and camera-stable while still fine inside cloud-bearing air.
+                    float cloudiness = inShell ? smoothstep(CLOUD_GATE, CLOUD_GATE + 0.25, coverage) : 0.0;
+                    float grow = mix(CLOUD_GROW_CLEAR, CLOUD_GROW_CLOUD, cloudiness);
+                    dt = min((dt * grow) + ((1.0 - cloudiness) * 30.0), CLOUD_STEP_CLEAR_MAX);
+                    // Only the transition out of clear air uses the coarse-step weather look-ahead; inside a
+                    // cloud-bearing column the 1.08 cloud growth runs without re-clamping, so the step budget
+                    // is not burnt on few-metre steps through the whole deck.
+                    allowLookahead = cloudiness < 0.5;
+                }
             }
 
             // Premultiplied composite: the cloud's own light is attenuated by the air in front of it, and the air's
             // in-scattered radiance fills the alpha-covered pixel, so distant clouds dissolve into the horizon haze
-            // instead of turning into dark / brown silhouettes near the ground.
+            // instead of turning into dark / brown silhouettes near the ground. CloudAerial caps the grazing haze
+            // so the horizon glow stays behind the deck and the clouds remain visible down to the terrain horizon.
             vec3 airT;
-            vec3 airIn = SkyAtmosphereScattering(
-                viewDir, sunDir, sunRadiance, planetUp, R, a0, densityScale, tEntry, airT
-            );
+            vec3 airIn = CloudAerial(viewDir, sunDir, sunRadiance, planetUp, R, a0, densityScale, tEntry, airT);
             float alpha = (1.0 - transmittance) * weight;
-            // Grazing-angle limb fade (the volumetric counterpart of CloudAnalytic's `limb`): near-horizontal
-            // rays run for hundreds of kilometres through the cloud shell with km-scale march steps, so the
-            // first sunlit upper-layer sample saturates the transmittance and the whole horizon-adjacent deck
-            // turns into a flat white band that is clearly brighter than the clouds near the camera (user
-            // report: horizon clouds obviously brighter, no gradual distance falloff). Fading coverage by the
-            // incidence cosine at the shell entry dissolves those grazing clouds into the horizon sky with a
-            // smooth gradient instead of letting them glow; steep near-camera rays keep limbFade = 1.
-            vec3 qEntry = CloudToBody((viewDir * tEntry) - q0, bodyRot);
-            float grazeEntry = abs(dot(normalize(qEntry), viewDirBody));
-            float limbFade = smoothstep(0.02, 0.14, grazeEntry);
-            return vec4((((scattered * airT) * weight) + (airIn * alpha)), alpha) * limbFade;
+            return vec4(((scattered * airT) * weight) + (airIn * alpha), alpha);
         }
 
         void main()
         {
             outColor = vec4(0.0);
+            outCloudDist = 65000.0;
 
             float tanHalfFov = frame.cameraForward.w;
             float aspect = frame.cameraRight.w;
@@ -765,8 +966,7 @@ internal static partial class ShaderSources
                     return;
             }
 
-            float rawDepth = CloudSceneDepth(vNdc);
-            float sceneDist = CloudSceneDistance(vNdc, rawDepth);
+            float sceneDist = CloudFootprintSceneDistance(vNdc);
 
             vec2 wOffset = vec2(vol.offsets.w, vol.offsets2.w);
 
@@ -780,12 +980,14 @@ internal static partial class ShaderSources
             // and the analytic deck by fade, both evaluated in the transition band. The map view (fade = 1) pays
             // for the analytic path only; the atmosphere (fade = 0) pays for the march only.
             vec4 accumulated = vec4(0.0);
+            float analyticDist = 0.0;
+            float volumetricDist = 0.0;
             if (fade > 0.001)
             {
                 accumulated += CloudAnalytic(
                     vol, weatherIndex, viewDir, viewDirBody, sunDir, sunDirBody, planetUp, q0, centerDir, bRay,
                     a0, R, bottom, top, bodyRot, occluderRadius, sceneDist, sunRadiance, densityScale, pixelAngle,
-                    weatherTexel, wOffset, fade
+                    weatherTexel, wOffset, fade, analyticDist
                 );
             }
             if (fade < 0.999)
@@ -793,10 +995,17 @@ internal static partial class ShaderSources
                 accumulated += CloudVolumetric(
                     vol, weatherIndex, viewDir, sunDir, sunDirBody, planetUp, q0, bRay, a0, R, bottom, top,
                     thickness, bodyRot, sceneDist, sunRadiance, densityScale, pixelAngle, weatherTexel, wOffset,
-                    1.0 - fade
+                    1.0 - fade, volumetricDist
                 );
             }
 
+            // Nearest cloud sample of whichever representation(s) contributed (sentinel 65000 = none). The target
+            // is cleared to 65000 and blended with MIN across stacked decks; distances are stored in units of
+            // 16 m (valid up to ~1024 km, which covers every foreground silhouette test).
+            float nearestDist = analyticDist > 0.0 && volumetricDist > 0.0
+                ? min(analyticDist, volumetricDist)
+                : max(analyticDist, volumetricDist);
+            outCloudDist = nearestDist > 0.0 ? min(nearestDist * 0.0625, 64000.0) : 65000.0;
             outColor = accumulated;
         }
         """;
@@ -810,14 +1019,14 @@ internal static partial class ShaderSources
         string defines = multisampledDepth ? "\n#define MSAA_DEPTH 1" : "\n#define MSAA_DEPTH 0";
         defines += lowQuality
             ? "\n#define CLOUD_LOW 1\n"
-              + "#define CLOUD_MAX_STEPS 24\n"
+              + "#define CLOUD_MAX_STEPS 48\n"
               + "#define CLOUD_LIGHT_STEPS 2\n"
               + "#define CLOUD_GATE 0.06\n"
               + "#define CLOUD_DETAIL 0\n"
               + "#define CLOUD_ANTI_TILE 0\n"
               + "#define SKY_VIEW_STEPS 4"
             : "\n#define CLOUD_LOW 0\n"
-              + "#define CLOUD_MAX_STEPS 56\n"
+              + "#define CLOUD_MAX_STEPS 72\n"
               + "#define CLOUD_LIGHT_STEPS 4\n"
               + "#define CLOUD_GATE 0.02\n"
               + "#define CLOUD_DETAIL 1\n"
@@ -833,22 +1042,100 @@ internal static partial class ShaderSources
         );
     }
 
-    /// <summary>
-    ///     Composite stage: upsamples the half-resolution premultiplied cloud buffer over the working HDR target
-    ///     with the same premultiplied blend state as the sea pass (bilinear fetch, depth-blind).
-    /// </summary>
-    public static readonly string CloudCompositeFragment = """
-        #version 450
-
+    // Composite stage: upsamples the half-resolution premultiplied cloud buffer over the working HDR target
+    // with the same premultiplied blend state as the sea pass. The march ran at half resolution, so its
+    // occlusion was decided per 2x2 full-res block; this pass re-tests the full-resolution opaque depth
+    // against the stored cloud hit distance (binding 25) and removes the cloud wherever the opaque scene at
+    // THIS pixel sits clearly in front of the cloud's first sample. That restores the exact full-res object
+    // silhouette against clouds instead of letting bilinearly upsampled half-res coverage smear over it.
+    private const string CloudCompositeHead = """
         layout(location = 0) in vec2 vNdc;
         layout(location = 0) out vec4 outColor;
 
         layout(set = 0, binding = 22) uniform sampler2D cloudMap;
+        layout(set = 0, binding = 25) uniform sampler2D cloudDistMap;
+
+        #if MSAA_DEPTH
+        layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
+        #else
+        layout(set = 0, binding = 10) uniform sampler2D sceneDepth;
+        #endif
+        """;
+
+    private const string CloudCompositeBody = """
+        float CloudCompositeDepth(vec2 uv)
+        {
+        #if MSAA_DEPTH
+            ivec2 fullSize = textureSize(sceneDepth);
+            ivec2 pixel = clamp(ivec2(uv * vec2(fullSize)), ivec2(0), fullSize - 1);
+            return max(
+                max(texelFetch(sceneDepth, pixel, 0).r, texelFetch(sceneDepth, pixel, 1).r),
+                max(texelFetch(sceneDepth, pixel, 2).r, texelFetch(sceneDepth, pixel, 3).r)
+            );
+        #else
+            ivec2 fullSize = textureSize(sceneDepth, 0);
+            ivec2 pixel = clamp(ivec2(uv * vec2(fullSize)), ivec2(0), fullSize - 1);
+            return texelFetch(sceneDepth, pixel, 0).r;
+        #endif
+        }
 
         void main()
         {
             vec2 uv = (vNdc * 0.5) + 0.5;
-            outColor = textureLod(cloudMap, uv, 0.0);
+
+            // Full-resolution opaque scene distance at this pixel; 1e30 when the ray hits sky / nothing.
+            float sceneDist = 1.0e30;
+            float rawDepth = CloudCompositeDepth(uv);
+            if (rawDepth > 0.0)
+            {
+                vec4 world = frame.invViewProj * vec4(vNdc, rawDepth, 1.0);
+                vec3 worldPosition = world.xyz / world.w;
+                sceneDist = length(worldPosition - frame.cameraPosition.xyz);
+            }
+
+            // Half-resolution cloud buffer upsampled with a 3x3 tent (1-2-1 in each axis, one half-res texel
+            // radius) and a per-tap foreground test. The tent averages the per-step interleaved-gradient dither
+            // grain that otherwise crawls along cloud rims at the fine adaptive step sizes; the per-tap depth
+            // test keeps the full-resolution foreground silhouette exact.
+            ivec2 cloudSize = textureSize(cloudMap, 0);
+            vec2 coord = (uv * vec2(cloudSize)) - 0.5;
+            ivec2 centreTap = clamp(ivec2(floor(coord + 0.5)), ivec2(0), cloudSize - 1);
+            vec4 accumulated = vec4(0.0);
+            for (int ty = -1; ty <= 1; ty++)
+            {
+                for (int tx = -1; tx <= 1; tx++)
+                {
+                    ivec2 p = clamp(centreTap + ivec2(tx, ty), ivec2(0), cloudSize - 1);
+                    float wx = tx == 0 ? 0.5 : 0.25;
+                    float wy = ty == 0 ? 0.5 : 0.25;
+                    float weight = wx * wy;
+                    vec4 tap = texelFetch(cloudMap, p, 0);
+                    if (tap.a <= 0.0)
+                        continue;
+                    float encoding = texelFetch(cloudDistMap, p, 0).r;
+                    if (encoding < 64000.0)
+                    {
+                        float cloudDist = encoding * 16.0;
+                        float margin = max(20.0, cloudDist * 0.005);
+                        if (sceneDist < cloudDist - margin)
+                            continue;
+                    }
+                    accumulated += tap * weight;
+                }
+            }
+            outColor = accumulated;
         }
         """;
+
+    public static string CloudCompositeFragment(bool multisampledDepth)
+    {
+        string defines = multisampledDepth ? "#version 450\n#define MSAA_DEPTH 1" : "#version 450\n#define MSAA_DEPTH 0";
+        return string.Join(
+            Environment.NewLine + Environment.NewLine,
+            defines,
+            CloudCompositeHead,
+            FrameBlock,
+            CloudCompositeBody
+        );
+    }
 }

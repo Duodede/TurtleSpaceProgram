@@ -2,6 +2,7 @@ using System;
 using TSP.Core.Numerics;
 using TSP.Core.Parts;
 using TSP.Core.Physics;
+using TSP.Core.World;
 using Xunit;
 
 namespace TSP.Core.Tests;
@@ -45,13 +46,14 @@ public sealed class AerodynamicsTests
         return forces;
     }
 
+    /// <summary>物理口径的轴向阻力系数（除掉整体手感缩放 <see cref="ShapeAerodynamics.DragScale" />）。</summary>
     private static double AxialDragCoefficient(
         VesselAssembly assembly, double speed, double rho = 1.225, double thrustFraction = 0.0)
     {
         ForceAccumulator result = Evaluate(assembly, new Double3(0.0, speed, 0.0), rho, thrustFraction);
         VehicleGeometry geometry = VehicleGeometry.FromAssembly(assembly, assembly.PropellantCapacity);
         double q = 0.5 * rho * speed * speed;
-        return Math.Abs(result.Force.Y) / (q * geometry.ReferenceArea);
+        return Math.Abs(result.Force.Y) / (q * geometry.ReferenceArea * ShapeAerodynamics.Instance.DragScale);
     }
 
     [Fact]
@@ -97,8 +99,10 @@ public sealed class AerodynamicsTests
         ForceAccumulator subsonic = Evaluate(assembly, new Double3(0.0, 100.0, 0.0));
         ForceAccumulator supersonic = Evaluate(assembly, new Double3(0.0, 400.0, 0.0));
 
-        Assert.True(subsonic.Force.Y < -1_000.0);
-        Assert.True(supersonic.Force.Y < -100_000.0);
+        // 力的大小按 DragScale（手感缩放 0.06）后的真实输出计：100 m/s ≈ 0.42 kN、400 m/s ≈ 10 kN。
+        Assert.True(subsonic.Force.Y < -300.0, $"100 m/s axial drag {subsonic.Force.Y:F1} N");
+        Assert.True(supersonic.Force.Y < -5_000.0, $"400 m/s axial drag {supersonic.Force.Y:F1} N");
+        Assert.True(supersonic.Force.Y < subsonic.Force.Y * 10.0, "超声速阻力应明显高于亚声速");
         Assert.Equal(0.0, subsonic.Force.X, 9);
         Assert.Equal(0.0, subsonic.Force.Z, 9);
         // 轴对称体在零攻角下没有绕质心的俯仰/偏航力矩。
@@ -141,9 +145,9 @@ public sealed class AerodynamicsTests
         Double3 velocity = new(100.0 * Math.Sin(alpha), 100.0 * Math.Cos(alpha), 0.0);
         ForceAccumulator result = Evaluate(assembly, velocity);
 
-        // 侧滑的 +X 速度被法向力抵抗。
-        Assert.True(result.Force.X < -1_000.0);
-        Assert.True(result.Force.Y < -1_000.0);
+        // 侧滑的 +X 速度被法向力抵抗（DragScale 0.06 后 100 m/s / 5° 约 0.45 kN 量级）。
+        Assert.True(result.Force.X < -200.0, $"5° AOA lateral force {result.Force.X:F1} N");
+        Assert.True(result.Force.Y < -200.0, $"5° AOA axial force {result.Force.Y:F1} N");
         // 压心在湿质心之上 → 力矩把船头推离来流（静不稳定，符合无尾翼圆柱箭体）。
         Assert.True(result.Torque.Z > 0.0);
 
@@ -163,7 +167,8 @@ public sealed class AerodynamicsTests
 
         ForceAccumulator result = Evaluate(assembly, new Double3(100.0, 0.0, 0.0));
         double q = 0.5 * 1.225 * 100.0 * 100.0;
-        double expected = q * ShapeAerodynamics.Instance.CrossflowDragCoefficient * geometry.SideArea;
+        double expected = q * ShapeAerodynamics.Instance.CrossflowDragCoefficient * geometry.SideArea
+                          * ShapeAerodynamics.Instance.DragScale;
 
         Assert.InRange(result.Force.X, -expected * 1.05, -expected * 0.95);
         Assert.InRange(Math.Abs(result.Force.Y), 0.0, expected * 0.02);
@@ -224,8 +229,62 @@ public sealed class AerodynamicsTests
             ref forces);
 
         double drag = Math.Abs(forces.Force.Y);
-        double cd = drag / (q * geometry.ReferenceArea);
+        // 物理口径系数（除掉手感缩放）：仍应是尖头箭体该有的低阻值。
+        double cd = drag / (q * geometry.ReferenceArea * ShapeAerodynamics.Instance.DragScale);
         Assert.True(drag < 60_000.0, $"5 km Ma1.2 powered drag {drag / 1000.0:F1} kN should stay below 60 kN thrust");
         Assert.InRange(cd, 0.08, 0.15);
+    }
+
+    [Fact]
+    public void ShapeAerodynamics_FreeFallTerminalSpeeds_AreNotSyrupy()
+    {
+        // 手感回归（用户 2027-01-02）：自由下坠不能像泡在糖浆里维持很低的速度。
+        // 海平面、Tulth 表面重力下：满载垂直下落 ≈ 470 m/s、满载横躺 ≈ 111 m/s、空箱横躺 ≈ 85 m/s。
+        var system = TolarSystem.Create();
+        CelestialBody tulth = system.Require("tulth");
+        double gravity = tulth.GravitationalParameter / (tulth.Radius * tulth.Radius);
+        VesselAssembly assembly = VesselAssembly.Default();
+
+        (double Propellant, double AngleDeg, double MinTerminal)[] cases =
+        [
+            (assembly.PropellantCapacity, 0.0, 400.0),
+            (assembly.PropellantCapacity, 20.0, 250.0),
+            (assembly.PropellantCapacity, 90.0, 100.0),
+            (0.0, 90.0, 75.0),
+        ];
+        foreach ((double propellant, double angleDeg, double minTerminal) in cases)
+        {
+            double terminal = TerminalSpeed(assembly, propellant, angleDeg * Math.PI / 180.0, gravity);
+            Assert.True(terminal >= minTerminal,
+                $"alpha={angleDeg:F0}° propellant={propellant:F0} kg 终端速度 {terminal:F1} m/s 应 ≥ {minTerminal:F0} m/s（空气不能太粘）");
+        }
+    }
+
+    /// <summary>海平面空气里某攻角下的下落终端速度（阻力沿速度分量 = 重量，二分求解，含波阻马赫 ramp）。</summary>
+    private static double TerminalSpeed(VesselAssembly assembly, double propellant, double alpha, double gravity)
+    {
+        VehicleGeometry geometry = VehicleGeometry.FromAssembly(assembly, propellant);
+        MassProperties mass = MassProperties.FromAssembly(assembly, propellant);
+        double weight = mass.Mass * gravity;
+        double low = 1.0;
+        double high = 2000.0;
+        for (int i = 0; i < 60; i++)
+        {
+            double v = 0.5 * (low + high);
+            Double3 relative = new(Math.Sin(alpha) * v, Math.Cos(alpha) * v, 0.0);
+            const double rho = 1.225;
+            const double sound = 340.0;
+            double q = 0.5 * rho * v * v;
+            var air = new AirData(true, 0.0, rho, 101_325.0, sound, q, v / sound, Double3.Zero, relative);
+            var forces = new ForceAccumulator();
+            ShapeAerodynamics.Instance.Accumulate(
+                new AeroContext(air, mass, geometry, Quat.Identity, 0.0, PhysicsConstants.FixedDt, Double3.Zero, 0.0),
+                ref forces);
+            double drag = -Double3.Dot(forces.Force, relative.Normalized);
+            if (drag > weight) high = v;
+            else low = v;
+        }
+
+        return 0.5 * (low + high);
     }
 }

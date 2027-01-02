@@ -62,6 +62,21 @@ public enum SynthRecipe
 
     /// <summary>Reactor loop: rhythmic hollow air-column pulses ("flicking a plastic tube").</summary>
     ReactorPulse = 4,
+
+    /// <summary>One-shot UI button press: a quiet, dry tactile click (~90 ms).</summary>
+    UiClick = 5,
+
+    /// <summary>One-shot staging: a small explosive-bolt pop (detonator crack + pressure thump + brief blast ~0.36 s).</summary>
+    StageBolt = 6,
+
+    /// <summary>One-shot VAB part pick-up: a light hollow metal/plastic pop (~90 ms).</summary>
+    PartPick = 7,
+
+    /// <summary>One-shot VAB part attach: a firm latching clunk with a second seating click (~170 ms).</summary>
+    PartSnap = 8,
+
+    /// <summary>One-shot VAB cancel / discard: a soft dull tok (~110 ms).</summary>
+    PartCancel = 9,
 }
 
 /// <summary>Noise colour for the procedural generators.</summary>

@@ -165,6 +165,12 @@ public sealed class AudioEngine : IDisposable
 
     public void SetUiDuck(bool on) => _mixer.SetUiDuck(on);
 
+    /// <summary>
+    ///     On=true (pause / pause menu): fade out and stop every voice (music, loops, beds, one-shots) and keep
+    ///     music / loops / beds / dialogue silent until on=false. UI one-shot clicks still play while suspended.
+    /// </summary>
+    public void SetSuspended(bool on) => _mixer.SetSuspended(on);
+
     // ── Ambience beds ─────────────────────────────────────────────────────────────────────
 
     public void SetAmbienceWeight(int bedIndex, float weight)
@@ -193,6 +199,12 @@ public sealed class AudioEngine : IDisposable
     ///     crossing a tier threshold crossfades to the neighbouring track.
     /// </summary>
     public void SetMusicIntensity(float intensity) => _mixer.MusicIntensity = intensity;
+
+    /// <summary>Playlist the mixer is actually playing right now (-1 = none); published per audio block.</summary>
+    public int MusicCurrentPlaylist => _mixer.PubMusicPlaylist;
+
+    /// <summary>Playlist waiting for the current track to finish (MusicSetPlaylistAfterTrack; -1 = none).</summary>
+    public int MusicQueuedPlaylist => _mixer.PubMusicQueuedPlaylist;
 
     // ── Dialogue ──────────────────────────────────────────────────────────────────────────
 

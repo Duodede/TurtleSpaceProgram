@@ -1,19 +1,31 @@
 using Brutal.GltfApi;
 using Brutal.Numerics;
+using TSP.Render.Animation;
 using GltfMaterial = Brutal.GltfApi.Material;
+using GltfAnimation = Brutal.GltfApi.Animation;
+using GltfAnimationChannel = Brutal.GltfApi.AnimationChannel;
+using TrackChannel = TSP.Render.Animation.AnimationChannel;
 
 namespace TSP.Render;
 
 /// <summary>
-///     Turns a glTF 2.0 file into renderer data. Supports the static subset the project needs: indexed triangle
-///     meshes with position/normal/uv/tangent/vertex colour, metallic-roughness materials, and textures that are
-///     either embedded in a buffer view, referenced by URI, or a data URI. Skins, animations, morph targets and
-///     Draco/meshopt compression are not supported and rejected instead of silently skipped.
+///     Turns a glTF 2.0 file into renderer data. Supports indexed triangle meshes with
+///     position/normal/uv/tangent/vertex colour, metallic-roughness materials, textures that are either embedded
+///     in a buffer view, referenced by URI, or a data URI, plus glTF skins and node/skeletal animations (parsed
+///     into <see cref="GltfContent.Rig" />). Morph targets and Draco/meshopt compression are still rejected
+///     instead of silently skipped.
 ///     <para>
 ///         Accessors are read through their buffer view with both the view's byteStride and the accessor's
 ///         byteOffset honoured, so interleaved exporter layouts (Blender, glTF-Transform, ...) load correctly.
 ///         Missing normals or tangents are generated from positions/uvs so flat-shaded OBJ-like exports still
 ///         produce a complete PBR tangent frame.
+///     </para>
+///     <para>
+///         Documents without skins/animations keep the old behaviour exactly: every mesh node becomes a baked
+///         <see cref="SceneObject" /> and <see cref="GltfContent.Rig" /> is null. When a document has skins or
+///         animations, <see cref="RiggedAsset" /> is populated: skinned primitives are removed from
+///         <see cref="GltfContent.Objects" /> and non-skinned mesh nodes move into
+///         <see cref="RiggedAsset.StaticPrimitives" /> so they can follow their animated node transforms.
 ///     </para>
 /// </summary>
 public static class GltfImporter
@@ -45,9 +57,9 @@ public static class GltfImporter
             slots[i] = i;
 
         Material[] materials = LoadMaterials(document, slots, path);
-        (MeshData[] meshes, SceneObject[] objects) = LoadGeometry(loader, document, materials, path);
+        (MeshData[] meshes, SceneObject[] objects, RiggedAsset? rig) = LoadGeometry(loader, document, materials, path);
 
-        return new GltfContent(meshes, objects, textures);
+        return new GltfContent(meshes, objects, textures, rig);
     }
 
     /// <summary>
@@ -88,9 +100,9 @@ public static class GltfImporter
             slotsByImageKey
         );
         Material[] materials = LoadMaterials(document, slots, path);
-        (MeshData[] meshes, SceneObject[] objects) = LoadGeometry(loader, document, materials, path);
+        (MeshData[] meshes, SceneObject[] objects, RiggedAsset? rig) = LoadGeometry(loader, document, materials, path);
 
-        return new GltfContent(meshes, objects, added);
+        return new GltfContent(meshes, objects, added, rig);
     }
 
     private static void ValidateDocument(Gltf document, string path)
@@ -368,7 +380,7 @@ public static class GltfImporter
         return textureSlots[index.Value];
     }
 
-    private static (MeshData[] Meshes, SceneObject[] Objects) LoadGeometry(
+    private static (MeshData[] Meshes, SceneObject[] Objects, RiggedAsset? Rig) LoadGeometry(
         GltfLoader loader,
         Gltf document,
         Material[] materials,
@@ -378,6 +390,7 @@ public static class GltfImporter
         // One MeshData per glTF primitive: a primitive is the unit that carries a single material.
         var meshes = new List<MeshData>();
         var primitiveMaterial = new List<int>();
+        var primitiveWeights = new List<SkinnedWeights?>();
         var primitiveMeshOf = new Dictionary<(int Mesh, int Primitive), int>();
 
         if (document.Meshes is not null)
@@ -399,7 +412,8 @@ public static class GltfImporter
                         document,
                         primitive,
                         $"{mesh.Name ?? $"mesh{meshIndex}"}#{primitiveIndex}",
-                        path
+                        path,
+                        out SkinnedWeights? weights
                     );
 
                     if (meshData is null)
@@ -407,11 +421,22 @@ public static class GltfImporter
 
                     primitiveMeshOf[(meshIndex, primitiveIndex)] = meshes.Count;
                     primitiveMaterial.Add(primitive.Material ?? 0);
+                    primitiveWeights.Add(weights);
                     meshes.Add(meshData);
                 }
             }
         }
 
+        // Documents with skins or animations need the full node hierarchy: skins store joint node indices, the
+        // animation channels target node indices, and Blender exports the nodes array in arbitrary order.
+        bool hasRigData = (document.Skins is { Length: > 0 }) || (document.Animations is { Length: > 0 });
+        NodeHierarchy? hierarchy = hasRigData && document.Nodes is { Length: > 0 }
+            ? BuildHierarchy(document, path)
+            : null;
+        SkinData[] skins = hierarchy is not null ? LoadSkins(document, hierarchy, loader, path) : [];
+
+        var skinned = new List<SkinnedPrimitive>();
+        var statics = new List<StaticPrimitiveBinding>();
         var objects = new List<SceneObject>();
         int sceneIndex = document.Scene ?? 0;
         if (document.Scenes is { Length: > 0 } && document.Nodes is not null)
@@ -449,14 +474,52 @@ public static class GltfImporter
                                 $"'{path}' primitive references material {materialIndex}, file has {materials.Length}"
                             );
 
-                        objects.Add(
-                            new SceneObject
-                            {
-                                MeshIndex = resolved,
-                                Model = world,
-                                Material = materials[materialIndex],
-                            }
-                        );
+                        if (node.Skin is { } skinIndex)
+                        {
+                            // glTF spec: a skinned primitive ignores the global transform of the mesh node; its
+                            // vertices are posed by joints only (palette = jointGlobal * inverseBind).
+                            if (skins.Length == 0 || skinIndex < 0 || skinIndex >= skins.Length)
+                                throw new InvalidOperationException(
+                                    $"'{path}' node {nodeIndex} references skin {skinIndex}, file has {skins.Length}"
+                                );
+
+                            SkinnedWeights? weights = primitiveWeights[resolved];
+                            if (weights is null)
+                                throw new InvalidOperationException(
+                                    $"'{path}' skinned primitive {resolved} is missing JOINTS_0/WEIGHTS_0"
+                                );
+
+                            if (weights.MaxJointIndex() >= skins[skinIndex].JointCount)
+                                throw new InvalidOperationException(
+                                    $"'{path}' primitive {resolved} references joint {weights.MaxJointIndex()}, skin has {skins[skinIndex].JointCount} joints"
+                                );
+
+                            skinned.Add(
+                                new SkinnedPrimitive
+                                {
+                                    Name = $"{mesh.Name ?? $"mesh{meshIndex}"}#{primitiveIndex}",
+                                    MeshIndex = resolved,
+                                    SkinIndex = skinIndex,
+                                    Material = materials[materialIndex],
+                                    Weights = weights,
+                                }
+                            );
+                        }
+                        else if (hierarchy is not null)
+                        {
+                            statics.Add(new StaticPrimitiveBinding(resolved, nodeIndex, materials[materialIndex]));
+                        }
+                        else
+                        {
+                            objects.Add(
+                                new SceneObject
+                                {
+                                    MeshIndex = resolved,
+                                    Model = world,
+                                    Material = materials[materialIndex],
+                                }
+                            );
+                        }
                     }
                 }
 
@@ -468,7 +531,246 @@ public static class GltfImporter
             }
         }
 
-        return (meshes.ToArray(), objects.ToArray());
+        RiggedAsset? rig = null;
+        if (hierarchy is not null)
+        {
+            AnimationClip[] clips = LoadAnimations(document, hierarchy, loader, path);
+            rig = new RiggedAsset(hierarchy, clips, skins, skinned.ToArray(), statics.ToArray());
+        }
+
+        return (meshes.ToArray(), objects.ToArray(), rig);
+    }
+
+    /// <summary>
+    ///     Builds the document node hierarchy: names (missing names get "node{i}"), parent indices from the
+    ///     children lists, rest TRS and a parent-before-child topological order.
+    /// </summary>
+    private static NodeHierarchy BuildHierarchy(Gltf document, string path)
+    {
+        int count = document.Nodes!.Length;
+        var names = new string[count];
+        var parents = new int[count];
+        Array.Fill(parents, -1);
+
+        for (int i = 0; i < count; i++)
+        {
+            Node node = document.Nodes[i];
+            names[i] = string.IsNullOrEmpty(node.Name) ? $"node{i}" : node.Name!;
+            if (node.Children is null)
+                continue;
+
+            foreach (int child in node.Children)
+            {
+                if (child < 0 || child >= count)
+                    throw new InvalidOperationException($"'{path}' node {i} references missing child {child}");
+                parents[child] = i;
+            }
+        }
+
+        var rest = new NodePose[count];
+        for (int i = 0; i < count; i++)
+            rest[i] = ExtractRestPose(document.Nodes[i]);
+
+        return new NodeHierarchy(names, parents, rest);
+    }
+
+    private static NodePose ExtractRestPose(Node node)
+    {
+        if (!IsIdentity(node.Matrix) && !IsZero(node.Matrix))
+        {
+            if (float4x4.Decompose(node.Matrix, out float3 matrixScale, out floatQuat matrixRotation, out float3 matrixTranslation))
+            {
+                return new NodePose
+                {
+                    Translation = matrixTranslation,
+                    Rotation = NormalizeQuaternion(matrixRotation),
+                    Scale = matrixScale,
+                };
+            }
+
+            return new NodePose
+            {
+                Translation = new float3(node.Matrix.W.X, node.Matrix.W.Y, node.Matrix.W.Z),
+                Rotation = IdentityRotation,
+                Scale = new float3(1f, 1f, 1f),
+            };
+        }
+
+        floatQuat rotation = node.Rotation;
+        if (rotation.X == 0f && rotation.Y == 0f && rotation.Z == 0f && rotation.W == 0f)
+            rotation = IdentityRotation;
+        else
+            rotation = NormalizeQuaternion(rotation);
+
+        float3 scale = node.Scale;
+        if (scale.X == 0f && scale.Y == 0f && scale.Z == 0f)
+            scale = new float3(1f, 1f, 1f);
+
+        return new NodePose
+        {
+            Translation = node.Translation,
+            Rotation = rotation,
+            Scale = scale,
+        };
+    }
+
+    private static floatQuat IdentityRotation => new(0f, 0f, 0f, 1f);
+
+    private static floatQuat NormalizeQuaternion(floatQuat value)
+    {
+        float lengthSquared = (value.X * value.X) + (value.Y * value.Y) + (value.Z * value.Z) + (value.W * value.W);
+        if (lengthSquared < 1e-12f)
+            return IdentityRotation;
+        float inv = 1f / MathF.Sqrt(lengthSquared);
+        return new floatQuat(value.X * inv, value.Y * inv, value.Z * inv, value.W * inv);
+    }
+
+    private static SkinData[] LoadSkins(Gltf document, NodeHierarchy hierarchy, GltfLoader loader, string path)
+    {
+        if (document.Skins is null || document.Skins.Length == 0)
+            return [];
+
+        var result = new SkinData[document.Skins.Length];
+        for (int s = 0; s < document.Skins.Length; s++)
+        {
+            Skin skin = document.Skins[s];
+            int[] joints = skin.Joints ?? throw new InvalidOperationException($"Skin {s} in '{path}' has no joints");
+
+            var names = new string[joints.Length];
+            for (int j = 0; j < joints.Length; j++)
+            {
+                if (joints[j] < 0 || joints[j] >= hierarchy.Count)
+                    throw new InvalidOperationException(
+                        $"Skin {s} in '{path}' references joint node {joints[j]}, document has {hierarchy.Count} nodes"
+                    );
+                names[j] = hierarchy.Names[joints[j]];
+            }
+
+            var inverseBind = new float4x4[joints.Length];
+            if (skin.InverseBindMatrices is { } accessor)
+            {
+                float[] values = ReadFloats(loader, document, accessor, 16, "inverseBindMatrices", path);
+                if (values.Length / 16 < joints.Length)
+                    throw new InvalidOperationException(
+                        $"Skin {s} in '{path}' has {joints.Length} joints but {values.Length / 16} inverse bind matrices"
+                    );
+
+                for (int j = 0; j < joints.Length; j++)
+                {
+                    // glTF stores matrices column-major; float4x4's span constructor fills rows, which is exactly
+                    // the transpose needed for the project's row-vector convention. Never transpose again.
+                    inverseBind[j] = new float4x4(values.AsSpan(j * 16, 16));
+                }
+            }
+            else
+            {
+                Array.Fill(inverseBind, float4x4.Identity);
+            }
+
+            result[s] = new SkinData(string.IsNullOrEmpty(skin.Name) ? $"skin{s}" : skin.Name!, joints, names, inverseBind);
+        }
+
+        return result;
+    }
+
+    private static AnimationClip[] LoadAnimations(Gltf document, NodeHierarchy hierarchy, GltfLoader loader, string path)
+    {
+        if (document.Animations is null || document.Animations.Length == 0)
+            return [];
+
+        var clips = new AnimationClip[document.Animations.Length];
+        for (int a = 0; a < document.Animations.Length; a++)
+        {
+            GltfAnimation animation = document.Animations[a];
+            string animationName = string.IsNullOrEmpty(animation.Name) ? $"animation{a}" : animation.Name!;
+            var channels = new List<TrackChannel>();
+
+            foreach (GltfAnimationChannel channel in animation.Channels ?? [])
+            {
+                if (channel.Target is null || channel.Target.Node is not int nodeIndex)
+                    continue;
+
+                if (nodeIndex < 0 || nodeIndex >= hierarchy.Count)
+                    throw new InvalidOperationException(
+                        $"Animation '{animationName}' in '{path}' targets node {nodeIndex}, document has {hierarchy.Count} nodes"
+                    );
+
+                AnimationTargetPath targetPath = channel.Target.Path switch
+                {
+                    AnimationChannelTarget.PathEnum.Translation => AnimationTargetPath.Translation,
+                    AnimationChannelTarget.PathEnum.Rotation => AnimationTargetPath.Rotation,
+                    AnimationChannelTarget.PathEnum.Scale => AnimationTargetPath.Scale,
+                    var other => throw new NotSupportedException(
+                        $"Animation '{animationName}' in '{path}' targets unsupported path '{other}' (morph weights are not supported)"
+                    ),
+                };
+
+                if (channel.Sampler < 0 || channel.Sampler >= animation.Samplers.Length)
+                    throw new InvalidOperationException(
+                        $"Animation '{animationName}' in '{path}' references missing sampler {channel.Sampler}"
+                    );
+
+                AnimationSampler sampler = animation.Samplers[channel.Sampler];
+                if (sampler.Interpolation == AnimationSampler.InterpolationEnum.Cubicspline)
+                    throw new NotSupportedException(
+                        $"Animation '{animationName}' in '{path}' uses CUBICSPLINE interpolation; export it as LINEAR/STEP (Blender default)"
+                    );
+
+                int components = targetPath == AnimationTargetPath.Rotation ? 4 : 3;
+                float[] times = ReadFloats(loader, document, sampler.Input, 1, $"animation '{animationName}' input", path);
+                float[] values = ReadFloats(loader, document, sampler.Output, components, $"animation '{animationName}' output", path);
+                if (times.Length == 0)
+                    continue;
+
+                if (values.Length != times.Length * components)
+                    throw new InvalidOperationException(
+                        $"Animation '{animationName}' in '{path}' has {values.Length} output values for {times.Length} keys, expected {times.Length * components}"
+                    );
+
+                for (int i = 1; i < times.Length; i++)
+                {
+                    if (times[i] <= times[i - 1])
+                        throw new InvalidOperationException(
+                            $"Animation '{animationName}' in '{path}' has non-increasing key times ({times[i - 1]} then {times[i]})"
+                        );
+                }
+
+                if (targetPath == AnimationTargetPath.Rotation)
+                {
+                    // Normalize and keep neighboring quaternions in the same hemisphere so linear blending and
+                    // spline-free interpolation never take the long way around.
+                    floatQuat previous = IdentityRotation;
+                    for (int i = 0; i < times.Length; i++)
+                    {
+                        int offset = i * 4;
+                        floatQuat q = NormalizeQuaternion(new floatQuat(values[offset], values[offset + 1], values[offset + 2], values[offset + 3]));
+                        if (i > 0 && ((q.X * previous.X) + (q.Y * previous.Y) + (q.Z * previous.Z) + (q.W * previous.W)) < 0f)
+                            q = new floatQuat(-q.X, -q.Y, -q.Z, -q.W);
+                        values[offset] = q.X;
+                        values[offset + 1] = q.Y;
+                        values[offset + 2] = q.Z;
+                        values[offset + 3] = q.W;
+                        previous = q;
+                    }
+                }
+
+                channels.Add(
+                    new TrackChannel(
+                        nodeIndex,
+                        targetPath,
+                        sampler.Interpolation == AnimationSampler.InterpolationEnum.Step
+                            ? AnimationInterpolation.Step
+                            : AnimationInterpolation.Linear,
+                        times,
+                        values
+                    )
+                );
+            }
+
+            clips[a] = new AnimationClip(animationName, channels.ToArray());
+        }
+
+        return clips;
     }
 
     private static float4x4 NodeTransform(Node node)
@@ -515,9 +817,11 @@ public static class GltfImporter
         Gltf document,
         MeshPrimitive primitive,
         string name,
-        string path
+        string path,
+        out SkinnedWeights? weights
     )
     {
+        weights = null;
         if (primitive.Attributes is null || !primitive.Attributes.TryGetValue("POSITION", out int positionAccessor))
             return null;
 
@@ -577,7 +881,116 @@ public static class GltfImporter
             );
         }
 
+        bool hasJoints = primitive.Attributes.TryGetValue("JOINTS_0", out int jointsAccessor);
+        bool hasWeights = primitive.Attributes.TryGetValue("WEIGHTS_0", out int weightsAccessor);
+        if (hasJoints != hasWeights)
+            throw new InvalidOperationException(
+                $"Primitive '{name}' in '{path}' must carry both JOINTS_0 and WEIGHTS_0"
+            );
+
+        if (hasJoints)
+        {
+            ushort[] joints = ReadJointIndices(loader, document, jointsAccessor, vertexCount, name, path);
+            float[] rawWeights = ReadFloats(loader, document, weightsAccessor, 4, "WEIGHTS_0", path);
+            if (rawWeights.Length != vertexCount * 4)
+                throw new InvalidOperationException(
+                    $"Primitive '{name}' in '{path}' has {rawWeights.Length / 4} weight entries for {vertexCount} vertices"
+                );
+
+            for (int i = 0; i < vertexCount; i++)
+            {
+                int b = i * 4;
+                float sum = rawWeights[b] + rawWeights[b + 1] + rawWeights[b + 2] + rawWeights[b + 3];
+                if (sum < 1e-6f)
+                    throw new InvalidOperationException(
+                        $"Primitive '{name}' in '{path}' vertex {i} has zero skin weight sum"
+                    );
+                float inv = 1f / sum;
+                rawWeights[b] *= inv;
+                rawWeights[b + 1] *= inv;
+                rawWeights[b + 2] *= inv;
+                rawWeights[b + 3] *= inv;
+            }
+
+            weights = new SkinnedWeights(vertexCount, joints, rawWeights);
+        }
+
         return new MeshData(name, vertices, indices);
+    }
+
+    /// <summary>
+    ///     Reads JOINTS_0: VEC4 of unsigned byte or unsigned short joint slots (no normalization flag). Kept
+    ///     separate from <see cref="ReadIndices" /> because joint slots index the skin's joints array, not the
+    ///     primitive's vertex array.
+    /// </summary>
+    private static ushort[] ReadJointIndices(
+        GltfLoader loader,
+        Gltf document,
+        int accessorIndex,
+        int vertexCount,
+        string name,
+        string path
+    )
+    {
+        if (document.Accessors is null || accessorIndex < 0 || accessorIndex >= document.Accessors.Length)
+            throw new InvalidOperationException($"'{path}' references missing accessor {accessorIndex}");
+
+        Accessor accessor = document.Accessors[accessorIndex];
+        if (accessor.Type != Accessor.TypeEnum.Vec4)
+            throw new InvalidOperationException(
+                $"Primitive '{name}' in '{path}' JOINTS_0 has {accessor.Type}, expected VEC4"
+            );
+
+        if (accessor.Count != vertexCount)
+            throw new InvalidOperationException(
+                $"Primitive '{name}' in '{path}' JOINTS_0 has {accessor.Count} entries for {vertexCount} vertices"
+            );
+
+        int componentBytes = accessor.ComponentType switch
+        {
+            Accessor.ComponentTypeEnum.UnsignedByte => 1,
+            Accessor.ComponentTypeEnum.UnsignedShort => 2,
+            var type => throw new NotSupportedException(
+                $"Primitive '{name}' in '{path}' JOINTS_0 uses unsupported component type {type}"
+            ),
+        };
+
+        var values = new ushort[vertexCount * 4];
+        if (accessor.BufferView is not { } viewIndex)
+            return values;
+
+        if (document.BufferViews is null || viewIndex < 0 || viewIndex >= document.BufferViews.Length)
+            throw new InvalidOperationException($"'{path}' references missing buffer view {viewIndex}");
+
+        BufferView view = document.BufferViews[viewIndex];
+        ReadOnlySpan<byte> data = loader.GetBufferView(viewIndex);
+        int elementSize = 4 * componentBytes;
+        int stride = view.ByteStride ?? elementSize;
+        int start = accessor.ByteOffset;
+        if (stride < elementSize)
+            throw new InvalidOperationException(
+                $"Buffer view {viewIndex} in '{path}' has stride {stride} smaller than JOINTS_0 element size {elementSize}"
+            );
+
+        ulong required = (ulong)start + ((ulong)Math.Max(0, vertexCount - 1) * (ulong)stride) + (ulong)elementSize;
+        if (vertexCount > 0 && required > (ulong)data.Length)
+            throw new InvalidOperationException(
+                $"Accessor {accessorIndex} (JOINTS_0) in '{path}' overruns buffer view {viewIndex} ({required} bytes needed, {data.Length} available)"
+            );
+
+        for (int i = 0; i < vertexCount; i++)
+        {
+            int elementStart = start + (i * stride);
+            for (int c = 0; c < 4; c++)
+            {
+                int offset = elementStart + (c * componentBytes);
+                values[(i * 4) + c] = accessor.ComponentType == Accessor.ComponentTypeEnum.UnsignedByte
+                    ? data[offset]
+                    : BitConverter.ToUInt16(data.Slice(offset, 2));
+            }
+        }
+
+        return values;
     }
 
     private static int ColorComponents(Gltf document, int accessorIndex, string path)
@@ -653,6 +1066,7 @@ public static class GltfImporter
             Accessor.TypeEnum.Vec2 => 2,
             Accessor.TypeEnum.Vec3 => 3,
             Accessor.TypeEnum.Vec4 => 4,
+            Accessor.TypeEnum.Mat4 => 16,
             var type => throw new NotSupportedException($"Accessor {accessorIndex} ({label}) in '{path}' has unsupported type {type}"),
         };
 

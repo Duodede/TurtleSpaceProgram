@@ -27,9 +27,10 @@ public sealed class TerrainDetailPbrSet
 }
 
 /// <summary>
-///     Loads the downloaded CC0 PBR detail textures stored under <c>data/terrain/detail</c>: grass, rock, sand and
+///     Loads the PBR detail textures stored under <c>data/terrain/detail</c>: grass, rock, sand and
 ///     snow. Each layer has a 1024² sRGB albedo and a 1024² tangent normal map (RGB normal, alpha roughness).
-///     Provenance and processing are recorded in <c>data/terrain/detail/CREDITS.md</c>.
+///     Provenance and processing are recorded in <c>data/terrain/detail/CREDITS.md</c> (currently Doubao
+///     image_gen maps periodised by <c>_scratch/make_doubao_details.py</c>; Poly Haven CC0 before that).
 /// </summary>
 public static class TerrainDetailPbrAssets
 {

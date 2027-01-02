@@ -115,8 +115,8 @@ public sealed partial class VulkanRenderer
             VkVertexInputRate.Vertex
         );
 
-        var viewport = new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 };
-        var scissor = new VkRect2D(_extent);
+        var viewport = new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 };
+        var scissor = new VkRect2D(_renderExtent);
         var viewportState = new VkPipelineViewportStateCreateInfo
         {
             ViewportCount = 1,

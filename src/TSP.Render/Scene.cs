@@ -43,6 +43,12 @@ public struct SceneObject
     ///     airstream map, glow and bow-shock shell keep the real meshes).
     /// </summary>
     public bool PlasmaProxy;
+
+    /// <summary>
+    ///     Visible verification layer this draw belongs to. Zero means "untagged" and is treated as
+    ///     <see cref="VerificationLayer.Vessel" /> so external scenes built before layer verification keep drawing.
+    /// </summary>
+    public VerificationLayer Layer;
 }
 
 /// <summary>
@@ -534,6 +540,12 @@ public sealed class Scene
 
     /// <summary>Number of valid <see cref="Objects" /> entries, clamped to the array.</summary>
     public int EffectiveObjectCount => ObjectCount < 0 ? Objects.Length : Math.Min(ObjectCount, Objects.Length);
+
+    /// <summary>
+    ///     Visible layers this frame is allowed to contribute. Defaults to every layer, so ordinary callers render the
+    ///     unchanged full composite; the viewer resets it in BeginFrame and verification captures set one selection.
+    /// </summary>
+    public VerificationLayer VerificationMask { get; set; } = VerificationLayer.All;
 
     /// <summary>What fills the background; see <see cref="SkyMode" />.</summary>
     public SkyMode Sky { get; set; } = SkyMode.Atmosphere;

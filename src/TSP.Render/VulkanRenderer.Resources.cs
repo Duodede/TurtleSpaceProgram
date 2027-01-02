@@ -34,6 +34,13 @@ public sealed partial class VulkanRenderer
 
         _extent = extent;
 
+        // Internal HDR render extent: swapchain extent * supersample scale (capped at 8192 to stay inside every
+        // target device's image limit). Every scene / HDR / effect target renders here; the composite resolves
+        // down to _extent and SMAA / UI still run at presentation resolution.
+        var renderWidth = Math.Max(extent.Width, (int)MathF.Round(extent.Width * _supersampleScale));
+        var renderHeight = Math.Max(extent.Height, (int)MathF.Round(extent.Height * _supersampleScale));
+        _renderExtent = new VkExtent2D(Math.Min(renderWidth, 8192), Math.Min(renderHeight, 8192));
+
         var imageCount = Math.Max(capabilities.MinImageCount, 2);
         if (capabilities.MaxImageCount > 0)
             imageCount = Math.Min(imageCount, capabilities.MaxImageCount);
@@ -101,7 +108,7 @@ public sealed partial class VulkanRenderer
                 Name = "main-depth",
                 ImageType = VkImageType._2D,
                 ImageFormat = VkFormat.D32SFloat,
-                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                ImageExtent = new VkExtent3D(_renderExtent.Width, _renderExtent.Height, 1),
                 ImageMipLevels = 1,
                 ImageArrayLayers = 1,
                 ImageSamples = _sampleCount,
@@ -144,8 +151,8 @@ public sealed partial class VulkanRenderer
         // Bloom chain: progressively smaller single-sample HDR targets, level 0 at half the window size.
         for (var level = 0; level < BloomLevels; level++)
         {
-            var levelWidth = Math.Max(1, _extent.Width >> (level + 1));
-            var levelHeight = Math.Max(1, _extent.Height >> (level + 1));
+            var levelWidth = Math.Max(1, _renderExtent.Width >> (level + 1));
+            var levelHeight = Math.Max(1, _renderExtent.Height >> (level + 1));
             _bloomImages[level] = CreateBloomImage($"bloom-{level}", levelWidth, levelHeight);
             _bloomViews[level] = _bloomImages[level].CreateImageView(
                 VkImageViewType._2D,
@@ -156,8 +163,8 @@ public sealed partial class VulkanRenderer
 
         // Planar reflection: half resolution, single sample, with its own depth so the mirrored scene occludes
         // correctly instead of relying on draw order.
-        var reflectionWidth = Math.Max(1, _extent.Width / 2);
-        var reflectionHeight = Math.Max(1, _extent.Height / 2);
+        var reflectionWidth = Math.Max(1, _renderExtent.Width / 2);
+        var reflectionHeight = Math.Max(1, _renderExtent.Height / 2);
 
         _reflectionImage = _device.CreateImage(
             new ImageEx.CreateInfo
@@ -210,7 +217,7 @@ public sealed partial class VulkanRenderer
                 Name = "ssr",
                 ImageType = VkImageType._2D,
                 ImageFormat = _hdrFormat,
-                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                ImageExtent = new VkExtent3D(_renderExtent.Width, _renderExtent.Height, 1),
                 ImageMipLevels = 1,
                 ImageArrayLayers = 1,
                 ImageSamples = VkSampleCountFlags._1Bit,
@@ -228,8 +235,8 @@ public sealed partial class VulkanRenderer
 
         // Cloud march target: half resolution RGBA16F, single sample. The cloud pass renders premultiplied
         // coverage here and the cloud composite pass upsamples it over the working HDR target.
-        int cloudWidth = Math.Max(1, _extent.Width / 2);
-        int cloudHeight = Math.Max(1, _extent.Height / 2);
+        int cloudWidth = Math.Max(1, _renderExtent.Width / 2);
+        int cloudHeight = Math.Max(1, _renderExtent.Height / 2);
         _cloudExtent = new VkExtent2D(cloudWidth, cloudHeight);
         _cloudImage = _device.CreateImage(
             new ImageEx.CreateInfo
@@ -253,10 +260,35 @@ public sealed partial class VulkanRenderer
             null
         );
 
+        // Cloud hit distance at the same half resolution: the device HDR format (RGBA16F, blendable) holding the
+        // distance to the first dense cloud sample scaled by 1/16 in R (0.5 % relative margin is far coarser than
+        // half-float precision; sentinel 65000 = no cloud). The full-res composite cuts the cloud with it.
+        _cloudDepthImage = _device.CreateImage(
+            new ImageEx.CreateInfo
+            {
+                Name = "cloud-march-distance",
+                ImageType = VkImageType._2D,
+                ImageFormat = _hdrFormat,
+                ImageExtent = new VkExtent3D(cloudWidth, cloudHeight, 1),
+                ImageMipLevels = 1,
+                ImageArrayLayers = 1,
+                ImageSamples = VkSampleCountFlags._1Bit,
+                ImageTiling = VkImageTiling.Optimal,
+                ImageUsage = VkImageUsageFlags.ColorAttachmentBit | VkImageUsageFlags.SampledBit,
+                ImageSharingMode = VkSharingMode.Exclusive,
+                ImageInitialLayout = VkImageLayout.Undefined,
+            }
+        );
+        _cloudDepthView = _cloudDepthImage.CreateImageView(
+            VkImageViewType._2D,
+            _cloudDepthImage.GetFullRange(VkImageAspectFlags.ColorBit),
+            null
+        );
+
         // Aurora march target: reduced resolution RGBA16F, single sample (0.5x High / 0.4x Low). The aurora pass
         // overwrites it with the accumulated emission and the aurora composite adds it over the working HDR target.
-        int auroraWidth = Math.Max(8, (int)MathF.Round(_extent.Width * AuroraScale));
-        int auroraHeight = Math.Max(8, (int)MathF.Round(_extent.Height * AuroraScale));
+        int auroraWidth = Math.Max(8, (int)MathF.Round(_renderExtent.Width * AuroraScale));
+        int auroraHeight = Math.Max(8, (int)MathF.Round(_renderExtent.Height * AuroraScale));
         _auroraExtent = new VkExtent2D(auroraWidth, auroraHeight);
         _auroraImage = _device.CreateImage(
             new ImageEx.CreateInfo
@@ -528,7 +560,7 @@ public sealed partial class VulkanRenderer
                 Name = name,
                 ImageType = VkImageType._2D,
                 ImageFormat = _hdrFormat,
-                ImageExtent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+                ImageExtent = new VkExtent3D(_renderExtent.Width, _renderExtent.Height, 1),
                 ImageMipLevels = 1,
                 ImageArrayLayers = 1,
                 ImageSamples = samples,
@@ -552,6 +584,12 @@ public sealed partial class VulkanRenderer
     private int MeshIndexCount(int meshIndex) =>
         meshIndex >= 0 && meshIndex < _meshes.Count && _meshes[meshIndex] is { } mesh ? mesh.IndexCount : 0;
 
+    /// <summary>
+    ///     Dynamic meshes (CPU-skinned characters) map their vertex buffer once and rewrite it in place every
+    ///     frame. Keyed by the same stable handle space as <c>_meshes</c>; absent for static meshes.
+    /// </summary>
+    private readonly Dictionary<int, DynamicMeshUpload> _dynamicUploads = [];
+
     /// <summary>Uploads a CPU mesh and returns the stable handle a <see cref="SceneObject" /> refers to.</summary>
     public int AddMesh(MeshData mesh)
     {
@@ -559,6 +597,68 @@ public sealed partial class VulkanRenderer
         _meshes.Add(CreateMesh(mesh));
 
         return _meshes.Count - 1;
+    }
+
+    /// <summary>
+    ///     Creates a mesh whose vertex buffer is kept persistently mapped so <see cref="UpdateDynamicMesh" /> can
+    ///     overwrite the vertices in place each frame without destroying or reallocating anything. Used for
+    ///     CPU-skinned character primitives; index buffer and material are fixed at creation.
+    /// </summary>
+    public int AddDynamicMesh(MeshData template)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(template);
+
+        if (template.Vertices.Length == 0)
+            throw new ArgumentException("Dynamic mesh needs at least one vertex", nameof(template));
+
+        GpuMesh mesh = CreateMeshCore(template, out nint mappedVertexPointer);
+        int handle = _meshes.Count;
+        _meshes.Add(mesh);
+        _dynamicUploads[handle] = new DynamicMeshUpload(
+            mappedVertexPointer,
+            mesh.VertexAllocation,
+            ByteSize.Of(template.Vertices),
+            (MeshVertex[])template.Vertices.Clone()
+        );
+
+        return handle;
+    }
+
+    /// <summary>
+    ///     Stages this frame's deformed vertices for a dynamic mesh. Only copies into managed staging memory and
+    ///     marks the slot dirty; the actual mapped-memory write + flush happens in <see cref="FlushDirtyDynamicMeshes" />
+    ///     after the frame fence has been waited, so the GPU is never reading a buffer the CPU is rewriting.
+    /// </summary>
+    public void UpdateDynamicMesh(int handle, ReadOnlySpan<MeshVertex> vertices)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (!_dynamicUploads.TryGetValue(handle, out DynamicMeshUpload? upload))
+            throw new ArgumentOutOfRangeException(nameof(handle), handle, "Unknown dynamic mesh handle");
+
+        if (vertices.Length != upload.Staging.Length)
+            throw new ArgumentException(
+                $"Dynamic mesh {handle} expects {upload.Staging.Length} vertices, got {vertices.Length}",
+                nameof(vertices)
+            );
+
+        vertices.CopyTo(upload.Staging);
+        upload.Dirty = true;
+    }
+
+    /// <summary>Writes every dirty dynamic mesh's staging array into its persistently mapped vertex buffer.</summary>
+    private unsafe void FlushDirtyDynamicMeshes()
+    {
+        foreach (DynamicMeshUpload upload in _dynamicUploads.Values)
+        {
+            if (!upload.Dirty)
+                continue;
+
+            upload.Staging.AsSpan().CopyTo(new Span<MeshVertex>((void*)upload.MappedPointer, upload.Staging.Length));
+            _allocator.FlushAllocation(upload.Allocation, ByteSize.Zero, upload.VertexBytes);
+            upload.Dirty = false;
+        }
     }
 
     /// <summary>
@@ -593,6 +693,7 @@ public sealed partial class VulkanRenderer
             return;
 
         _pendingMeshFree.Add(old);
+        _dynamicUploads.Remove(handle);
         _meshes[handle] = null;
     }
 
@@ -608,7 +709,9 @@ public sealed partial class VulkanRenderer
         _pendingMeshFree.Clear();
     }
 
-    private unsafe GpuMesh CreateMesh(MeshData data)
+    private unsafe GpuMesh CreateMesh(MeshData data) => CreateMeshCore(data, out _);
+
+    private unsafe GpuMesh CreateMeshCore(MeshData data, out nint mappedVertexPointer)
     {
         var vertexBytes = ByteSize.Of(data.Vertices);
         var indexBytes = ByteSize.Of(data.Indices);
@@ -625,6 +728,7 @@ public sealed partial class VulkanRenderer
             out var vertexInfo
         );
 
+        mappedVertexPointer = (nint)(void*)vertexInfo.PMappedData;
         data.Vertices.AsSpan().CopyTo(new Span<MeshVertex>((void*)vertexInfo.PMappedData, data.Vertices.Length));
         _allocator.FlushAllocation(vertexAllocation, ByteSize.Zero, vertexBytes);
 
@@ -644,6 +748,20 @@ public sealed partial class VulkanRenderer
         _allocator.FlushAllocation(indexAllocation, ByteSize.Zero, indexBytes);
 
         return new GpuMesh(vertexBuffer, vertexAllocation, indexBuffer, indexAllocation, data.Indices.Length);
+    }
+
+    private sealed class DynamicMeshUpload(
+        nint mappedPointer,
+        VmaAllocation allocation,
+        ByteSize vertexBytes,
+        MeshVertex[] staging
+    )
+    {
+        public readonly nint MappedPointer = mappedPointer;
+        public readonly VmaAllocation Allocation = allocation;
+        public readonly ByteSize VertexBytes = vertexBytes;
+        public readonly MeshVertex[] Staging = staging;
+        public bool Dirty;
     }
 
     private GpuTexture CreateSolidTexture(byte[] rgba, bool srgb = true) =>
@@ -1304,6 +1422,8 @@ public sealed partial class VulkanRenderer
 
         _cloudView.Dispose();
         _cloudImage.Dispose();
+        _cloudDepthView.Dispose();
+        _cloudDepthImage.Dispose();
 
         _auroraView.Dispose();
         _auroraImage.Dispose();

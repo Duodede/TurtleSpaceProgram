@@ -928,6 +928,20 @@ public sealed partial class Vessel
         RebuildContactPoints();
     }
 
+    /// <summary>
+    /// 把已经贴地放置好的飞船沿当地法线抬高 <paramref name="height" /> 米（例如放到发射台台面上）。
+    /// 只改位置与插值状态，不改变贴地标记、姿态和接触求解器的挂载；调用方随后重建接触求解器即可。
+    /// </summary>
+    public void RaiseOnSurface(Double3 upDirection, double height)
+    {
+        if (!_onSurface || height <= 0.0)
+            return;
+        Double3 up = upDirection.Normalized;
+        _position += up * height;
+        _surfaceAltitude = 0.05 + height;
+        ResetInterpolation(_position, _velocity);
+    }
+
     // ─────────────────────────────────────────────────────────
     // 姿态与手动控制
     // ─────────────────────────────────────────────────────────
@@ -951,10 +965,14 @@ public sealed partial class Vessel
     private AttitudeState _attitude = AttitudeState.Identity;
 
     /// <summary>
-    /// 可选的 Bepu 接触求解器（实验分支）。不为 null 时地面物理交给它推进，
-    /// 轨道、点火、SOI 仍走自研逻辑。
+    /// 本船所属的局部物理世界（<see cref="LocalPhysicsWorld" />）。不为 null 时地面/碰撞物理交给世界推进；
+    /// 注意：单刚体数值模式（单元测试直接 new BepuContactWorld）里世界并不认识这艘船，
+    /// 走旧的逐船兼容路径；多船模式由 <c>LocalPhysicsWorld.AddVessel</c> 把本船登记为成员。
     /// </summary>
-    public BepuContactWorld? ContactSolver { get; set; }
+    public LocalPhysicsWorld? ContactSolver { get; set; }
+
+    /// <summary>本船是否已是某个多船物理世界的登记成员。</summary>
+    public bool InPhysicsWorld => ContactSolver is { } world && world.Contains(this);
 
     /// <summary>手动控制输入。可以由键盘、手柄或自动驾驶写入。</summary>
     public ControlInput Control = ControlInput.Neutral;
@@ -1588,6 +1606,59 @@ public sealed partial class Vessel
         RefitOrbit();
     }
 
+    /// <summary>
+    /// 调度器在把本船物化进 <see cref="LocalPhysicsWorld" /> 之前调用：把权威状态对齐到 <paramref name="time" />，
+    /// 清掉"局部气动域/水面"标记（接触/浮力此后由世界每 tick 解算）。
+    /// </summary>
+    internal void EnterPhysicsWorld(double time)
+    {
+        OrbitState state = StateAt(time);
+        _position = state.Position;
+        _velocity = state.Velocity;
+        _clock = time;
+        _syncTime = time;
+        _localFlightMode = false;
+        _inWater = false;
+        _stateAuthoritative = true;
+        _hasPreviousState = false;
+        ResetInterpolation(_position, _velocity);
+    }
+
+    /// <summary>离开物理世界、交回解析轨道（<see cref="RefitOrbit" /> 失败时保持物理状态权威）。</summary>
+    internal void ExitPhysicsWorldToOrbit(double time)
+    {
+        OrbitState state = StateAt(time);
+        _position = state.Position;
+        _velocity = state.Velocity;
+        _clock = time;
+        _syncTime = time;
+        _onSurface = false;
+        _inWater = false;
+        _localFlightMode = false;
+        _stateAuthoritative = true;
+        _hasPreviousState = false;
+        RefitOrbit();
+    }
+
+    /// <summary>
+    /// 冻结在当前位置（气泡外的静止落地物体）：不建刚体、零成本；保留位置/速度，标成贴地，
+    /// StateAt 之后只返回这个冻结位姿，直到被附近的物理世界重新物化。
+    /// </summary>
+    internal void FreezeAtCurrentState(double time)
+    {
+        OrbitState state = StateAt(time);
+        _position = state.Position;
+        _velocity = state.Velocity;
+        _clock = time;
+        _syncTime = time;
+        _onSurface = true;
+        _inWater = false;
+        _localFlightMode = false;
+        _stateAuthoritative = true;
+        _hasPreviousState = false;
+        ResetInterpolation(_position, _velocity);
+    }
+
     /// <summary>测试用：把船重新标成"在地面上"，不改变位置与姿态。</summary>
     public void ReenterSurfaceForTest()
     {
@@ -1596,6 +1667,9 @@ public sealed partial class Vessel
     }
 
     internal double SolverMass => TotalMass;
+
+    /// <summary>最近一次 <see cref="PrepareWorldStep" /> 是否出现了足以唤醒睡眠刚体的外部作用（推力/气动/浮力/姿控）。</summary>
+    internal bool WorldStepNeedsWake { get; private set; }
 
     internal InertiaTensor SolverInertia => Inertia;
 
@@ -1812,16 +1886,14 @@ public sealed partial class Vessel
 
         // ── 起飞脱离 ──
         // 判据：连续 6 步无接触 + 净空 > 0.4 m + 径向速度 > 0.4 m/s。
-        // 少了这段，Bepu 把船推上天之后 _onSurface 永远是 true：
-        // 轨道不更新、地图不画线、面板一直显示 landed——而船其实已经飞走了。
-        //
-        // 注意接触数不能直接用 ProbeSurface 的结果：Bepu 的盒子允许几厘米的
-        // 接触压缩，而零件接触点一穿地就算"接触"，于是船明明已离地几十厘米，
-        // 计数仍被清零 → landed 在 true/false 之间反复横跳。
-        // 脱离只看净空，接触判定给一个 20 cm 的容差。
-        int solverContacts = clearance > 0.20 ? 0 : Math.Max(1, contacts);
-
-        if (solverContacts == 0)
+        // 接触判据给一个 20 cm 的容差（Bepu 接触允许几厘米压缩）。
+        if (clearance <= 0.20)
+        {
+            // 贴着/压着地面：落地标记保持（多船世界里从空中被预测接管进来的船落地后也从这里置真）。
+            _onSurface = true;
+            _airborneSteps = 0;
+        }
+        else
         {
             _airborneSteps++;
 
@@ -1837,10 +1909,132 @@ public sealed partial class Vessel
                 RefitOrbit();
             }
         }
-        else
+    }
+
+    /// <summary>
+    /// 多船世界每 tick 调用：若外部（放置/瞬移/测试）改过姿态，取出要同步给刚体的体固连系姿态与
+    /// 相对角速度（船体系）。返回 true 表示刚体应覆盖姿态/角速度。
+    /// </summary>
+    internal bool TryConsumeAttitudeSync(out Quat orientationBody, out Double3 angularVelocityLocalBody)
+    {
+        if (!_attitudeDirty)
         {
-            _airborneSteps = 0;
+            orientationBody = Quat.Identity;
+            angularVelocityLocalBody = Double3.Zero;
+            return false;
         }
+
+        _attitudeDirty = false;
+        orientationBody = Body.WorldOrientationToBody(Attitude.Orientation, _clock);
+        angularVelocityLocalBody = Attitude.AngularVelocity - Attitude.ToBody(Body.AngularVelocity);
+        return true;
+    }
+
+    /// <summary>
+    /// 多船世界每 tick 的前半段：推进剂结算、姿控力矩、气动、热、浮力，并把它们与逐 body 的
+    /// 引力/科里奥利/离心一起合成体固连系下的净力与净力矩（交给刚体做冲量）。
+    /// 输出单位必须是**力 (N)** / 力矩 (N·m)：世界用 ApplyImpulse(force·dt)，引力的加速度项要先乘质量。
+    /// 与旧单船 Bepu 分支（<see cref="StepSurfacePhysics" />）是同一套公式，只是状态从世界传入。
+    /// </summary>
+    internal void PrepareWorldStep(double dt, in BodyFrameKinematics kin, out Double3 forceBody, out Double3 torqueBody)
+    {
+        forceBody = Double3.Zero;
+        torqueBody = Double3.Zero;
+        double clockAtStart = _clock;
+        Double3 spinOmega = Body.AngularVelocity;
+
+        if (!IsBurning)
+            TryBeginManualThrust(clockAtStart);
+
+        Double3 solverThrust = SolverThrustForce;
+        LastSolverThrust = solverThrust.Length;
+
+        if (IsBurning && Thrust > 0.0 && PropellantMass > 1e-12)
+        {
+            double throttle = _manualBurn ? Math.Clamp(Control.Throttle, 0.0, 1.0) : 1.0;
+            if (throttle > 1e-9)
+            {
+                double massBefore = TotalMass;
+                double burned = Math.Min(MassFlowRate * throttle * dt, PropellantMass);
+                double massAfterStep = Math.Max(massBefore - burned, 1e-9);
+                double dvThisTick = ExhaustVelocity * Math.Log(massBefore / massAfterStep);
+
+                if (!_manualBurn && BurnRemainingDeltaV < dvThisTick)
+                {
+                    burned = massBefore * (1.0 - Math.Exp(-Math.Max(BurnRemainingDeltaV, 0.0) / ExhaustVelocity));
+                    dvThisTick = Math.Max(BurnRemainingDeltaV, 0.0);
+                }
+
+                ConsumeEnginePropellant(burned);
+                BurnRemainingDeltaV = Math.Max(0.0, BurnRemainingDeltaV - dvThisTick);
+                BurnElapsedTime += dt;
+
+                if (BurnRemainingDeltaV <= 1e-9 || PropellantMass <= 0.0)
+                    FinishBurn();
+            }
+        }
+
+        RefreshMassDependentState();
+
+        if (AttitudePhysicsEnabled)
+            IntegrateAttitude(dt);
+        else
+            _solverControlTorque = Double3.Zero;
+
+        EvaluateAerodynamics(dt, out Double3 solverAeroForce, out Double3 solverAeroTorque);
+        AdvanceThermal(dt);
+        EvaluateBuoyancy(_position, _velocity, Attitude, _clock, out Double3 buoyancyForce, out Double3 buoyancyTorque);
+
+        Double3 totalForceWorld = solverThrust + solverAeroForce + buoyancyForce;
+        Double3 totalTorqueWorld = Attitude.ToWorld(_solverControlTorque + solverAeroTorque) + buoyancyTorque;
+
+        // 逐 body 位置的等效重力（体固连旋转系）：引力 + 科里奥利 + 离心。
+        Double3 positionBody = kin.PositionBody;
+        double r2 = positionBody.LengthSquared;
+        Double3 gravityBody = r2 > 1e-6
+            ? positionBody * (-Body.GravitationalParameter / (r2 * Math.Sqrt(r2)))
+            : Double3.Zero;
+        Double3 velocityRel = kin.VelocityBody;
+        Double3 coriolis = Double3.Cross(spinOmega, velocityRel) * -2.0;
+        Double3 centrifugal = Double3.Cross(spinOmega, Double3.Cross(spinOmega, positionBody)) * -1.0;
+
+        // 引力/科里奥利/离心算出来的是**加速度**（m/s²），而求解器的 ApplyImpulse 要的是冲量（N·s）：
+        // 必须先乘质量换成力再与推力/气动/浮力（本来就是 N）相加。漏乘会把气泡里的等效重力压到 1/m
+        // （3.5 t 火箭只剩 g/3580），自由下坠时与气动阻力平衡出的沉降速度只有零点几 m/s，
+        // 看起来就是"空气像糖浆一样粘"（2027-01-02 修）。
+        double bodyMass = Math.Max(TotalMass, 1e-9);
+        forceBody = ((gravityBody + coriolis + centrifugal) * bodyMass)
+                    + Body.WorldToBody(totalForceWorld, clockAtStart);
+        torqueBody = Body.WorldToBody(totalTorqueWorld, clockAtStart);
+
+        // 供 LocalPhysicsWorld 判断是否要唤醒已睡眠的刚体：重力恒有、不能算唤醒条件；
+        // 只有推力/气动/浮力/姿控力矩这些外部作用显著超过噪声（> 1e-3 m/s² 等效力）才算。
+        double wakeForceThreshold = bodyMass * 1e-3;
+        double wakeForceSq = wakeForceThreshold * wakeForceThreshold;
+        WorldStepNeedsWake = solverThrust.LengthSquared > wakeForceSq
+                             || solverAeroForce.LengthSquared > wakeForceSq
+                             || buoyancyForce.LengthSquared > wakeForceSq
+                             || _solverControlTorque.LengthSquared > 1e-6
+                             || solverAeroTorque.LengthSquared > 1e-6;
+    }
+
+    /// <summary>
+    /// 多船世界每 tick 的后半段：把体固连系下的刚体状态换算回惯性系并写回 Vessel。
+    /// </summary>
+    internal void ApplyWorldStepResult(double newClock, in BodyFrameKinematics kin)
+    {
+        Double3 newPosition = Body.BodyToWorld(kin.PositionBody, newClock);
+        Double3 newVelocity = Body.BodyToWorld(kin.VelocityBody, newClock) + Body.SurfaceVelocityAt(newPosition);
+        Quat newOrientation = Body.BodyOrientationToWorld(kin.OrientationBody, newClock);
+        var attitude = new AttitudeState
+        {
+            Orientation = newOrientation,
+            AngularVelocity = kin.AngularVelocityBodyRel + newOrientation.Conjugate.Rotate(Body.AngularVelocity),
+        };
+
+        _clock = newClock;
+        _syncTime = newClock;
+        ApplySolverState(newPosition, newVelocity, attitude);
     }
 
     // ─────────────────────────────────────────────────────────
@@ -2439,6 +2633,13 @@ public sealed partial class Vessel
     /// </summary>
     private void AdvanceSurface(double target)
     {
+        // 多船物理世界的成员：整世界统一固定 tick 推进（世界会把本船 _clock 写到 tick 边界）。
+        if (ContactSolver is { } world && world.Contains(this))
+        {
+            world.AdvanceTo(target);
+            return;
+        }
+
         int guard = 0;
 
         // 循环条件是"求解器还在，或者还贴着地"：
@@ -2998,7 +3199,7 @@ public sealed partial class Vessel
         if (forceContactPoints || Math.Abs(PropellantMass - _contactPointsPropellant) > 1.0)
             RebuildContactPoints();
 
-        if (ContactSolver is not null &&
+        if (ContactSolver is not null && !InPhysicsWorld &&
             (Math.Abs(TotalMass - _lastSolverMass) > 1e-6 || Math.Abs(PropellantMass - _lastSolverPropellant) > 1e-6))
         {
             ContactSolver.UpdateMassProperties(TotalMass, Inertia);

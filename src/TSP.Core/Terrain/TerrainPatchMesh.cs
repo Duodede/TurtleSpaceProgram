@@ -280,6 +280,33 @@ public static class TerrainPatchMesh
     }
 
     /// <summary>
+    ///     与 <see cref="CoarseNeighborSignature(TerrainSurface, in TerrainQuad, IReadOnlyList{TerrainQuad})" />
+    ///     相同，但用 <see cref="TerrainLeafIndex" /> 做邻居查找（每次查询 O(深度) 而不是 O(叶子数)）。
+    ///     贴地时每帧约 1000 块 × 4 条边都要算签名，线性扫叶子列表会让 patch 准备吃掉 10 ms；索引版约 0.3 ms。
+    /// </summary>
+    public static int CoarseNeighborSignature(
+        TerrainSurface surface,
+        in TerrainQuad quad,
+        TerrainLeafIndex index)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(index);
+
+        int signature = 0;
+
+        for (int edge = 0; edge < 4; edge++)
+        {
+            int depth = TryFindCoarserNeighbor(surface, quad, edge, index, out TerrainQuad neighbor)
+                ? neighbor.Depth
+                : 15;
+
+            signature |= (depth & 0xF) << (edge * 4);
+        }
+
+        return signature;
+    }
+
+    /// <summary>
     /// 把本块四条边中"邻居更粗"的那些边，吸附到邻居边的折线上。
     ///
     /// 为什么不做受限四叉树 + 三角扇：那需要邻居深度、公共边重排索引，
@@ -434,6 +461,45 @@ public static class TerrainPatchMesh
             // 垂直的那条边也经过同一个角，中点距离很近，但整条边方向完全不同。
             PickFacingEdge(surface, candidate, quad, edge, out double distance);
 
+            if (distance > quad.ArcLength(surface.MeanRadius) * 0.5)
+                return false;
+
+            neighbor = candidate;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryFindCoarserNeighbor(
+        TerrainSurface surface,
+        in TerrainQuad quad,
+        int edge,
+        TerrainLeafIndex index,
+        out TerrainQuad neighbor)
+    {
+        neighbor = default;
+
+        (double u, double v) = EdgeMidpoint(quad, edge);
+        double delta = Math.Max(quad.Size * 0.25, 1e-6);
+
+        // 同列表版：只探两档，继续放大 delta 会跨过邻居落到不相邻的块上。
+        for (int attempt = 0; attempt < 2; attempt++, delta *= 2.0)
+        {
+            Double3 probe = edge switch
+            {
+                0 => CubeSphere.ToDirection(quad.Face, u, quad.V0 - delta),
+                1 => CubeSphere.ToDirection(quad.Face, u, quad.V1 + delta),
+                2 => CubeSphere.ToDirection(quad.Face, quad.U0 - delta, v),
+                _ => CubeSphere.ToDirection(quad.Face, quad.U1 + delta, v),
+            };
+
+            TerrainQuad? found = index.FindLeaf(probe);
+
+            if (found is not { } candidate || candidate == quad) continue;
+            if (candidate.Depth >= quad.Depth) return false;
+
+            PickFacingEdge(surface, candidate, quad, edge, out double distance);
             if (distance > quad.ArcLength(surface.MeanRadius) * 0.5)
                 return false;
 

@@ -266,14 +266,14 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
             }
         );
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _auroraCompositePipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
         _commandBuffer.Draw(3, 1, 0, 0);

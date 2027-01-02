@@ -199,7 +199,7 @@ internal static partial class ShaderSources
         layout(set = 0, binding = 1) uniform sampler2DArray shadowMaps;
 
         // Material textures. Fixed size because the descriptor array is fixed; -1 means "not bound".
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[96];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[128];
 
         // Cube shadow map for the first point light.
         layout(set = 0, binding = 7) uniform sampler2DArray pointShadowMap;
@@ -521,14 +521,18 @@ internal static partial class ShaderSources
             return lit / 25.0;
         }
 
-        // Mean linear albedo of the four Poly Haven detail maps (grass, rock, sand, snow), measured after sRGB
-        // decode. Dividing the sample by its material mean turns the real photograph into a texture-contrast
+        // Mean linear albedo of the four detail maps (grass, rock, sand, snow), measured after sRGB decode.
+        // Current maps are Doubao image_gen textures periodised into 1024² tiles by _scratch/make_doubao_details.py
+        // (re-run its mean printout whenever the detail set is replaced); the Poly Haven CC0 backup means were
+        // grass (0.15813, 0.11908, 0.04921) / rock (0.25013, 0.21764, 0.17523) / sand (0.22409, 0.17203, 0.10797) /
+        // snow (0.37901, 0.37856, 0.38863).
+        // Dividing the sample by its material mean turns the real photograph into a texture-contrast
         // multiplier around 1.0, so it adds real grain and hue variation without double-darkening the macro map.
         const vec3 DetailAlbedoMean[4] = vec3[4](
-            vec3(0.15813, 0.11908, 0.04921),
-            vec3(0.25013, 0.21764, 0.17523),
-            vec3(0.22409, 0.17203, 0.10797),
-            vec3(0.37901, 0.37856, 0.38863)
+            vec3(0.12339, 0.17323, 0.06151),
+            vec3(0.26626, 0.20796, 0.16002),
+            vec3(0.55205, 0.32886, 0.18300),
+            vec3(0.74665, 0.76027, 0.81745)
         );
 
         // Anti-tiling detail sampling: the detail maps repeat every ~20 m, so one tap shows the same
@@ -1810,6 +1814,14 @@ internal static partial class ShaderSources
 
         // Additive bloom chain, half resolution.
         layout(set = 1, binding = 0) uniform sampler2D bloomMap;
+        // x: bloom enabled, y: supersampling enabled, z/w: 1 / output width, 1 / output height.
+        layout(push_constant) uniform CompositePush
+        {
+            float bloomEnabled;
+            float ssaaEnabled;
+            float outTexelX;
+            float outTexelY;
+        } compositePush;
 
         // Screen-space reflection result (rgb: reflected colour, a: confidence).
         layout(set = 0, binding = 13) uniform sampler2D ssrMap;
@@ -1834,10 +1846,9 @@ internal static partial class ShaderSources
             return clamp((color * ((a * color) + b)) / ((color * ((c * color) + d)) + e), 0.0, 1.0);
         }
 
-        void main()
+        // Linear HDR scene colour at <uv>: scene resolve + SSR replacement + premultiplied transparent layer.
+        vec3 CompositeSceneHdr(vec2 uv)
         {
-            // NDC y = -1 is the top of the target, which is texture row 0, so no flip is needed.
-            vec2 uv = (vNdc * 0.5) + 0.5;
             vec3 hdr = textureLod(sceneColor, uv, 0.0).rgb;
 
             // Screen-space reflections replace the shaded colour where the ray march found something.
@@ -1847,24 +1858,47 @@ internal static partial class ShaderSources
                 hdr = mix(hdr, ssr.rgb, clamp(ssr.a * frame.effectParams.y, 0.0, 1.0));
             }
 
-            // Atmosphere scattering has already been applied to the opaque scene before the additive
-            // particles / plume / plasma were drawn, so emissive effects sit on top of it.
-
             // Transparent surfaces rendered into their own target (they refract the resolved scene); the layer
             // is premultiplied, so compositing is a lerp towards it.
             vec4 transparent = textureLod(transparentMap, uv, 0.0);
-            hdr = (hdr * (1.0 - clamp(transparent.a, 0.0, 1.0))) + transparent.rgb;
+            return (hdr * (1.0 - clamp(transparent.a, 0.0, 1.0))) + transparent.rgb;
+        }
 
-            // Exposure, then bloom: the chain already carries the exposed highlights, so it is added after the
-            // exposure multiply and before the tone curve. That keeps bright embers glowing instead of turning
-            // into flat white patches.
-            vec3 exposed = (hdr * frame.postParams.x)
-                + (textureLod(bloomMap, uv, 0.0).rgb * frame.bloomParams.z);
-
+        // Exposure -> bloom (already scaled by visibility) -> ACES -> sRGB transfer for one subsample.
+        vec3 CompositeDisplay(vec3 hdr, vec3 bloom)
+        {
+            vec3 exposed = (hdr * frame.postParams.x) + bloom;
             vec3 mapped = ToneMapAces(exposed);
+            return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+        }
 
-            // The swapchain format is UNORM, so the sRGB transfer lives here rather than in hardware.
-            mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+        void main()
+        {
+            // NDC y = -1 is the top of the target, which is texture row 0, so no flip is needed.
+            vec2 uv = (vNdc * 0.5) + 0.5;
+            float bloomWeight = compositePush.bloomEnabled > 0.5 ? frame.bloomParams.z : 0.0;
+            vec3 bloom = textureLod(bloomMap, uv, 0.0).rgb * bloomWeight;
+
+            vec3 mapped;
+            if (compositePush.ssaaEnabled > 0.5)
+            {
+                // Supersampling resolve: the HDR scene was rendered at a higher internal resolution. Gather four
+                // subsamples inside this output pixel (2x2 box at +/-0.25 output pixel; with a 2x scale each tap
+                // lands on an exact render pixel centre, with 1.5x it is a tent over 1.5 render pixels), tone map
+                // each in display space and average — averaging display values keeps bright-over-dark edge
+                // coverage instead of letting one bright subsample dominate.
+                vec2 o = vec2(compositePush.outTexelX, compositePush.outTexelY) * 0.25;
+                mapped = vec3(0.0);
+                mapped += CompositeDisplay(CompositeSceneHdr(uv + vec2(-o.x, -o.y)), bloom);
+                mapped += CompositeDisplay(CompositeSceneHdr(uv + vec2( o.x, -o.y)), bloom);
+                mapped += CompositeDisplay(CompositeSceneHdr(uv + vec2(-o.x,  o.y)), bloom);
+                mapped += CompositeDisplay(CompositeSceneHdr(uv + vec2( o.x,  o.y)), bloom);
+                mapped *= 0.25;
+            }
+            else
+            {
+                mapped = CompositeDisplay(CompositeSceneHdr(uv), bloom);
+            }
 
             // One code unit of interleaved gradient noise: cheap, and it breaks up banding in the sky and
             // in the broad falloffs the tone curve produces.
@@ -1887,6 +1921,7 @@ internal static partial class ShaderSources
         layout(location = 0) in vec2 vNdc;
         layout(location = 0) out vec4 outColor;
         layout(set = 0, binding = 8) uniform sampler2D sceneColor;
+        layout(push_constant) uniform AtmospherePush { float scatterEnabled; } atmospherePush;
 
         #if MSAA_DEPTH
         layout(set = 0, binding = 10) uniform sampler2DMS sceneDepth;
@@ -1916,7 +1951,10 @@ internal static partial class ShaderSources
             vec4 scene = textureLod(sceneColor, uv, 0.0);
             vec3 hdr = scene.rgb;
 
+            if (atmospherePush.scatterEnabled > 0.5)
+            {
         __ATMOSPHERE_BLOCK__
+            }
 
             outColor = vec4(hdr, scene.a);
         }
@@ -3012,7 +3050,7 @@ internal static partial class ShaderSources
         layout(location = 0) in vec3 vShadowWorld;
         layout(location = 1) in vec2 vUv;
 
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[96];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[128];
         """;
 
     private const string ShadowMaskedFragmentBody = """

@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Brutal.GlfwApi;
 using Brutal.ImGuiApi;
@@ -20,6 +22,8 @@ using TSP.Core.Vessels;
 using TSP.Core.Water;
 using TSP.Core.World;
 using TSP.Viewer;
+using VerificationLayer = TSP.Render.VerificationLayer;
+using VerificationLayers = TSP.Render.VerificationLayers;
 
 // ─────────────────────────────────────────────────────────────
 // TSP Viewer · 星系视图 + 工程面板
@@ -110,6 +114,14 @@ static unsafe void Run()
     // 必须在创建窗口之前调用。
     Program.ImmDisableIME(0);
 
+    // 验证层清单：不开窗、不初始化 Vulkan，供 scripts\verify.cmd 和 AI 在构建后直接查询。
+    if (Environment.GetCommandLineArgs().Contains("--list-layers"))
+    {
+        bool json = Environment.GetCommandLineArgs().Contains("--json");
+        Console.WriteLine(json ? VerificationLayers.DescribeCatalogJson() : VerificationLayers.DescribeCatalog());
+        return;
+    }
+
     // 自毁开关：用来验证崩溃取证链路真的能工作。
     // 不先证明它有效，就不能指望它在真实崩溃时给出证据。
     if (Environment.GetCommandLineArgs().Contains("--crash-test"))
@@ -169,6 +181,31 @@ static unsafe void Run()
             : "[aa] smaa：SMAA 1x（合成之后、UI 之前）");
     }
 
+    // 超采样（SSAA）：`--ssaa <1..2>`，HDR 场景按输出分辨率 × 倍率渲染，再在合成 pass 里 4 抽头色调映射下采样。
+    // 默认 1×（关闭）：实测 1080p 下 1.5× 像素量 2.25 倍，RTX 2060 SUPER 上地面/看天视角 GPU 帧从 ~15 ms 涨到
+    // ~33–35 ms（26 fps 左右），代价过高；GPU 有余量时用 `--ssaa 1.25` 或 `--ssaa 1.5` 开。
+    float supersampleScale = 1.0f;
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int ssaaIndex = Array.IndexOf(argv, "--ssaa");
+        if (ssaaIndex >= 0 && ssaaIndex + 1 < argv.Length)
+        {
+            if (float.TryParse(argv[ssaaIndex + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed)
+                && parsed >= 1.0f && parsed <= 2.0f)
+            {
+                supersampleScale = parsed;
+            }
+            else
+            {
+                Log.Warn($"[ssaa] 无效倍率“{argv[ssaaIndex + 1]}”，按 {supersampleScale:0.##} 处理（可选 1..2）");
+            }
+        }
+
+        Log.Info(supersampleScale > 1.0f
+            ? $"[ssaa] {supersampleScale:0.##}x 超采样（HDR 内部渲染 + 合成下采样）"
+            : "[ssaa] 关闭（1x）");
+    }
+
     // 零件模型：`--no-models` 退回程序化圆柱（A/B 与离线对照用）。manifest 入库，glTF 由
     // scripts\fetch-models.cmd 从 GitHub Releases 拉到 data/models；模型贴图必须在构造渲染器之前并入纹理表。
     bool useModels = !Environment.GetCommandLineArgs().Contains("--no-models");
@@ -194,6 +231,81 @@ static unsafe void Run()
         if (shotIndex >= 0 && shotIndex + 1 < argv.Length)
             screenshotRequest = argv[shotIndex + 1];
     }
+
+    // ── 分层验证截图 ──
+    // `--verify-out <目录> --verify-layers "a;b"` 由 scripts\verify.cmd 传入：一次冻结帧只拍明确列出的表达式。
+    // 低层入口 `--layer <表达式> --shot <路径>` 只拍一张；普通 `--shot` 仍是整帧兼容入口。
+    string? verifyOutDir = null;
+    bool verifyTemporary = false;
+    var layerExpressions = new List<string>();
+    var layerMasks = new List<VerificationLayer>();
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        int outIndex = Array.IndexOf(argv, "--verify-out");
+        if (outIndex >= 0 && outIndex + 1 < argv.Length)
+            verifyOutDir = argv[outIndex + 1];
+        verifyTemporary = argv.Contains("--verify-temp");
+
+        int listIndex = Array.IndexOf(argv, "--verify-layers");
+        bool fromVerifyArg = listIndex >= 0;
+        string? rawLayers = null;
+        if (fromVerifyArg && listIndex + 1 < argv.Length)
+            rawLayers = argv[listIndex + 1];
+        else
+        {
+            int layerIndex = Array.LastIndexOf(argv, "--layer");
+            if (layerIndex >= 0 && layerIndex + 1 < argv.Length)
+                rawLayers = argv[layerIndex + 1];
+        }
+
+        if (rawLayers is not null)
+        {
+            char separator = fromVerifyArg ? ';' : ',';
+            foreach (string part in rawLayers.Split(separator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!VerificationLayers.TryParseExpression(part, out VerificationLayer mask, out string layerError))
+                {
+                    string message = $"[verify] invalid --layer '{part}': {layerError}";
+                    Console.Error.WriteLine(message);
+                    Log.Error(message);
+                    Environment.ExitCode = 2;
+                    return;
+                }
+                layerExpressions.Add(part);
+                layerMasks.Add(mask);
+            }
+        }
+
+        if (verifyOutDir is not null && layerExpressions.Count == 0)
+        {
+            const string message = "[verify] --verify-out requires --verify-layers (no implicit all shot)";
+            Console.Error.WriteLine(message);
+            Log.Error(message);
+            Environment.ExitCode = 2;
+            return;
+        }
+
+        if (verifyOutDir is null && screenshotRequest is not null && layerExpressions.Count > 1)
+        {
+            const string message = "[verify] multiple --layer expressions need scripts\\verify.cmd (or --verify-out)";
+            Console.Error.WriteLine(message);
+            Log.Error(message);
+            Environment.ExitCode = 2;
+            return;
+        }
+    }
+
+    // `--cam-*`：自由相机，独立于玩法镜头；解析在空间/时间状态就绪后进行，规格错误在开窗前就拒绝。
+    if (!CameraShot.TryParse(Environment.GetCommandLineArgs(), out CameraShot? cameraShot, out string cameraError))
+    {
+        string message = $"[verify] invalid camera spec: {cameraError}";
+        Console.Error.WriteLine(message);
+        Log.Error(message);
+        Environment.ExitCode = 2;
+        return;
+    }
+
+    bool layerShotRequested = layerMasks.Count > 0;
 
     // --burn <秒>：启动后自动满油门燃烧指定时长（无人值守的点火验证）。
     double burnSeconds = -1.0;
@@ -248,6 +360,39 @@ static unsafe void Run()
         }
     }
 
+    // --character-demo：在 Tulth 地面（航天中心锚点）生成角色演示实例；--anim-clip <名> 选择动作；
+    // --anim-time <秒> 把播放头冻结在指定时间（确定性截图用）；--character-count <n> 生成多个（间距 1.8 m）。
+    // --character-control：第三人称操控模式（scripts\play-astronaut.cmd）——WASD 相对镜头行走、Shift 奔跑、
+    // 空格跳跃、鼠标拖动环绕、滚轮缩放；自带 Idle / Walk / Jump 动画切换，启动后直接站在航天中心锚点上。
+    bool characterControl = false;
+    bool characterDemo = false;
+    string? characterClip = null;
+    float? characterFixedTime = null;
+    int characterCount = 1;
+    float characterHeight = 1.5f;
+    {
+        string[] argv = Environment.GetCommandLineArgs();
+        characterControl = argv.Contains("--character-control");
+        characterDemo = argv.Contains("--character-demo") || characterControl;
+        int clipIndex = Array.LastIndexOf(argv, "--anim-clip");
+        if (clipIndex >= 0 && clipIndex + 1 < argv.Length)
+            characterClip = argv[clipIndex + 1];
+        int timeIndex = Array.LastIndexOf(argv, "--anim-time");
+        if (timeIndex >= 0 && timeIndex + 1 < argv.Length &&
+            double.TryParse(argv[timeIndex + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedAnimTime))
+            characterFixedTime = (float)parsedAnimTime;
+        int countIndex = Array.LastIndexOf(argv, "--character-count");
+        if (countIndex >= 0 && countIndex + 1 < argv.Length &&
+            int.TryParse(argv[countIndex + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedCharacterCount) &&
+            parsedCharacterCount > 0)
+            characterCount = Math.Min(parsedCharacterCount, 16);
+        int heightIndex = Array.LastIndexOf(argv, "--character-height");
+        if (heightIndex >= 0 && heightIndex + 1 < argv.Length &&
+            float.TryParse(argv[heightIndex + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out float parsedCharacterHeight) &&
+            parsedCharacterHeight > 0.1f)
+            characterHeight = parsedCharacterHeight;
+    }
+
     // --audio-render <wav> [--audio-render-seconds <秒>]：离线渲染程序化发动机自检脚本（不开窗、不碰声卡）。
     {
         string[] argv = Environment.GetCommandLineArgs();
@@ -268,6 +413,14 @@ static unsafe void Run()
 
     // ── 星系与视角状态 ────────────────────────────────────────
     StarSystem system = TolarSystem.Create();
+    if (cameraShot?.BodyId is { } freeBodyId && system.Find(freeBodyId) is null)
+    {
+        string message = $"[verify] unknown camera frame body '{freeBodyId}'";
+        Console.Error.WriteLine(message);
+        Log.Error(message);
+        Environment.ExitCode = 2;
+        return;
+    }
     CelestialBody focus = system.Require("tulth");
 
     // ── 地表数据 ──────────────────────────────────────────
@@ -473,14 +626,83 @@ static unsafe void Run()
         (float)sunTravelAtStart.Z);
 
     IReadOnlyDictionary<string, PartModel>? partModels = null;
+    TSP.Render.GltfContent? vabInterior = null;
+    Dictionary<string, TSP.Render.GltfContent>? spaceCenterModules = null;
+    TSP.Core.Physics.SpaceCenterColliderSet? spaceCenterColliders = null;
+    // 零件 / VAB / 航天中心 / 角色共用同一张纹理槽查找表：同一 (路径, 采样器) 只占一个槽。
+    var assetSlots = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     if (useModels)
     {
         partModels = PartModelCatalog.Load(PartModelCatalog.ManifestPath, Environment.CurrentDirectory, textureSources);
         Log.Info($"[models] 已加载 {partModels.Count} 个零件模型，纹理表 {textureSources.Count}/{TSP.Render.VulkanRenderer.MaxTextures}");
+
+        // VAB 室内场景模型（本地资产生成物，不入库）：地面划线/墙板/看台/楼梯/龙门吊/旗帜等。
+        // 缺失时 VAB 退回原来的无贴图白盒房间；纹理槽由 LoadShared 追加进共享纹理表（表格上限会统一检查）。
+        string vabInteriorPath = Path.Combine(Environment.CurrentDirectory, "data", "models", "vab-interior", "vab-interior.gltf");
+        if (File.Exists(vabInteriorPath))
+        {
+            vabInterior = TSP.Render.GltfImporter.LoadShared(vabInteriorPath, textureSources, assetSlots);
+            Log.Info(
+                $"[vab] 室内模型已加载：{vabInterior.Objects.Length} 个绘制对象，纹理表 {textureSources.Count}/{TSP.Render.VulkanRenderer.MaxTextures}");
+        }
+        else
+        {
+            Log.Info($"[vab] 未找到室内模型 '{vabInteriorPath}'，VAB 使用无贴图白盒房间（tools/blender/vab_interior.py 可重建）");
+        }
+
+        // 航天中心（室外）：4 套综合设施 + 共用通讯站/指挥中心/路网，每个模块一个 glTF（tools/blender/space_center.py）。
+        // 缺任意模块就整体跳过（场地不显示，不报错）；全部在位才注册。
+        string spaceCenterDir = Path.Combine(Environment.CurrentDirectory, "data", "models", "space-center");
+        var loadedModules = new Dictionary<string, TSP.Render.GltfContent>(StringComparer.Ordinal);
+        int spaceCenterObjects = 0;
+        bool spaceCenterComplete = true;
+        foreach (string moduleName in TSP.Core.World.SpaceCenterSite.ModuleNames)
+        {
+            string modulePath = Path.Combine(spaceCenterDir, moduleName + ".gltf");
+            if (!File.Exists(modulePath))
+            {
+                spaceCenterComplete = false;
+                Log.Info($"[space-center] 缺少模块 '{modulePath}'，航天中心场地不加载（tools/blender/space_center.py 可重建）");
+                break;
+            }
+
+            TSP.Render.GltfContent content = TSP.Render.GltfImporter.LoadShared(modulePath, textureSources, assetSlots);
+            loadedModules[moduleName] = content;
+            spaceCenterObjects += content.Objects.Length;
+        }
+
+        if (spaceCenterComplete)
+        {
+            spaceCenterModules = loadedModules;
+            Log.Info(
+                $"[space-center] 场模型已加载：{loadedModules.Count} 个模块、{spaceCenterObjects} 个绘制对象，纹理表 {textureSources.Count}/{TSP.Render.VulkanRenderer.MaxTextures}");
+
+            // 建筑碰撞网格（与 glTF 同目录的 colliders.bin）：缺失时只退回地形碰撞，不阻止场景渲染。
+            string colliderPath = Path.Combine(spaceCenterDir, "colliders.bin");
+            spaceCenterColliders = TSP.Core.Physics.SpaceCenterColliderSet.TryLoad(colliderPath, msg => Log.Info(msg));
+            if (spaceCenterColliders is not null)
+            {
+                Log.Info(
+                    $"[space-center] 碰撞网格已加载：{spaceCenterColliders.ModuleCount} 个模块、{spaceCenterColliders.LocalTriangleCount} 个本地三角、摆位后 {spaceCenterColliders.PlacedTriangleCount} 个静态三角");
+            }
+        }
     }
     else
     {
         Log.Info("[models] --no-models：零件保持程序化圆柱");
+    }
+
+    // ── 角色目录（--character-demo 时才加载；纹理必须在 VulkanRenderer 构造前进入共享表）──
+    IReadOnlyDictionary<string, CharacterModelAsset>? characterModels = null;
+    if (characterDemo)
+    {
+        characterModels = CharacterModelCatalog.Load(
+            CharacterModelCatalog.ManifestPath,
+            Environment.CurrentDirectory,
+            textureSources,
+            assetSlots
+        );
+        Log.Info($"[characters] 已加载 {characterModels.Count} 个角色模型，纹理表 {textureSources.Count}/{TSP.Render.VulkanRenderer.MaxTextures}");
     }
 
     Log.Stage("renderer init");
@@ -490,7 +712,8 @@ static unsafe void Run()
         keyLightDirection,
         textureSources.ToArray(),
         lowQuality ? TSP.Render.RenderQuality.Low : TSP.Render.RenderQuality.High,
-        antiAliasing);
+        antiAliasing,
+        supersampleScale);
     Log.Info($"[gpu] {host.Renderer.Summary}");
 
     Glfw.PInvoke.FocusWindow(host.Window);
@@ -635,13 +858,9 @@ static unsafe void Run()
     double collisionImpactTime = 0.0;
     double lastCollisionLogTime = -1.0;
     long collisionLoggedFrame = -1;
-    VesselCollisionWorld? collisionWorld = null;
-    double collisionActivatedTime = 0.0;
     Double3 collisionInitialVelocityA = default;
     Double3 collisionInitialVelocityB = default;
     double collisionInitialRelativeSpeed = 0.0;
-    double collisionLastContactTime = -1.0;
-    long collisionSeenContactFrames = 0;
 
     // 开局是否直接把船放在母星地表（船轴朝天顶、静止）。
     //
@@ -699,10 +918,7 @@ static unsafe void Run()
             Log.Info("[aurora] --no-aurora：不提交任何极光体");
     }
 
-    // 地面模式的接触求解器。
-    // 不只在 --ground 时创建：飞船从空中撞地时也必须挂上，否则走的是旧弹簧模型
-    // （姿势会被弹簧"顶正"，与分支里的手感不一致）。创建时机见主循环的 groundState 跳变检测。
-    BepuContactWorld? bepuWorld = null;
+    // 旧的地面接触求解器已并入 PhysicsScheduler 的局部物理世界（不再有共享的单船 bepuWorld）。
 
     // 是否允许用 Bepu（--no-bepu 回退到自研弹簧-阻尼，两条路径都有测试守着）。
     bool useBepu = !Environment.GetCommandLineArgs().Contains("--no-bepu");
@@ -850,6 +1066,23 @@ static unsafe void Run()
     bool vabActive = launchArgs.Contains("--vab") || vabDemo || vabTest || vabMenuStart || vabLaunchTest || vabSideDemo
         || vabToolsTest || vabNodeTest || vabScrollTest;
     var vab = new VabSession { MenuOpen = vabMenuStart };
+    // --vab-view <yaw>,<pitch>,<distance>,<focusY>：调试/截图用固定 VAB 机位（弧度/米，同 VabOrbitCamera.SetView）。
+    {
+        string[] vabViewArgv = Environment.GetCommandLineArgs();
+        int vabViewIndex = Array.IndexOf(vabViewArgv, "--vab-view");
+        if (vabViewIndex >= 0 && vabViewIndex + 1 < vabViewArgv.Length)
+        {
+            string[] parts = vabViewArgv[vabViewIndex + 1].Split(',');
+            if (parts.Length == 4
+                && double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double vabYaw)
+                && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double vabPitch)
+                && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double vabDistance)
+                && double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double vabFocusY))
+            {
+                vab.Camera.SetView(vabYaw, vabPitch, vabDistance, vabFocusY);
+            }
+        }
+    }
     const string VabCraftPath = "saves/tulsat-1.craft";
 
     // VAB 零件栏：取零件目录全部零件（含侧向分离器）；--vab-scroll-test 时重复几遍测试滚动。
@@ -951,6 +1184,10 @@ static unsafe void Run()
     bool placeOnGroundRequested = false;
     bool stageRequested = false;
     bool shiftDown = false;
+    // 宇航员操控模式（--character-control）的按键状态与控制器（首次进入飞行视图且地形就绪时创建）。
+    bool charForward = false, charBack = false, charLeft = false, charRight = false, charJumpRequested = false;
+    CharacterController? characterController = null;
+    long characterControlLogFrame = -1;
 
     void ClearHeldInput()
     {
@@ -961,6 +1198,7 @@ static unsafe void Run()
         placeOnGroundRequested = false;
         stageRequested = false;
         shiftDown = false;
+        charForward = charBack = charLeft = charRight = charJumpRequested = false;
     }
 
     void HandleKey(GlfwKey key, GlfwKeyAction action)
@@ -1109,6 +1347,21 @@ static unsafe void Run()
             }
 
             return;
+        }
+
+        // 宇航员操控模式：WASD 驱动角色行走（不再操舵飞船），空格触发跳跃，Shift 奔跑（shiftDown 已在上面更新）。
+        if (characterControl)
+        {
+            switch (key)
+            {
+                case GlfwKey.W: charForward = down; return;
+                case GlfwKey.S: charBack = down; return;
+                case GlfwKey.A: charLeft = down; return;
+                case GlfwKey.D: charRight = down; return;
+                case GlfwKey.Space:
+                    if (pressed) charJumpRequested = true;
+                    return;
+            }
         }
 
         switch (key)
@@ -1261,7 +1514,11 @@ static unsafe void Run()
         // ImGui 捕获鼠标时（拖面板、拉滚动条）不要同时转相机
         if (dragging && !ImGui.GetIO().WantCaptureMouse)
         {
-            if (flightView)
+            if (characterControl && characterController is not null)
+            {
+                characterController.Orbit(pos.X - lastX, pos.Y - lastY);
+            }
+            else if (flightView)
             {
                 flightYaw -= (pos.X - lastX) * 0.006;
                 flightPitch = Math.Clamp(flightPitch + (pos.Y - lastY) * 0.006, -1.45, 1.45);
@@ -1304,7 +1561,11 @@ static unsafe void Run()
 
         if (menuOpen || ImGui.GetIO().WantCaptureMouse) return;
 
-        if (flightView)
+        if (characterControl && characterController is not null)
+        {
+            characterController.Zoom(offset.Y);
+        }
+        else if (flightView)
         {
             // 真实视图：10 m 到 50 km。再远飞船就只剩一个像素，没有意义。
             flightDistance = Math.Clamp(flightDistance * Math.Pow(1.15, -offset.Y), 10.0, 50_000.0);
@@ -1443,6 +1704,17 @@ static unsafe void Run()
         new("tunar-1", tunarProbe, tunarAssembly),
     };
     FleetMember activeMember = fleet[0];
+
+    // 统一物理调度器（docs/physics/0002）：物理气泡内的船都放进同一个 Bepu 多刚体世界自由碰撞，
+    // 气泡外的船按解析轨道/冻结位姿零成本待着；进入靠预测（接触之前就物化），不靠"碰到才启动"。
+    PhysicsScheduler physics = new PhysicsScheduler(
+        system,
+        body => terrainSurfaces.TryGetValue(body.Id, out TerrainSurface? registeredSurface) ? registeredSurface : null,
+        spaceCenterColliders,
+        log: message => Log.Info(message));
+    foreach (FleetMember registered in fleet)
+        physics.Register(registered.Vessel);
+    physics.SetActive(vessel);
     Log.Info($"[fleet] vessels={fleet.Count} active={activeMember.Id} " +
              $"parts={assembly.Parts.Count}/{tunarAssembly.Parts.Count} " +
              $"tunar-1 body={tunarProbe.Body.Id} altitude={tunarProbe.SurfaceAltitudeAt(simTime) / 1000.0:F1}km " +
@@ -1651,22 +1923,7 @@ static unsafe void Run()
         Log.Info($"[reentry] init alt={entryAltitude / 1000.0:F1}km speed={entrySpeed:F0}m/s fpa={flightPath * 180.0 / Math.PI:F1}deg");
     }
 
-    // Bepu 求解器内部跑在**随天体自转的体固连系**里（地形网格固定不动）。
-    // 把飞船的惯性位置/速度/姿态换算到体固连系再 Rebuild：初始放置与以后落地共用。
-    void RebuildSolverInBodyFrame(BepuContactWorld solver, Vessel ship, Double3 worldUp, double time)
-    {
-        Double3 worldPosition = ship.PositionAt(time);
-        Double3 bodyUp = ship.Body.DirectionToBody(worldUp, time);
-        Double3 bodyPosition = ship.Body.WorldToBody(worldPosition, time);
-        Double3 worldRelativeVelocity = ship.StateAt(time).Velocity
-                                        - ship.Body.SurfaceVelocityAt(worldPosition);
-        Double3 bodyVelocity = ship.Body.WorldToBody(worldRelativeVelocity, time);
-        var bodyOrientation = ship.Body.WorldOrientationToBody(ship.Attitude.Orientation, time);
-        if (solver.UsesCompoundShape)
-            solver.Rebuild(bodyUp, ship.MassProperties, bodyPosition, bodyOrientation, bodyVelocity);
-        else
-            solver.Rebuild(bodyUp, ship.TotalMass, bodyPosition, bodyOrientation, bodyVelocity);
-    }
+    // （旧的 RebuildSolverInBodyFrame 已删除：体固连系的换算现在由 PhysicsScheduler / LocalPhysicsWorld 负责。）
 
     if (startOnGround)
     {
@@ -1678,6 +1935,7 @@ static unsafe void Run()
         Double3 towardSunBody = terrainBody.DirectionToBody(towardSun, simTime);
         Double3 seaTangentBody = default;
         Double3 landingSpotBody;
+        bool spawnOnSpaceCenterPad = false;
         if (seasideStart)
         {
             landingSpotBody = FindSeasideLandingSpot(terrainSurface, towardSunBody, out seaTangentBody);
@@ -1692,6 +1950,12 @@ static unsafe void Run()
                 spotNow, spotActivity);
             auroraGroundSiteBody = landingSpotBody;
             auroraGroundSiteValid = true;
+        }
+        else if (useBepu && terrainBody.Id == TSP.Core.World.SpaceCenterSite.BodyId && spaceCenterModules is not null)
+        {
+            // 默认出生点改到航天中心 0 号发射台的发射台中心（场地原点 = 台心，台面比地形高 10 m + 台座 1.5 m）。
+            landingSpotBody = TSP.Core.World.SpaceCenterSite.AnchorDirection;
+            spawnOnSpaceCenterPad = true;
         }
         else
         {
@@ -1731,6 +1995,13 @@ static unsafe void Run()
 
         vessel.PlaceOnSurface(terrainSurface, landingDirection, simTime);
 
+        if (spawnOnSpaceCenterPad)
+        {
+            double lift = TSP.Core.World.SpaceCenterSite.DefaultSpawnLiftMeters;
+            vessel.RaiseOnSurface(landingDirection, lift);
+            Log.Info($"[ground] 航天中心发射台出生：0 号发射台中心，抬高 {lift:F1} m（台面 10 + 洞口罩栅 0.08）站上发射台栅格");
+        }
+
         if (double.IsFinite(sideVelocity) && Math.Abs(sideVelocity) > 0.0)
         {
             // 沿地表切向给初速。方向取"径向 × +Y"，极点处退化时换 +Z。
@@ -1745,20 +2016,17 @@ static unsafe void Run()
                  $"body={vessel.Body.Id} landed={vessel.IsOnSurface} " +
                  $"sunAngle={Math.Acos(Math.Clamp(Double3.Dot(landingDirection, towardSun), -1.0, 1.0)) * 180.0 / Math.PI:F1}°");
 
-        // ── 地面物理交给 Bepu ──
-        // 碰撞盒半高取"质心到最低接触点"的距离，盒底才与真实船底对齐；
-        // 用 CenterOfMassHeight 会把船垫高一米多（踩过）。
+        // ── 地面物理交给统一的局部物理世界 ──
+        // 出生点在物理气泡内：立刻物化成刚体（发射台/地面本来就是建筑/地形碰撞体的一部分，
+        // 不靠假锁位姿，接触由世界里的真实碰撞体给出）。
         if (useBepu)
         {
-            bepuWorld = vessel.Assembly is { } assemblyForSolver
-                ? new BepuContactWorld(terrainSurface, assemblyForSolver, vessel.PropellantMass)
-                : new BepuContactWorld(terrainSurface, hullWidth: 2.4, hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
-
-            RebuildSolverInBodyFrame(bepuWorld, vessel, landingDirection, simTime);
-            vessel.ContactSolver = bepuWorld;
-
-            Log.Info($"[ground] 接触求解器：Bepu（{(bepuWorld.UsesCompoundShape ? "零件复合凸体" : "单盒")}，" +
-                     $"\u6e7f\u8d28\u5fc3 {vessel.CenterOfMassHeight:F2} m）");
+            bool promoted = physics.PromoteNow(vessel, simTime);
+            LocalPhysicsWorld? world = physics.WorldOf(vessel);
+            Log.Info($"[ground] 物理世界：{(promoted ? "已物化" : "物化失败")}（" +
+                     $"{(vessel.InPhysicsWorld ? "逐零件复合凸体" : "未入世界")}，" +
+                     $"湿质心 {vessel.CenterOfMassHeight:F2} m，" +
+                     $"地形瓦片 {world?.ActiveTileCount ?? 0} 块 / 建筑静态体 {world?.ActiveStructureCount ?? 0}）");
         }
         else
         {
@@ -1851,6 +2119,14 @@ static unsafe void Run()
     // GC 会把帧时间拉成锯齿。
     var terrainScratch = new MeshVertex[terrainPatchVertexCount];
     var terrainLeaves = new List<TerrainQuad>(1024);
+    // 叶子集合的空间索引：邻居查询从 O(叶子数) 降到 O(深度)，每帧选完后重建一次。
+    var terrainLeafIndex = new TerrainLeafIndex();
+    // 上一次真正跑 LOD 选择的观察者位置与输入引用：贴地静止/慢走时复用上一帧叶子，
+    // 不必每帧重走四叉树 + 平衡（地面视角的 CPU 瓶颈之一）。
+    Double3 terrainSelectObserver = default;
+    bool terrainSelectValid = false;
+    TerrainLodState? terrainSelectState = null;
+    TerrainSurface? terrainSelectSurface = null;
 
     // 持久化 LOD 状态：临界深度的方块靠迟滞维持现状，不会逐帧翻转（闪烁的来源）。
     // 1.8 比默认 1.3 更"粘"：展开后要明显不需要了才收缩，代价是少量多余顶点。
@@ -1928,7 +2204,71 @@ static unsafe void Run()
     // 以前这里是"把顶点按索引展开写进映射缓冲 + push constant 里带缩放"，现在每份几何都是一个
     // 渲染器网格句柄：天体球与飞船零件各注册一次，之后每帧只往 Scene 里塞变换。
     var extract = new RenderExtract(host.Renderer, terrainLodSettings.PatchResolution, bodyTextureIndices, lowQuality);
+    if (characterModels is not null)
+        extract.RegisterCharacters(characterModels);
     var orbitMarkers = new OrbitMarkerSet();
+
+    // 统一的截图入口：飞行/地图与 VAB 两个整帧循环都走这里，保证按层截图、自由相机和清单逻辑只有一份。
+    bool CaptureRequestedFrame(
+        string viewMode,
+        string? sceneLabel,
+        in ViewerCamera captureCamera,
+        double simTimeNow,
+        double nearNow,
+        double farNow,
+        double fovNow,
+        bool uiPresent)
+    {
+        if (shotTaken)
+            return false;
+
+        if (verifyOutDir is not null)
+        {
+            shotTaken = true;
+            host.Window.ShouldClose = true;
+            VerificationCapture.Capture(
+                host,
+                extract.Scene,
+                layerExpressions,
+                layerMasks,
+                verifyOutDir,
+                verifyTemporary,
+                viewMode,
+                sceneLabel,
+                Log.Frame,
+                simTimeNow,
+                captureCamera,
+                nearNow,
+                farNow,
+                fovNow,
+                Environment.GetCommandLineArgs()
+            );
+            Log.Info($"[verify] captured {layerExpressions.Count} requested shot(s) into {Path.GetFullPath(verifyOutDir)}");
+            host.Window.ShouldClose = true;
+            return true;
+        }
+
+        if (screenshotRequest is null)
+            return false;
+
+        shotTaken = true;
+        host.Window.ShouldClose = true;
+        if (layerMasks.Count == 1)
+        {
+            extract.Scene.VerificationMask = layerMasks[0];
+            host.Draw(extract.Scene);
+            Log.Info($"[verify] direct shot layer='{layerExpressions[0]}' ({VerificationLayers.FormatMask(layerMasks[0])})");
+        }
+        else
+        {
+            Log.Info("[shot] full composite capture; use scripts\\verify.cmd --layer <expr> for layer-isolated shots");
+        }
+
+        string written = host.SaveLastFrame(screenshotRequest);
+        Log.Info($"[shot] 已保存 {written}（{host.Width}x{host.Height}）");
+        host.Window.ShouldClose = true;
+        return true;
+    }
 
     // 地图视图的航天器点击菜单状态（跨帧保留）。
     FleetMember? vesselMenuMember = null;
@@ -1988,17 +2328,12 @@ static unsafe void Run()
             Log.Info($"[camera] glide -> {target.Id} offset={cameraGlideEyeOffset.Length:F2}m");
         }
 
-        if (bepuWorld is not null)
-        {
-            bepuWorld.Dispose();
-            bepuWorld = null;
-        }
-
-        vessel.ContactSolver = null;
+        // 切换受控船只换活动引用：两艘船都可以留在同一个物理世界里，不释放任何求解器。
         vessel.Control.Throttle = 0.0;
 
         activeMember = target;
         vessel = target.Vessel;
+        physics.SetActive(vessel);
         assembly = target.Assembly;
         throttle = 0.0;
         vessel.Control.Throttle = 0.0;
@@ -2030,6 +2365,11 @@ static unsafe void Run()
 
     // VAB 零件栏：直接取零件目录（全部 cfg，含侧向分离器），新增零件自动出现在栏里。
     extract.RegisterVabParts(vabParts, partModels);
+    if (vabInterior is not null)
+        extract.RegisterVabInterior(vabInterior);
+    if (spaceCenterModules is not null)
+        extract.RegisterSpaceCenter(spaceCenterModules);
+    // 可见零件图标槽 + 1 个信息框大预览槽。
     var vabIconSlots = new RenderExtract.VabIconSlot[vabParts.Count + 1];
 
     // 从 VAB 的 LAUNCH 按钮（或 --vab-launch-test）把当前装配好的树状载具投入飞行：
@@ -2040,14 +2380,8 @@ static unsafe void Run()
         List<CraftPart> layout = vab.Craft.ExportLayout();
         VesselAssembly launched = VesselAssembly.FromLayout("Tulsat-1", layout);
 
-        // 先把旧受控船的接触求解器释放掉：VAB 发射会替换 tulsat-1 这条舰队记录。
-        if (bepuWorld is not null)
-        {
-            bepuWorld.Dispose();
-            bepuWorld = null;
-        }
-
-        vessel.ContactSolver = null;
+        // VAB 发射会替换 tulsat-1 这条舰队记录：旧船先从调度器/物理世界摘掉。
+        physics.Unregister(vessel);
         vessel.Control.Throttle = 0.0;
 
         var launchedVessel = new Vessel(
@@ -2120,13 +2454,17 @@ static unsafe void Run()
             FindSunlitLandingSpot(terrainSurface, launchSunBody), simTime);
         vessel.PlaceOnSurface(terrainSurface, launchDirection, simTime);
 
-        if (useBepu)
+        // 新船登记进调度器并立刻物化（出生在地面/航天中心落点）。
+        physics.Reset(simTime);
+        foreach (FleetMember member in fleet)
         {
-            bepuWorld?.Dispose();
-            bepuWorld = new BepuContactWorld(terrainSurface, launched, vessel.PropellantMass);
-            RebuildSolverInBodyFrame(bepuWorld, vessel, launchDirection, simTime);
-            vessel.ContactSolver = bepuWorld;
+            if (!ReferenceEquals(member.Vessel, vessel))
+                physics.Register(member.Vessel);
         }
+        physics.Register(vessel);
+        physics.SetActive(vessel);
+        if (useBepu)
+            physics.PromoteNow(vessel, simTime);
 
         lastGroundState = -1;
         solverIsWaterborne = false;
@@ -2140,12 +2478,7 @@ static unsafe void Run()
     // ── 分离环：把一艘船从分离环处拆成两半 ──
     int separationCounter = 0;
 
-    // 刚分离的两半之间的碰撞免疫：分离瞬间两半的碰撞体还嵌在一起（罩子套着发动机、分离环贴着发动机底面），
-    // 若立刻互相碰撞会被求解器按重叠接触"焊"住分不开。免疫到 15 s 或包围球间隙 > 4 m 为止。
-    var separationImmunity = new Dictionary<(FleetMember A, FleetMember B), double>(4);
-
-    bool IsSeparationImmune(FleetMember a, FleetMember b) =>
-        separationImmunity.ContainsKey((a, b)) || separationImmunity.ContainsKey((b, a));
+    // 分离免疫已改由 PhysicsScheduler.IgnorePair 管理（世界里的限时 pair 过滤）。
 
     // 触发分离环后调用：把对应航天器在分离环处拆成两个舰队成员——
     //   · 留在原船的（含分离环本体与下方/内侧部件）沿用原成员与 Id；
@@ -2194,22 +2527,10 @@ static unsafe void Run()
 
             gameAudio.PlayDecouple();
 
-            // 碰撞求解域绑的是旧刚体：先让域内所有船退回解析轨道再拆，下一帧粗相会按新船重建。
-            if (collisionWorld is not null)
-            {
-                collisionWorld.ReleaseVessels(time);
-                collisionWorld.Dispose();
-                collisionWorld = null;
-            }
-
-            // 地面接触求解器同样绑着旧装配体的复合碰撞体：释放后两半按各自位置重新进入自由飞行，
-            // 贴地的一侧由常规落地判定接管。
-            if (ReferenceEquals(oldVessel, vessel) && bepuWorld is not null)
-            {
-                bepuWorld.Dispose();
-                bepuWorld = null;
-                oldVessel.ContactSolver = null;
-            }
+            // 旧船从物理世界里摘掉：两半各自按分离瞬间的状态重建刚体。
+            bool oldWasInWorld = oldVessel.InPhysicsWorld;
+            bool oldWasGrounded = oldVessel.IsOnGround;
+            physics.Unregister(oldVessel);
 
             OrbitState state = oldVessel.StateAt(time);
             AttitudeState attitude = oldVessel.Attitude;
@@ -2291,8 +2612,19 @@ static unsafe void Run()
 
             var detachedMember = new FleetMember(detachedId, detachedVessel, split.Detached);
             fleet.Add(detachedMember);
-            separationImmunity[(target, detachedMember)] = time;
             extract.RegisterVessel(detachedId, split.Detached, partModels);
+
+            // 两半都登记进调度器；分离瞬间的碰撞体还嵌在一起 → 限时/限间隙忽略彼此接触。
+            physics.Register(remainingVessel);
+            physics.Register(detachedVessel);
+            if ((oldWasGrounded || oldWasInWorld) && useBepu)
+            {
+                physics.PromoteNow(remainingVessel, time);
+                physics.PromoteNow(detachedVessel, time);
+            }
+            physics.IgnorePair(remainingVessel, detachedVessel, time);
+            if (ReferenceEquals(target, activeMember))
+                physics.SetActive(remainingVessel);
 
             var remainingLineage = new int[split.Remaining.Parts.Count];
             for (int i = 0; i < remainingLineage.Length; i++)
@@ -2392,76 +2724,7 @@ static unsafe void Run()
     // 上一帧窗口是否处于最小化（跳过渲染）；恢复时用它在下一帧强制重建交换链。
     bool wasMinimized = false;
 
-    // 粗相扫描：任意两艘可碰撞的船（同一中心天体、解析滑行、相对接近且粗包围球接近）→ 启动逐零件碰撞求解器。
-    // 同一碰撞域内可包含多艘相邻的船；粗包围球只用于触发，不参与碰撞面/冲量的计算。
-    void TryActivateCollisionWorld()
-    {
-        for (int i = 0; i < fleet.Count; i++)
-        {
-            for (int j = i + 1; j < fleet.Count; j++)
-            {
-                Vessel first = fleet[i].Vessel;
-                Vessel second = fleet[j].Vessel;
-                if (ReferenceEquals(first, second)) continue;
-                if (IsSeparationImmune(fleet[i], fleet[j])) continue;
-                if (!ReferenceEquals(first.Body, second.Body)) continue;
-                if (!VesselCollisionProximity.CanCollide(first) || !VesselCollisionProximity.CanCollide(second))
-                    continue;
-
-                // 宽相：逐零件包围球进入余量，且余量内的某对零件在互相接近——
-                // 相对速度按零件接触点算（含两船姿态角速度 ω×r），所以两船没有平动、
-                // 只是姿态转到侧挂件扫到对方时也会触发精确求解。
-                if (!VesselCollisionProximity.HasApproachingParts(
-                        first, second, simTime, VesselCollisionProximity.ActivateMargin,
-                        out double broadGap, out double approachSpeed))
-                    continue;
-
-                Double3 origin = (first.PositionAt(simTime) + second.PositionAt(simTime)) * 0.5;
-                var world = new VesselCollisionWorld(first.Body, origin, simTime);
-                if (!world.AddVessel(first, simTime) || !world.AddVessel(second, simTime))
-                {
-                    world.Dispose();
-                    continue;
-                }
-
-                // 同时把附近同天体的其它可碰撞船纳入同一个碰撞域（避免三船互撞时漏掉中间那艘）。
-                for (int k = 0; k < fleet.Count; k++)
-                {
-                    Vessel extra = fleet[k].Vessel;
-                    if (world.Contains(extra) || !ReferenceEquals(extra.Body, first.Body))
-                        continue;
-                    if (!VesselCollisionProximity.CanCollide(extra))
-                        continue;
-
-                    bool nearAny = VesselCollisionProximity.PartGap(extra, first, simTime) < VesselCollisionProximity.ActivateMargin
-                                   || VesselCollisionProximity.PartGap(extra, second, simTime) < VesselCollisionProximity.ActivateMargin;
-                    if (nearAny)
-                        world.AddVessel(extra, simTime);
-                }
-
-                // 域里若同时含刚分离的两半（比如旁边还有第三艘船在撞），告诉求解器忽略这两半之间的接触。
-                for (int x = 0; x < fleet.Count; x++)
-                {
-                    if (!world.Contains(fleet[x].Vessel)) continue;
-                    for (int y = x + 1; y < fleet.Count; y++)
-                    {
-                        if (world.Contains(fleet[y].Vessel) && IsSeparationImmune(fleet[x], fleet[y]))
-                            world.IgnorePair(fleet[x].Vessel, fleet[y].Vessel);
-                    }
-                }
-
-                collisionWorld = world;
-                collisionActivatedTime = simTime;
-                collisionLastContactTime = -1.0;
-                collisionSeenContactFrames = 0;
-                Log.Info($"[collision] begin t={simTime:F2}s vessels={world.VesselCount} " +
-                         $"a={first.Id} b={second.Id} broadGap={broadGap:F2}m approach={approachSpeed:F2}m/s " +
-                         $"parts={first.Assembly?.Parts.Count}/{second.Assembly?.Parts.Count} " +
-                         $"compoundShapes=per-part");
-                return;
-            }
-        }
-    }
+    // 旧的 TryActivateCollisionWorld 已删除：船-船/船-地形/船-建筑的进入统一由 PhysicsScheduler 预测式物化。
 
     while (!host.Window.ShouldClose)
     {
@@ -2528,12 +2791,12 @@ static unsafe void Run()
 
             if (sepTest)
             {
-                if (sepTestPhase == 0 && Log.Frame >= 12 && (!sepTestWaitCollision || collisionWorld is not null))
+                if (sepTestPhase == 0 && Log.Frame >= 12 && (!sepTestWaitCollision || fleet[0].Vessel.InPhysicsWorld))
                 {
                     sepTestPhase = 1;
                     sepTestPhaseFrame = Log.Frame;
                     Log.Info($"[sep-test] before fleet={fleet.Count} active={activeMember.Id} " +
-                             $"collision={(collisionWorld is not null)} " +
+                             $"collision={(fleet[0].Vessel.InPhysicsWorld)} " +
                              $"stages={vessel.Staging?.StageCount ?? -1} next={vessel.Staging?.NextStageIndex ?? -1} " +
                              $"parts={vessel.Assembly?.Parts.Count ?? 0} cmd={vessel.Assembly?.IsCommandable}");
                     // 第一级：下发动机点火（走与空格相同的 stageRequested 路径）。
@@ -2752,7 +3015,7 @@ static unsafe void Run()
                         && vessel.Body.Id == "tulth"
                         && terrainBody.Id == "tulth"
                         && ReferenceEquals(assembly, fleet[0].Assembly)
-                        && (!vessel.IsOnSurface || bepuWorld is not null);
+                        && (!vessel.IsOnSurface || vessel.ContactSolver is not null);
                     Log.Info($"[multi-test] switch-back {(pass ? "PASS" : "FAIL")} active={activeMember.Vessel.Id} " +
                              $"body={vessel.Body.Id} terrain={terrainBody.Id} landed={vessel.IsOnSurface} " +
                              $"solver={(vessel.ContactSolver is not null)} probeBody={tunarProbe.Body.Id}");
@@ -3102,9 +3365,15 @@ static unsafe void Run()
                     if (clicked)
                     {
                         if (VabUi.HitMenuButton(0, mouse, host.Width, host.Height, uiScale))
+                        {
                             vab.MenuOpen = false;
+                            Program.UiClickHook?.Invoke();
+                        }
                         else if (VabUi.HitMenuButton(1, mouse, host.Width, host.Height, uiScale))
+                        {
+                            Program.UiClickHook?.Invoke();
                             requestExit = true;
+                        }
                     }
                 }
                 else
@@ -3154,10 +3423,12 @@ static unsafe void Run()
                     }
                     else if (clicked && overExit)
                     {
+                        Program.UiClickHook?.Invoke();
                         requestExit = true;
                     }
                     else if (clicked && VabUi.HitLoadButton(mouse, host.Width, uiScale))
                     {
+                        Program.UiClickHook?.Invoke();
                         if (File.Exists(VabCraftPath))
                         {
                             try
@@ -3184,10 +3455,12 @@ static unsafe void Run()
                     }
                     else if (clicked && VabUi.HitSaveButton(mouse, host.Width, uiScale))
                     {
+                        Program.UiClickHook?.Invoke();
                         SaveVabCraft();
                     }
                     else if (clicked && VabUi.HitLaunchButton(mouse, host.Width, uiScale))
                     {
+                        Program.UiClickHook?.Invoke();
                         if (SaveVabCraft()) launchRequested = true;
                     }
                     else if (clicked && overStaging)
@@ -3196,6 +3469,7 @@ static unsafe void Run()
                                 out int stagePart, out int stageDir)
                             && vab.Craft.MovePartStage(stagePart, stageDir))
                         {
+                            Program.UiClickHook?.Invoke();
                             vab.Status = $"Stage moved (part {stagePart})";
                             Log.Info($"[vab] stage moved part={stagePart} dir={stageDir} " +
                                      $"groups={vab.Craft.GetStageGroups().Count}");
@@ -3205,6 +3479,7 @@ static unsafe void Run()
                     {
                         if (toolbar.Move.Contains(mouse))
                         {
+                            Program.UiClickHook?.Invoke();
                             vab.Tool = vab.Tool == VabToolMode.Move ? VabToolMode.None : VabToolMode.Move;
                             vab.GizmoAxis = -1;
                             vab.GizmoHasPivot = false;
@@ -3213,6 +3488,7 @@ static unsafe void Run()
                         }
                         else if (toolbar.Rotate.Contains(mouse))
                         {
+                            Program.UiClickHook?.Invoke();
                             vab.Tool = vab.Tool == VabToolMode.Rotate ? VabToolMode.None : VabToolMode.Rotate;
                             vab.GizmoAxis = -1;
                             vab.GizmoHasPivot = false;
@@ -3221,6 +3497,7 @@ static unsafe void Run()
                         }
                         else if (toolbar.WithConnected.Contains(mouse))
                         {
+                            Program.UiClickHook?.Invoke();
                             vab.IncludeConnected = !vab.IncludeConnected;
                             vab.Status = vab.IncludeConnected ? "Move/rotate: with attached parts" : "Move/rotate: single part";
                         }
@@ -3278,6 +3555,11 @@ static unsafe void Run()
                                 {
                                     vab.Status = "First part placed at center";
                                     Log.Info($"[vab] first part placed at center id={vabParts[item].Id} parts={vab.Craft.Count}");
+                                    gameAudio.PlayVabSnap();
+                                }
+                                else if (vab.Craft.IsCarrying)
+                                {
+                                    gameAudio.PlayVabPick();
                                 }
                             }
                         }
@@ -3320,6 +3602,7 @@ static unsafe void Run()
                             {
                                 if (partMenu.Close.Contains(mouse))
                                 {
+                                    Program.UiClickHook?.Invoke();
                                     vab.ClosePartMenu();
                                 }
                                 else if (overPartMenu)
@@ -3369,7 +3652,10 @@ static unsafe void Run()
                             {
                                 // 点击放置：吸附到节点就按节点接上，没吸附就自由放在光标位置。
                                 if (vab.Craft.ConfirmCarry() is not null)
+                                {
+                                    gameAudio.PlayVabSnap();
                                     vab.Status = "Part placed";
+                                }
                             }
                             else if (altDown && hasRay
                                 && vab.Craft.Raycast(pickCamera.Eye, rayDir, out int copyHit, out _))
@@ -3380,6 +3666,7 @@ static unsafe void Run()
                                 {
                                     vab.Status = "Copied part - click to place";
                                     Log.Info($"[vab] copy part part={copyHit} parts={vab.Craft.Count} carried={vab.Craft.CarriedParts.Count}");
+                                    gameAudio.PlayVabPick();
                                 }
                             }
                             else if (vab.Tool != VabToolMode.None && gizmoHover >= 0)
@@ -3444,7 +3731,8 @@ static unsafe void Run()
                             else if (hasRay && vab.Craft.Raycast(pickCamera.Eye, rayDir, out int hitIndex, out _))
                             {
                                 vab.ClosePartMenu();
-                                vab.TryPickUp(hitIndex);
+                                if (vab.TryPickUp(hitIndex))
+                                    gameAudio.PlayVabPick();
                             }
                         }
 
@@ -3516,6 +3804,7 @@ static unsafe void Run()
                             if (vab.Craft.IsCarrying)
                             {
                                 vab.CancelCarry();
+                                gameAudio.PlayVabCancel();
                                 vab.ClosePartMenu();
                                 vab.CloseSidebarInfo();
                             }
@@ -3771,14 +4060,9 @@ static unsafe void Run()
                 if (Log.Frame == 1)
                     Log.Info($"[boot] 首帧提交于启动后 {(Environment.TickCount64 - bootTick) / 1000.0:F2}s（{(lowQuality ? "low" : "high")} 画质）");
 
-                if (!shotTaken && screenshotRequest is not null && Log.Frame >= shotFrame)
-                {
-                    shotTaken = true;
-
-                    string written = host.SaveLastFrame(screenshotRequest);
-                    Log.Info($"[shot] 已保存 {written}（{host.Width}x{host.Height}）");
-                    host.Window.ShouldClose = true;
-                }
+                if (Log.Frame >= shotFrame
+                    && CaptureRequestedFrame("vab", "vab", vabCamera, simTime, 0.05, 300.0, fovY, uiPresent: true))
+                    continue;
 
                 if (framesToRun > 0 && Log.Frame >= framesToRun)
                 {
@@ -3873,64 +4157,14 @@ static unsafe void Run()
             if (vessel.IsBurning)
                 effectiveScale = Math.Min(effectiveScale, warpRates[engineWarpMaxIndex]);
 
-            // 物理模式锁 1x：接触求解是固定步长的，高 warp 下一帧跨过几十秒
-            // 会让“落地/弹起”直接跳过整个接触过程。
-            //
-            // 判据是"求解器还挂着"而不只是"贴着地"：撞地弹起后 IsOnSurface 会变 false，
-            // 但船仍在物理气泡里（求解器继续推进），这时也必须锁 1x，
-            // 否则一帧几百步会把弹起过程整段糊掉。
-            if (vessel.IsOnGround)
+            // 物理时段锁 1x：活动船贴地/接触，或物理世界里还有清醒刚体（固定 tick 接触不能跨帧跳过）。
+            // 不再有"两船接近到 120 m 就锁 1x"的粗判：接近事件由调度器预测，到接触之前自动物化。
+            if (vessel.IsOnGround || (useBepu && physics.RequiresRealtime))
                 effectiveScale = Math.Min(effectiveScale, 1.0);
 
             // 大气内再入（LocalFlight 且空气有效）限 10x：热平衡与粒子/壳层都以可观察的速度推进。
             if (vessel.Regime == PhysicsRegime.LocalFlight && vessel.AirData.Valid)
                 effectiveScale = Math.Min(effectiveScale, 10.0);
-
-            // 宽相粗包围球接近到碰撞余量内，或已经在碰撞求解域里：压到 1x，避免高 warp 一帧跨过接触。
-            if (collisionWorld is not null)
-            {
-                effectiveScale = Math.Min(effectiveScale, 1.0);
-            }
-            else if (fleet.Count > 1)
-            {
-                double nearestFleetGap = double.PositiveInfinity;
-                for (int fi = 0; fi < fleet.Count; fi++)
-                {
-                    for (int fj = fi + 1; fj < fleet.Count; fj++)
-                    {
-                        Vessel fa = fleet[fi].Vessel;
-                        Vessel fb = fleet[fj].Vessel;
-                        if (IsSeparationImmune(fleet[fi], fleet[fj])) continue;
-                        if (!VesselCollisionProximity.CanCollide(fa) || !VesselCollisionProximity.CanCollide(fb))
-                            continue;
-                        double pairGap = VesselCollisionProximity.PartGap(fa, fb, simTime);
-                        if (pairGap < nearestFleetGap)
-                            nearestFleetGap = pairGap;
-                    }
-                }
-
-                // 只有"还在靠近"的船对才锁 1x：刚分离/并行飞行的两半不该因为间距小就把时间加速卡死。
-                if (nearestFleetGap < VesselCollisionProximity.WarpClampGap)
-                {
-                    for (int fi = 0; fi < fleet.Count && effectiveScale > 1.0; fi++)
-                    {
-                        for (int fj = fi + 1; fj < fleet.Count; fj++)
-                        {
-                            Vessel fa = fleet[fi].Vessel;
-                            Vessel fb = fleet[fj].Vessel;
-                            if (IsSeparationImmune(fleet[fi], fleet[fj])) continue;
-                            if (!VesselCollisionProximity.CanCollide(fa) || !VesselCollisionProximity.CanCollide(fb))
-                                continue;
-                            if (VesselCollisionProximity.HasApproachingParts(fa, fb, simTime,
-                                    VesselCollisionProximity.WarpClampGap, out _, out _))
-                            {
-                                effectiveScale = Math.Min(effectiveScale, 1.0);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
 
             effectiveScaleNow = effectiveScale;
 
@@ -4111,120 +4345,66 @@ static unsafe void Run()
 
             // Water waves animate on wall time in the renderer; keep buoyancy on the same clock.
             vessel.WaterTimeOffset = now - simTime;
-
-            // 唯一的时间入口：滑行解析求值、点火 RK4 积分、结束时检查 SOI。
-            Log.Stage("sim sync");
-            vessel.SyncTo(system, simTime);
-
-            // 非受控航天器：照样按同一 simTime 推解析轨道/SOI，但不吃键盘/油门/SAS 输入；
-            // 贴地或挂着求解器的非受控船冻结当前状态，避免在无求解器的情况下走地面弹簧路径。
             foreach (FleetMember member in fleet)
+                member.Vessel.WaterTimeOffset = now - simTime;
+
+            // 唯一的时间入口：统一物理调度器（docs/physics/0002）。
+            //   · 物理气泡内的船：由 LocalPhysicsWorld 整世界固定 tick 推进（船-地形/建筑/船-船自由碰撞）；
+            //   · 气泡外的船：解析轨道 / 自身局部飞行（Vessel.SyncTo），零物理成本；
+            //   · 即将接触（地表/水面/其它船）的船：在接触之前的 tick 被预测物化进世界。
+            Log.Stage("sim sync");
+            if (useBepu)
             {
-                if (ReferenceEquals(member, activeMember))
-                    continue;
+                physics.SetActive(vessel);
+                physics.AdvanceTo(system, simTime);
 
-                Vessel other = member.Vessel;
-                if (other.IsOnSurface || other.ContactSolver is not null)
-                    continue;
-
-                other.WaterTimeOffset = now - simTime;
-                other.SyncTo(system, simTime);
-            }
-
-            // 分离免疫到期 / 两半已经明显分开后解除：时间上限 15 s，或包围球间隙 > 4 m。
-            if (separationImmunity.Count > 0)
-            {
-                List<(FleetMember A, FleetMember B)>? expired = null;
-                foreach (KeyValuePair<(FleetMember A, FleetMember B), double> entry in separationImmunity)
+                // 显著撞击通知 → 音效 / 碰撞测试日志（取代旧的 collisionWorld 触发块）。
+                foreach (VesselContactNotice notice in physics.RecentContacts)
                 {
-                    double elapsed = simTime - entry.Value;
-                    bool clear = elapsed > 15.0
-                        || (elapsed > 0.2 && VesselCollisionProximity.PartGap(
-                                entry.Key.A.Vessel, entry.Key.B.Vessel, simTime) > 4.0);
-                    if (clear)
+                    if (notice.OtherTag == StaticColliderTag.Vessel || notice.ApproachSpeed > 2.0)
                     {
-                        expired ??= new List<(FleetMember, FleetMember)>();
-                        expired.Add(entry.Key);
+                        ui.Say("collision", simTime);
+                        gameAudio.PlayImpact(Math.Clamp(notice.ApproachSpeed / 10.0, 0.2, 1.0));
                     }
-                }
-
-                if (expired is not null)
-                {
-                    foreach ((FleetMember A, FleetMember B) key in expired)
-                        separationImmunity.Remove(key);
-                    Log.Info($"[collision] separation immunity cleared pairs={expired.Count}");
-                }
-            }
-
-            // ── 船-船碰撞：粗相（包围球）触发 → 逐零件 Bepu 复合碰撞体求解 → 分离后交回解析轨道 ──
-            // 粗相只决定"什么时候启动精确求解"（绝不参与碰撞响应）；真正的碰撞面是每艘船每个零件的
-            // 圆柱/凸包（PartCompoundShape），与地面 Bepu 接触完全同一套几何。
-            if (collisionWorld is not null)
-            {
-                collisionWorld.AdvanceTo(simTime);
-
-                // 这一帧内至少有一个 tick 发生接触（即使最后一个 tick 已分开也要记到）。
-                bool contactThisFrame = collisionWorld.ContactFrames > collisionSeenContactFrames;
-                if (contactThisFrame)
-                {
-                    collisionSeenContactFrames = collisionWorld.ContactFrames;
-                    collisionLastContactTime = simTime;
 
                     if (now - lastCollisionLogTime > 0.2 || collisionLoggedFrame != Log.Frame)
                     {
                         lastCollisionLogTime = now;
                         collisionLoggedFrame = Log.Frame;
-                        Log.Info($"[collision] t={simTime:F2}s vessels={collisionWorld.VesselCount} " +
-                                 $"contacts={collisionWorld.LastContactCount} contactFrames={collisionWorld.ContactFrames}");
+                        Log.Info($"[physics] contact self={notice.Self.Id} " +
+                                 $"other={notice.Other?.Id ?? notice.OtherTag.ToString()} " +
+                                 $"approach={notice.ApproachSpeed:F2}m/s restitution={notice.RestitutionApplied}");
                     }
 
-                    ui.Say("collision", simTime);
-                    gameAudio.PlayImpact(1.0);
-
-                    if (collisionTest && collisionTestPhase == 0)
+                    if (collisionTest && collisionTestPhase == 0 && notice.OtherTag == StaticColliderTag.Vessel)
                     {
                         collisionTestPhase = 1;
                         collisionImpactTime = simTime;
-                        Log.Info($"[collision-test] impact PASS t={simTime:F2}s side={collisionTestSide} contacts={collisionWorld.LastContactCount} " +
-                                 $"contactFrames={collisionWorld.ContactFrames} " +
+                        Log.Info($"[collision-test] impact PASS t={simTime:F2}s side={collisionTestSide} " +
+                                 $"approach={notice.ApproachSpeed:F2} " +
                                  $"vA={fleet[0].Vessel.VelocityAt(simTime).Length:F2} " +
                                  $"vB={fleet[1].Vessel.VelocityAt(simTime).Length:F2}");
-                    }
-                }
-
-                // 接触结束后保持 0.25 s 无接触才交回解析轨道：接触流形偶然消失一两帧时
-                // 立刻释放会让两船在仍有残留速度时重新触发碰撞域（来回切换且越陷越深）。
-                bool contactEnded = collisionWorld.ContactFrames > 0
-                    && !contactThisFrame
-                    && collisionLastContactTime >= 0.0
-                    && simTime - collisionLastContactTime >= 0.25;
-                bool farApart = collisionWorld.AllBroadGapsAbove(simTime, VesselCollisionProximity.ReleaseMargin);
-                if (contactEnded || farApart)
-                {
-                    int contactFrames = (int)Math.Min(collisionWorld.ContactFrames, int.MaxValue);
-                    long steps = collisionWorld.StepCalls;
-                    int contacts = 0;
-                    _ = contacts;
-                    collisionWorld.ReleaseVessels(simTime);
-                    collisionWorld.Dispose();
-                    collisionWorld = null;
-                    Log.Info($"[collision] release -> analytic orbits t={simTime:F2}s " +
-                             $"steps={steps} contactFrames={contactFrames}");
-
-                    if (collisionTest && !collisionTestSide && collisionTestPhase == 1)
-                    {
-                        collisionTestPhase = 2;
-                        collisionImpactTime = simTime;
                     }
                 }
             }
             else
             {
-                TryActivateCollisionWorld();
+                // --no-bepu：旧的逐船同步（自研弹簧接触路径）。
+                vessel.SyncTo(system, simTime);
+                foreach (FleetMember member in fleet)
+                {
+                    if (ReferenceEquals(member, activeMember))
+                        continue;
+
+                    Vessel other = member.Vessel;
+                    if (other.IsOnSurface || other.ContactSolver is not null)
+                        continue;
+
+                    other.SyncTo(system, simTime);
+                }
             }
 
-            if (collisionTest && collisionTestPhase == 1 && collisionTestSide
-                && simTime >= collisionImpactTime + 1.0)
+            if (collisionTest && collisionTestPhase == 1 && simTime >= collisionImpactTime + (collisionTestSide ? 1.0 : 0.4))
             {
                 collisionTestPhase = 3;
                 Vessel collidedA = fleet[0].Vessel;
@@ -4232,24 +4412,10 @@ static unsafe void Run()
                 double centerDistance = (collidedA.WorldPositionAt(simTime) - collidedB.WorldPositionAt(simTime)).Length;
                 double relSpeedAfter = (collidedB.WorldVelocityAt(simTime) - collidedA.WorldVelocityAt(simTime)).Length;
                 bool pass = collisionInitialRelativeSpeed - relSpeedAfter > 0.5;
-                Log.Info($"[collision-test] after {(pass ? "PASS" : "FAIL")} t={simTime:F2}s side=True " +
-                         $"centerDist={centerDistance:F2}m relSpeedBefore={collisionInitialRelativeSpeed:F2} " +
-                         $"relSpeedAfter={relSpeedAfter:F2} clusterActive={collidedA.CollisionPhysicsActive}");
-            }
-            else if (collisionTest && collisionTestPhase == 2 && simTime >= collisionImpactTime + 0.4)
-            {
-                collisionTestPhase = 3;
-                Vessel collidedA = fleet[0].Vessel;
-                Vessel collidedB = fleet[1].Vessel;
-                double centerDistance = (collidedA.WorldPositionAt(simTime) - collidedB.WorldPositionAt(simTime)).Length;
-                double relSpeedAfter = (collidedB.WorldVelocityAt(simTime) - collidedA.WorldVelocityAt(simTime)).Length;
-                bool pass = !collidedA.CollisionPhysicsActive && !collidedB.CollisionPhysicsActive
-                    && collidedA.HasValidOrbit && collidedB.HasValidOrbit
-                    && collisionInitialRelativeSpeed - relSpeedAfter > 0.5;
-                Log.Info($"[collision-test] after {(pass ? "PASS" : "FAIL")} t={simTime:F2}s " +
+                Log.Info($"[collision-test] after {(pass ? "PASS" : "FAIL")} t={simTime:F2}s side={collisionTestSide} " +
                          $"centerDist={centerDistance:F2}m relSpeedBefore={collisionInitialRelativeSpeed:F2} " +
                          $"relSpeedAfter={relSpeedAfter:F2} " +
-                         $"aBody={collidedA.Body.Id} bBody={collidedB.Body.Id} side=False");
+                         $"inWorld={collidedA.InPhysicsWorld}/{collidedB.InPhysicsWorld}");
             }
 
             // 点火可能就在 SyncTo 里开始：马上把挡位和"实际倍率"都收紧，后面的状态日志/面板同一帧就一致。
@@ -4281,90 +4447,26 @@ static unsafe void Run()
             }
 
             // 地面状态转换只打一行：落地/起飞是否真的发生，比看画面可靠。
+            // 接管不再在这里发生——进世界由调度器预测式物化（接触之前就已在世界里），
+            // 这里只读状态、打日志、放触地音效。
             int groundState = vessel.IsOnSurface ? 1 : 0;
             if (groundState != lastGroundState)
             {
                 Log.Info($"[ground] landed={groundState == 1} " +
                          $"alt={vessel.SurfaceAltitude:F2}m " +
                          $"vel={vessel.StateAt(simTime).Velocity.Length:F2}m/s " +
-                         $"validOrbit={vessel.HasValidOrbit}");
-
-                // ── 撞地时把接触求解器挂上 ──
-                // 之前这里只有 --ground 启动时创建的求解器，空中落地的船永远拿不到它，
-                // 一路走旧弹簧-阻尼模型。那条路径下姿态积分会被 StepAttitude 分流掉
-                // （"贴地且无求解器"时直接返回 0），倾斜的船冻在原地不动，
-                // 看起来就像落地那一下被摆正了。Bepu 按真实接触点解力与力矩，
-                // 60° 该翻就翻、10° 该站就站。
-                //
-                // 只在"刚落地"这一刻创建：此时姿态是撞击瞬间的真实姿态，
-                // 必须原样传给刚体，不能让它用默认单位四元数重新摆正。
-                if (groundState == 1 && useBepu && vessel.ContactSolver is null)
-                {
-                    // 地形在本次运行内不变，求解器建一次就复用；只有还没建过才创建。
-                    bepuWorld ??= vessel.Assembly is { } assemblyForSolver
-                        ? new BepuContactWorld(terrainSurface, assemblyForSolver, vessel.PropellantMass)
-                        : new BepuContactWorld(terrainSurface, hullWidth: 2.4,
-                            hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
-
-                    Double3 contactUp = vessel.PositionAt(simTime).Normalized;
-
-                    RebuildSolverInBodyFrame(bepuWorld, vessel, contactUp, simTime);
-
-                    vessel.ContactSolver = bepuWorld;
-
-                    double tiltDegrees = Math.Acos(Math.Clamp(
-                        Double3.Dot(vessel.Attitude.ThrustAxisWorld, contactUp), -1.0, 1.0)) * 180.0 / Math.PI;
-
-                    Log.Info($"[ground] 撞地接管：Bepu 求解器已挂上（姿态倾斜 {tiltDegrees:F1}°）");
-                }
+                         $"validOrbit={vessel.HasValidOrbit} inWorld={vessel.InPhysicsWorld}");
 
                 lastGroundState = groundState;
                 if (groundState == 1)
                     gameAudio.PlayTouchdown(1.0);
             }
 
+            // 航空中心低空/落水不再单独"挂求解器"：建筑碰撞体由世界按模块 AABB 逐块裁剪，
+            // 船的进入/退出全部由 PhysicsScheduler 的气泡与预测规则统一决定。
             // 音频：落水边沿状态跟踪（水花声在 ConsumeWaterEntry 处按冲击速度触发）。
             if (vessel.IsInWater != lastInWater)
                 lastInWater = vessel.IsInWater;
-
-            // ── 落水时把接触求解器挂上（浮力同样通过 Bepu 刚体积分）──
-            if (useBepu && vessel.ContactSolver is null && vessel.IsInWater && !vessel.IsOnSurface
-                && !vessel.CollisionPhysicsActive)
-            {
-                bepuWorld ??= vessel.Assembly is { } waterAssemblyForSolver
-                    ? new BepuContactWorld(terrainSurface, waterAssemblyForSolver, vessel.PropellantMass)
-                    : new BepuContactWorld(terrainSurface, hullWidth: 2.4,
-                        hullHalfHeight: Math.Max(0.5, -vessel.LowestContactOffset));
-
-                Double3 waterUp = vessel.PositionAt(simTime).Normalized;
-                RebuildSolverInBodyFrame(bepuWorld, vessel, waterUp, simTime);
-                vessel.ContactSolver = bepuWorld;
-                solverIsWaterborne = !vessel.IsOnSurface;
-
-                Log.Info($"[water] 落水接管：Bepu 求解器已挂上（吃水 {vessel.WaterImmersion * 100.0:F0}% 船高，水面净空 {vessel.WaterClearance:F2} m）");
-            }
-            else if (vessel.ContactSolver is not null && vessel.IsOnSurface)
-            {
-                solverIsWaterborne = false;
-            }
-
-            // ── 飞离地面后释放求解器 ──
-            // 物理模式由"有没有求解器"决定（见 Vessel.SyncTo），所以只要还挂着，
-            // 弹起、翻滚、再落地都在同一套物理里连续演化——这正是需要的。
-            // 但求解器是固定步长的，真飞远了必须交回解析轨道，否则 warp 下会白算。
-            //
-            // 阈值 2000 m：碰撞网格是 6000 m 见方（±3000），2 km 仍在物理气泡内，
-            // 也远超任何着陆弹跳（撞 30 m/s 才弹 1 m 量级）。
-            // 换句话说：只要还可能碰到地面，就交给 Bepu 算。
-            if (vessel.ContactSolver is not null && !vessel.IsOnSurface && !vessel.IsInWater
-                && (vessel.SurfaceAltitude > 2000.0
-                    || (solverIsWaterborne && vessel.WaterClearance > 3.0)))
-            {
-                vessel.ContactSolver = null;
-                solverIsWaterborne = false;
-
-                Log.Info($"[ground] 已离地 {vessel.SurfaceAltitude / 1000.0:F1} km，交回轨道积分");
-            }
 
             // ── 落水水花与海面泡沫环 ──
             if (vessel.ConsumeWaterEntry(out WaterEntryInfo waterEntry))
@@ -4428,6 +4530,13 @@ static unsafe void Run()
                     $"snap   t={simTime:F0}s r={vessel.PositionAt(simTime).Length / 1000.0:F0}km " +
                     $"a={snapshot.SemiMajorAxis:E4} e={snapshot.Eccentricity:F5} " +
                     $"prop={vessel.PropellantMass:F1}kg rem={vessel.BurnRemainingDeltaV:F0}m/s");
+
+                LocalPhysicsWorld? diagWorld = useBepu ? physics.WorldOf(vessel) : null;
+                Log.Info(
+                    $"phys   t={simTime:F1}s inWorld={vessel.InPhysicsWorld} alt={vessel.SurfaceAltitude:F2}m " +
+                    $"bodies={diagWorld?.VesselCount ?? 0} awake={diagWorld?.AwakeVesselCount ?? 0} " +
+                    $"tiles={diagWorld?.ActiveTileCount ?? 0} statics={diagWorld?.ActiveStructureCount ?? 0} " +
+                    $"contacts={diagWorld?.LastContactCount ?? 0} promoted={physics.PromoteCount} demoted={physics.DemoteCount}");
             }
 
             // 点火一结束就把时间加速交还给 1x。
@@ -4575,13 +4684,7 @@ static unsafe void Run()
 
                 vessel.AttachSurface(terrainSurface);
 
-                // Bepu 求解器绑着上一颗星的地形网格，换星必须重建，否则脚下是旧地面。
-                if (bepuWorld is not null)
-                {
-                    bepuWorld.Dispose();
-                    bepuWorld = null;
-                    vessel.ContactSolver = null;
-                }
+                // 每个天体的局部物理世界由 PhysicsScheduler 按天体分别持有（切换 SOI 后自然换到新天体的世界）。
 
                 Log.Info($"[terrain] 地形天体切换为 {terrainBody.Id}（渲染 / LOD / 缓存 / 碰撞同步）");
             }
@@ -4599,6 +4702,10 @@ static unsafe void Run()
             trackVesselWasActive = trackVessel;
 
             ViewerCamera camera;
+            double cameraFovY = fovY;
+            Double3 freeTarget = default;
+            double freeShotDistance = 0.0;
+            bool freeCameraActive = cameraShot is not null;
 
             if (flightView)
             {
@@ -4616,6 +4723,67 @@ static unsafe void Run()
                 // 地图视图默认绕焦点天体转；开启 F 跟踪后绕飞船转，飞船移动时镜头跟着走。
                 Double3 mapTarget = trackVessel ? vesselWorld : focusPosition;
                 camera = ViewerCamera.FromOrbit(mapTarget, yaw, pitch, distance, fovY);
+            }
+
+            // ── 宇航员操控模式（--character-control）：更新角色并按体固连帧环绕跟随 ──
+            bool characterControlled = false;
+            Double3 controlledCharBase = default;
+            Double3 controlledCharUp = default;
+            Double3 controlledCharFacing = default;
+            CharacterMotionState controlledCharMotion = default;
+
+            if (characterControl && flightView
+                && terrainSurfaces.TryGetValue(TSP.Core.World.SpaceCenterSite.BodyId, out TerrainSurface? controlledSurface))
+            {
+                CelestialBody controlledBody = system.Require(TSP.Core.World.SpaceCenterSite.BodyId);
+                if (characterController is null)
+                {
+                    Double3 startUp = TSP.Core.World.SpaceCenterSite.AnchorDirection;
+                    (Double3 startEast, _) = TerrainSurface.TangentBasis(startUp);
+                    characterController = new CharacterController(startUp, startEast, controlledSurface);
+                    Log.Info("[character] 操控模式启动：WASD 行走（相对镜头），Shift 奔跑，空格跳跃，鼠标左键拖动环绕，滚轮缩放，ESC 菜单");
+                }
+
+                controlledCharMotion = characterController.Update(
+                    (float)Math.Min(frameSeconds, 0.1),
+                    charForward, charBack, charLeft, charRight, shiftDown, charJumpRequested, controlledSurface
+                );
+                charJumpRequested = false;
+
+                double controlBodyAngle = controlledBody.RotationAngleAt(simTime);
+                double controlCos = Math.Cos(controlBodyAngle);
+                double controlSin = Math.Sin(controlBodyAngle);
+                Double3 SpinControlledBody(Double3 v) => new(
+                    (controlCos * v.X) + (controlSin * v.Z),
+                    v.Y,
+                    (-controlSin * v.X) + (controlCos * v.Z)
+                );
+
+                Double3 controlCenter = controlledBody.AbsolutePositionAt(simTime);
+                controlledCharUp = SpinControlledBody(characterController.BodyUp);
+                controlledCharBase = controlCenter + SpinControlledBody(characterController.BodyPosition);
+                controlledCharFacing = SpinControlledBody(characterController.BodyFacing);
+
+                (Double3 controlEastBody, _) = TerrainSurface.TangentBasis(characterController.BodyUp);
+                Double3 controlReference = SpinControlledBody(controlEastBody);
+                Double3 controlTarget = controlledCharBase + (controlledCharUp * (characterHeight * 0.62));
+                camera = ViewerCamera.FromOrbitAround(
+                    controlTarget, controlledCharUp, controlReference,
+                    characterController.CameraYaw, characterController.CameraPitch, characterController.CameraDistance, fovY
+                );
+                characterControlled = true;
+
+                if (Log.Frame == 1 || (Log.Frame % 30 == 0 && characterControlLogFrame != Log.Frame))
+                {
+                    characterControlLogFrame = Log.Frame;
+                    string state = characterController.IsAirborne ? "air"
+                        : characterController.IsJumping ? "jump"
+                        : controlledCharMotion.Moving ? "walk" : "idle";
+                    Log.Info(
+                        $"[character] 状态={state} speed={controlledCharMotion.PlanarSpeed:F2}m/s h={characterController.JumpHeight:F2}m " +
+                        $"yaw={characterController.CameraYaw:F2} dist={characterController.CameraDistance:F1}m"
+                    );
+                }
             }
 
             if (inspectBodyId is not null)
@@ -4646,8 +4814,31 @@ static unsafe void Run()
                 camera = ComputeAuroraCamera(auroraView!, system, terrainBody, terrainSurface, simTime, fovY, siteWeather, auroraGroundSiteBody);
             }
 
+            // 自由验证相机（--cam-*）：覆盖所有玩法机位，后面的跟随/滑行逻辑全部跳过。
+            if (cameraShot is not null)
+            {
+                camera = cameraShot.Resolve(
+                    system,
+                    simTime,
+                    vessel.Attitude.Orientation,
+                    vesselWorld,
+                    fovY,
+                    out cameraFovY,
+                    out freeTarget,
+                    out string resolvedFrame
+                );
+                freeShotDistance = Math.Max(1.0, camera.Eye.DistanceTo(freeTarget));
+                if (Log.Frame == shotFrame)
+                {
+                    Log.Info(
+                        $"[verify] free camera frame={resolvedFrame} eye=({camera.Eye.X:R},{camera.Eye.Y:R},{camera.Eye.Z:R}) "
+                        + $"target=({freeTarget.X:R},{freeTarget.Y:R},{freeTarget.Z:R}) fov={cameraFovY * 180.0 / Math.PI:F1}deg"
+                    );
+                }
+            }
+
             // 切换受控船（分离 / 地图菜单）：把旧视角锚定到新船位置上再平滑滑向正常环绕视角。
-            if (flightView && !inspectMode && !auroraViewActive && cameraGlideActive)
+            if (flightView && !inspectMode && !auroraViewActive && !freeCameraActive && cameraGlideActive)
             {
                 double glideT = Math.Clamp((now - cameraGlideStart) / CameraGlideDuration, 0.0, 1.0);
                 if (glideT >= 1.0)
@@ -4662,7 +4853,7 @@ static unsafe void Run()
                 }
             }
 
-            hasLastFrameCamera = flightView && !inspectMode && !auroraViewActive;
+            hasLastFrameCamera = flightView && !inspectMode && !auroraViewActive && !freeCameraActive;
             if (hasLastFrameCamera)
             {
                 lastFrameCamera = camera;
@@ -4694,7 +4885,31 @@ static unsafe void Run()
             float near;
             float far;
 
-            if (flightView && !inspectMode && auroraViewActive)
+            if (freeCameraActive)
+            {
+                double shotDistance = Math.Max(freeShotDistance, 1.0);
+                double sceneFar = shotDistance * 100.0;
+                double nearestSurface = double.MaxValue;
+                foreach (CelestialBody body in system.All)
+                {
+                    // Like the map view, never let the distant root star set the far plane: it would destroy
+                    // reversed-Z precision for close-up free-camera shots.
+                    if (body.IsRoot)
+                        continue;
+                    double centreDistance = (body.AbsolutePositionAt(simTime) - camera.Eye).Length;
+                    sceneFar = Math.Max(sceneFar, centreDistance + body.Radius);
+                    double surfaceDistance = centreDistance - body.Radius;
+                    if (surfaceDistance > 0.0)
+                        nearestSurface = Math.Min(nearestSurface, surfaceDistance);
+                }
+                if (nearestSurface == double.MaxValue)
+                    nearestSurface = shotDistance;
+                double autoNear = Math.Max(0.01, Math.Min(shotDistance * 1e-3, nearestSurface * 0.1));
+                double autoFar = Math.Max(shotDistance * 100.0, sceneFar * 1.05);
+                near = (float)(cameraShot!.NearMeters ?? autoNear);
+                far = (float)(cameraShot.FarMeters ?? autoFar);
+            }
+            else if (flightView && !inspectMode && auroraViewActive)
             {
                 // 极光固定机位：以相机高度与星球尺度定近远平面（地面 5 cm 近平面 / 轨道按高度略放）。
                 double planetFar = Math.Max(
@@ -4756,7 +4971,7 @@ static unsafe void Run()
                 far = (float)(sceneFar * 1.05);
             }
 
-            double viewDistance = flightView ? flightDistance : distance;
+            double viewDistance = freeCameraActive ? freeShotDistance : flightView ? flightDistance : distance;
 
             // ── 提取：相机、背景与太阳 ──
             // 相机交给渲染器时位置恒为原点：进 GPU 的一切都已经是相机相对坐标。
@@ -4766,7 +4981,7 @@ static unsafe void Run()
             // 相机站在地面上不动时，地形 patch、飞船、相机基、阴影中心的 double 输入全部恒定，
             // float 模型/视图矩阵不再随自转每帧重新舍入（否则近地高精度细节贴图会被放大成持续微抖）。
             double renderFrameRotation = flightView ? terrainBody.RotationAngleAt(simTime) : 0.0;
-            extract.BeginFrame(camera, fovY, near, far, flightView, renderFrameRotation);
+            extract.BeginFrame(camera, cameraFovY, near, far, flightView, renderFrameRotation);
 
             // 大气散射按相机高度与天体表面密度连续积分，不再有"多少公里以下算大气"的开关：
             // 上升时空气柱随密度指数变薄，蓝天渐暗、星光渐显，进入太空只是密度趋零的极限。
@@ -4776,6 +4991,8 @@ static unsafe void Run()
             // 大气归属相机正在看的天体：--inspect 看它指定的天体；地图视图默认绕焦点天体、F 跟踪时绕飞船
             // （用飞船只所在天体）；其余飞行视图用飞船所属天体。
             CelestialBody skyBody = inspectBody ?? (!flightView && !trackVessel ? focus : vessel.Body);
+            if (cameraShot?.BodyId is { } shotBodyId && system.Find(shotBodyId) is { } shotBody)
+                skyBody = shotBody;
             Double3 skyCenter = skyBody.AbsolutePositionAt(simTime);
             //
             // 高度取**相机相对参考球面**的距离（|相机 − 天体中心| − 平均半径），不是 vessel.SurfaceAltitude：
@@ -4799,8 +5016,9 @@ static unsafe void Run()
             // 太阳方向每帧算一次，用飞船位置：飞船与它周围天体到恒星的距离差可以忽略。
             // 恒星视半径同样按真实半径 / 距离算（Tolar 在 Tulth 处约 0.266°），天空里的日面按它画，
             // 而不是一个固定角宽的大糊块。
-            Double3 toSunNow = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Normalized;
-            double distanceToStar = (system.Root.AbsolutePositionAt(simTime) - vesselWorld).Length;
+            Double3 sunOrigin = freeCameraActive ? camera.Eye : vesselWorld;
+            Double3 toSunNow = (system.Root.AbsolutePositionAt(simTime) - sunOrigin).Normalized;
+            double distanceToStar = (system.Root.AbsolutePositionAt(simTime) - sunOrigin).Length;
             double sunAngularRadius = distanceToStar > 1.0
                 ? Math.Asin(Math.Clamp(system.Root.Radius / distanceToStar, 0.0, 1.0))
                 : 0.00465;
@@ -4862,7 +5080,7 @@ static unsafe void Run()
                 // 用轨道半径做判据会错得很明显：距离只有轨道半径 0.6 倍时就开始淡，
                 // 而那时 SOI 可能才占画面 2%。
                 double soiAngle = Math.Atan(soiRadius / Math.Max(distance, 1.0));
-                double soiCoverage = soiAngle / (fovY * 0.5);   // 1.0 = SOI 恰好撑满半个视野
+                double soiCoverage = soiAngle / (cameraFovY * 0.5);   // 1.0 = SOI 恰好撑满半个视野
                 double alpha = 1.0 - SmoothStep(1.0, 2.5, soiCoverage);
 
                 if (alpha < 0.02) continue;
@@ -5191,10 +5409,28 @@ static unsafe void Run()
                     // 渲染帧就是该体固连系，所以 patch 的模型矩阵旋转角为 terrainRotation - renderFrameRotation = 0。
                     double terrainRotation = terrainBody.RotationAngleAt(simTime);
                     Double3 observerBody = terrainBody.WorldToBody(observerRelative, simTime);
-                    terrainSelectWatch.Restart();
-                    terrainLodState.Select(terrainSurface, observerBody, terrainLodSettings, terrainLeaves);
-                    terrainSelectWatch.Stop();
-                    terrainSelectTotalMs += terrainSelectWatch.Elapsed.TotalMilliseconds;
+
+                    // 观察者位移超过阈值才重选 LOD：阈值随高度放大（地面 1 m，88 km 轨道约 880 m），
+                    // 远小于该高度下的块尺寸，不会让 LOD 变化迟到；静止站立时选择阶段直接零开销。
+                    double observerAltitude = Math.Max(0.0, observerRelative.Length - terrainSurface.MeanRadius);
+                    double selectThreshold = Math.Max(1.0, observerAltitude * 0.01);
+                    bool needSelect = !terrainSelectValid
+                        || !ReferenceEquals(terrainSelectState, terrainLodState)
+                        || !ReferenceEquals(terrainSelectSurface, terrainSurface)
+                        || (observerBody - terrainSelectObserver).Length > selectThreshold;
+                    if (needSelect)
+                    {
+                        terrainSelectWatch.Restart();
+                        terrainLodState.Select(terrainSurface, observerBody, terrainLodSettings, terrainLeaves);
+                        terrainSelectWatch.Stop();
+                        terrainSelectTotalMs += terrainSelectWatch.Elapsed.TotalMilliseconds;
+                        terrainSelectObserver = observerBody;
+                        terrainSelectState = terrainLodState;
+                        terrainSelectSurface = terrainSurface;
+                        terrainSelectValid = true;
+                    }
+
+                    terrainLeafIndex.Build(terrainLeaves);
 
                     int terrainDroppedPatches = 0;
 
@@ -5211,16 +5447,18 @@ static unsafe void Run()
                             break;
                         }
 
-                        // 命中就直接用缓存里的顶点；未命中才真正采样地形并重建。
-                        // 失效条件由 cache 自己判定（方块换了，或四条边的粗邻居深度变了）。
+                        // 命中只校验缓存（索引版邻居签名），不拷贝顶点；未命中才真正采样地形并重建。
                         // 顶点位置以块锚点（double）为原点写成 float32 相对米：绝对米在 2.9e6 量级只有
                         // 0.25 m 分辨率，贴地时顶点会带 ±0.125 m 噪点（海滩被抬出/埋进海面 → 海面裁岸线出同心圆）。
-                        Double3 terrainPatchAnchor = TerrainPatchMesh.AnchorFor(terrainSurface, leaf);
-                        bool rebuild = !terrainCacheEnabled ||
-                            !terrainPatchCache.TryCopy(terrainSurface, leaf, terrainLeaves, terrainScratch);
+                        // 缓存命中的块不重算锚点（AddTerrainPatch 沿用槽里记录的锚点）。
+                        bool rebuild = !terrainCacheEnabled
+                            || !extract.HasTerrainPatch(terrainBody.Id, leaf)
+                            || !terrainPatchCache.TryMatch(terrainSurface, leaf, terrainLeafIndex);
+                        Double3 terrainPatchAnchor = default;
 
                         if (rebuild)
                         {
+                            terrainPatchAnchor = TerrainPatchMesh.AnchorFor(terrainSurface, leaf);
                             TerrainPatchMesh.WriteVertices(
                                 terrainSurface,
                                 leaf,
@@ -5231,7 +5469,7 @@ static unsafe void Run()
                                 terrainPatchAnchor);
 
                             if (terrainCacheEnabled)
-                                terrainPatchCache.Store(terrainSurface, leaf, terrainLeaves, terrainScratch);
+                                terrainPatchCache.Store(terrainSurface, leaf, terrainLeafIndex, terrainScratch);
                         }
 
                         // 位置在提取层被缩成"半径比"（≈1.0），真正的半径由 model 矩阵的 scale 乘回来。
@@ -5248,7 +5486,7 @@ static unsafe void Run()
                             terrainRotation,
                             terrainPatchAnchor);
 
-                        terrainVertexCount += terrainScratch.Length;
+                        terrainVertexCount += terrainPatchVertexCount;
                         terrainPatchCount++;
                     }
 
@@ -5308,6 +5546,72 @@ static unsafe void Run()
                         terrainPrepareTotalMs = 0.0;
                         terrainSelectTotalMs = 0.0;
                         terrainPrepareFrames = 0;
+                    }
+                }
+
+                // 航天中心（Tulth 体固连固定场地）：只在飞行视图、当地形天体是 Tulth 时提交；
+                // 相机离场地 45 km 以外（轨道/地图）由 AddSpaceCenter 自行剔除。
+                if (flightView && ReferenceEquals(terrainBody, homeBody) && terrainBody.Id == TSP.Core.World.SpaceCenterSite.BodyId)
+                {
+                    double spaceCenterRadius = terrainSurface.MeanRadius +
+                        terrainSurface.ElevationFromHeight(terrainSurface.RawHeightAt(TSP.Core.World.SpaceCenterSite.AnchorDirection));
+                    extract.AddSpaceCenter(terrainCenterNow, camera.Eye, spaceCenterRadius);
+                }
+
+                // ── 宇航员操控模式（--character-control）：单个受控角色，Idle/Walk/Jump 由控制器驱动 ──
+                // 实测模型视觉正面与传入的 forward 同向，直接传 facing 让角色面朝移动方向。
+                if (characterControlled)
+                {
+                    extract.AddCharacter(
+                        "turman",
+                        0,
+                        controlledCharBase,
+                        controlledCharUp,
+                        controlledCharFacing,
+                        camera.Eye,
+                        (float)Math.Min(frameSeconds, 0.1),
+                        characterHeight,
+                        clipName: "Idle",
+                        fixedTime: null,
+                        motion: controlledCharMotion
+                    );
+                }
+                // ── 角色演示（--character-demo）：站在航天中心锚点地面上，沿当地东向排开 ──
+                else if (characterDemo && characterModels is not null
+                    && terrainSurfaces.TryGetValue(TSP.Core.World.SpaceCenterSite.BodyId, out TerrainSurface? characterSurface))
+                {
+                    CelestialBody characterBody = system.Require(TSP.Core.World.SpaceCenterSite.BodyId);
+                    Double3 anchorUp = TSP.Core.World.SpaceCenterSite.AnchorDirection;
+                    (Double3 anchorEast, _) = TerrainSurface.TangentBasis(anchorUp);
+                    double anchorRadius = characterSurface.MeanRadius +
+                        characterSurface.ElevationFromHeight(characterSurface.RawHeightAt(anchorUp));
+                    double bodyAngle = characterBody.RotationAngleAt(simTime);
+                    double bodyCos = Math.Cos(bodyAngle);
+                    double bodySin = Math.Sin(bodyAngle);
+                    Double3 SpinBody(Double3 v) => new(
+                        (bodyCos * v.X) + (bodySin * v.Z),
+                        v.Y,
+                        (-bodySin * v.X) + (bodyCos * v.Z)
+                    );
+                    Double3 characterCenter = characterBody.AbsolutePositionAt(simTime);
+                    Double3 characterUp = SpinBody(anchorUp);
+                    Double3 characterForward = SpinBody(anchorEast);
+                    for (int characterIndex = 0; characterIndex < characterCount; characterIndex++)
+                    {
+                        Double3 baseBody = (anchorUp * anchorRadius) + (anchorEast * (characterIndex * 1.8));
+                        Double3 baseWorld = characterCenter + SpinBody(baseBody);
+                        extract.AddCharacter(
+                            "turman",
+                            characterIndex,
+                            baseWorld,
+                            characterUp,
+                            characterForward,
+                            camera.Eye,
+                            (float)Math.Min(frameSeconds, 0.1),
+                            characterHeight,
+                            characterClip,
+                            characterFixedTime
+                        );
                     }
                 }
 
@@ -5382,6 +5686,9 @@ static unsafe void Run()
             // Splash spray and impact foam patches (advanced even when the vessel is out of the water so they fade).
             Double3 splashBodyCenterWorld = vessel.Body.AbsolutePositionAt(simTime);
             extract.StepWaterEffects((float)Math.Min(frameSeconds, 0.1), camera.Eye, splashBodyCenterWorld);
+
+            // 音频：飞行暂停（`/` 暂停或 ESC 暂停菜单）时全部声音停止；恢复后音乐与发动机/风声循环重新起。
+            gameAudio.SetPaused(paused || menuOpen);
 
             // 音频：监听者朝向、环境床权重（海面/海岸浪声）、暂停菜单 duck、音乐上下文（状态算完、UI 之前）。
             gameAudio.UpdateFrame((camera.Eye - skyBody.AbsolutePositionAt(simTime)).Length - skyRadius,
@@ -5731,14 +6038,18 @@ static unsafe void Run()
 
             // ── 帧内截图：在第 N 帧把渲染结果本身回读存 PNG ──
             // 渲染器只写 PNG；传 .bmp 时实际落盘的是同名 .png，日志报真实路径。
-            if (!shotTaken && screenshotRequest is not null && Log.Frame >= shotFrame)
+            if (Log.Frame >= shotFrame)
             {
-                shotTaken = true;
-
-                string written = host.SaveLastFrame(screenshotRequest);
-                Log.Info($"[shot] 已保存 {written}（{host.Width}x{host.Height}）");
-
-                host.Window.ShouldClose = true;
+                CaptureRequestedFrame(
+                    flightView ? "flight" : "map",
+                    cameraShot is not null ? "free-camera" : null,
+                    camera,
+                    simTime,
+                    near,
+                    far,
+                    cameraFovY,
+                    uiPresent: true
+                );
             }
 
             // --frames：开窗冒烟，跑够帧数就自己关。
@@ -5775,12 +6086,8 @@ static unsafe void Run()
     // GPU 资源（交换链、管线、网格缓冲、VMA 分配器）全部归渲染器所有，RenderHost 的 Dispose
     // 按"ImGui 后端 → 渲染器 → 窗口"的顺序释放，所以这里不再手写任何 vkDestroy*。
     //
-    // 唯一必须在这里做的是 Bepu 求解器：它持有自己的缓冲池与仿真对象，绑定的还是上一帧的
-    // 地形网格，跟着 host 一起被 GC 掉是错的。host 是 using 局部变量，在本方法返回时才释放，
-    // 因此这段一定先于渲染器销毁执行。
-    vessel.ContactSolver = null;
-    bepuWorld?.Dispose();
-    bepuWorld = null;
+    // 收尾：释放统一物理调度器持有的所有局部物理世界（缓冲池/仿真/瓦片形状）。
+    physics.Dispose();
 }
 
 /// <summary>
@@ -5901,7 +6208,7 @@ static void DrawPanel(
         else
         {
             ImGui.Text($"cam   {(trackVessel ? "Track vessel" : "Free orbit")}  (F to toggle)");
-            if (ImGui.Button(trackVessel ? "Untrack vessel"u8 : "Track vessel"u8))
+            if (UiButton(trackVessel ? "Untrack vessel"u8 : "Track vessel"u8))
                 trackVessel = !trackVessel;
         }
 
@@ -5997,7 +6304,7 @@ static void DrawPanel(
         }
 
         if (paused) ImGui.BeginDisabled();
-        if (ImGui.Button("Place on ground"u8))
+        if (UiButton("Place on ground"u8))
         {
             Guarded("place on ground", () =>
             {
@@ -6075,7 +6382,7 @@ static void DrawPanel(
             ImGui.Text($"  accel     {Num(vessel.ThrustAcceleration, "F2"),10} m/s2");
 
             if (paused) ImGui.BeginDisabled();
-            if (ImGui.Button("Abort burn"u8))
+            if (UiButton("Abort burn"u8))
                 vessel.AbortBurn();
             if (paused) ImGui.EndDisabled();
         }
@@ -6126,7 +6433,7 @@ static void DrawPanel(
             bool hasDeltaV = node.DeltaV > 1e-9;
             if (!hasDeltaV) ImGui.BeginDisabled();
 
-            if (ImGui.Button("Execute"u8) && !paused)
+            if (UiButton("Execute"u8) && !paused)
             {
                 // 这里要写 ref 参数，不能用 lambda，只能显式 try/catch。
                 try
@@ -6148,7 +6455,7 @@ static void DrawPanel(
             if (!hasDeltaV) ImGui.EndDisabled();
 
             ImGui.SameLine();
-            if (ImGui.Button("Clear"u8))
+            if (UiButton("Clear"u8))
                 Guarded("clear", vessel.ClearManeuverNode);
 
             if (!hasDeltaV)
@@ -6158,13 +6465,13 @@ static void DrawPanel(
         {
             ImGui.Text("  (no node)"u8);
 
-            if (ImGui.Button("Node @ periapsis"u8))
+            if (UiButton("Node @ periapsis"u8))
                 Guarded("draft pe", () => ui.Say(
                     $"draft node at {FormatDuration(vessel.PlaceDraftNode(currentTime, atApoapsis: false).Time - currentTime)}",
                     currentTime));
 
             ImGui.SameLine();
-            if (ImGui.Button("Node @ apoapsis"u8))
+            if (UiButton("Node @ apoapsis"u8))
                 Guarded("draft ap", () => ui.Say(
                     $"draft node at {FormatDuration(vessel.PlaceDraftNode(currentTime, atApoapsis: true).Time - currentTime)}",
                     currentTime));
@@ -6183,7 +6490,7 @@ static void DrawPanel(
             ImGui.Separator();
             ImGui.Text($"Transfer  {vessel.Body.DisplayName} -> {target.DisplayName}");
 
-            if (ImGui.Button($"Plan to {target.DisplayName}"))
+            if (UiButton($"Plan to {target.DisplayName}"))
             {
                 Guarded("plan", () =>
                 {
@@ -6243,7 +6550,7 @@ static void DrawPanel(
         // ── 近点圆化 ──
         if (!vessel.Body.IsRoot && vessel.Orbit.Elements.Eccentricity > 0.01 && !vessel.IsBurning)
         {
-            if (ImGui.Button("Circularize @ periapsis"u8))
+            if (UiButton("Circularize @ periapsis"u8))
             {
                 Guarded("circularize", () =>
                 {
@@ -6408,7 +6715,10 @@ static void DrawHud(
         altitudeHovered ? hoverColor : modeColor, altitudeMode);
 
     if (altitudeHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+    {
+        Program.UiClickHook?.Invoke();
         altitudeAgl = !altitudeAgl;
+    }
 
     // ── 速度（导航球正上方）──
     // 位置/半径与 NavBallRenderer 共用常量：速度读数压在导航球正上方，不能两处各写一份。
@@ -6467,7 +6777,10 @@ static void DrawHud(
         speedHovered ? hoverColor : modeColor, speedMode);
 
     if (speedHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+    {
+        Program.UiClickHook?.Invoke();
         speedFrame = (speedFrame + 1) % (hasTargetFrame ? 3 : 2);
+    }
 }
 
 /// <summary>
@@ -7213,7 +7526,7 @@ static void SasButton(Vessel vessel, SasMode mode, string label, float2 size, bo
 
     string text = active ? $"> {label}" : $"  {label}";
 
-    if (ImGui.Button(text, size) && enabled)
+    if (UiButton(text, size) && enabled)
     {
         // 点"节点"时立即取当前节点方向，避免点下去那一帧目标还是旧值/零。
         if (mode == SasMode.TrackDirection && vessel.Node is { IsEmpty: false })
@@ -7570,6 +7883,7 @@ static void DrawOrbitMarkerOverlay(
 
     if (hoveredIndex >= 0 && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
     {
+        Program.UiClickHook?.Invoke();
         int key = markers.Items[hoveredIndex].Key;
         if (!markers.Pinned.Remove(key))
             markers.Pinned.Add(key);
@@ -7781,14 +8095,14 @@ static FleetMember? DrawVesselMapOverlay(
             }
             else
             {
-                if (ImGui.Button("Control"u8))
+                if (UiButton("Control"u8))
                     controlRequested = menuMember;
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Take control of this vessel"u8);
             }
 
             bool isTarget = ReferenceEquals(menuMember, targetMember);
-            if (ImGui.Button(isTarget ? "Clear Target"u8 : "Set Target"u8))
+            if (UiButton(isTarget ? "Clear Target"u8 : "Set Target"u8))
             {
                 if (isTarget)
                 {
@@ -7803,7 +8117,7 @@ static FleetMember? DrawVesselMapOverlay(
                 menuMember = null;
             }
 
-            if (ImGui.Button("Close"u8))
+            if (UiButton("Close"u8))
                 menuMember = null;
         }
 
@@ -8040,12 +8354,12 @@ static bool DrawPartMenu(VesselAssembly assembly, Vessel vessel, int partIndex, 
         }
 
         ImGui.Separator();
-        if (ImGui.Button(pinned ? "Unpin"u8 : "Pin"u8))
+        if (UiButton(pinned ? "Unpin"u8 : "Pin"u8))
             pinned = !pinned;
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Keep this panel open when clicking outside"u8);
         ImGui.SameLine();
-        if (ImGui.Button("Close"u8))
+        if (UiButton("Close"u8))
             close = true;
     }
 
@@ -8181,7 +8495,7 @@ static void DrawBodyMapOverlay(
             ImGui.Separator();
 
             bool isTarget = ReferenceEquals(body, targetBody);
-            if (ImGui.Button(isTarget ? "Clear Target"u8 : "Set Target"u8))
+            if (UiButton(isTarget ? "Clear Target"u8 : "Set Target"u8))
             {
                 if (isTarget)
                 {
@@ -8196,19 +8510,28 @@ static void DrawBodyMapOverlay(
                 menuBody = null;
             }
 
-            if (ImGui.Button("Focus"u8))
+            if (UiButton("Focus"u8))
             {
                 focus = body;
                 distance = SuggestedViewDistance(body, system);
                 menuBody = null;
             }
 
-            if (ImGui.Button("Close"u8))
+            if (UiButton("Close"u8))
                 menuBody = null;
         }
 
         ImGui.End();
     }
+}
+
+/// <summary>ImGui 按钮 + 点按音效（ui.click）：飞行视图/地图面板里的所有真实按钮都走这个入口。</summary>
+static bool UiButton(ImString label, float2? size = null)
+{
+    bool clicked = size is { } s ? ImGui.Button(label, s) : ImGui.Button(label);
+    if (clicked)
+        Program.UiClickHook?.Invoke();
+    return clicked;
 }
 
 /// <summary>静止菜单按钮：默认字体在 46px 按钮里太小，标签用前景 draw list 按目标字号居中重绘。</summary>

@@ -3,6 +3,7 @@
 // runs without a window, a GPU, or the simulation layer.
 using Brutal.Numerics;
 using TSP.Render;
+using TSP.Render.Animation;
 
 var failures = 0;
 
@@ -251,7 +252,7 @@ Check("transparent draws sort back to front and keep indices in step", () =>
     }
 });
 
-Check("sun shadow cascades split geometrically and collapse to the near cascade", () =>
+Check("sun shadow cascades split near-biased and collapse to the near cascade", () =>
 {
     Span<float> radii = stackalloc float[Scene.MaxShadowCascades];
     var count = ShadowCascades.ComputeRadii(12.0f, 1000.0f, Scene.MaxShadowCascades, radii);
@@ -261,16 +262,24 @@ Check("sun shadow cascades split geometrically and collapse to the near cascade"
     if (MathF.Abs(radii[0] - 12.0f) > 1e-4f || MathF.Abs(radii[count - 1] - 1000.0f) > 1e-2f)
         return $"endpoints drifted: {radii[0]} .. {radii[count - 1]}";
 
-    var ratio = radii[1] / radii[0];
     for (var i = 1; i < count; i++)
     {
         if (radii[i] <= radii[i - 1])
             return $"cascade {i} radius {radii[i]} is not larger than {radii[i - 1]}";
-
-        var step = radii[i] / radii[i - 1];
-        if (MathF.Abs(step - ratio) > 1e-3f * ratio)
-            return $"cascade ratio {step} at {i} differs from {ratio}";
     }
+
+    // The near cascades must stay much finer than a geometric 12/52/229/1000 split: the space-centre box
+    // reaches 3.6 km, and a geometric split there gave 12/80/538/3600 whose middle cascades (8-52 cm per
+    // texel) made ground shadows read as coarse far-cascade shadows.
+    var geometricFirst = 12.0f * MathF.Pow(1000.0f / 12.0f, 1.0f / (count - 1));
+    if (radii[1] >= geometricFirst * 0.9f)
+        return $"first cascade step {radii[1]} is not near-biased vs geometric {geometricFirst}";
+
+    Span<float> siteRadii = stackalloc float[Scene.MaxShadowCascades];
+    count = ShadowCascades.ComputeRadii(12.0f, 3600.0f, Scene.MaxShadowCascades, siteRadii);
+    var siteGeometricMid = 12.0f * MathF.Pow(3600.0f / 12.0f, 2.0f / 3.0f);
+    if (count != Scene.MaxShadowCascades || siteRadii[2] >= siteGeometricMid * 0.9f)
+        return $"space-centre cascade 2 {siteRadii[2]} is not near-biased vs geometric {siteGeometricMid}";
 
     // A far radius at or below the near radius leaves the single near cascade (the old two-level off state).
     count = ShadowCascades.ComputeRadii(12.0f, 0.0f, Scene.MaxShadowCascades, radii);
@@ -2280,19 +2289,44 @@ Check("cloud pass: analytic shell after the ocean pass, weather/3D noise/evoluti
                  "CloudSampleDensity",
                  "bodyDir * vol.evolution.x",
                  "bodyDir * vol.evolution.y",
-                 "CLOUD_MAX_STEPS 56",
+                 "CLOUD_MAX_STEPS 72",
                  "CLOUD_LIGHT_STEPS 4",
                  "CLOUD_GATE 0.02",
                  "CLOUD_DETAIL 1",
                  "CLOUD_ANTI_TILE 1",
                  "SKY_VIEW_STEPS 8",
-                 // Whole-segment march: exponential step stretch covers [tEntry, tEnd] exactly (no distance cut).
-                 "float spanExp = exp(CLOUD_STEP_SPREAD) - 1.0;",
-                 // Analytic foreground occlusion compares the scene distance against the deck hit with a wide
-                 // RELATIVE margin (the depth-inverse float32 noise is kilometre-scale at planetary distances);
-                 // solving an occluder-sphere quadratic here flipped per pixel and shredded the deck into bars.
-                 "sceneDist < tHit - max(2000.0, tHit * 0.02)",
-                 "sceneDist < tEntry - max(2000.0, tEntry * 0.02)",
+                 // Smooth coverage-driven adaptive march: fine start (20 m) + slow growth in cloudy air, fast in
+                 // clear air; step schedule never reads shape density/transmittance (no dithered-schedule feedback
+                 // stipple) and only the clear->cloud transition uses a deterministic weather look-ahead.
+                 "const float CLOUD_STEP_START = 20.0;",
+                 "const float CLOUD_GROW_CLOUD = 1.08;",
+                 "int stepsLeft = CLOUD_MAX_STEPS;",
+                 "for (int look = 0; allowLookahead && look < 4 && dt > cloudStep; look++)",
+                 "float cloudiness = inShell ? smoothstep(CLOUD_GATE, CLOUD_GATE + 0.25, coverage) : 0.0;",
+                 "allowLookahead = cloudiness < 0.5;",
+                 "float ts = s0 + tLocal + (dt * jitter);",
+                 "float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));",
+                 // Foreground occlusion is two-tier: a tight metre-scale margin near the surface (camera altitude
+                 // below 200 km) and the wide RELATIVE 2 % margin from orbit / map view, where the float32
+                 // invViewProj depth reconstruction carries kilometre-scale noise at planetary ranges.
+                 "float occludeMargin = a0 < 2.0e5 ? max(2.0, tHit * 0.003) : max(2000.0, tHit * 0.02);",
+                 "if (sceneDist < tHit - occludeMargin)",
+                 // Volumetric shell intersection handles two disjoint in-shell stretches (near slice around an
+                 // eye inside the deck + far-side re-entry slice holding the horizon clouds); each is clipped by
+                 // the shared two-tier helper.
+                 "bool ClipCloudSegment(",
+                 "float startMargin = a0 < 2.0e5 ? max(2.0, s0 * 0.003) : max(2000.0, s0 * 0.02);",
+                 "float endMargin = a0 < 2.0e5 ? max(2.0, s1 * 0.003) : max(2000.0, s1 * 0.02);",
+                 "if (sceneDist < s1 - endMargin)",
+                 "segB0 = t1i;",
+                 // Two stretches are marched in ray order with a shared adaptive step counter; each restarts at
+                 // a fine footprint-scale step so the near slice is never starved by a long far slice.
+                 "float segLen = s1 - s0;",
+                 // Half-res cloud pixels take the farthest of the 2x2 full-res depth samples they cover, so a
+                 // single foreground corner no longer culls the whole half-res texel; the composite cuts the
+                 // exact full-res silhouette from the stored cloud hit distance.
+                 "CloudFootprintSceneDistance",
+                 "outCloudDist",
                  // Detail erosion is a soft skirt + ridged-fibre carve (feathered downy rims) and the anti-tile
                  // lookup is rotated + rescaled and always blended so the 32 km lattice cannot repeat in rows.
                  "softSkirt",
@@ -2302,11 +2336,13 @@ Check("cloud pass: analytic shell after the ocean pass, weather/3D noise/evoluti
                  "strandBaseline",
                  "clamp(",
                  "0.68 + (0.0675 * lodDetail) - (0.0065 * lodDetail * lodDetail)",
-                 // Horizon brightening: volumetric march fades grazing incidence at the shell entry like the
-                 // analytic deck's limb fade, so horizon-adjacent clouds dissolve instead of glowing white.
-                 "float grazeEntry = abs(dot(normalize(qEntry), viewDirBody));",
-                 "float limbFade = smoothstep(0.02, 0.14, grazeEntry);",
-                 "alpha) * limbFade;",
+                 // Horizon visibility: cloud aerial perspective is capped (CloudAerial) so the grazing full-column
+                 // horizon in-scatter cannot replace the deck with flat horizon colour and hide it behind the horizon.
+                 "vec3 CloudAerial(",
+                 "CLOUD_HAZE_MAX = 0.65",
+                 "CLOUD_AIR_TRANSMITTANCE_MIN = 0.35",
+                 "CloudAerial(viewDir, sunDir, sunRadiance, planetUp, R, a0, densityScale, tEntry, airT)",
+                 "CloudAerial(viewDir, sunDir, sunRadiance, planetUp, R, a0, densityScale, tHit, airT)",
                  // Cloud shape lattice must not line up with the planet's axes: all noise-volume lookups are
                  // rotated by fixed orthonormal matrices and the anti-tile copy uses a second rotation.
                  "CLOUD_NOISE_ROT * uvwRaw",
@@ -2339,6 +2375,10 @@ Check("cloud pass: analytic shell after the ocean pass, weather/3D noise/evoluti
                  "CloudWeatherLod(",
                  "CloudEffectiveCoverage(",
                  "4.0 * tanHalfFov * frame.postParams.z",
+                 // Entry gate is only valid for a single stretch with the eye outside the shell; with the eye
+                 // inside the deck the old gate sampled the camera's own overhead weather for every pixel
+                 // (whole-screen toggling and missing distant clouds at cloud altitude).
+                 "if (!hasB && (a0 < bottom || a0 > top) && tEntry > 1.0)",
              })
     {
         if (!cloud.Contains(required))
@@ -2356,6 +2396,7 @@ Check("cloud pass: analytic shell after the ocean pass, weather/3D noise/evoluti
                  "farFade",
                  "CLOUD_MAX_MARCH",
                  "CLOUD_BASE_STEP",
+                 "limbFade",
              })
     {
         if (cloud.Contains(forbidden))
@@ -2385,22 +2426,38 @@ Check("cloud pass: analytic shell after the ocean pass, weather/3D noise/evoluti
     foreach (var lowRequired in new[]
              {
                  "CLOUD_LOW 1",
-                 "CLOUD_MAX_STEPS 24",
+                 "CLOUD_MAX_STEPS 48",
                  "CLOUD_LIGHT_STEPS 2",
                  "CLOUD_GATE 0.06",
                  "CLOUD_DETAIL 0",
                  "CLOUD_ANTI_TILE 0",
                  "SKY_VIEW_STEPS 4",
-                 "float spanExp = exp(CLOUD_STEP_SPREAD) - 1.0;",
+                 "const float CLOUD_GROW_CLOUD = 1.12;",
              })
     {
         if (!cloudLow.Contains(lowRequired))
             return $"low quality cloud shader is missing '{lowRequired}'";
     }
 
-    var composite = (string)st.GetField("CloudCompositeFragment", flags)!.GetValue(null)!;
-    if (!composite.Contains("binding = 22") || !composite.Contains("cloudMap") || !composite.Contains("textureLod"))
-        return "cloud composite shader must upsample the half-resolution cloudMap (binding 22)";
+    var composite = (string)st.GetMethod("CloudCompositeFragment", flags)!.Invoke(null, new object[] { false })!;
+    foreach (var cloudCompositeRequired in new[]
+             {
+                 "binding = 22) uniform sampler2D cloudMap",
+                 "binding = 25) uniform sampler2D cloudDistMap",
+                 "binding = 10) uniform sampler2D sceneDepth",
+                 "texelFetch(cloudMap",
+                 "texelFetch(cloudDistMap",
+                 "sceneDist < cloudDist - margin",
+                 "float wx = tx == 0 ? 0.5 : 0.25;",
+                 "frame.invViewProj",
+             })
+    {
+        if (!composite.Contains(cloudCompositeRequired))
+            return $"cloud composite shader is missing '{cloudCompositeRequired}'";
+    }
+    var compositeMs = (string)st.GetMethod("CloudCompositeFragment", flags)!.Invoke(null, new object[] { true })!;
+    if (!compositeMs.Contains("sampler2DMS sceneDepth") || !compositeMs.Contains("#define MSAA_DEPTH 1"))
+        return "multisampled cloud composite shader must read a multisampled depth sampler";
 
     var pushType = typeof(VulkanRenderer).GetNestedType("CloudConstants", System.Reflection.BindingFlags.NonPublic);
     if (pushType is null)
@@ -2730,11 +2787,11 @@ Check("anti-aliasing: SMAA 1x tables, shaders, bindings and default mode are wir
         || (int)smaaType.GetField("SearchWidth", StaticFlags)!.GetValue(null)! != 64
         || (int)smaaType.GetField("SearchHeight", StaticFlags)!.GetValue(null)! != 16)
         return "SMAA lookup table sizes changed (expected area 160x560, search 64x16)";
-    if (Math.Abs((float)smaaType.GetField("Threshold", StaticFlags)!.GetValue(null)! - 0.1f) > 1e-6f
+    if (Math.Abs((float)smaaType.GetField("Threshold", StaticFlags)!.GetValue(null)! - 0.05f) > 1e-6f
         || (int)smaaType.GetField("MaxSearchSteps", StaticFlags)!.GetValue(null)! != 16
         || (int)smaaType.GetField("MaxSearchStepsDiag", StaticFlags)!.GetValue(null)! != 8
         || (int)smaaType.GetField("CornerRounding", StaticFlags)!.GetValue(null)! != 25)
-        return "SMAA preset constants drifted from the shader #defines (High: 0.1 / 16 / 8 / 25)";
+        return "SMAA constants drifted from the shader #defines (tuned threshold 0.05 / 16 / 8 / 25)";
 
     // Reading the cached properties forces the embedded-resource load in Smaa's static constructor.
     var area = (byte[])smaaType.GetProperty("AreaTexels", StaticFlags)!.GetValue(null)!;
@@ -2750,9 +2807,10 @@ Check("anti-aliasing: SMAA 1x tables, shaders, bindings and default mode are wir
     var weight = (string)st.GetField("SmaaWeightFragment", shaderFlags)!.GetValue(null)!;
     var blend = (string)st.GetField("SmaaBlendFragment", shaderFlags)!.GetValue(null)!;
 
-    if (!edge.Contains("#define SMAA_THRESHOLD 0.1") || !edge.Contains("textureLod")
-        || !edge.Contains("binding = 0) uniform sampler2D colorTex") || edge.Contains("pow("))
-        return "SMAA edge shader must read the LDR source at binding 0, threshold 0.1, no colour-space conversion";
+    if (!edge.Contains("#define SMAA_THRESHOLD 0.05") || !edge.Contains("textureLod")
+        || !edge.Contains("binding = 0) uniform sampler2D colorTex") || edge.Contains("pow(")
+        || !edge.Contains("SMAAColorDelta("))
+        return "SMAA edge shader must read the LDR source at binding 0 with colour edge detection, threshold 0.05, no colour-space conversion";
     foreach (var required in new[]
              {
                  "#define SMAA_MAX_SEARCH_STEPS 16",
@@ -2791,12 +2849,39 @@ Check("anti-aliasing: SMAA 1x tables, shaders, bindings and default mode are wir
     if (typeof(VulkanRenderer).GetProperty("SupportsSmaa") is null)
         return "VulkanRenderer.SupportsSmaa is missing";
     var composite = typeof(VulkanRenderer).GetMethod("RecordCompositePass", InstanceFlags);
-    if (composite is null || composite.GetParameters().Length != 3)
-        return "RecordCompositePass must take (targetImage, targetView, finalLayout) so Off keeps writing the swapchain";
+    if (composite is null
+        || composite.GetParameters().Length != 4
+        || composite.GetParameters()[3].ParameterType != typeof(bool))
+        return "RecordCompositePass must take (targetImage, targetView, finalLayout, bloomEnabled) so Off keeps writing the swapchain and verification can hide bloom";
     var ctor = typeof(VulkanRenderer).GetConstructors()[0];
     if (ctor.GetParameters().All(p => p.ParameterType != typeof(AntiAliasingMode)))
         return "VulkanRenderer constructor must take the startup AntiAliasingMode (SMAA needs a single-sample scene)";
 
+    return null;
+});
+
+Check("supersampling: render extent, composite resolve and cloud depth-cut wiring are present", () =>
+{
+    var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+    var instanceFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+    var rendererType = typeof(VulkanRenderer);
+    foreach (var field in new[] { "_renderExtent", "_supersampleScale", "_cloudDepthImage", "_cloudDepthView" })
+    {
+        if (rendererType.GetField(field, instanceFlags) is null)
+            return $"VulkanRenderer.{field} is missing";
+    }
+    var ctor = rendererType.GetConstructors()[0];
+    var ssaaParam = ctor.GetParameters().FirstOrDefault(p => p.ParameterType == typeof(float));
+    if (ssaaParam is null || !ssaaParam.HasDefaultValue)
+        return "VulkanRenderer constructor must take a defaulted float supersample scale";
+
+    var st = rendererType.Assembly.GetType("TSP.Render.ShaderSources", true)!;
+    var compositeShader = (string)st.GetMethod("CompositeFragment", flags)!.Invoke(null, new object[] { false })!;
+    foreach (var required in new[] { "ssaaEnabled", "outTexelX", "outTexelY", "compositePush.bloomEnabled > 0.5" })
+    {
+        if (!compositeShader.Contains(required))
+            return $"composite shader is missing '{required}'";
+    }
     return null;
 });
 
@@ -2849,6 +2934,562 @@ Check("alpha-to-coverage: masked MSAA variant fades through the cutoff instead o
 });
 
 GltfImporterChecks.Run(Check);
+
+Check("verification layer catalog is unique, complete and parseable", () =>
+{
+    var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    VerificationLayer union = VerificationLayer.None;
+    foreach (VerificationLayerInfo info in VerificationLayers.Catalog)
+    {
+        if (string.IsNullOrWhiteSpace(info.Id) || !ids.Add(info.Id))
+            return $"duplicate or empty layer id '{info.Id}'";
+        if (string.IsNullOrWhiteSpace(info.Description) || string.IsNullOrWhiteSpace(info.DisplayName))
+            return $"layer '{info.Id}' is missing a name or description";
+        ulong bits = (ulong)info.Layer;
+        if (bits == 0 || (bits & (bits - 1)) != 0)
+            return $"layer '{info.Id}' must be exactly one bit, got 0x{bits:X}";
+        union |= info.Layer;
+        if (!VerificationLayers.TryParseId(info.Id, out VerificationLayer parsed) || parsed != info.Layer)
+            return $"layer id '{info.Id}' does not round-trip";
+    }
+
+    if (union != VerificationLayer.All)
+        return $"catalog union 0x{(ulong)union:X} differs from All 0x{(ulong)VerificationLayer.All:X}";
+    if (VerificationLayers.Catalog.Count < 14)
+        return $"expected at least 14 initial layers, got {VerificationLayers.Catalog.Count}";
+    if (!VerificationLayers.TryParseId("all", out VerificationLayer all) || all != VerificationLayer.All)
+        return "'all' must parse to every layer";
+    if (VerificationLayers.FormatMask(VerificationLayer.All) != "all")
+        return "FormatMask(All) must be 'all'";
+    return null;
+});
+
+Check("verification layer expressions evaluate left to right", () =>
+{
+    if (!VerificationLayers.TryParseExpression("all-vessel-ui-lines", out VerificationLayer excluded, out string error))
+        return $"valid exclusion failed: {error}";
+    VerificationLayer expected = VerificationLayer.All
+        & ~VerificationLayer.Vessel
+        & ~VerificationLayer.Ui
+        & ~VerificationLayer.Lines;
+    if (excluded != expected)
+        return "all-vessel-ui-lines did not exclude exactly vessel, ui and lines";
+
+    if (!VerificationLayers.TryParseExpression("terrain+atmosphere", out VerificationLayer union, out error)
+        || union != (VerificationLayer.Terrain | VerificationLayer.Atmosphere))
+        return "terrain+atmosphere did not produce the expected union";
+
+    foreach (string bad in new[] { "", "unknown", "terrain+", "+terrain", "terrain+unknown", "all-" })
+    {
+        if (VerificationLayers.TryParseExpression(bad, out _, out _))
+            return $"invalid expression '{bad}' was accepted";
+    }
+
+    return null;
+});
+
+Check("layer frame plan gates passes and support work without hidden layers", () =>
+{
+    var scene = new Scene { Objects = [] };
+
+    scene.VerificationMask = VerificationLayer.Ui;
+    LayerFramePlan ui = LayerFramePlan.Build(scene, uiPresent: true);
+    if (!ui.DrawUi || ui.DrawSky || ui.NeedsShadows || ui.NeedsProbeCapture || ui.DrawParticleStage)
+        return "ui-only plan must draw only the overlay and request no geometry support passes";
+
+    scene.VerificationMask = VerificationLayer.Plume;
+    LayerFramePlan plume = LayerFramePlan.Build(scene, uiPresent: true);
+    if (!plume.DrawPlume || plume.DrawParticles || plume.DrawPlasma || plume.DrawUi || !plume.DrawParticleStage)
+        return "plume plan must draw only the plume inside the particle stage";
+
+    scene.VerificationMask = VerificationLayer.Terrain | VerificationLayer.Atmosphere;
+    LayerFramePlan terrainAir = LayerFramePlan.Build(scene, uiPresent: true);
+    if (!terrainAir.DrawAtmosphere || !terrainAir.NeedsShadows || terrainAir.DrawClouds || terrainAir.DrawOcean)
+        return "terrain+atmosphere plan has wrong pass or support gates";
+
+    scene.VerificationMask = VerificationLayer.Bloom;
+    string[] warnings = LayerFramePlan.Warnings(scene.VerificationMask, uiPresent: true);
+    if (!warnings.Any(w => w.Contains("bloom", StringComparison.OrdinalIgnoreCase)))
+        return "bloom without a source layer must produce a warning";
+
+    scene.VerificationMask = VerificationLayer.Vessel;
+    SceneObject untagged = default;
+    if (!LayerFramePlan.ObjectVisible(scene, untagged))
+        return "untagged objects must default to the vessel layer";
+    scene.VerificationMask = VerificationLayer.Terrain;
+    if (LayerFramePlan.ObjectVisible(scene, untagged))
+        return "untagged objects leaked into a terrain-only frame";
+
+    Type shaderSourcesType = typeof(VulkanRenderer).Assembly.GetType("TSP.Render.ShaderSources")
+        ?? throw new InvalidOperationException("ShaderSources type not found");
+    System.Reflection.MethodInfo atmosphereFragment = shaderSourcesType.GetMethod(
+        "AtmosphereFragment",
+        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static
+    ) ?? throw new InvalidOperationException("ShaderSources.AtmosphereFragment not found");
+    string atmosphereShader = (string)atmosphereFragment.Invoke(null, [false])!;
+    if (!atmosphereShader.Contains("atmospherePush.scatterEnabled > 0.5", StringComparison.Ordinal))
+        return "atmosphere shader is missing the verification scatter toggle";
+    System.Reflection.MethodInfo compositeFragment = shaderSourcesType.GetMethod(
+        "CompositeFragment",
+        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static
+    ) ?? throw new InvalidOperationException("ShaderSources.CompositeFragment not found");
+    string compositeShader = (string)compositeFragment.Invoke(null, [false])!;
+    if (!compositeShader.Contains("compositePush.bloomEnabled > 0.5", StringComparison.Ordinal))
+        return "composite shader is missing the verification bloom toggle";
+    return null;
+});
+
+Check("animation hierarchy composes parents before children with out-of-order nodes", () =>
+{
+    // Raw node order: index 0 is the child, its parent is index 1, the root is index 2 (Blender exports like this).
+    string[] names = ["child", "parent", "root"];
+    int[] parents = [1, 2, -1];
+    NodePose[] rest =
+    [
+        new NodePose { Translation = new float3(0, 1, 0), Rotation = new floatQuat(0, 0, 0, 1), Scale = new float3(1, 1, 1) },
+        new NodePose { Translation = new float3(0, 2, 0), Rotation = new floatQuat(0, 0, 0, 1), Scale = new float3(1, 1, 1) },
+        new NodePose { Translation = new float3(10, 0, 0), Rotation = new floatQuat(0, 0, 0, 1), Scale = new float3(1, 1, 1) },
+    ];
+    var hierarchy = new NodeHierarchy(names, parents, rest);
+    int[] order = hierarchy.TopologicalOrder;
+    int childPos = Array.IndexOf(order, 0);
+    int parentPos = Array.IndexOf(order, 1);
+    int rootPos = Array.IndexOf(order, 2);
+    if (!(rootPos < parentPos && parentPos < childPos))
+        return $"topological order is not parent-first: {string.Join(",", order)}";
+
+    var local = new float4x4[3];
+    var global = new float4x4[3];
+    hierarchy.ComputeLocalMatrices(hierarchy.RestPose, local);
+    hierarchy.ComputeGlobalMatrices(local, global);
+    if (MathF.Abs(global[0].W.X - 10f) > 1e-4f || MathF.Abs(global[0].W.Y - 3f) > 1e-4f)
+        return $"child global translation should be (10,3,0), got ({global[0].W.X},{global[0].W.Y},{global[0].W.Z})";
+    return null;
+});
+
+Check("animation channel handles irregular keys, STEP and quaternion shortest path", () =>
+{
+    // Irregular key times (as produced by export_optimize_animation_size).
+    var channel = new AnimationChannel(
+        0,
+        AnimationTargetPath.Translation,
+        AnimationInterpolation.Linear,
+        [0f, 0.13f, 0.29f, 1.0f],
+        [0, 0, 0, 1, 0, 0, 2, 0, 0, 4, 0, 0]
+    );
+    var pose = new NodePose[1];
+    pose[0] = NodePose.Identity;
+    channel.Apply(0.15f, pose);
+    float expected = 1f + ((2f - 1f) * ((0.15f - 0.13f) / (0.29f - 0.13f)));
+    if (MathF.Abs(pose[0].Translation.X - expected) > 1e-4f)
+        return $"t=0.15 should sample {expected}, got {pose[0].Translation.X}";
+    channel.Apply(-0.5f, pose);
+    if (pose[0].Translation.X != 0f)
+        return "negative time must clamp to the first key";
+    channel.Apply(5f, pose);
+    if (pose[0].Translation.X != 4f)
+        return "time beyond the last key must clamp to the last key";
+
+    var step = new AnimationChannel(
+        0,
+        AnimationTargetPath.Translation,
+        AnimationInterpolation.Step,
+        [0f, 0.5f, 1f],
+        [0, 0, 0, 2, 0, 0, 4, 0, 0]
+    );
+    step.Apply(0.49f, pose);
+    if (pose[0].Translation.X != 0f)
+        return "STEP should hold the left key value";
+    step.Apply(0.5f, pose);
+    if (pose[0].Translation.X != 2f)
+        return "STEP should switch exactly at the next key";
+
+    // q and -q are the same rotation; slerp must not swing 180 degrees around to the opposite sign.
+    var rotation = new AnimationChannel(
+        0,
+        AnimationTargetPath.Rotation,
+        AnimationInterpolation.Linear,
+        [0f, 1f],
+        [0, 0, 0, 1, 0, 0, 0, -1]
+    );
+    rotation.Apply(0.5f, pose);
+    if (MathF.Abs(MathF.Abs(pose[0].Rotation.W) - 1f) > 1e-3f)
+        return $"quaternion slerp took the long path: w={pose[0].Rotation.W}";
+    return null;
+});
+
+Check("transform tracks handle additive translate, loop modes and spin", () =>
+{
+    var pose = NodePose.Identity;
+    pose.Translation = new float3(0, 5, 0);
+
+    var lift = TransformTrack.Translate("lift", 2f, new float3(0, 1, 0), AnimationLoopMode.Loop, EasingKind.Linear, TrackBlendMode.Additive);
+    lift.Apply(1f, ref pose);
+    if (MathF.Abs(pose.Translation.Y - 5.5f) > 1e-4f)
+        return $"additive translate at half duration should be 5.5, got {pose.Translation.Y}";
+    pose.Translation = new float3(0, 5, 0);
+    lift.Apply(2f, ref pose);
+    if (MathF.Abs(pose.Translation.Y - 5f) > 1e-4f)
+        return $"loop should wrap t=2 to t=0, got {pose.Translation.Y}";
+    pose.Translation = new float3(0, 5, 0);
+    lift.Apply(3f, ref pose);
+    if (MathF.Abs(pose.Translation.Y - 5.5f) > 1e-4f)
+        return $"loop should wrap t=3 to t=1, got {pose.Translation.Y}";
+
+    var pingPong = TransformTrack.Translate("ping", 1f, new float3(0, 1, 0), AnimationLoopMode.PingPong, EasingKind.Linear, TrackBlendMode.Additive);
+    pose.Translation = default;
+    pingPong.Apply(1.5f, ref pose);
+    if (MathF.Abs(pose.Translation.Y - 0.5f) > 1e-4f)
+        return $"ping-pong at t=1.5 should be 0.5, got {pose.Translation.Y}";
+    pose.Translation = default;
+    pingPong.Apply(2f, ref pose);
+    if (MathF.Abs(pose.Translation.Y) > 1e-4f)
+        return $"ping-pong at t=2 should be 0, got {pose.Translation.Y}";
+
+    var once = TransformTrack.Translate("once", 1f, new float3(0, 2, 0), AnimationLoopMode.Once, EasingKind.Linear, TrackBlendMode.Additive);
+    pose.Translation = default;
+    once.Apply(10f, ref pose);
+    if (MathF.Abs(pose.Translation.Y - 2f) > 1e-4f)
+        return $"once should clamp to the last key, got {pose.Translation.Y}";
+
+    var spin = TransformTrack.Spin("spin", 2f, float3.UnitY, MathF.PI, AnimationLoopMode.Loop, EasingKind.Linear, TrackBlendMode.Override);
+    pose = NodePose.Identity;
+    spin.Apply(0f, ref pose);
+    if (MathF.Abs(pose.Rotation.W - 1f) > 1e-4f)
+        return "spin at t=0 should be identity";
+    spin.Apply(1f, ref pose);
+    if (MathF.Abs(pose.Rotation.W - MathF.Cos(MathF.PI * 0.25f)) > 1e-3f)
+        return $"spin at half duration should be 90 degrees (w=0.7071), got w={pose.Rotation.W}";
+    return null;
+});
+
+Check("animation player crossfades clips and keeps uncovered bones at rest", () =>
+{
+    string[] names = ["root", "boneA", "boneB"];
+    int[] parents = [-1, 0, 0];
+    NodePose[] rest =
+    [
+        NodePose.Identity,
+        NodePose.Identity,
+        new NodePose { Translation = new float3(0, 5, 0), Rotation = new floatQuat(0, 0, 0, 1), Scale = new float3(1, 1, 1) },
+    ];
+    var hierarchy = new NodeHierarchy(names, parents, rest);
+
+    // Clip A: root moves diagonally (1,1,1) over 1 s and boneA sits at x=1.
+    var clipA = new AnimationClip("a", [
+        new AnimationChannel(0, AnimationTargetPath.Translation, AnimationInterpolation.Linear, [0f, 1f],
+            [0, 0, 0, 0.5f, 0.2f, 0.5f]),
+        new AnimationChannel(1, AnimationTargetPath.Translation, AnimationInterpolation.Linear, [0f, 1f],
+            [1, 0, 0, 1, 0, 0]),
+    ]);
+    // Clip B: only boneA, constant x=3 (does not touch root or boneB).
+    var clipB = new AnimationClip("b", [
+        new AnimationChannel(1, AnimationTargetPath.Translation, AnimationInterpolation.Linear, [0f, 1f],
+            [3, 0, 0, 3, 0, 0]),
+    ]);
+
+    var player = new AnimationPlayer(hierarchy, [clipA, clipB]);
+    player.RootMotion = RootMotionPolicy.InPlace;
+    player.Play("a", crossfadeSeconds: 0f);
+    // Advance clamps a single step to 0.1 s (resume hitch protection), so reach 0.5 s in five steps.
+    for (int i = 0; i < 5; i++)
+        player.Advance(0.1f);
+    player.Evaluate();
+
+    // Root lock: X/Z removed, vertical bob kept (0.5 * 0.2 = 0.1), boneA=1, boneB stays at rest y=5.
+    float3 root = player.Pose[0].Translation;
+    if (MathF.Abs(root.X) > 1e-4f || MathF.Abs(root.Z) > 1e-4f || MathF.Abs(root.Y - 0.1f) > 1e-3f)
+        return $"in-place root should be (0,0.1,0), got ({root.X},{root.Y},{root.Z})";
+    if (MathF.Abs(player.Pose[1].Translation.X - 1f) > 1e-4f)
+        return $"boneA should be 1 at clip A, got {player.Pose[1].Translation.X}";
+    if (MathF.Abs(player.Pose[2].Translation.Y - 5f) > 1e-4f)
+        return $"boneB (not in any clip) should keep rest y=5, got {player.Pose[2].Translation.Y}";
+
+    player.RootMotion = RootMotionPolicy.RootMotion;
+    player.Evaluate();
+    if (MathF.Abs(player.Pose[0].Translation.Y - 0.1f) > 1e-3f)
+        return "RootMotion policy should keep the authored root translation";
+
+    player.RootMotion = RootMotionPolicy.InPlace;
+    player.Play("b", crossfadeSeconds: 1f);
+    for (int i = 0; i < 5; i++)
+        player.Advance(0.1f);
+    player.Evaluate();
+    if (MathF.Abs(player.Pose[1].Translation.X - 2f) > 1e-3f)
+        return $"crossfade midpoint should blend boneA to 2, got {player.Pose[1].Translation.X}";
+    if (MathF.Abs(player.Pose[2].Translation.Y - 5f) > 1e-4f)
+        return $"boneB should fall back to rest during crossfade, got {player.Pose[2].Translation.Y}";
+
+    for (int i = 0; i < 6; i++)
+        player.Advance(0.1f);
+    player.Evaluate();
+    if (MathF.Abs(player.Pose[1].Translation.X - 3f) > 1e-3f)
+        return $"after crossfade boneA should be 3, got {player.Pose[1].Translation.X}";
+    return null;
+});
+
+Check("linear blend skinning: bind pose identity, two-bone midpoint and rigid fast path", () =>
+{
+    // Bind pose identity: IBM = inverse(rest global) -> palette = identity -> vertices unchanged.
+    NodePose[] rest =
+    [
+        new NodePose { Translation = new float3(0, 1, 0), Rotation = new floatQuat(0, 0, 0, 1), Scale = new float3(1, 1, 1) },
+    ];
+    var hierarchy = new NodeHierarchy(["joint"], [-1], rest);
+    float4x4.Invert(hierarchy.RestGlobalMatrices[0], out float4x4 ibm);
+    var skin = new SkinData("s", [0], ["joint"], [ibm]);
+    var palette = new float4x4[1];
+
+    var bindPlayer = new AnimationPlayer(hierarchy, []);
+    bindPlayer.Evaluate();
+    skin.ComputeJointPalette(bindPlayer.GlobalMatrices, palette);
+
+    var template = new MeshVertex[2];
+    template[0] = new MeshVertex(new float3(1, 2, 3), new float3(0, 1, 0), new float2(0.25f, 0.75f), new float4(1, 0, 0, 1));
+    template[1] = new MeshVertex(new float3(-1, 0, 0), new float3(1, 0, 0), new float2(0, 0), new float4(0, 1, 0, -1));
+    var weights = new SkinnedWeights(2, [0, 0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0]);
+    var output = new MeshVertex[2];
+    LinearBlendSkinning.Deform(template, output, weights, palette);
+    for (int i = 0; i < 2; i++)
+    {
+        float dx = output[i].Position.X - template[i].Position.X;
+        float dy = output[i].Position.Y - template[i].Position.Y;
+        float dz = output[i].Position.Z - template[i].Position.Z;
+        if (MathF.Abs(dx) > 1e-4f || MathF.Abs(dy) > 1e-4f || MathF.Abs(dz) > 1e-4f)
+            return $"bind pose should reproduce vertex {i}, error=({dx},{dy},{dz})";
+    }
+
+    // Two-bone weighted blend: joint 1 translated +10 Y, 50/50 weights put the vertex at (0,5,0).
+    var identity = float4x4.Identity;
+    var moved = float4x4.CreateTranslation(new float3(0, 10, 0));
+    var twoBone = new[] { identity, moved };
+    var oneVertex = new MeshVertex[1];
+    oneVertex[0] = new MeshVertex(default, new float3(0, 1, 0), default, new float4(1, 0, 0, 1));
+    var blended = new SkinnedWeights(1, [0, 1, 0, 0], [0.5f, 0.5f, 0f, 0f]);
+    var blendedOut = new MeshVertex[1];
+    LinearBlendSkinning.Deform(oneVertex, blendedOut, blended, twoBone);
+    if (MathF.Abs(blendedOut[0].Position.Y - 5f) > 1e-3f)
+        return $"two-bone midpoint should be y=5, got {blendedOut[0].Position.Y}";
+
+    // Rigid fast path: weight 1 on joint 1 moves the vertex by the same +10 Y without blending.
+    var rigid = new SkinnedWeights(1, [1, 0, 0, 0], [1f, 0f, 0f, 0f]);
+    oneVertex[0] = new MeshVertex(new float3(1, 2, 3), new float3(0, 1, 0), default, new float4(1, 0, 0, 1));
+    var rigidOut = new MeshVertex[1];
+    LinearBlendSkinning.Deform(oneVertex, rigidOut, rigid, twoBone);
+    if (MathF.Abs(rigidOut[0].Position.Y - 12f) > 1e-3f || MathF.Abs(rigidOut[0].Position.X - 1f) > 1e-4f)
+        return $"rigid fast path should map (1,2,3) to (1,12,3), got ({rigidOut[0].Position.X},{rigidOut[0].Position.Y},{rigidOut[0].Position.Z})";
+    return null;
+});
+
+Check("part LOD policy overload uses explicit character distances with hysteresis", () =>
+{
+    if (PartLodPolicy.Select(-1, 10f, 3, 15f, 45f, 0.12f) != 0)
+        return "10 m should select LOD0";
+    if (PartLodPolicy.Select(-1, 20f, 3, 15f, 45f, 0.12f) != 1)
+        return "20 m should select LOD1";
+    if (PartLodPolicy.Select(-1, 60f, 3, 15f, 45f, 0.12f) != 2)
+        return "60 m should select LOD2";
+    if (PartLodPolicy.Select(0, 16f, 3, 15f, 45f, 0.12f) != 0)
+        return "hysteresis should keep LOD0 at 16 m (threshold 16.8 m)";
+    if (PartLodPolicy.Select(0, 17f, 3, 15f, 45f, 0.12f) != 1)
+        return "17 m should switch from LOD0 to LOD1";
+    if (PartLodPolicy.Select(1, 14f, 3, 15f, 45f, 0.12f) != 1)
+        return "hysteresis should keep LOD1 at 14 m (threshold 13.2 m)";
+    if (PartLodPolicy.Select(1, 13f, 3, 15f, 45f, 0.12f) != 0)
+        return "13 m should switch from LOD1 to LOD0";
+    if (PartLodPolicy.Select(-1, 20f, 3) != PartLodPolicy.Select(-1, 20f, 3, PartLodPolicy.Lod1Distance, PartLodPolicy.Lod2Distance, PartLodPolicy.Hysteresis))
+        return "three-argument overload must match explicit defaults";
+    return null;
+});
+
+Check("turman glTF imports skinned rig and Walk plays in place", () =>
+{
+    string path = Path.Combine("data", "characters", "turman", "turman.gltf");
+    if (!File.Exists(path))
+    {
+        Console.WriteLine("        (skipped: local character asset data/characters/turman/turman.gltf not found)");
+        return null;
+    }
+
+    GltfContent content = GltfImporter.Load(path);
+    RiggedAsset? rig = content.Rig;
+    if (rig is null)
+        return "GltfContent.Rig is null";
+    if (content.Objects.Length != 0)
+        return $"skinned primitives leaked into Objects ({content.Objects.Length})";
+    if (rig.Skins.Length != 1 || rig.Skins[0].JointCount != 17)
+        return $"expected 1 skin with 17 joints, got {rig.Skins.Length} skin(s), first joints={(rig.Skins.Length > 0 ? rig.Skins[0].JointCount : 0)}";
+    int walkIndex = rig.FindClip("Walk");
+    if (walkIndex < 0)
+        return "Walk clip missing from Rig.Clips";
+    AnimationClip walk = rig.Clips[walkIndex];
+    if (MathF.Abs(walk.Duration - 1f) > 1e-3f)
+        return $"Walk duration should be 1.0 s, got {walk.Duration}";
+    if (rig.SkinnedPrimitives.Length != 4)
+        return $"expected 4 skinned primitives, got {rig.SkinnedPrimitives.Length}";
+    foreach (SkinnedPrimitive prim in rig.SkinnedPrimitives)
+    {
+        if (prim.Weights.VertexCount != content.Meshes[prim.MeshIndex].Vertices.Length)
+            return $"primitive {prim.Name} vertex count mismatch";
+        if (prim.Weights.MaxJointIndex() >= rig.Skins[prim.SkinIndex].JointCount)
+            return $"primitive {prim.Name} references joint out of range";
+    }
+
+    var player = new AnimationPlayer(rig.Hierarchy, rig.Clips);
+    var palette = new float4x4[rig.Skins[0].JointCount];
+    var outputs = new MeshVertex[rig.SkinnedPrimitives.Length][];
+    for (int p = 0; p < outputs.Length; p++)
+        outputs[p] = new MeshVertex[content.Meshes[rig.SkinnedPrimitives[p].MeshIndex].Vertices.Length];
+
+    float MaxBindError(out float maxDispFromRest)
+    {
+        float maxError = 0f;
+        float maxDisp = 0f;
+        for (int p = 0; p < rig.SkinnedPrimitives.Length; p++)
+        {
+            SkinnedPrimitive prim = rig.SkinnedPrimitives[p];
+            rig.Skins[prim.SkinIndex].ComputeJointPalette(player.GlobalMatrices, palette);
+            MeshVertex[] template = content.Meshes[prim.MeshIndex].Vertices;
+            LinearBlendSkinning.Deform(template, outputs[p], prim.Weights, palette);
+            for (int v = 0; v < template.Length; v++)
+            {
+                float3 a = template[v].Position;
+                float3 b = outputs[p][v].Position;
+                if (!float.IsFinite(b.X) || !float.IsFinite(b.Y) || !float.IsFinite(b.Z))
+                {
+                    maxDispFromRest = maxDisp;
+                    return float.NaN;
+                }
+                float dx = b.X - a.X, dy = b.Y - a.Y, dz = b.Z - a.Z;
+                maxError = MathF.Max(maxError, MathF.Max(MathF.Abs(dx), MathF.Max(MathF.Abs(dy), MathF.Abs(dz))));
+                maxDisp = MathF.Max(maxDisp, MathF.Sqrt((dx * dx) + (dy * dy) + (dz * dz)));
+            }
+        }
+
+        maxDispFromRest = maxDisp;
+        return maxError;
+    }
+
+    // Bind pose (no clip): palette = IBM * restGlobal = identity, so deformed vertices equal the rest mesh.
+    player.Evaluate();
+    float bindError = MaxBindError(out float bindDisp);
+    if (!float.IsFinite(bindError) || bindError > 5e-3f || bindDisp > 5e-3f)
+        return $"bind pose skinning drifted from the rest mesh: error={bindError}, maxDisp={bindDisp}";
+
+    // Walk: play, advance a few frames, check finite output, root stays in place, and vertices actually move.
+    player.Play("Walk", crossfadeSeconds: 0f, speed: 1f, loop: true);
+    var rootIndex = rig.Hierarchy.Find("root");
+    float3 rootRest = rootIndex >= 0 ? rig.Hierarchy.RestPose[rootIndex].Translation : default;
+    float maxWalkDisp = 0f;
+    for (int step = 0; step < 5; step++)
+    {
+        player.Advance(0.25f);
+        player.Evaluate();
+        float error = MaxBindError(out float disp);
+        if (!float.IsFinite(error))
+            return $"non-finite skinned vertex at Walk step {step}";
+        maxWalkDisp = MathF.Max(maxWalkDisp, disp);
+        if (rootIndex >= 0)
+        {
+            float3 root = player.Pose[rootIndex].Translation;
+            if (MathF.Abs(root.X - rootRest.X) > 1e-3f || MathF.Abs(root.Z - rootRest.Z) > 1e-3f)
+                return $"in-place root drifted horizontally: ({root.X},{root.Y},{root.Z}) vs rest ({rootRest.X},{rootRest.Y},{rootRest.Z})";
+        }
+    }
+
+    if (maxWalkDisp < 0.5f || maxWalkDisp > 60f)
+        return $"Walk moved vertices by {maxWalkDisp:F2} asset units, outside the expected range";
+
+    // Loop closure: Seek(0) and Seek(1.0) normalize to the same phase and must produce the same first vertex.
+    player.Seek(0f);
+    player.Evaluate();
+    MaxBindError(out _);
+    float3 firstAtZero = outputs[0][0].Position;
+    player.Seek(1.0f);
+    player.Evaluate();
+    MaxBindError(out _);
+    float3 firstAtEnd = outputs[0][0].Position;
+    if (MathF.Abs(firstAtZero.X - firstAtEnd.X) > 1e-3f || MathF.Abs(firstAtZero.Y - firstAtEnd.Y) > 1e-3f)
+        return "Walk loop seam: t=0 and t=1.0 sample different poses";
+    return null;
+});
+
+Check("turman Idle and Jump clips: jump crouches, tucks, returns; idle keeps feet planted", () =>
+{
+    string path = Path.Combine("data", "characters", "turman", "turman.gltf");
+    if (!File.Exists(path))
+    {
+        Console.WriteLine("        (skipped: local character asset data/characters/turman/turman.gltf not found)");
+        return null;
+    }
+
+    GltfContent content = GltfImporter.Load(path);
+    RiggedAsset rig = content.Rig!;
+    int jumpIndex = rig.FindClip("Jump");
+    int idleIndex = rig.FindClip("Idle");
+    if (jumpIndex < 0)
+        return "Jump clip missing from Rig.Clips";
+    if (idleIndex < 0)
+        return "Idle clip missing from Rig.Clips";
+
+    AnimationClip jump = rig.Clips[jumpIndex];
+    AnimationClip idle = rig.Clips[idleIndex];
+    if (MathF.Abs(jump.Duration - 1.125f) > 1e-3f)
+        return $"Jump duration should be 1.125 s, got {jump.Duration}";
+    if (MathF.Abs(idle.Duration - 2.0f) > 1e-3f)
+        return $"Idle duration should be 2.0 s, got {idle.Duration}";
+
+    int footL = rig.Hierarchy.Find("foot.L");
+    int head = rig.Hierarchy.Find("head");
+    if (footL < 0 || head < 0)
+        return "foot.L / head joints missing from hierarchy";
+
+    var player = new AnimationPlayer(rig.Hierarchy, rig.Clips) { RootMotion = RootMotionPolicy.InPlace };
+    var origin = new float3(0, 0, 0);
+    float JointY(int joint) => LinearBlendSkinning.TransformPoint(player.GlobalMatrices[joint], in origin).Y;
+
+    player.Play("Jump", crossfadeSeconds: 0f, speed: 1f, loop: false);
+    player.Seek(0f);
+    player.Evaluate();
+    float restFootY = JointY(footL);
+    float restHeadY = JointY(head);
+
+    // Crouch anticipation (frame 4 = 0.125 s): hips drop, feet stay planted on the ground.
+    player.Seek(0.125f);
+    player.Evaluate();
+    float crouchFootY = JointY(footL);
+    float crouchHeadY = JointY(head);
+    if (!(crouchHeadY < restHeadY - 0.5f))
+        return $"Jump crouch should lower the head, got {crouchHeadY:F2} vs rest {restHeadY:F2}";
+    if (MathF.Abs(crouchFootY - restFootY) > 0.25f)
+        return $"Jump crouch should keep feet planted, got ankle {crouchFootY:F2} vs rest {restFootY:F2}";
+
+    // Apex tuck (frame 15 = 0.583 s): knees pull up, lifting the ankle well above its rest height.
+    player.Seek(0.583f);
+    player.Evaluate();
+    float apexFootY = JointY(footL);
+    if (!(apexFootY > restFootY + 0.5f))
+        return $"Jump apex should tuck the feet up, got ankle {apexFootY:F2} vs rest {restFootY:F2}";
+
+    // End (frame 28 = 1.125 s): recovers to the standing rest pose.
+    player.Seek(jump.Duration);
+    player.Evaluate();
+    float endFootY = JointY(footL);
+    if (MathF.Abs(endFootY - restFootY) > 1e-2f)
+        return $"Jump should end at rest foot height, got {endFootY:F2} vs rest {restFootY:F2}";
+
+    // Idle breathing loop keeps the feet planted.
+    player.Play("Idle", crossfadeSeconds: 0f, speed: 1f, loop: true);
+    player.Seek(0.5f);
+    player.Evaluate();
+    float idleFootY = JointY(footL);
+    if (MathF.Abs(idleFootY - restFootY) > 1e-2f)
+        return $"Idle should keep feet planted, got {idleFootY:F2} vs rest {restFootY:F2}";
+    if (idle.Duration <= 1f || idleIndex < 0)
+        return "Idle clip duration is invalid";
+    return null;
+});
+
 
 Console.WriteLine(failures == 0 ? "SMOKE PASS" : $"SMOKE FAIL ({failures})");
 return failures == 0 ? 0 : 1;

@@ -290,6 +290,8 @@ public sealed partial class VulkanRenderer
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode != AlphaMode.Opaque || sceneObject.PlasmaProxy)
                 continue;
+            if (!LayerFramePlan.ObjectVisible(scene, sceneObject))
+                continue;
 
             var push = new ObjectConstants
             {
@@ -322,6 +324,8 @@ public sealed partial class VulkanRenderer
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode != AlphaMode.Mask || sceneObject.PlasmaProxy)
+                continue;
+            if (!LayerFramePlan.ObjectVisible(scene, sceneObject))
                 continue;
 
             if (!maskedPipelineBound)
@@ -448,6 +452,8 @@ public sealed partial class VulkanRenderer
             {
                 if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
                     continue;
+                if (!LayerFramePlan.ObjectVisible(scene, sceneObject))
+                    continue;
 
                 var push = new ObjectConstants
                 {
@@ -506,7 +512,7 @@ public sealed partial class VulkanRenderer
     ///     at the end of this pass into <c>_hdrResolve</c> so the atmosphere pass can sample it; the particle pass
     ///     then loads the atmosphere-composited working target and resolves it over <c>_hdrResolve</c>.
     /// </summary>
-    private unsafe void RecordScenePass(Scene scene, int imageIndex)
+    private unsafe void RecordScenePass(Scene scene, int imageIndex, LayerFramePlan plan)
     {
         var multisampled = _sampleCount != VkSampleCountFlags._1Bit;
 
@@ -576,9 +582,11 @@ public sealed partial class VulkanRenderer
             ]
         );
 
-        var clearColor = scene.Sky == SkyMode.Atmosphere
+        var clearColor = !plan.DrawSky
             ? new float4(0, 0, 0, 1)
-            : new float4(scene.Background.X, scene.Background.Y, scene.Background.Z, 1);
+            : scene.Sky == SkyMode.Atmosphere
+                ? new float4(0, 0, 0, 1)
+                : new float4(scene.Background.X, scene.Background.Y, scene.Background.Z, 1);
 
         var colorAttachment = new VkRenderingAttachmentInfo
         {
@@ -607,7 +615,7 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
@@ -615,8 +623,8 @@ public sealed partial class VulkanRenderer
             }
         );
 
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
 
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
 
@@ -624,7 +632,7 @@ public sealed partial class VulkanRenderer
         // same full-screen pass; Space is the star field with no atmosphere in front of it, which is what the
         // frame constants already encode (SkyMode.Space forces the atmosphere weight to zero). Only the flat
         // SkyMode.None view keeps the clear colour.
-        if (scene.Sky != SkyMode.None)
+        if (plan.DrawSky && scene.Sky != SkyMode.None)
         {
             _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _skyPipeline);
             _commandBuffer.Draw(3, 1, 0, 0);
@@ -641,6 +649,8 @@ public sealed partial class VulkanRenderer
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
+                continue;
+            if (!LayerFramePlan.ObjectVisible(scene, sceneObject))
                 continue;
 
             var variant = 0;
@@ -723,7 +733,7 @@ public sealed partial class VulkanRenderer
     ///     than being attenuated or washed out by it. Frames with SkyDensityScale = 0 (airless bodies, the VAB)
     ///     copy the scene through; the map view keeps SkyMode.None for its background yet still scatters here.
     /// </summary>
-    private unsafe void RecordAtmospherePass(Scene scene)
+    private unsafe void RecordAtmospherePass(Scene scene, bool scatterEnabled)
     {
         // Working target is fully overwritten by the fullscreen pass; discard whatever the scene pass left.
         _commandBuffer.PipelineBarrier(
@@ -759,18 +769,25 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
             }
         );
 
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _atmospherePipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
+        // Layer isolation: false copies the opaque scene straight into the working HDR target (no scattering).
+        _commandBuffer.PushConstants(
+            _pipelineLayout,
+            VkShaderStageFlags.FragmentBit,
+            new ByteSize(0),
+            scatterEnabled ? 1.0f : 0.0f
+        );
         _commandBuffer.Draw(3, 1, 0, 0);
 
         _commandBuffer.EndRendering();
@@ -827,15 +844,15 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
             }
         );
 
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
 
         for (var i = 0; i < count; i++)
         {
@@ -1036,7 +1053,7 @@ public sealed partial class VulkanRenderer
         }
     }
 
-    private unsafe void RecordParticlePass(Scene scene, int particleCount)
+    private unsafe void RecordParticlePass(Scene scene, int particleCount, LayerFramePlan plan)
     {
         var multisampled = _sampleCount != VkSampleCountFlags._1Bit;
 
@@ -1085,7 +1102,7 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
@@ -1093,24 +1110,28 @@ public sealed partial class VulkanRenderer
             }
         );
 
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
 
-        if (particleCount > 0)
+        if (particleCount > 0 && plan.DrawParticles)
         {
             _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _particlePipeline);
             _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
             _commandBuffer.Draw(6, particleCount, 0, 0);
         }
 
-        RecordPlasmaPass(scene);
+        if (plan.DrawPlasma)
+            RecordPlasmaPass(scene);
 
         // Plume emission shares the pass: additive, depth tested, written before the resolve so bloom sees it.
         // The two plume renderers are mutually exclusive, so the style picks exactly one of them.
-        if (scene.Plume == PlumeStyle.Solver)
-            RecordPlumeGlowPass(scene);
-        else
-            RecordWaterfallPlumePass(scene);
+        if (plan.DrawPlume)
+        {
+            if (scene.Plume == PlumeStyle.Solver)
+                RecordPlumeGlowPass(scene);
+            else
+                RecordWaterfallPlumePass(scene);
+        }
 
         _commandBuffer.EndRendering();
 
@@ -1191,7 +1212,7 @@ public sealed partial class VulkanRenderer
             },
             SrcOffset = new VkOffset3D(0, 0, 0),
             DstOffset = new VkOffset3D(0, 0, 0),
-            Extent = new VkExtent3D(_extent.Width, _extent.Height, 1),
+            Extent = new VkExtent3D(_renderExtent.Width, _renderExtent.Height, 1),
         };
 
         _commandBuffer.CopyImage(
@@ -1307,7 +1328,7 @@ public sealed partial class VulkanRenderer
     ///     opaque pass has been resolved because they refract the scene colour behind them; the depth buffer is
     ///     read-only here, so glass is still occluded by opaque geometry. The composite pass merges the layer.
     /// </summary>
-    private unsafe void RecordTransparentPass(Scene scene)
+    private unsafe void RecordTransparentPass(Scene scene, LayerFramePlan plan)
     {
         var multisampled = _sampleCount != VkSampleCountFlags._1Bit;
 
@@ -1344,7 +1365,7 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
@@ -1352,12 +1373,12 @@ public sealed partial class VulkanRenderer
             }
         );
 
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
 
         // Back to front, depth tested against the opaque pass, depth writes off.
         var blendCount = 0;
-        for (var i = 0; i < scene.EffectiveObjectCount && blendCount < MaxTransparentObjects; i++)
+        for (var i = 0; i < scene.EffectiveObjectCount && plan.DrawTransparent && blendCount < MaxTransparentObjects; i++)
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode != AlphaMode.Blend)
@@ -1383,7 +1404,7 @@ public sealed partial class VulkanRenderer
         }
 
         // The plume's heat haze is a refractive layer too, so it composites with the transparent surfaces.
-        if (blendCount > 0 || scene.PlumeCount > 0)
+        if ((plan.DrawTransparent && blendCount > 0) || (plan.DrawPlume && scene.PlumeCount > 0))
             RecordPlumeDistortionPass(scene);
 
         _commandBuffer.EndRendering();
@@ -1428,15 +1449,15 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
-                RenderArea = new VkRect2D(_extent),
+                RenderArea = new VkRect2D(_renderExtent),
                 LayerCount = 1,
                 ColorAttachmentCount = 1,
                 ColorAttachments = &colorAttachment,
             }
         );
 
-        _commandBuffer.SetViewport(0, [new VkViewport { Width = _extent.Width, Height = _extent.Height, MaxDepth = 1 }]);
-        _commandBuffer.SetScissor(0, [new VkRect2D(_extent)]);
+        _commandBuffer.SetViewport(0, [new VkViewport { Width = _renderExtent.Width, Height = _renderExtent.Height, MaxDepth = 1 }]);
+        _commandBuffer.SetScissor(0, [new VkRect2D(_renderExtent)]);
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _ssrPipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
@@ -1461,7 +1482,7 @@ public sealed partial class VulkanRenderer
     ///     = PresentSrcKHR); with SMAA it writes the off-screen LDR target (<paramref name="finalLayout" /> =
     ///     ShaderReadOnlyOptimal) that the anti-aliasing passes filter afterwards.
     /// </summary>
-    private unsafe void RecordCompositePass(VkImage targetImage, VkImageView targetView, VkImageLayout finalLayout)
+    private unsafe void RecordCompositePass(VkImage targetImage, VkImageView targetView, VkImageLayout finalLayout, bool bloomEnabled)
     {
         _commandBuffer.PipelineBarrier(
             VkPipelineStageFlags.ColorAttachmentOutputBit,
@@ -1493,6 +1514,8 @@ public sealed partial class VulkanRenderer
             ClearValue = new VkClearColorValue { Float32 = new float4(0, 0, 0, 1) },
         };
 
+        // The composite writes the presentation-resolution target (swapchain or _ldrImage); it resolves the
+        // supersampled HDR scene down to _extent, so its render area / viewport stay at the output extent.
         _commandBuffer.BeginRendering(
             new VkRenderingInfo
             {
@@ -1509,6 +1532,19 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _compositePipeline);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _descriptorSet, []);
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 1, _bloomCompositeSet, []);
+        // x: bloom enabled, y: supersampling resolve (HDR rendered above output resolution), z/w: 1 / output size.
+        bool supersampled = _renderExtent.Width != _extent.Width || _renderExtent.Height != _extent.Height;
+        _commandBuffer.PushConstants(
+            _pipelineLayout,
+            VkShaderStageFlags.FragmentBit,
+            new ByteSize(0),
+            new float4(
+                bloomEnabled ? 1.0f : 0.0f,
+                supersampled ? 1.0f : 0.0f,
+                1.0f / _extent.Width,
+                1.0f / _extent.Height
+            )
+        );
         _commandBuffer.Draw(3, 1, 0, 0);
 
         _commandBuffer.EndRendering();
@@ -1542,7 +1578,7 @@ public sealed partial class VulkanRenderer
     /// </summary>
     private unsafe void RecordReflectionPass(Scene scene)
     {
-        var extent = new VkExtent2D(Math.Max(1, _extent.Width / 2), Math.Max(1, _extent.Height / 2));
+        var extent = new VkExtent2D(Math.Max(1, _renderExtent.Width / 2), Math.Max(1, _renderExtent.Height / 2));
 
         TransitionColorImage(
             _reflectionImage.VkImage,
@@ -1611,8 +1647,11 @@ public sealed partial class VulkanRenderer
         _commandBuffer.BindDescriptorSet(VkPipelineBindPoint.Graphics, _pipelineLayout, 0, _mirrorDescriptorSet, []);
 
         // Sky first: a smooth floor mostly reflects the sky.
-        _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _skyReflectionPipeline);
-        _commandBuffer.Draw(3, 1, 0, 0);
+        if ((scene.VerificationMask & VerificationLayer.Sky) != 0)
+        {
+            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _skyReflectionPipeline);
+            _commandBuffer.Draw(3, 1, 0, 0);
+        }
 
         _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrMirrorPipeline);
 
@@ -1620,6 +1659,8 @@ public sealed partial class VulkanRenderer
         {
             var sceneObject = scene.Objects[i];
             if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
+                continue;
+            if (!LayerFramePlan.ObjectVisible(scene, sceneObject))
                 continue;
 
             DrawObject(sceneObject);
@@ -1741,14 +1782,17 @@ public sealed partial class VulkanRenderer
             );
 
             // Sky first: directions with no geometry become the procedural sky, not black.
-            _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _probeSkyPipeline);
-            _commandBuffer.PushConstants(
-                _pipelineLayout,
-                VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
-                new ByteSize(0),
-                new ObjectConstants { ShadowMatrixIndex = face, AlphaCutoff = 0.5f }
-            );
-            _commandBuffer.Draw(3, 1, 0, 0);
+            if ((scene.VerificationMask & VerificationLayer.Sky) != 0)
+            {
+                _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _probeSkyPipeline);
+                _commandBuffer.PushConstants(
+                    _pipelineLayout,
+                    VkShaderStageFlags.VertexBit | VkShaderStageFlags.FragmentBit,
+                    new ByteSize(0),
+                    new ObjectConstants { ShadowMatrixIndex = face, AlphaCutoff = 0.5f }
+                );
+                _commandBuffer.Draw(3, 1, 0, 0);
+            }
 
             _commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, _pbrMirrorPipeline);
 
@@ -1756,6 +1800,8 @@ public sealed partial class VulkanRenderer
             {
                 var sceneObject = scene.Objects[i];
                 if (sceneObject.Material.AlphaMode == AlphaMode.Blend || sceneObject.PlasmaProxy)
+                    continue;
+                if (!LayerFramePlan.ObjectVisible(scene, sceneObject))
                     continue;
 
                 DrawObject(sceneObject, face);
@@ -2055,8 +2101,8 @@ public sealed partial class VulkanRenderer
 
     private VkExtent2D BloomExtent(int level) =>
         new(
-            Math.Max(1, _extent.Width >> (level + 1)),
-            Math.Max(1, _extent.Height >> (level + 1))
+            Math.Max(1, _renderExtent.Width >> (level + 1)),
+            Math.Max(1, _renderExtent.Height >> (level + 1))
         );
 }
 

@@ -33,7 +33,7 @@ namespace TSP.Viewer;
 ///         when its LOD changes, removed when nothing has drawn it for a while).
 ///     </para>
 /// </summary>
-internal sealed class RenderExtract
+internal sealed partial class RenderExtract
 {
     /// <summary>Hard cap on terrain patches per frame; matches the LOD selector's own leaf budget.</summary>
     public const int MaxTerrainPatches = 2048;
@@ -124,10 +124,12 @@ internal sealed class RenderExtract
     private readonly Light[] _lights = new Light[1];
 
     // ── VAB（装配车间）专用资源 ─────────────────────────────────────────────
-    // 车间是一间 96×72×135 m 的无贴图盒子，只用顶点色区分地面/墙/顶；灯光用室内点光而非太阳，
-    // 这样不触发太阳级联阴影，也不会因为天花板把整个房间投进阴影而全黑。
-    // 室内点光（[0..4]）+ 两个保留的零强度槽（[5]/[6]）：图标预览已改 Unlit 材质，不再用补光灯。
-    private readonly Light[] _vabLights = new Light[7];
+    // 车间是 96×72×135 m 的室内空间：有 data/models/vab-interior 模型时画带贴图的建模场景
+    // （地面划线/墙板/看台/龙门吊/旗帜等），模型缺失时退回无贴图 6 面白盒。
+    // 灯光用室内点光而非太阳，这样不触发太阳级联阴影，也不会因为天花板把整个房间投进阴影而全黑。
+    // 6 盏室内点光（高空主灯 [0]、中层两侧 [1][2]、低位补光 [3][4][5]）+ 2 个保留的零强度槽（[6]/[7]）：
+    // 图标预览已改 Unlit 材质，不再用相机随身补光灯。
+    private readonly Light[] _vabLights = new Light[8];
     private readonly Material _vabRoomMaterial;
     private readonly Material _vabIconBackdropMaterial;
     private readonly Material _vabIconFallbackMaterial;
@@ -140,8 +142,7 @@ internal sealed class RenderExtract
     private readonly Dictionary<string, PartVisual> _vabPartVisuals = new(StringComparer.Ordinal);
 
     /// <summary>
-    ///     竖栏图标专用的一套材质副本：同一套模型网格与贴图，但压低金属度让点光能照出漫反射。
-    ///     零件原材质的金属度 0.85 只有很尖的镜面高光，在 50 px 的小图标里几乎全黑，看不出零件外形。
+    ///     竖栏/信息框图标专用的一套材质副本：同一套模型网格与贴图，材质置 Unlit（固定棚灯、不随镜头/房间灯变化）。
     /// </summary>
     private readonly Dictionary<string, PartVisual> _vabIconVisuals = new(StringComparer.Ordinal);
 
@@ -151,8 +152,15 @@ internal sealed class RenderExtract
     /// <summary>VAB 预览用自动级间段罩（空心圆柱）的网格缓存，按 厘米 尺寸分档。</summary>
     private readonly Dictionary<(int Outer, int Inner, int Length), int> _vabInterstageMeshes = new();
 
-    private const float VabExposure = 0.50f;
-    private const float VabAmbient = 0.72f;
+    /// <summary>
+    ///     VAB 室内场景模型（data/models/vab-interior/vab-interior.gltf，由 tools/blender/vab_interior.py 导出）：
+    ///     地面/墙板/看台/楼梯/龙门吊/旗帜等按材质分的绘制对象。为空（模型缺失或 --no-models）时 AddVabRoom
+    ///     退回无贴图 6 面白盒房间。
+    /// </summary>
+    private readonly List<PartSubmesh> _vabInterior = new();
+
+    private const float VabExposure = 0.36f;
+    private const float VabAmbient = 0.17f;
 
     private readonly LineOverlay _lines = new();
 
@@ -857,6 +865,7 @@ internal sealed class RenderExtract
         _objectCount = 0;
         _lines.Reset();
         _frameRotation = frameRotation;
+        _scene.VerificationMask = VerificationLayer.All;
 
         _scene.Camera = new Camera
         {
@@ -879,6 +888,7 @@ internal sealed class RenderExtract
         _scene.Background = flightView ? float3.Zero : LineOverlay.ToLinear(ClearColor);
         _scene.EclipseSphere = default;
         _scene.ShadowCenter = default;
+        _spaceShadowActive = false;
         // The outer cascades only run around the vessel (flight view); BeginFrame runs before AddVessel, which
         // re-enables them below (far radius 0 leaves the single near cascade).
         _scene.ShadowRadiusFar = 0.0f;
@@ -964,12 +974,211 @@ internal sealed class RenderExtract
         }
     }
 
+    /// <summary>
+    ///     注册 VAB 室内场景模型（glTF 已按共享纹理表加载，材质里的贴图下标已是渲染器纹理表下标）。
+    ///     每个材质对象上传为一个网格，原样保留模型里的 Y-up 顶点（房间原点 = 地面中心）。
+    /// </summary>
+    public void RegisterVabInterior(GltfContent content)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        _vabInterior.Clear();
+        foreach (SceneObject item in content.Objects)
+        {
+            RenderMesh mesh = content.Meshes[item.MeshIndex];
+            int handle = _renderer.AddMesh(mesh);
+            _vabInterior.Add(new PartSubmesh(handle, item.Material, item.Model));
+        }
+
+        Log.Info($"[vab] 室内场景模型：{_vabInterior.Count} 个材质绘制对象");
+    }
+
+    // ── 航天中心（室外场地：4 套综合设施 + 共用通讯站 / 指挥中心 / 路网） ─────────────────────────
+    private readonly Dictionary<string, PartSubmesh[]> _spaceModules = new(StringComparer.Ordinal);
+    private SpacePlacement[] _spacePlacements = [];
+
+    // 航天中心在视距内时接管太阳阴影：级联中心放在相机附近（夹在场地范围里），远级联半径放大到
+    // 3600 m，让 VAB / 发射塔 / 厂房都落在有阴影的级联里。AddSpaceCenter 先算好，AddVessel 结束时再应用
+    // （AddVessel 会把阴影拉回火箭），保证最终以场地为准。
+    private bool _spaceShadowActive;
+    private float3 _spaceShadowCenter;
+    private const float SpaceShadowFarRadius = 3600f;
+
+    private void ApplySpaceShadowIfActive()
+    {
+        if (!_spaceShadowActive)
+            return;
+        _scene.ShadowCenter = _spaceShadowCenter;
+        _scene.ShadowRadiusFar = SpaceShadowFarRadius;
+    }
+
+    private readonly record struct SpacePlacement(
+        PartSubmesh[] Submeshes, Double3 OffsetBody, Double3 BasisX, Double3 BasisY, Double3 BasisZ);
+
+    /// <summary>
+    ///     注册航天中心模块（按模块名：forecourt / vab / crawlerway / crawler / pad / hab / runway /
+    ///     roads / comm / command）。每个 glTF 对象上传为一个网格；摆位取
+    ///     <see cref="TSP.Core.World.SpaceCenterSite.Modules" />（体固连系，原点 = 默认地面落点）。
+    /// </summary>
+    public void RegisterSpaceCenter(IReadOnlyDictionary<string, GltfContent> modules)
+    {
+        ArgumentNullException.ThrowIfNull(modules);
+        _spaceModules.Clear();
+
+        int totalObjects = 0;
+        foreach ((string name, GltfContent content) in modules)
+        {
+            var subs = new PartSubmesh[content.Objects.Length];
+            for (int i = 0; i < subs.Length; i++)
+            {
+                SceneObject item = content.Objects[i];
+                RenderMesh mesh = content.Meshes[item.MeshIndex];
+                subs[i] = new PartSubmesh(_renderer.AddMesh(mesh), item.Material, item.Model);
+            }
+
+            _spaceModules[name] = subs;
+            totalObjects += subs.Length;
+        }
+
+        // 预计算每个摆位在体固连系里的偏移与三轴。glTF 局部轴（Blender Z-up 导出为 Y-up）：
+        // 局部 +X = 场地东向、+Y = 天顶、+Z = −北向；偏航角绕天顶旋转。
+        Double3 up = TSP.Core.World.SpaceCenterSite.AnchorDirection;
+        (Double3 rawEast, Double3 rawNorth) = TSP.Core.Terrain.TerrainSurface.TangentBasis(up);
+        // 场地自身再绕天顶转一个固定偏航角（见 SpaceCenterSite.SiteFrameYawRadians）：布局的 +Y 轴沿默认视线方向。
+        double frameYaw = TSP.Core.World.SpaceCenterSite.SiteFrameYawRadians;
+        double fc = Math.Cos(frameYaw);
+        double fs = Math.Sin(frameYaw);
+        Double3 east = (rawEast * fc) - (rawNorth * fs);
+        Double3 north = (rawEast * fs) + (rawNorth * fc);
+        var list = new List<SpacePlacement>();
+        foreach (TSP.Core.World.SpaceCenterSite.SiteModule module in TSP.Core.World.SpaceCenterSite.Modules)
+        {
+            if (!_spaceModules.TryGetValue(module.Module, out PartSubmesh[]? subs) || subs.Length == 0)
+                continue;
+
+            double rad = module.YawDegrees * Math.PI / 180.0;
+            double c = Math.Cos(rad);
+            double s = Math.Sin(rad);
+            list.Add(new SpacePlacement(
+                subs,
+                (east * module.X) + (north * module.Y),
+                (east * c) + (north * s),
+                up,
+                (east * s) - (north * c)));
+        }
+
+        _spacePlacements = list.ToArray();
+        Log.Info($"[space-center] 航天中心模型：{_spaceModules.Count} 个模块、{totalObjects} 个材质绘制对象、" +
+                 $"{_spacePlacements.Length} 个摆位");
+    }
+
+    /// <summary>
+    ///     排队航天中心（Tulth 体固连固定位置：tr = t0，随行星一起自转）。只在飞行视图、地形天体是 Tulth、
+    ///     且相机离场地中心 45 km 以内时调用；起源 = 默认地面落点（<see cref="TSP.Core.World.SpaceCenterSite.AnchorDirection" />）。
+    /// </summary>
+    public void AddSpaceCenter(Double3 planetCenter, Double3 eye, double siteRadius)
+    {
+        if (_spacePlacements.Length == 0)
+            return;
+
+        // 渲染帧 = 地形天体的体固连系：天体中心先转成相机相对，体固连偏移再直接相加（双精度先加后收窄）。
+        double3 centerLocal = CameraRelative.ToLocalDouble(
+            new double3(planetCenter.X, planetCenter.Y, planetCenter.Z),
+            new double3(eye.X, eye.Y, eye.Z),
+            _frameRotation);
+        Double3 unit = TSP.Core.World.SpaceCenterSite.AnchorDirection;
+        double ox = centerLocal.X + (unit.X * siteRadius);
+        double oy = centerLocal.Y + (unit.Y * siteRadius);
+        double oz = centerLocal.Z + (unit.Z * siteRadius);
+        if ((ox * ox) + (oy * oy) + (oz * oz) > 45_000.0 * 45_000.0)
+            return;
+
+        // 阴影：只在相机确实在场地附近（水平 6 km 内）时接管。级联中心追随**视线在场地地面上的落点**
+        // （视线与地面平面求交，最多离相机地面投影 1500 m，避免看向地平线时中心飞走；仰视/与地面平行时
+        // 退回相机地面投影）——近处几级始终罩住画面中心正在看的火箭/建筑（最近级联 1.2 cm/texel 就在
+        // 眼点/火箭脚下），3600 m 远级联覆盖全场。以前把中心夹在离场地原点 1100 m 的圆内：站在 2/3 号
+        // 发射台、跑道、厂房或训练中心时，近三级都不在脚下，地面阴影只能落到最粗的 3600 m 级联
+        // （3.5 m/texel），看起来就是"在地面却用了远处低细节的阴影"。
+        {
+            double frameYaw = TSP.Core.World.SpaceCenterSite.SiteFrameYawRadians;
+            double fc = Math.Cos(frameYaw);
+            double fs = Math.Sin(frameYaw);
+            // 与 RegisterSpaceCenter 相同的场地三轴（场地 +X 东、+Y 北、+Z 天顶）。
+            (Double3 rawEast, Double3 rawNorth) = TSP.Core.Terrain.TerrainSurface.TangentBasis(unit);
+            Double3 eastAxis = (rawEast * fc) - (rawNorth * fs);
+            Double3 northAxis = (rawEast * fs) + (rawNorth * fc);
+            double camX = -((ox * eastAxis.X) + (oy * eastAxis.Y) + (oz * eastAxis.Z));
+            double camY = -((ox * northAxis.X) + (oy * northAxis.Y) + (oz * northAxis.Z));
+            if ((camX * camX) + (camY * camY) <= 6_000.0 * 6_000.0)
+            {
+                double focusX = camX;
+                double focusY = camY;
+                float3 view = _scene.Camera.Target;
+                double viewUp = (view.X * unit.X) + (view.Y * unit.Y) + (view.Z * unit.Z);
+                double anchorUp = (ox * unit.X) + (oy * unit.Y) + (oz * unit.Z); // (场地原点 − 眼点)·天顶
+                if (viewUp < -0.02 && anchorUp < 0.0)
+                {
+                    double tHit = anchorUp / viewUp;
+                    double hitX = view.X * tHit;
+                    double hitY = view.Y * tHit;
+                    double hitZ = view.Z * tHit;
+                    focusX = ((hitX - ox) * eastAxis.X) + ((hitY - oy) * eastAxis.Y) + ((hitZ - oz) * eastAxis.Z);
+                    focusY = ((hitX - ox) * northAxis.X) + ((hitY - oy) * northAxis.Y) + ((hitZ - oz) * northAxis.Z);
+                }
+
+                // 落点离脚下的距离封顶 1500 m：贴地斜看远方时近级联仍留在附近，不会跟着地平线跑掉。
+                double dx = focusX - camX;
+                double dy = focusY - camY;
+                double focusOffset = Math.Sqrt((dx * dx) + (dy * dy));
+                if (focusOffset > 1_500.0)
+                {
+                    double k = 1_500.0 / focusOffset;
+                    focusX = camX + (dx * k);
+                    focusY = camY + (dy * k);
+                }
+
+                _spaceShadowCenter = new float3(
+                    (float)(ox + (eastAxis.X * focusX) + (northAxis.X * focusY) + (unit.X * 20.0)),
+                    (float)(oy + (eastAxis.Y * focusX) + (northAxis.Y * focusY) + (unit.Y * 20.0)),
+                    (float)(oz + (eastAxis.Z * focusX) + (northAxis.Z * focusY) + (unit.Z * 20.0)));
+                _spaceShadowActive = true;
+            }
+            else
+            {
+                _spaceShadowActive = false;
+            }
+        }
+
+        int needed = _objectCount;
+        foreach (SpacePlacement placement in _spacePlacements)
+            needed += placement.Submeshes.Length;
+        EnsureObjectCapacity(needed);
+
+        foreach (SpacePlacement placement in _spacePlacements)
+        {
+            var basis = new float4x4(
+                (float)placement.BasisX.X, (float)placement.BasisX.Y, (float)placement.BasisX.Z, 0f,
+                (float)placement.BasisY.X, (float)placement.BasisY.Y, (float)placement.BasisY.Z, 0f,
+                (float)placement.BasisZ.X, (float)placement.BasisZ.Y, (float)placement.BasisZ.Z, 0f,
+                (float)(ox + placement.OffsetBody.X), (float)(oy + placement.OffsetBody.Y),
+                (float)(oz + placement.OffsetBody.Z), 1f);
+            foreach (PartSubmesh sub in placement.Submeshes)
+            {
+                if (_objectCount >= _objects.Length)
+                    return;
+                AddObject(sub.Handle, sub.Material, sub.Transform * basis);
+            }
+        }
+
+        ApplySpaceShadowIfActive();
+    }
+
     /// <summary>VAB 帧开始：重置提取计数并切到室内场景（无天空、无太阳阴影、室内点光）。</summary>
     public void BeginVabFrame(in ViewerCamera camera, double fovY, double near, double far)
     {
         _objectCount = 0;
         _lines.Reset();
         _frameRotation = 0.0;
+        _scene.VerificationMask = VerificationLayer.All;
 
         _scene.Camera = new Camera
         {
@@ -989,12 +1198,13 @@ internal sealed class RenderExtract
         _scene.ShadowCenter = default;
         _scene.ShadowRadiusFar = 0f;
         _scene.ShadowStrength = 0f;
+        _spaceShadowActive = false;
         _scene.PointShadowEnabled = false;
         _scene.PlanarReflectionEnabled = false;
         _scene.ReflectionProbeEnabled = false;
         _scene.ScreenSpaceReflectionEnabled = false;
 
-        // 没有方向光 = 不渲染太阳级联阴影、IBL 昼夜因子自动乘 0；室内亮度来自环境光 + 下面 3 盏点光。
+        // 没有方向光 = 不渲染太阳级联阴影、IBL 昼夜因子自动乘 0；室内亮度来自环境光 + 上面的室内点光。
         _scene.Lights = _vabLights;
         _scene.Exposure = VabExposure;
         _scene.Ambient = new float3(VabAmbient, VabAmbient, VabAmbient);
@@ -1013,30 +1223,44 @@ internal sealed class RenderExtract
         _auroraVolumeCount = 0;
     }
 
-    /// <summary>排队 VAB 房间（96×72×135 m 无贴图盒子）并设置室内点光；坐标相对相机。</summary>
+    /// <summary>排队 VAB 房间（建模室内场景，或缺失时的 96×72×135 m 无贴图盒子）并设置室内点光；坐标相对相机。</summary>
     public void AddVabRoom(Double3 eye)
     {
-        // 打光要均匀：大面积环境光把整个房间（含天花板）抬到统一的中等亮度，不再让顶灯贴着天花板把它打爆；
-        // 主光挪到房间中段、强度压低，只在零件和墙面上加一点方向感；建造区再围四盏小范围工作灯给零件塑形。
-        _vabLights[0] = Light.Point(ToLocal(new Double3(0.0, 92.0, 8.0), eye),
-            new float3(1.0f, 0.98f, 0.94f), 900f, 150f);
-        _vabLights[1] = Light.Point(ToLocal(new Double3(-13.0, 73.0, 12.0), eye),
-            new float3(0.90f, 0.94f, 1.0f), 800f, 36f);
-        _vabLights[2] = Light.Point(ToLocal(new Double3(13.0, 71.0, -12.0), eye),
-            new float3(1.0f, 0.94f, 0.88f), 800f, 36f);
-        _vabLights[3] = Light.Point(ToLocal(new Double3(12.0, 72.0, 13.0), eye),
-            new float3(1.0f, 0.97f, 0.93f), 650f, 34f);
-        _vabLights[4] = Light.Point(ToLocal(new Double3(-12.0, 70.0, -13.0), eye),
-            new float3(0.90f, 0.95f, 1.0f), 650f, 34f);
-
-        // 图标补光默认关掉；AddVabSidebarIcons 在本帧画竖栏图标时才会点亮 [5]/[6]。
+        // 高空主灯（顶灯/龙门吊/上层看台）与中层两侧补光（墙面）。
+        _vabLights[0] = Light.Point(ToLocal(new Double3(0.0, 104.0, 0.0), eye),
+            new float3(1.0f, 0.95f, 0.88f), 16000f, 360f);
+        _vabLights[1] = Light.Point(ToLocal(new Double3(-24.0, 48.0, 20.0), eye),
+            new float3(0.88f, 0.93f, 1.0f), 5200f, 240f);
+        _vabLights[2] = Light.Point(ToLocal(new Double3(24.0, 48.0, -20.0), eye),
+            new float3(1.0f, 0.94f, 0.86f), 5200f, 240f);
+        // 低位补光：让混凝土地面与划线、地面道具在默认镜头俯视时也有亮度（地面反照率低，靠高空灯照不亮）。
+        _vabLights[3] = Light.Point(ToLocal(new Double3(0.0, 20.0, 0.0), eye),
+            new float3(1.0f, 0.95f, 0.88f), 4200f, 150f);
+        _vabLights[4] = Light.Point(ToLocal(new Double3(-32.0, 26.0, 12.0), eye),
+            new float3(0.90f, 0.94f, 1.0f), 3200f, 140f);
+        _vabLights[5] = Light.Point(ToLocal(new Double3(32.0, 26.0, -12.0), eye),
+            new float3(1.0f, 0.94f, 0.86f), 3200f, 140f);
+        // 保留槽 [6]/[7] 恒为零强度（图标已改 Unlit 材质，不再需要相机随身补光灯）。
         // 注意必须用 Point 类型的零强度灯：default(Light) 的 Type 是 Directional，会被渲染器当成
         // 太阳方向光去做级联阴影（零方向归一化直接除零）。
-        _vabLights[5] = Light.Point(default, default, 0f, 1f);
         _vabLights[6] = Light.Point(default, default, 0f, 1f);
+        _vabLights[7] = Light.Point(default, default, 0f, 1f);
 
-        AddObject(_vabRoomMesh, _vabRoomMaterial,
-            ModelMatrix(ToLocal(Double3.Zero, eye), 1f, float3.UnitY, float3.UnitZ));
+        float4x4 roomModel = ModelMatrix(ToLocal(Double3.Zero, eye), 1f, float3.UnitY, float3.UnitZ);
+
+        // 有室内模型就画模型（墙、地、顶都带贴图）；模型缺失时退回旧的 6 面白盒房间。
+        if (_vabInterior.Count > 0)
+        {
+            foreach (PartSubmesh part in _vabInterior)
+            {
+                if (_objectCount >= _objects.Length) return;
+                AddObject(part.Handle, part.Material, part.Transform * roomModel);
+            }
+
+            return;
+        }
+
+        AddObject(_vabRoomMesh, _vabRoomMaterial, roomModel);
     }
 
     /// <summary>
@@ -1106,7 +1330,7 @@ internal sealed class RenderExtract
     /// <summary>
     ///     在 VAB 场景里画出左侧竖栏的零件图标：直接用零件的 3D 模型（与车间里放的是同一套网格/材质），
     ///     放到相机前方固定深度的相机空间位置，屏幕投影正好落在竖栏给图标留出的透明框里。
-    ///     同时放一块暗色底板垫在模型后面，避免透明框里透出房间；并补两盏相机随身灯保证图标亮度不随镜头变。
+    ///     同时放一块暗色底板垫在模型后面，避免透明框里透出房间；图标材质是 Unlit，亮度不随镜头/房间灯变。
     /// </summary>
     public void AddVabSidebarIcons(
         in ViewerCamera camera,
@@ -1317,7 +1541,7 @@ internal sealed class RenderExtract
             ? textured
             : _bodyMaterial;
 
-        AddObject(mesh.Handle, material, SpunModelMatrix(ToLocal(worldCenter, eye), mesh.Scale, rotationAngle - _frameRotation));
+        AddObject(mesh.Handle, material, SpunModelMatrix(ToLocal(worldCenter, eye), mesh.Scale, rotationAngle - _frameRotation), layer: VerificationLayer.Terrain);
     }
 
     /// <summary>
@@ -1645,6 +1869,9 @@ internal sealed class RenderExtract
         // Coarse stack proxy for the geometry-shader streak pass (see SceneObject.PlasmaProxy).
         if (vessel.PlasmaProxyHandle >= 0 && _objectCount < _objects.Length)
             AddObject(vessel.PlasmaProxyHandle, _partMaterial, model, plasmaGroup: plasmaGroup, plasmaProxy: true);
+
+        // 航天中心在视距内时以场地阴影为准（AddSpaceCenter 在本帧更早调用、已算好中心）。
+        ApplySpaceShadowIfActive();
     }
 
     /// <summary>
@@ -1802,6 +2029,10 @@ internal sealed class RenderExtract
     ///     <paramref name="anchor" /> is the patch anchor in planet-centred double metres (TerrainPatchMesh.AnchorFor);
     ///     <paramref name="vertices" /> carry positions relative to that anchor (metres, float32).
     /// </summary>
+    /// <summary>该地形块当前是否已有网格句柄（缓存命中路径必须先有句柄，否则需要重建顶点）。</summary>
+    public bool HasTerrainPatch(string bodyId, in TerrainQuad leaf) =>
+        _patches.ContainsKey(new PatchId(bodyId, TerrainPatchCache.KeyOf(leaf)));
+
     public void AddTerrainPatch(
         string bodyId,
         in TerrainQuad leaf,
@@ -1825,6 +2056,7 @@ internal sealed class RenderExtract
         bool textured = _terrainMaterials.ContainsKey(bodyId);
 
         int handle;
+        Double3 patchAnchor = anchor;
 
         if (_patches.TryGetValue(id, out PatchSlot slot))
         {
@@ -1835,6 +2067,11 @@ internal sealed class RenderExtract
                 ConvertTerrainVertices(vertices, anchor, scale, textured);
                 _renderer.UpdateMesh(handle, _patchMesh);
             }
+            else
+            {
+                // 缓存命中：调用方没重建顶点，也没算锚点（省掉每帧一次高度采样）；沿用槽里记录的值。
+                patchAnchor = slot.Anchor;
+            }
         }
         else
         {
@@ -1842,7 +2079,7 @@ internal sealed class RenderExtract
             handle = _renderer.AddMesh(_patchMesh);
         }
 
-        _patches[id] = new PatchSlot(handle, anchor, _frame);
+        _patches[id] = new PatchSlot(handle, patchAnchor, _frame);
 
         Material material = textured ? _terrainMaterials[bodyId] : _terrainMaterial;
 
@@ -1850,7 +2087,7 @@ internal sealed class RenderExtract
         // 且整体在**渲染帧**（飞行视图 = 当前地形天体的体固连系）里算：相机/船在地面上不动时，
         // 每一帧的 double 结果完全相同，float 模型矩阵不再随自转每帧重新舍入 → 贴图不再微抖。
         double modelRotation = rotationAngle - _frameRotation;
-        Double3 rotatedAnchor = RotateY(anchor, modelRotation);
+        Double3 rotatedAnchor = RotateY(patchAnchor, modelRotation);
         double3 centerLocal = CameraRelative.ToLocalDouble(
             new double3(planetCenter.X, planetCenter.Y, planetCenter.Z),
             new double3(eye.X, eye.Y, eye.Z),
@@ -1864,13 +2101,13 @@ internal sealed class RenderExtract
         // Passing anchor/scale split into hi/lo floats lets the fragment shader recombine it with the small
         // anchor-relative vertex position (attribute 0) in double-single precision instead of interpolating
         // float32 unit directions (~0.17-0.35 m quantization on the ground).
-        double rx = anchor.X / scale;
-        double ry = anchor.Y / scale;
-        double rz = anchor.Z / scale;
+        double rx = patchAnchor.X / scale;
+        double ry = patchAnchor.Y / scale;
+        double rz = patchAnchor.Z / scale;
         float hx = (float)rx, hy = (float)ry, hz = (float)rz;
         var originHi = new float3(hx, hy, hz);
         var originLo = new float3((float)(rx - hx), (float)(ry - hy), (float)(rz - hz));
-        AddObject(handle, material, SpunModelMatrix(translation, scale, modelRotation), originHi, originLo);
+        AddObject(handle, material, SpunModelMatrix(translation, scale, modelRotation), originHi, originLo, layer: VerificationLayer.Terrain);
     }
 
     private static Double3 RotateY(in Double3 v, double angle)
@@ -2057,7 +2294,7 @@ internal sealed class RenderExtract
         Material glow = _engineGlowBaseMaterial;
         glow.Emissive = EngineGlowColor * (EngineGlowIntensity * lit);
         float3 forward = MathF.Abs(axis.Y) > 0.9f ? float3.UnitX : float3.UnitY;
-        AddObject(_engineGlowHandle, glow, ModelMatrix(exitCenter, scale, axis, forward));
+        AddObject(_engineGlowHandle, glow, ModelMatrix(exitCenter, scale, axis, forward), layer: VerificationLayer.Plume);
     }
 
     /// <summary>
@@ -2578,7 +2815,8 @@ internal sealed class RenderExtract
         float3 detailOriginLo = default,
         float surfaceTemperatureK = 0f,
         int plasmaGroup = 0,
-        bool plasmaProxy = false)
+        bool plasmaProxy = false,
+        VerificationLayer layer = VerificationLayer.Vessel)
     {
         _objects[_objectCount++] = new SceneObject
         {
@@ -2590,6 +2828,7 @@ internal sealed class RenderExtract
             SurfaceTemperatureK = surfaceTemperatureK,
             PlasmaGroup = plasmaGroup,
             PlasmaProxy = plasmaProxy,
+            Layer = layer,
         };
     }
 

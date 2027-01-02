@@ -25,7 +25,7 @@ internal static partial class ShaderSources
         layout(location = 0) in vec2 vNdc;
         layout(location = 0) out vec4 outColor;
 
-        layout(set = 0, binding = 2) uniform sampler2D materialTextures[96];
+        layout(set = 0, binding = 2) uniform sampler2D materialTextures[128];
         layout(set = 0, binding = 8) uniform sampler2D sceneColor;
 
         #if MSAA_DEPTH

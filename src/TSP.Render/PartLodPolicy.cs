@@ -32,7 +32,22 @@ public static class PartLodPolicy
     /// <param name="currentLevel">The level drawn last frame, or a negative value on the first frame.</param>
     /// <param name="distance">Camera distance to the part centre, metres.</param>
     /// <param name="availableLevels">How many LOD contents the part actually has loaded (1..3).</param>
-    public static int Select(int currentLevel, float distance, int availableLevels)
+    public static int Select(int currentLevel, float distance, int availableLevels) =>
+        Select(currentLevel, distance, availableLevels, Lod1Distance, Lod2Distance, Hysteresis);
+
+    /// <summary>
+    ///     Picks a LOD level with explicit switch distances. Characters use this overload with shorter bands
+    ///     (their bounding size is a couple of metres, not a 13 m rocket stack); passing the defaults is exactly
+    ///     equivalent to the three-argument overload.
+    /// </summary>
+    public static int Select(
+        int currentLevel,
+        float distance,
+        int availableLevels,
+        float lod1Distance,
+        float lod2Distance,
+        float hysteresis
+    )
     {
         if (availableLevels <= 1)
             return 0;
@@ -42,18 +57,20 @@ public static class PartLodPolicy
             return Math.Clamp(currentLevel < 0 ? 0 : currentLevel, 0, maxLevel);
 
         if (currentLevel < 0)
-            return distance > Lod2Distance ? Math.Min(2, maxLevel)
-                : distance > Lod1Distance ? Math.Min(1, maxLevel)
+            return distance > lod2Distance ? Math.Min(2, maxLevel)
+                : distance > lod1Distance ? Math.Min(1, maxLevel)
                 : 0;
 
         int level = Math.Clamp(currentLevel, 0, maxLevel);
 
-        while (level < maxLevel && distance > SwitchDistance(level) * (1f + Hysteresis))
+        while (level < maxLevel && distance > SwitchDistance(level) * (1f + hysteresis))
             level++;
 
-        while (level > 0 && distance < SwitchDistance(level - 1) * (1f - Hysteresis))
+        while (level > 0 && distance < SwitchDistance(level - 1) * (1f - hysteresis))
             level--;
 
         return level;
+
+        float SwitchDistance(int fromLevel) => fromLevel <= 0 ? lod1Distance : lod2Distance;
     }
 }

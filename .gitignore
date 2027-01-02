@@ -103,8 +103,9 @@ Desktop.ini
 # UI 资源同样走 Releases（data/ui/<module>/ 是下载产物，只有 manifest.json 入库；见 AGENTS.md §3.14）
 /data/ui/*/
 
-# 角色资产（.blend / .glb / 贴图）属于 3D 资产，不入库；只跟踪生成脚本 tools/character/
-/data/characters/
+# 角色资产（.blend / .glb / .gltf / 贴图）属于 3D 资产，不入库；只跟踪 manifest.json 与生成脚本 tools/character/
+/data/characters/*
+!/data/characters/manifest.json
 
 # Python 工具的字节码缓存
 __pycache__/

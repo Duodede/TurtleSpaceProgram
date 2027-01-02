@@ -30,6 +30,13 @@ internal sealed class Voice
     public float GainL, GainR;
     public float BaseGain = 1f;
     public float Pan;
+
+    /// <summary>
+    ///     True for one-shots on their first rendered block: snap the smoothed L/R gains straight to target instead
+    ///     of the 20 ms one-pole ramp from zero (which would swallow the first few ms of a short click). Start
+    ///     de-clicking is still handled by <see cref="FadeInScale" />.
+    /// </summary>
+    public bool GainSnap;
     public bool Spatial;
     public float RelX, RelY, RelZ;
     public float MinDistance = 5f;
@@ -67,6 +74,7 @@ internal sealed class Voice
         Pitch = 1f;
         GainL = 0f;
         GainR = 0f;
+        GainSnap = false;
         BaseGain = 1f;
         Pan = 0f;
         Spatial = false;
@@ -139,4 +147,7 @@ internal static class CmdType
     public const int MusicStop = 5;
     public const int DialoguePlay = 6;
     public const int MusicSetPlaylistAfterTrack = 7;
+
+    /// <summary>Fade out and release every active voice (music, loops, beds, one-shots) and clear music/dialogue state.</summary>
+    public const int StopAll = 8;
 }

@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "release": "characters-v1",
+  "dest": "data/characters",
+  "packages": [
+    {
+      "name": "turman",
+      "entry": "turman/turman.gltf",
+      "archive": "turman.zip",
+      "url": "https://github.com/Duodede/TurtleSpaceProgram/releases/download/characters-v1/turman.zip",
+      "sha256": "6781e9cef746725a4996c025b392ae154ead746e61be91fe5f577ad96df47aef",
+      "bytes": 15629880,
+      "files": [
+        {
+          "path": "turman/Turman_Body_BaseColor.png",
+          "sha256": "fe5808460e5b608e29ad876682dd4ab23dac6f3b7c394f3bd5fd4c92e026ac8a",
+          "bytes": 9761894
+        },
+        {
+          "path": "turman/Turman_Body_Normal.png",
+          "sha256": "ff8212743b4aaa631f5dae2b370bf0119ccd493afc1fcc32fd1be855e21d1e8e",
+          "bytes": 323181
+        },
+        {
+          "path": "turman/Turman_Helmet_BaseColor.png",
+          "sha256": "fc4186d6c8ebdd58e174144db8839829dddbeb7ada9403d36626f7c9c2721b18",
+          "bytes": 4269166
+        },
+        {
+          "path": "turman/Turman_Helmet_Normal.png",
+          "sha256": "0be23364823cafaede032d14b9c20bf7403e8c4b3c7196aa47e61fcca65c6c3b",
+          "bytes": 249854
+        },
+        {
+          "path": "turman/turman_lod1.bin",
+          "sha256": "9d47a39b44ef6f3b4466825b8e0eb31078e0bffa3a6599ae91a181773cdb949b",
+          "bytes": 1428032
+        },
+        {
+          "path": "turman/turman_lod1.gltf",
+          "sha256": "36201293ecd7aed5d880aa0c4fb6f3cbc8704ab04cc93f7a0ccdeeaa55932e67",
+          "bytes": 12620
+        },
+        {
+          "path": "turman/turman_lod2.bin",
+          "sha256": "e20f77e18fdbc8942636bc38169c864e8ba352491fc969b6f278b86b3b641a27",
+          "bytes": 749076
+        },
+        {
+          "path": "turman/turman_lod2.gltf",
+          "sha256": "7fb4d0ebf247df6ba3cd937e0319d667268abcd274f2308e918360353429ea93",
+          "bytes": 12591
+        },
+        {
+          "path": "turman/turman.bin",
+          "sha256": "f41a92cfd9718139f770c6d24a589d7041b605060942f6e1f08ed8fbfe9e1689",
+          "bytes": 2742104
+        },
+        {
+          "path": "turman/turman.gltf",
+          "sha256": "06c504e92820546a2273fae431fc957b2310859b9721e20593057e9342956a71",
+          "bytes": 56106
+        }
+      ]
+    }
+  ]
+}

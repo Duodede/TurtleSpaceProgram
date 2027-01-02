@@ -93,6 +93,21 @@ public sealed class SynthState
             return;
         }
 
+        if (Recipe == SynthRecipe.StageBolt)
+        {
+            // Staging fires explosive bolts: a small pyrotechnic pop rather than a mechanical switch.
+            RenderStageBolt(dst, offset, frames, pitch);
+            return;
+        }
+
+        if (Recipe >= SynthRecipe.UiClick)
+        {
+            // Mechanical one-shots (UI clicks, VAB part handling). They use the raw voice pitch (pitchJitter)
+            // directly — a 90 ms click must not wait for the 50 ms smoothing ramp.
+            RenderClick(dst, offset, frames, pitch);
+            return;
+        }
+
         float blockSeconds = frames / (float)AudioFormat.SampleRate;
         float throttleTarget = Math.Clamp(throttle, 0f, 1f);
         float pressureTarget = Math.Clamp(pressure, 0f, 1f);
@@ -260,6 +275,184 @@ public sealed class SynthState
 
             float y = (thump * 1.25f) + (punch * 1.65f) + (blast * 1.0f) + (crackle * 0.9f);
             dst[offset + i] = Math.Clamp(MathF.Tanh(y * 1.35f) * 0.97f, -1.2f, 1.2f);
+        }
+
+        _elapsedFrames += frames;
+        if (_elapsedFrames >= duration * sr)
+            Finished = true;
+    }
+
+    // ── Mechanical one-shots: modal click / clunk family (UI button, staging lever, VAB part handling) ──
+    //
+    // Modeled as a struck small mechanism: a low body "thock" (downward pitch sweep, analytic phase) +
+    // inharmonic damped modes of the housing/latch + a short band-passed noise transient. "Echo" adds a
+    // second, quieter contact (latch seating / detent) after a short gap. All evaluated directly from
+    // elapsed time, so the tail stays deterministic and frees the voice when done.
+
+    private readonly struct ClickSpec
+    {
+        public readonly float Duration;
+        public readonly float BodyStart, BodyEnd, BodyDecay, BodyAmp;
+        public readonly (float Freq, float Decay, float Amp)[] Modes;
+        public readonly float NoiseFreq, NoiseQ, NoiseDecay, NoiseAmp;
+        public readonly float EchoDelay, EchoGain;
+
+        public ClickSpec(float duration, float bodyStart, float bodyEnd, float bodyDecay, float bodyAmp,
+            (float Freq, float Decay, float Amp)[] modes, float noiseFreq, float noiseQ, float noiseDecay,
+            float noiseAmp, float echoDelay = 0f, float echoGain = 0f)
+        {
+            Duration = duration;
+            BodyStart = bodyStart;
+            BodyEnd = bodyEnd;
+            BodyDecay = bodyDecay;
+            BodyAmp = bodyAmp;
+            Modes = modes;
+            NoiseFreq = noiseFreq;
+            NoiseQ = noiseQ;
+            NoiseDecay = noiseDecay;
+            NoiseAmp = noiseAmp;
+            EchoDelay = echoDelay;
+            EchoGain = echoGain;
+        }
+    }
+
+    // Small membrane/plastic push button on a control panel: tiny bright tick + a soft low "tok".
+    private static readonly ClickSpec UiClickSpec = new(
+        0.09f, 250f, 150f, 0.016f, 0.30f,
+        [(2000f, 0.005f, 0.30f), (3200f, 0.0035f, 0.14f), (760f, 0.011f, 0.16f)],
+        2400f, 1.1f, 0.004f, 0.40f);
+
+    // Picking a part out of a socket: light hollow pop, little low body.
+    private static readonly ClickSpec PartPickSpec = new(
+        0.09f, 300f, 190f, 0.02f, 0.32f,
+        [(830f, 0.012f, 0.28f), (1680f, 0.007f, 0.17f), (2650f, 0.004f, 0.07f)],
+        2100f, 1.2f, 0.005f, 0.32f);
+
+    // Seating a part onto a stack node: firmer, fuller clunk with a seating click right after.
+    private static readonly ClickSpec PartSnapSpec = new(
+        0.17f, 200f, 85f, 0.042f, 0.56f,
+        [(430f, 0.028f, 0.27f), (980f, 0.017f, 0.19f), (1950f, 0.009f, 0.11f)],
+        1300f, 0.9f, 0.012f, 0.32f,
+        0.028f, 0.30f);
+
+    // Cancel / discard: dull soft tok, almost no bright component.
+    private static readonly ClickSpec PartCancelSpec = new(
+        0.11f, 165f, 80f, 0.03f, 0.48f,
+        [(305f, 0.02f, 0.18f), (610f, 0.012f, 0.07f)],
+        700f, 0.7f, 0.01f, 0.16f);
+
+    private void RenderClick(float[] dst, int offset, int frames, float pitch)
+    {
+        ClickSpec spec = Recipe switch
+        {
+            SynthRecipe.PartPick => PartPickSpec,
+            SynthRecipe.PartSnap => PartSnapSpec,
+            SynthRecipe.PartCancel => PartCancelSpec,
+            _ => UiClickSpec,
+        };
+
+        float sr = AudioFormat.SampleRate;
+        float p = Math.Clamp(pitch * ConfigPitch, 0.25f, 4f);
+        _filter.SetBandPass(spec.NoiseFreq * p, spec.NoiseQ);
+
+        long start = _elapsedFrames;
+        float duration = spec.Duration;
+        for (int i = 0; i < frames; i++)
+        {
+            float t = (start + i) / sr;
+            if (t >= duration)
+            {
+                dst[offset + i] = 0f;
+                continue;
+            }
+
+            // Broadband contact transient through the band-pass, with the optional second contact.
+            float noise = _filter.Process(_hiss.Next());
+            float noiseEnv = MathF.Exp(-t / spec.NoiseDecay);
+            if (spec.EchoGain > 0f && t > spec.EchoDelay)
+                noiseEnv += spec.EchoGain * MathF.Exp(-(t - spec.EchoDelay) / spec.NoiseDecay);
+            float y = noise * noiseEnv * spec.NoiseAmp * 2.2f;
+
+            y += ClickLayer(spec, t, p);
+            if (spec.EchoGain > 0f && t > spec.EchoDelay)
+                y += spec.EchoGain * ClickLayer(spec, t - spec.EchoDelay, p);
+
+            dst[offset + i] = Math.Clamp(MathF.Tanh(y * 1.1f) * 0.95f, -1.2f, 1.2f);
+        }
+
+        _elapsedFrames += frames;
+        if (_elapsedFrames >= duration * sr)
+            Finished = true;
+    }
+
+    private static float ClickLayer(in ClickSpec spec, float t, float p)
+    {
+        // Body thock: frequency sweeps from BodyStart down to BodyEnd; phase is the analytic integral.
+        float sweep = spec.BodyDecay;
+        float bodyPhase = 2f * MathF.PI * ((spec.BodyEnd * t)
+                                           + ((spec.BodyStart - spec.BodyEnd) * sweep * (1f - MathF.Exp(-t / sweep))));
+        float y = MathF.Sin(bodyPhase * p) * MathF.Exp(-t / sweep) * spec.BodyAmp;
+
+        // Inharmonic damped modes of the housing / latch.
+        (float Freq, float Decay, float Amp)[] modes = spec.Modes;
+        for (int m = 0; m < modes.Length; m++)
+        {
+            (float freq, float decay, float amp) = modes[m];
+            y += MathF.Sin(2f * MathF.PI * freq * p * t) * MathF.Exp(-t / decay) * amp;
+        }
+
+        return y;
+    }
+
+    // ── Staging: small explosive-bolt pop (0.36 s) ─────────────────────────────────────────
+    //
+    // Staging blows explosive bolts / separation charges, so it is a small pyrotechnic bang rather than a
+    // switch click: detonator crack (high-passed white noise, ~4 ms) + gas pressure thump (165→46 Hz sweep,
+    // ~65 ms) + low-mid charge punch + brief low-passed blast body (~55 ms) + a faint metallic tinkle of the
+    // bolt flange / retaining ring right after the pop. Kept quiet (cue Gain 0.75): a small "pop-boom", not
+    // the full engine-ignition explosion.
+
+    private void RenderStageBolt(float[] dst, int offset, int frames, float pitch)
+    {
+        const float duration = 0.36f;
+        float sr = AudioFormat.SampleRate;
+        float p = Math.Clamp(pitch * ConfigPitch, 0.25f, 4f);
+        _filter.SetLowPass(900f * p, 0.65f);     // blast body: pink noise, low-passed
+        _bpRoar.SetBandPass(220f * p, 0.7f);     // charge punch in the bolt housing
+        _hpCrackle.SetHighPass(1500f * p, 0.7f); // detonator crack
+
+        long start = _elapsedFrames;
+        for (int i = 0; i < frames; i++)
+        {
+            float t = (start + i) / sr;
+            if (t >= duration)
+            {
+                dst[offset + i] = 0f;
+                continue;
+            }
+
+            // Gas pressure pulse: quick downward sweep, analytic phase.
+            const float sweep = 0.045f;
+            float bodyPhase = 2f * MathF.PI * ((46f * t)
+                                               + ((165f - 46f) * sweep * (1f - MathF.Exp(-t / sweep))));
+            float thump = MathF.Sin(bodyPhase * p) * MathF.Exp(-t / 0.065f);
+
+            float punch = _bpRoar.Process(_roar.Next()) * MathF.Exp(-t / 0.035f) * 2.0f;
+            float blast = _filter.Process(_blast.Next()) * MathF.Exp(-t / 0.055f) * 1.6f;
+            float crack = _hpCrackle.Process(_hiss.Next()) * MathF.Exp(-t / 0.004f) * 0.9f;
+
+            // Bolt heads / retaining ring letting go: a faint short metallic ring just after the pop.
+            float tt = t - 0.03f;
+            float tinkle = 0f;
+            if (tt > 0f)
+            {
+                float ring = (MathF.Sin(2f * MathF.PI * 2350f * p * tt) * 0.55f)
+                             + (MathF.Sin(2f * MathF.PI * 3480f * p * tt) * 0.30f);
+                tinkle = ring * MathF.Exp(-tt / 0.012f) * 0.14f;
+            }
+
+            float y = (thump * 0.95f) + punch + blast + crack + tinkle;
+            dst[offset + i] = Math.Clamp(MathF.Tanh(y * 1.15f) * 0.95f, -1.2f, 1.2f);
         }
 
         _elapsedFrames += frames;

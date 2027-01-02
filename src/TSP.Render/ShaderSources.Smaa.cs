@@ -45,7 +45,14 @@ internal static partial class ShaderSources
         layout(set = 0, binding = 0) uniform sampler2D colorTex;
         layout(location = 0) out vec2 outEdges;
 
-        const vec3 LumaWeights = vec3(0.2126, 0.7152, 0.0722);
+        // Colour edge detection: largest per-channel difference, so saturated or differently-hued surfaces with
+        // similar luma (haze vs pale sky, cloud vs terrain, painted hull panels) are detected too. Pure luma
+        // detection missed those edges entirely and left distant silhouettes aliased.
+        float SMAAColorDelta(vec3 a, vec3 b)
+        {
+            vec3 d = abs(a - b);
+            return max(max(d.r, d.g), d.b);
+        }
 
         void main()
         {
@@ -61,27 +68,27 @@ internal static partial class ShaderSources
 
             vec2 threshold = vec2(SMAA_THRESHOLD, SMAA_THRESHOLD);
 
-            float L = dot(SMAASampleLevelZero(colorTex, texcoord).rgb, LumaWeights);
-            float Lleft = dot(SMAASampleLevelZero(colorTex, offset0.xy).rgb, LumaWeights);
-            float Ltop = dot(SMAASampleLevelZero(colorTex, offset0.zw).rgb, LumaWeights);
+            vec3 C = SMAASampleLevelZero(colorTex, texcoord).rgb;
+            vec3 Cleft = SMAASampleLevelZero(colorTex, offset0.xy).rgb;
+            vec3 Ctop = SMAASampleLevelZero(colorTex, offset0.zw).rgb;
 
             vec4 delta;
-            delta.xy = abs(L - vec2(Lleft, Ltop));
+            delta.xy = vec2(SMAAColorDelta(C, Cleft), SMAAColorDelta(C, Ctop));
             vec2 edges = step(threshold, delta.xy);
 
             // No edge at all: leave the cleared target untouched.
             if (dot(edges, vec2(1.0, 1.0)) == 0.0)
                 discard;
 
-            float Lright = dot(SMAASampleLevelZero(colorTex, offset1.xy).rgb, LumaWeights);
-            float Lbottom = dot(SMAASampleLevelZero(colorTex, offset1.zw).rgb, LumaWeights);
-            delta.zw = abs(L - vec2(Lright, Lbottom));
+            vec3 Cright = SMAASampleLevelZero(colorTex, offset1.xy).rgb;
+            vec3 Cbottom = SMAASampleLevelZero(colorTex, offset1.zw).rgb;
+            delta.zw = vec2(SMAAColorDelta(C, Cright), SMAAColorDelta(C, Cbottom));
 
             vec2 maxDelta = max(delta.xy, delta.zw);
 
-            float Lleftleft = dot(SMAASampleLevelZero(colorTex, offset2.xy).rgb, LumaWeights);
-            float Ltoptop = dot(SMAASampleLevelZero(colorTex, offset2.zw).rgb, LumaWeights);
-            delta.zw = abs(vec2(Lleft, Ltop) - vec2(Lleftleft, Ltoptop));
+            vec3 Cleftleft = SMAASampleLevelZero(colorTex, offset2.xy).rgb;
+            vec3 Ctoptop = SMAASampleLevelZero(colorTex, offset2.zw).rgb;
+            delta.zw = vec2(SMAAColorDelta(Cleft, Cleftleft), SMAAColorDelta(Ctop, Ctoptop));
 
             maxDelta = max(maxDelta.xy, delta.zw);
             float finalDelta = max(maxDelta.x, maxDelta.y);
@@ -468,7 +475,9 @@ internal static partial class ShaderSources
 
     private const string SmaaWeightConfig = """
         // Preset "High" of the reference implementation (Smaa.cs repeats these numbers; the smoke test locks them).
-        #define SMAA_THRESHOLD 0.1
+        // Threshold lowered from the reference 0.1 and paired with colour edge detection: distant silhouettes
+        // after tone mapping + aerial haze sit at 0.03-0.08 display-space contrast and were skipped entirely.
+        #define SMAA_THRESHOLD 0.05
         #define SMAA_MAX_SEARCH_STEPS 16
         #define SMAA_MAX_SEARCH_STEPS_DIAG 8
         #define SMAA_CORNER_ROUNDING 25
@@ -484,7 +493,7 @@ internal static partial class ShaderSources
 
     public static readonly string SmaaEdgeFragment = string.Join(
         Environment.NewLine + Environment.NewLine,
-        "#version 450\n#define SMAA_THRESHOLD 0.1",
+        "#version 450\n#define SMAA_THRESHOLD 0.05",
         SmaaCommon,
         SmaaEdgeFragmentBody
     );

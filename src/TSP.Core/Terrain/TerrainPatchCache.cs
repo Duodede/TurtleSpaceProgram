@@ -120,6 +120,69 @@ public sealed class TerrainPatchCache
         return true;
     }
 
+    /// <summary>
+    ///     只校验缓存是否命中并刷新 LRU，<b>不拷贝顶点</b>。命中后调用方无需重建，也就用不到顶点数据；
+    ///     旧 <see cref="TryCopy" /> 在贴地时每帧会把约 1000 块 × 357 顶点（≈20 MB）再拷一遍，纯属浪费。
+    /// </summary>
+    public bool TryMatch(
+        TerrainSurface surface,
+        in TerrainQuad quad,
+        TerrainLeafIndex index)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(index);
+
+        Key key = KeyOf(quad);
+
+        if (!_entries.TryGetValue(key, out Entry? entry) || !ReferenceEquals(entry.Surface, surface))
+        {
+            Misses++;
+            return false;
+        }
+
+        int signature = TerrainPatchMesh.CoarseNeighborSignature(surface, quad, index);
+
+        if (entry.Signature != signature)
+        {
+            Misses++;
+            return false;
+        }
+
+        entry.LastUsedFrame = _frame;
+        Hits++;
+        return true;
+    }
+
+    /// <summary>同 <see cref="Store" />，但邻居签名用空间索引计算（O(深度) 而不是 O(叶子数)）。</summary>
+    public void Store(
+        TerrainSurface surface,
+        in TerrainQuad quad,
+        TerrainLeafIndex index,
+        ReadOnlySpan<MeshVertex> source)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(index);
+
+        if (source.Length < _vertexCount)
+            throw new ArgumentException($"顶点数据不足：需要 {_vertexCount}，实际 {source.Length}。", nameof(source));
+
+        Key key = KeyOf(quad);
+
+        if (!_entries.TryGetValue(key, out Entry? entry))
+        {
+            if (_entries.Count >= _capacity)
+                EvictOldest();
+
+            entry = new Entry { Vertices = new MeshVertex[_vertexCount] };
+            _entries[key] = entry;
+        }
+
+        source[.._vertexCount].CopyTo(entry.Vertices);
+        entry.Signature = TerrainPatchMesh.CoarseNeighborSignature(surface, quad, index);
+        entry.LastUsedFrame = _frame;
+        entry.Surface = surface;
+    }
+
     /// <summary>把刚生成好的顶点存进缓存。</summary>
     public void Store(
         TerrainSurface surface,
