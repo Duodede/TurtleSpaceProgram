@@ -1064,8 +1064,9 @@ v1426（plasma 0）1482 K → v1300 964 K → v1157 289 K，约 4 秒内连续�
         `TryPickUpPart`/`BeginCarry`/`ClickSidebarPart`：`BeginCarry` 永远进入携带（UI 用），`ClickSidebarPart` 保留旧语义
         （空场景直接放根）供测试/演示。`CarriedParts` 给渲染/UI 画全部携带件（含 `_carryRotation`）；
         `ExportLayout`/`FromLayout`/`SaveCraft`/`LoadCraft` 与 `CraftPart` 互转。
-      - `VabOrbitCamera`：默认注视 `Height/2`、`DefaultDistance=26`、`MaxFocusY=130`；`Orbit`/`Elevate`/`Zoom`；
-        `MaxInsideDistance()` 把眼点限制在房间内。
+      - `VabOrbitCamera`：默认注视 `Height/2`、`DefaultDistance=26`、`MaxFocusY=130`、`MinPitch=-1.25`/`MaxPitch=1.35`
+        （大幅抬头看火箭底部/俯视）；`Orbit`/`Elevate`/`Zoom`；`Clamp()` 先钳 FocusY，再按 `MinDistance` 与地板/天花板动态收窄
+        俯仰角，`MaxInsideDistance()` 把眼点限制在房间内。
       回归 `VabRoomTests`（26 项）+ `PartDataTests`（cfg/树/craft）。
     - Viewer `VabUi.cs`：**只用 draw list + 手工命中测试**画左侧零件栏（`PartCatalog.All()` 全部零件，**3 个一行**的正方形
       3D 预览框、按行滚动 `VabSession.SidebarScrollRow` + 右侧滚动条；卡片内不写文字，右键弹信息框

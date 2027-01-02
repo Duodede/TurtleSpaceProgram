@@ -15,8 +15,11 @@ namespace TSP.Core.Editor;
 public sealed class VabOrbitCamera
 {
     public const double MinDistance = 5.0;
-    public const double MinPitch = -0.15;
-    public const double MaxPitch = 0.75;
+    /// <summary>俯仰下限（rad）：负值 = 相机低于注视点向上看（抬头看火箭底部）。</summary>
+    public const double MinPitch = -1.25;
+
+    /// <summary>俯仰上限（rad）：正值 = 相机高于注视点向下看（低头俯视）。</summary>
+    public const double MaxPitch = 1.35;
     public const double MinFocusY = 5.0;
     public const double MaxFocusY = 130.0;
 
@@ -133,8 +136,21 @@ public sealed class VabOrbitCamera
 
     private void Clamp()
     {
-        Pitch = Math.Clamp(Pitch, MinPitch, MaxPitch);
         FocusY = Math.Clamp(FocusY, MinFocusY, MaxFocusY);
+
+        // 抬/低头的物理限制：保证最近距离（MinDistance）下相机也不穿地板/天花板。
+        // 注视点在中段时上下都能到很大角度（看得到火箭底部/顶部）；注视点贴近地板/天花板时自动收窄。
+        double margin = VabRoom.WallMargin;
+        double minSin = (margin - FocusY) / MinDistance;
+        double maxSin = (VabRoom.Height - margin - FocusY) / MinDistance;
+        double minPitch = minSin > -1.0
+            ? Math.Max(MinPitch, Math.Asin(Math.Clamp(minSin, -1.0, 1.0)))
+            : MinPitch;
+        double maxPitch = maxSin < 1.0
+            ? Math.Min(MaxPitch, Math.Asin(Math.Clamp(maxSin, -1.0, 1.0)))
+            : MaxPitch;
+
+        Pitch = Math.Clamp(Pitch, minPitch, maxPitch);
         Distance = Math.Clamp(Distance, MinDistance, MaxInsideDistance());
     }
 }

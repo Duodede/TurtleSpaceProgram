@@ -4850,3 +4850,15 @@ Program 携带中左键点删除区立刻 `DeleteCarried`；画布左键携带�
   非空 `StartCarrySingle` 进入携带）；返回值表示是否直接放置首件，Program 侧栏点击据此记状态/日志。
   `--vab-test` frame10 改断言 `direct=True, carrying=False`、中心高度 `Height/2`；`--vab-tools-test` 的 `rootPlaced` 改为直接数量+中心判定。
 - 验证：Core 466/466；四项 VAB 自检全 PASS；默认 `bin/Release` 重建。
+
+### 83 VAB 镜头俯仰范围扩大（可抬头看火箭底部）+ 提交 d89978e（2027-01-02）
+
+- 先提交上一轮首件直接放中心：`d89978e feat(vab): place first part directly at room center when craft is empty`（5 文件 +32-19）。
+- 总师反馈：VAB 抬头低头幅度不够，无法直接看到火箭底部。原 `MinPitch=-0.15 / MaxPitch=0.75`。
+  改为 `MinPitch=-1.25 / MaxPitch=1.35`（约 −72°…+77°），拖动空白处上下即可仰视火箭底部/俯视顶部。
+- `VabOrbitCamera.Clamp()` 改为先钳 `FocusY`，再按 `MinDistance` 与地板/天花板计算当前允许的俯仰上下限
+  （`sinP = (margin - FocusY)/MinDistance` / `(Height - margin - FocusY)/MinDistance`，与常量上下限取交），
+  再把 `Distance` 钳进 `[MinDistance, MaxInsideDistance()]`——注视点靠近地板/天花板时俯仰自动收窄，相机不出房间。
+- 测试：`VabRoomTests` 新增 `镜头可以大幅抬头看到火箭底部_低头俯视`（Pitch 到 ±limit、EyeY 显著低于/高于 FocusY、
+  默认距离不缩水、低 FocusY 最近距离也不穿地）；`任意视角与缩放极限下相机都在房间内` 补 `(0.6,-1.25)`/`(2.0,1.35)`。
+- 验证：Core 全量 467/467；VAB 自检 PASS；默认 `bin/Release` 重建。

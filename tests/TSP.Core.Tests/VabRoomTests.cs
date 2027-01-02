@@ -466,6 +466,8 @@ public class VabRoomTests
     [InlineData(1.57, 0.75)]
     [InlineData(3.14, -0.15)]
     [InlineData(-2.4, 1.0)]
+    [InlineData(0.6, -1.25)]
+    [InlineData(2.0, 1.35)]
     public void 任意视角与缩放极限下相机都在房间内(double yaw, double pitch)
     {
         var camera = new VabOrbitCamera();
@@ -481,6 +483,39 @@ public class VabRoomTests
         AssertInRoom(camera);
         camera.SetView(yaw, pitch, 999.0, 8.0);
         AssertInRoom(camera);
+    }
+
+    [Fact]
+    public void 镜头可以大幅抬头看到火箭底部_低头俯视()
+    {
+        var camera = new VabOrbitCamera();
+        double defaultFocus = camera.FocusY;
+
+        // 连续向上拖：俯仰到最低（相机低于注视点仰视），仍然留在房间里，默认距离不缩水。
+        for (int i = 0; i < 100; i++) camera.Orbit(0.0, -100.0);
+        Assert.Equal(VabOrbitCamera.MinPitch, camera.Pitch, 6);
+        Assert.True(camera.Pitch < -1.0, $"pitch={camera.Pitch:F3}");
+        Assert.True(camera.EyeY < camera.FocusY - 5.0, "相机应明显低于注视点（从下往上看到火箭底部）");
+        Assert.Equal(VabOrbitCamera.DefaultDistance, camera.Distance, 6);
+        AssertInRoom(camera);
+
+        // 连续向下拖：俯仰到最高，从上方俯视。
+        for (int i = 0; i < 100; i++) camera.Orbit(0.0, 100.0);
+        Assert.Equal(VabOrbitCamera.MaxPitch, camera.Pitch, 6);
+        Assert.True(camera.Pitch > 1.0, $"pitch={camera.Pitch:F3}");
+        Assert.True(camera.EyeY > camera.FocusY + 5.0, "相机应明显高于注视点（俯视）");
+        AssertInRoom(camera);
+
+        // 注视点贴地板时仍可抬头，但角度受地板约束自动收窄，最近距离也不穿地。
+        camera.Elevate(-1000.0);
+        Assert.Equal(VabOrbitCamera.MinFocusY, camera.FocusY, 9);
+        for (int i = 0; i < 50; i++) camera.Orbit(0.0, -100.0);
+        camera.Zoom(1000.0);
+        Assert.True(camera.Pitch < -0.4, $"低注视点仍能抬头看上方：pitch={camera.Pitch:F3}");
+        AssertInRoom(camera);
+
+        // 默认注视高度不变。
+        Assert.Equal(VabOrbitCamera.DefaultFocusY, defaultFocus, 9);
     }
 
     [Fact]
